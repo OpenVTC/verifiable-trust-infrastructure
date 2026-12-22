@@ -37,8 +37,10 @@ export type SessionAudience = "member" | "admin";
  *  `auth/oob/request`'s `purpose` is a closed enum, so it is not a purpose. */
 export const SESSION_EXT = "org.openvtc.session";
 
-/** The decline reason for an identity that is not an administrator. */
-export const NOT_AN_ADMIN = "notAnAdmin";
+/** The decline reason `redeem` reports for an identity that approved a
+ *  console sign-in but is not an administrator. The VTC tells it only after
+ *  the person approved, never at `prove` (VTI-OPS-035). */
+export const NOT_ADMINISTRATOR = "notAdministrator";
 
 /** Whether the community's published DID document lists what a wallet needs
  *  to sign in (`TrustTaskHTTPS`, `SignInPortal`). The VTC checks its own

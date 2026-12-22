@@ -127,7 +127,13 @@ impl vti_oob_server::Audience for SessionAudience {
 
 /// The decline reason `redeem` reports when the identity that approved an
 /// operator-console sign-in is not an administrator.
-pub const NOT_AN_ADMIN: &str = "notAnAdmin";
+///
+/// Told only for a decline decided after the person approved — at `respond`
+/// or at `redeem`'s re-check — never at `prove` (VTI-OPS-035). `redeem/0.2`
+/// declares no `reason`, so sending it is the divergence recorded in
+/// dtgwg-vti-spec#208 until `redeem/0.7` (dtgwg-trust-tasks-tf#1656), which
+/// names this value, is published and pinned.
+pub const NOT_ADMINISTRATOR: &str = "notAdministrator";
 
 // ── The request record ──────────────────────────────────────────────────────
 
