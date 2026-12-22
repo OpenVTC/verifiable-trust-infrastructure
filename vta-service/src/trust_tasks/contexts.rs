@@ -227,9 +227,9 @@ pub(super) async fn handle_get(
 /// no other context's keys.
 ///
 /// Both checks live in [`operations::export::get_context_secrets`] rather than here, so a
-/// second entry point cannot acquire a different set of them. A context's owner (its recorded
-/// provisioner) is served by `get_context_secrets` without `key-export`, for `did:webvh` and
-/// `did:scid` context DIDs only. A refusal rides out as
+/// second entry point cannot acquire a different set of them. A caller without `key-export`
+/// is served only under `context-secrets-release` (VTI-CTX-030 – VTI-CTX-036,
+/// [`operations::context_secrets_release`]), over TSP or DIDComm, never HTTPS. A refusal rides out as
 /// `permissionDenied` carrying the command that fixes it, which the SDK surfaces as
 /// `VtaError::Forbidden` on every transport.
 pub(super) async fn handle_secrets(
@@ -261,6 +261,13 @@ pub(super) async fn handle_secrets(
         Ok(bundle) => success_response(
             &doc,
             vta_sdk::protocols::context_management::secrets::ContextSecretsResultBody::from(bundle),
+        ),
+        // The entry's `stepUp` applies to a release under
+        // `context-secrets-release` (VTI-CTX-036): the self step-up the policy
+        // gate would start, so the caller completes it the same way.
+        Err(crate::error::AppError::StepUpRequired(_)) => super::helpers::reject_with(
+            &doc,
+            super::step_up::initiate_self_step_up(state, auth, &doc.payload).await,
         ),
         Err(e) => app_error_to_reject(&doc, e),
     }

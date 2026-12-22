@@ -348,43 +348,45 @@ vta import-did --did <integration-did> --role admin --context <context>
 `provision-integration` already mints this shape. Always name the context:
 an admin with no context is a super-admin of the whole VTA.
 
-An `application` or `initiator` entry is refused with `permissionDenied`
-(`VtaError::Forbidden` in the SDK), and the message names the command that
-fixes it for that entry. For example, for an existing `application` entry
-scoped to the context:
+An admin whose capabilities were narrowed without `key-export` is refused,
+and so is an `application` or `initiator` entry: `permissionDenied`
+(`VtaError::Forbidden` in the SDK). To make one an admin of the context:
 
 ```sh
 pnm acl change-role --did <integration-did> --from application --to admin
 ```
 
-A context's **owner** is the exception, for `vta/contexts/secrets/1.0` only. The
-caller recorded as having created that exact context under `context-create`, and
-still holding that capability, may fetch the context DID's keys without being an
-admin. It
-gets a narrower bundle than an admin: only keys recorded as verification methods
-of the DID, never an update, pre-rotation, never-exportable, internal or
-free-standing key.
-
-The owner is refused the whole bundle, before any key is released, with a
-`denied` audit row, if: the request arrives over REST (even when the set would be
-empty); the context DID is a `did:key` (its key is the DID and may be an access
-credential, so it is an administrator's to release) or anything but a
-`did:webvh`/`did:scid` whose log this VTA holds; the DID or its alias is an ACL
-subject; a key is an ACL subject as its own `did:key`; a key is the DID log's
-update authority (a level-1 `did:webvh` without pre-rotation signs its log with
-`#key-0`); a key is held out of use or marked non-exportable; or anything it must
-check cannot be read. A failure inside the release itself can still leave the
-audit rows of keys released before it.
-
-Nothing else is opened: not `keys/export-secret`, not a descendant, parent or
-sibling context, not the seed or mnemonic. A role that derives `key-export`,
-narrowed without it, is not let in by ownership. Each key's audit row records
-`authority=context-owner` (or `authority=key-export`). Ownership is the creating
-DID, so a control-DID rotation ends it until the new DID is made owner.
-
-An admin whose capabilities were narrowed without `key-export` is refused
-too. The fix restates its narrowing with `key-export` added
+or restate an admin's narrowing with `key-export` added
 (`pnm acl update <did> --capabilities <existing>,key-export`).
+
+### Without administrative authority: `context-secrets-release`
+
+The process that fetches a context's keys for a service often runs unattended
+on a host that faces the network, so it should hold least. The additive
+capability `context-secrets-release` (VTI-CTX-030 – VTI-CTX-036) lets an entry
+of any role fetch the keys of **one** context's DID through
+`vta/contexts/secrets`, without `key-export`:
+
+```sh
+pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
+  --capabilities context-secrets-release
+```
+
+- Granting it needs an unrestricted administrator, and it is held only by an
+  entry acting in exactly one context; a write that would widen that entry is
+  refused unless it drops the capability. It follows a rotation of the entry,
+  is never carried by a hand-off, and does not come back for a new entry of the
+  same DID.
+- It releases only over TSP or DIDComm, never HTTPS, and only when every key of
+  the context's DID is one it may release: a `did:webvh` (or `did:scid`) whose
+  log this VTA holds, never a `did:key`; keys derived under the context's own
+  base (not a parent's, child's or sibling's); active, in force, exportable, not
+  the log's update authority, and neither the DID nor a key an ACL subject. A
+  level-2 identity's `attestation` and `update` keys are left out.
+- Every refusal is the same `permissionDenied`; the reason is in the audit trail
+  (`key.secret_export`, `denied`, `condition=…`). Every release is audited as an
+  export naming this authority, the key ids and the bundle's digest.
+- The entry's `stepUp` applies, and an approval rule on the task can add consent.
 
 ## Alternative: REST API (Any Language)
 

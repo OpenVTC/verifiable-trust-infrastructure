@@ -453,6 +453,35 @@ pub enum Capability {
     ///
     /// Appended last for the reason [`Capability::PcsTrustee`] gives.
     SignAttestation,
+    /// Releasing, through `vta/contexts/secrets`, the private keys of the DID
+    /// recorded on the **one** context the entry's act scope names, without
+    /// `key-export` and whatever the entry's role (VTI-CTX-030 – VTI-CTX-036).
+    ///
+    /// Registered as `context-secrets-release` *(additive)* in the
+    /// specification's capability registry (Appendix C). The holder is the
+    /// process that fetches a context DID's keys at every start for the service
+    /// that operates as that DID — the narrowest grant that lets it do so,
+    /// because `key-export` reaches every key in the entry's act scope and the
+    /// `administrator` role that implies it can rewrite entries.
+    ///
+    /// - **Never implied** (VTI-CTX-030): no role derives it, `context-create`
+    ///   does not, having created the context does not, and it satisfies no
+    ///   other operation (`keys/export-secret`, provisioning). It is in
+    ///   [`ADDITIVE_CAPABILITIES`], so it is held only where it was granted by
+    ///   name, and granting it needs unrestricted act authority
+    ///   ([`validate_additive_capability_grant`], VTI-CTX-032).
+    /// - **Bound to its entry and to exactly one context** (VTI-CTX-031): held
+    ///   only on an entry whose act scope is a list of exactly one context —
+    ///   every write of an entry is refused that would leave it held otherwise
+    ///   ([`validate_context_secrets_release_scope`]); a rotation moves the
+    ///   entry and so the capability; a hand-off rollover never carries it
+    ///   ([`is_carried_by_handoff`]); and an entry removed takes it with it.
+    ///
+    /// What it releases, and the refusals, are `vta-service`'s
+    /// `operations::context_secrets_release`.
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    ContextSecretsRelease,
 }
 
 /// An explicit grant of [`Capability::SignAttestation`] to an
@@ -548,13 +577,64 @@ impl AttestationGrant {
 /// "a role is an upper bound on its entries", so each has to be argued for
 /// individually and be visible in one place to a reviewer asking what can exceed
 /// a role.
-pub const ADDITIVE_CAPABILITIES: &[Capability] =
-    &[Capability::PersonaHolder, Capability::ContextCreate];
+pub const ADDITIVE_CAPABILITIES: &[Capability] = &[
+    Capability::PersonaHolder,
+    Capability::ContextCreate,
+    Capability::ContextSecretsRelease,
+];
 
 /// Whether `cap` is granted on its own rather than derived from a role.
 #[must_use]
 pub fn is_additive(cap: Capability) -> bool {
     ADDITIVE_CAPABILITIES.contains(&cap)
+}
+
+/// Whether a hand-off rollover (VTI-ACL-054) may carry `cap` from the marked
+/// entry to its successor: the additive capabilities, which no role re-derives,
+/// except [`Capability::ContextSecretsRelease`].
+///
+/// A rollover writes a different entry, and VTI-CTX-031 item 3 binds that
+/// capability to the entry that holds it: it is never carried to a successor,
+/// whatever the granter's recorded authority. The successor that needs it asks
+/// for a grant of its own.
+#[must_use]
+pub fn is_carried_by_handoff(cap: Capability) -> bool {
+    is_additive(cap) && cap != Capability::ContextSecretsRelease
+}
+
+/// Refuse an entry that would hold [`Capability::ContextSecretsRelease`] with
+/// an act scope other than a list of exactly one context (VTI-CTX-031 item 1).
+///
+/// Called by every write of an entry in this module — create, replace, move
+/// (rotation and hand-off), store — so a grant to an entry whose act scope is
+/// `all`, `none` or several contexts is refused when it is written, and so is a
+/// later change that would leave the holder with such a scope. A write that
+/// removes the capability in the same change is not refused: the entry it
+/// writes no longer holds it.
+///
+/// Reads the stored list, not [`effective_capabilities`]: the capability is
+/// additive, so it is held exactly where the list names it.
+pub fn validate_context_secrets_release_scope(entry: &AclEntry) -> Result<(), AppError> {
+    if !entry
+        .capabilities
+        .contains(&Capability::ContextSecretsRelease)
+    {
+        return Ok(());
+    }
+    match entry.act_scope() {
+        ActScope::Contexts(cs) if cs.len() == 1 => Ok(()),
+        other => Err(AppError::Validation(format!(
+            "`context-secrets-release` is held only by an entry whose act scope is exactly one \
+             context (VTI-CTX-031); the entry for {} would act in {}. Name the one context, or \
+             remove the capability in the same change",
+            entry.did,
+            match other {
+                ActScope::All => "every context".to_string(),
+                ActScope::None => "no context".to_string(),
+                ActScope::Contexts(cs) => format!("{} contexts", cs.len()),
+            }
+        ))),
+    }
 }
 
 /// Returns true if `role` is granted `cap` by the default capability mapping.
@@ -1534,6 +1614,7 @@ pub async fn move_acl_entry_if_unchanged(
     successor: &AclEntry,
 ) -> Result<crate::store::MoveOutcome, AppError> {
     use crate::store::{BatchOutcome, MoveOutcome};
+    validate_context_secrets_release_scope(successor)?;
     for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
         let record = get_revocation_record_with_bytes(acl, &successor.did).await?;
         let read = record.as_ref().map(|(_, b)| b.clone());
@@ -1595,6 +1676,7 @@ pub async fn create_acl_entry_if_absent(
     entry: &AclEntry,
     granter: Option<(&str, Vec<u8>)>,
 ) -> Result<Result<(), CreateRefused>, AppError> {
+    validate_context_secrets_release_scope(entry)?;
     for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
         // VTI-ACL-086: a revoked subject is not enrolled again within the
         // scope it was revoked from. A live entry is still `Exists` first, so
@@ -1752,6 +1834,7 @@ pub async fn replace_acl_entry_if_unchanged(
     entry: &AclEntry,
     bound: BoundRow<'_>,
 ) -> Result<bool, AppError> {
+    validate_context_secrets_release_scope(entry)?;
     // VTI-ACL-086: an amendment never widens an entry back into a scope its
     // subject was revoked from. One that stays within what the entry already
     // reached is not refused, so a heartbeat or a label edit never is.
@@ -1882,6 +1965,7 @@ where
 /// This raw store is for a writer that owns the row outright (a restore, a
 /// first-boot seed retried after a torn write, test fixtures).
 pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(), AppError> {
+    validate_context_secrets_release_scope(entry)?;
     // A batch rather than a plain insert, so it is ordered against
     // `update_acl_entry_versioned`'s conditional write: a plain insert could
     // land between that write's check and its commit and be overwritten.
@@ -1925,6 +2009,7 @@ pub async fn update_acl_entry_versioned(
     mut new_entry: AclEntry,
     expected_version: u32,
 ) -> Result<u32, AppError> {
+    validate_context_secrets_release_scope(&new_entry)?;
     let key = acl_key(&new_entry.did);
     let current_raw = acl.get_raw(key.clone()).await?;
     let current: Option<AclEntry> = current_raw

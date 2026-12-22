@@ -644,6 +644,14 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"secrets_exported:",
             segments: &[Segment::hidden_rest()],
         },
+        // `secrets_holder:<DID>`: the DID's holder of record as a release
+        // under `context-secrets-release` recorded it — the releasing entry
+        // and its subject (VTI-CTX-035, VTI-KEY-227).
+        Family {
+            name: "secrets_holder",
+            head: b"secrets_holder:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 

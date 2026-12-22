@@ -53,12 +53,8 @@ impl<'a> ExportChannel<'a> {
 /// 3. **scope** — the key's context, or super-admin for an unscoped key;
 /// 4. **never an internal key**, to anybody;
 /// 5. **never a key marked non-exportable**;
-/// 6. a **durable audit row**, written before the material is returned and
-///    carrying the authority it was released under — see [`release_key_secret`].
-///
-/// `keys/export-secret` is `key-export` alone. A context's owner has no per-key
-/// door: it releases only through `vta/contexts/secrets` ([`release_context_key`]),
-/// which never reaches a DID's update keys or a key that is an ACL subject.
+/// 6. a **durable audit row**, written before the material is returned — see
+///    [`release_key_secret`].
 ///
 /// The transports are thin: `GET /keys/{id}/secret`, DIDComm `get-key-secret`
 /// and the `keys/export-secret/0.1` handler all call this and nothing else, so
@@ -212,7 +208,15 @@ pub async fn export_key_secret(
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
     ensure_may_export(acl_ks, auth, "keys/export-secret").await?;
     if let ExportChannel::HopByHop(_) = channel {
-        return Err(refuse_hop_by_hop().into());
+        return Err(AppError::Forbidden(
+            "keys/export-secret refused: a private key is released only over a channel \
+             confidential end to end — DIDComm or TSP — or sealed to its recipient, and \
+             this request arrived over REST/HTTPS, where TLS terminates wherever the \
+             operator terminates it and the key would exist in plaintext there. Retry over \
+             DIDComm or TSP, or run the export on the VTA host."
+                .into(),
+        )
+        .into());
     }
     release_key_secret(
         keys_ks,
@@ -223,34 +227,25 @@ pub async fn export_key_secret(
         auth,
         key_id,
         channel.audit_channel(),
-        &ReleaseAuthority::key_export(),
+        None,
     )
     .await
 }
 
-/// The refusal of a key release over a channel that is not confidential end to end.
-fn refuse_hop_by_hop() -> AppError {
-    AppError::Forbidden(
-        "keys/export-secret refused: a private key is released only over a channel \
-         confidential end to end — DIDComm or TSP — or sealed to its recipient, and \
-         this request arrived over REST/HTTPS, where TLS terminates wherever the \
-         operator terminates it and the key would exist in plaintext there. Retry over \
-         DIDComm or TSP, or run the export on the VTA host."
-            .into(),
-    )
-}
-
-/// Release one key of a context whose release `authority` the caller has
-/// **already established** ([`context_release_authority`]) — the per-key step of
-/// `vta/contexts/secrets`, which gates once for the whole bundle rather than
-/// re-reading the caller's entry for every key.
+/// Release one key of a context's DID under `context-secrets-release`
+/// (VTI-CTX-030 – VTI-CTX-036): the per-key step of
+/// [`crate::operations::context_secrets_release`], which has already checked
+/// the capability, its one context, the channel and every condition of
+/// VTI-CTX-033 over the whole set before calling this for any key.
 ///
-/// Everything about the key still applies (channel, scope, internal and
-/// non-exportable refusals, the durable audit row, now carrying the authority).
-/// What an owner may be given is decided before this is called, over the whole
-/// bundle (`export::owner_release_set`).
+/// Everything [`release_key_secret`] holds still applies — scope, the
+/// revoked, out-of-force, role-bound, internal and non-exportable refusals,
+/// custody's base check and the durable audit row — and `detail` puts the
+/// authority (this capability, as distinct from `key-export`) and the entry in
+/// that row (VTI-CTX-036). Crate-private: no transport reaches it but
+/// `vta/contexts/secrets`, through that module.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::operations) async fn release_context_key(
+pub(crate) async fn release_under_context_secrets_release(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
@@ -258,19 +253,9 @@ pub(in crate::operations) async fn release_context_key(
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
-    channel: ExportChannel<'_>,
-    authority: &ReleaseAuthority,
-) -> Result<GetKeySecretResultBody, AppError> {
-    if let ExportChannel::HopByHop(_) = channel {
-        return Err(refuse_hop_by_hop());
-    }
-    // An owner's authority is for one context: the key must be in it.
-    if authority.is_owner() {
-        let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
-        if record.context_id.as_deref() != authority.owned_context() {
-            return Err(key_out_of_reach(key_id));
-        }
-    }
+    channel: &str,
+    detail: &str,
+) -> Result<GetKeySecretResultBody, KeyExportError> {
     release_key_secret(
         keys_ks,
         imported_ks,
@@ -279,17 +264,16 @@ pub(in crate::operations) async fn release_context_key(
         audit,
         auth,
         key_id,
-        channel.audit_channel(),
-        authority,
+        channel,
+        Some(detail),
     )
     .await
-    .map_err(AppError::from)
 }
 
 /// Checks 3–6 of [`get_key_secret`]: scope, the internal-key and
 /// non-exportable refusals, and the durable audit row. The one place a private
-/// key leaves the VTA. Private: every caller goes through [`get_key_secret`] or
-/// [`release_context_key`], and so through a capability gate and the channel gate.
+/// key leaves the VTA. Private: every caller goes through [`get_key_secret`]
+/// and so through the capability and channel gates.
 ///
 /// `get_key_secret_internal` is deliberately NOT gated by exportability: it is
 /// the *use* surface, loading a key so the VTA can sign or decrypt with it, and
@@ -315,7 +299,7 @@ pub(super) async fn release_key_secret(
     auth: &AuthClaims,
     key_id: &str,
     channel: &str,
-    authority: &ReleaseAuthority,
+    detail: Option<&str>,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
     // From here on, the key as stored: a name the caller gave may have resolved
@@ -439,7 +423,7 @@ pub(super) async fn release_key_secret(
         "success",
         Some(channel),
         record.context_id.as_deref(),
-        Some(authority.audit_detail()),
+        detail,
     )
     .await
     {
@@ -455,7 +439,7 @@ pub(super) async fn release_key_secret(
              audit trail, and an unrecorded export is not permitted (VTI-VTA-003)"
         ))));
     }
-    info!(channel, key_id = %key_id, authority = ?authority.audit_detail(), "key secret retrieved");
+    info!(channel, key_id = %key_id, "key secret retrieved");
     audit!(
         "key.secret_export",
         actor = &auth.did,
@@ -1455,83 +1439,6 @@ mod tests {
             !serialized.contains(&released.private_key_multibase),
             "the audit row must never carry the key material"
         );
-    }
-
-    /// The export row says which authority released the key.
-    #[tokio::test]
-    async fn vti_vta_003_the_export_row_records_the_authority() {
-        let h = TestHarness::new().await;
-        mint_derived(&h, "k-by-owner").await;
-        mint_derived(&h, "k-by-admin").await;
-        let sink = recording_sink(false);
-        let audit: vta_audit::SharedAuditSink = sink.clone();
-        let auth = h.context_admin_auth();
-        for (key, authority) in [
-            ("k-by-owner", ReleaseAuthority::for_test(true, "test-ctx")),
-            ("k-by-admin", ReleaseAuthority::for_test(false, "")),
-        ] {
-            release_context_key(
-                &h.keys_ks,
-                &h.imported_ks,
-                &h.contexts_ks,
-                &h.engine,
-                &audit,
-                &auth,
-                key,
-                ExportChannel::EndToEnd("didcomm"),
-                &authority,
-            )
-            .await
-            .expect("released");
-        }
-        let rows = sink.rows.lock().await;
-        let detail = |key: &str| {
-            rows.iter()
-                .find(|r| r.resource.as_deref() == Some(key))
-                .and_then(|r| r.detail.clone())
-        };
-        assert_eq!(
-            detail("k-by-owner").as_deref(),
-            Some("authority=context-owner")
-        );
-        assert_eq!(
-            detail("k-by-admin").as_deref(),
-            Some("authority=key-export")
-        );
-    }
-
-    /// An owner's authority is for one context: a key of another is refused.
-    #[tokio::test]
-    async fn vti_vta_003_an_owner_authority_does_not_reach_another_contexts_key() {
-        let h = TestHarness::new().await;
-        mint_derived(&h, "k-here").await;
-        let auth = h.context_admin_auth();
-        release_context_key(
-            &h.keys_ks,
-            &h.imported_ks,
-            &h.contexts_ks,
-            &h.engine,
-            &h.audit,
-            &auth,
-            "k-here",
-            ExportChannel::EndToEnd("didcomm"),
-            &ReleaseAuthority::for_test(true, "elsewhere"),
-        )
-        .await
-        .expect_err("the key is not in the context the authority is for");
-        release_context_key(
-            &h.keys_ks,
-            &h.imported_ks,
-            &h.contexts_ks,
-            &h.engine,
-            &h.audit,
-            &auth,
-            "k-here",
-            ExportChannel::EndToEnd("didcomm"),
-            &ReleaseAuthority::for_test(true, "test-ctx"),
-        )
-        .await
-        .expect("its own context");
     }
 
     /// The row is a precondition of the release: a sink that cannot record

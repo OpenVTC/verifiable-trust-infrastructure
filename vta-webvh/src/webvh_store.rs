@@ -280,6 +280,53 @@ pub async fn mark_secrets_exported(
     ks.insert_raw(key, channel.as_bytes().to_vec()).await
 }
 
+fn secrets_holder_key(did: &str) -> String {
+    format!("secrets_holder:{did}")
+}
+
+/// The DID's holder of record (VTI-KEY-227) as `vta/contexts/secrets` records
+/// it for a release under `context-secrets-release` (VTI-CTX-035): the entry
+/// that released the keys, and its subject when it did.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct SecretsHolder {
+    /// The releasing entry's `entryId`, when it carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The entry's subject when it released the keys.
+    pub subject: String,
+}
+
+impl SecretsHolder {
+    /// The holder `entry` (its `entryId`, when it has one) with `subject`.
+    pub fn new(entry: Option<String>, subject: impl Into<String>) -> Self {
+        Self {
+            entry,
+            subject: subject.into(),
+        }
+    }
+}
+
+/// Record `holder` as `did`'s holder of record, replacing any earlier one.
+/// Written before the keys leave (VTI-CTX-035): a failed write refuses the
+/// release.
+pub async fn mark_secrets_holder(
+    ks: &KeyspaceHandle,
+    did: &str,
+    holder: &SecretsHolder,
+) -> Result<(), AppError> {
+    ks.insert(secrets_holder_key(did), holder).await
+}
+
+/// `did`'s holder of record, as [`mark_secrets_holder`] last wrote it.
+pub async fn secrets_holder(
+    ks: &KeyspaceHandle,
+    did: &str,
+) -> Result<Option<SecretsHolder>, AppError> {
+    ks.get(secrets_holder_key(did)).await
+}
+
 /// The channel of the first release [`mark_secrets_exported`] recorded for
 /// `did`, if any.
 pub async fn secrets_exported(ks: &KeyspaceHandle, did: &str) -> Result<Option<String>, AppError> {

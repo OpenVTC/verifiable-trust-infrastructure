@@ -945,6 +945,21 @@ async fn prepare_handoff(
         ..me.clone()
     };
     validate_within_caller(auth, &me_unexpiring, &entry)?;
+    // A rollover writes a different entry, and `context-secrets-release` is
+    // bound to the entry that holds it: never carried to a successor, whatever
+    // the granter recorded (VTI-CTX-031 item 3). The successor asks for a grant
+    // of its own.
+    if let Some(c) = entry
+        .capabilities
+        .iter()
+        .find(|c| !vti_common::acl::is_carried_by_handoff(**c) && vti_common::acl::is_additive(**c))
+    {
+        return Err(AppError::Forbidden(format!(
+            "a hand-off successor never holds {c:?}: it is bound to the entry that was granted \
+             it, and a rollover writes a different entry (VTI-CTX-031). Grant it to the \
+             successor separately"
+        )));
+    }
     let additive: Vec<Capability> = entry
         .capabilities
         .iter()
@@ -1334,6 +1349,7 @@ pub async fn create_acl(
         None,
     )
     .await;
+    audit_context_secrets_release_change(audit, auth, None, Some(&entry), channel).await;
     Ok(to_result_body(&entry))
 }
 
@@ -1783,7 +1799,51 @@ async fn update_acl_as(
         detail.as_deref(),
     )
     .await;
+    audit_context_secrets_release_change(audit, auth, Some(&landed_over), Some(&entry), channel)
+        .await;
     Ok(to_result_body(&entry))
+}
+
+/// Audit a grant or removal of `context-secrets-release` by `granter` between
+/// `before` and `after`, naming the entry, the context and the granter
+/// (VTI-CTX-032). Nothing is written when neither side holds it, or both do.
+/// Best effort: the write it reports has already landed.
+pub(crate) async fn audit_context_secrets_release_change(
+    audit: &vta_audit::SharedAuditSink,
+    granter: &AuthClaims,
+    before: Option<&AclEntry>,
+    after: Option<&AclEntry>,
+    channel: &str,
+) {
+    let holds = |e: Option<&AclEntry>| {
+        e.is_some_and(|e| e.capabilities.contains(&Capability::ContextSecretsRelease))
+    };
+    let (action, entry) = match (holds(before), holds(after)) {
+        (false, true) => ("acl.context_secrets_release.granted", after),
+        (true, false) => ("acl.context_secrets_release.removed", before),
+        _ => return,
+    };
+    let Some(entry) = entry else { return };
+    let context = entry.allowed_contexts.first().map(String::as_str);
+    let detail = format!(
+        "entry={}; subject={}; context={}; granter={}",
+        entry.entry_id.as_deref().unwrap_or("-"),
+        entry.did,
+        context.unwrap_or("-"),
+        granter.did
+    );
+    info!(channel, %detail, "{action} (VTI-CTX-032)");
+    audit::record_with_detail_best_effort(
+        audit,
+        action,
+        &granter.did,
+        Some(&entry.did),
+        "success",
+        Some(channel),
+        context,
+        Some(&detail),
+    )
+    .await;
 }
 
 /// [`change_role_as`] with no attestation-grant writer (tests).
