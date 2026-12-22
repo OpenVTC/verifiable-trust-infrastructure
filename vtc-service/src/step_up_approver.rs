@@ -880,6 +880,7 @@ pub async fn redeem_finish(
         revoked_at: None,
         revoked_by: None,
         payments_only: false,
+        member_keys: None,
     };
     // Items 5 and 6.
     approver::write_binding(ks, &record, None, &c.subject)
@@ -1086,6 +1087,7 @@ pub async fn enroll(
         revoked_at: None,
         revoked_by: None,
         payments_only: false,
+        member_keys: None,
     };
     approver::write_binding(ks, &record, replaces.as_deref(), subject)
         .await
@@ -1571,6 +1573,7 @@ fn installed_record(install_jti: &str, pending: &PendingInstallBinding) -> Appro
         revoked_at: None,
         revoked_by: None,
         payments_only: false,
+        member_keys: None,
     }
 }
 

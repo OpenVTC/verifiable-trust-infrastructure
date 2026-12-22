@@ -42,6 +42,10 @@ errorCodes:
     meaning: >-
       The member already holds five payment approvers. Remove one first.
     retryable: false
+  - code: payments:enrollmentCoolingOff
+    meaning: >-
+      The member's last payment approver was removed less than 72 hours ago. A new one can be enrolled after `details.retryAfter`.
+    retryable: true
 related:
   - payments/community/approvers/enrol/finish
   - payments/community/pay
@@ -119,12 +123,15 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 1. The Community mints `challenge` from a cryptographically secure source, at least 256 bits, and binds it, `enrollmentId` and `expiresAt` to the issuer. It is single use and lapses at `expiresAt`, no more than five minutes later.
 2. Starting opens nothing else: no approver is bound until `payments/community/approvers/enrol/finish` succeeds.
 3. A member holds at most five live payment approvers; a sixth is refused `payments:tooManyApprovers`.
+4. A member who holds no live payment approver, and whose last one was removed less than 72 hours ago, by them or because the keys of their DID document changed, is refused `payments:enrollmentCoolingOff` with `details.retryAfter`, the time a new one can be enrolled. A DID someone else has taken cannot remove the member's approvers and enrol its own at once; the removal is told to the removed approvers (`payments/community/approvers/notices`) in the meantime.
+5. A member who holds a live payment approver can start, but the enrolment finishes only with one of those approvers approving it (`payments/community/approvers/enrol/finish`, rule 7).
 
 ## Errors
 
 | Code | Meaning | Retryable |
 |---|---|---|
 | `payments:tooManyApprovers` | The member already holds five payment approvers. Remove one first. | no |
+| `payments:enrollmentCoolingOff` | The member's last payment approver was removed less than 72 hours ago. A new one can be enrolled after `details.retryAfter`. | yes |
 
 The framework's standard codes apply as well: `permissionDenied`, and `malformedRequest` for a payload that does not match the schema.
 

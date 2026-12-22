@@ -30,6 +30,10 @@
     "notAfter": {
       "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/Instant",
       "description": "When the group's use of the card ends."
+    },
+    "memberStepUp": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/MemberStepUp",
+      "description": "When a payment a member of this group signs with their own DID asks the member's device (CONVENTIONS rule 11). Absent means `off`. The card's own setting applies as well."
     }
   },
   "$defs": {

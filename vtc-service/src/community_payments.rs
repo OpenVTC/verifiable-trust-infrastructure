@@ -95,6 +95,114 @@ pub struct GroupOpening {
     pub not_after: SystemTime,
     #[serde(with = "affinidi_time::serde_rfc3339")]
     pub opened_at: SystemTime,
+    /// Whether a payment the member signs with their own DID waits for their
+    /// device (CONVENTIONS rule 11; `groups/open` rule 4). Absent: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_step_up: Option<MemberStepUp>,
+}
+
+/// When a member's own device is asked (`MemberStepUp`, CONVENTIONS rule 11).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StepUpMode {
+    Off,
+    Always,
+    Above,
+}
+
+/// A card's or a group's `memberStepUp`, checked: `above` holds an amount
+/// exactly when the mode is `above`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemberStepUp {
+    pub mode: StepUpMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<Value>,
+}
+
+impl MemberStepUp {
+    /// Read the payload's member, schema-checked already; refuses the one rule
+    /// the schema does not state (an amount with exactly the `above` mode).
+    pub fn read(v: &Value) -> Result<Self, String> {
+        let s: Self = serde_json::from_value(v.clone())
+            .map_err(|e| format!("memberStepUp is not valid: {e}"))?;
+        match (s.mode, &s.above) {
+            (StepUpMode::Above, Some(_)) | (StepUpMode::Off | StepUpMode::Always, None) => Ok(s),
+            (StepUpMode::Above, None) => Err("memberStepUp `above` needs an amount".into()),
+            _ => Err("memberStepUp names an amount only with the mode `above`".into()),
+        }
+    }
+
+    /// `None` for `off`: nothing is asked.
+    pub fn stored(self) -> Option<Self> {
+        (self.mode != StepUpMode::Off).then_some(self)
+    }
+
+    /// Whether a payment naming `max_amount` waits for the member's device
+    /// (`payments/community/pay` rule 7).
+    pub fn asks(&self, max_amount: Option<&Value>) -> bool {
+        match self.mode {
+            StepUpMode::Off => false,
+            StepUpMode::Always => true,
+            StepUpMode::Above => {
+                let (Some(max), Some(above)) = (max_amount, self.above.as_ref()) else {
+                    return true;
+                };
+                if max.get("currency") != above.get("currency") {
+                    return true;
+                }
+                match (
+                    max.get("amount").and_then(Value::as_u64),
+                    above.get("amount").and_then(Value::as_u64),
+                ) {
+                    (Some(m), Some(a)) => m > a,
+                    _ => true,
+                }
+            }
+        }
+    }
+
+    pub fn to_wire(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+/// The stricter of a card's and a group's settings: what a member is shown
+/// (`MemberCard.memberStepUp`). Two `above` amounts in one currency keep the
+/// lower; in two currencies every payment is asked by one of them, so
+/// `always`.
+pub fn stricter(a: Option<&MemberStepUp>, b: Option<&MemberStepUp>) -> Option<MemberStepUp> {
+    match (a, b) {
+        (None, x) | (x, None) => x.cloned(),
+        (Some(a), Some(b)) => Some(match (a.mode, b.mode) {
+            (StepUpMode::Always, _) | (_, StepUpMode::Always) => MemberStepUp {
+                mode: StepUpMode::Always,
+                above: None,
+            },
+            (StepUpMode::Off, _) => b.clone(),
+            (_, StepUpMode::Off) => a.clone(),
+            (StepUpMode::Above, StepUpMode::Above) => {
+                let (x, y) = (a.above.as_ref(), b.above.as_ref());
+                if x.and_then(|v| v.get("currency")) != y.and_then(|v| v.get("currency")) {
+                    MemberStepUp {
+                        mode: StepUpMode::Always,
+                        above: None,
+                    }
+                } else {
+                    let amount = |v: Option<&Value>| {
+                        v.and_then(|v| v.get("amount"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    };
+                    if amount(x) <= amount(y) {
+                        a.clone()
+                    } else {
+                        b.clone()
+                    }
+                }
+            }
+        }),
+    }
 }
 
 /// What this community records about one of its cards. The VTA's record is the
@@ -130,6 +238,10 @@ pub struct CardRecord {
     /// Deleted at the VTA. The record stays, so its payments keep their members.
     #[serde(default)]
     pub removed: bool,
+    /// Whether a payment a member signs with their own DID waits for their
+    /// device (CONVENTIONS rule 11; `cards/limits` rule 3). Absent: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_step_up: Option<MemberStepUp>,
 }
 
 /// One payment a member asked for, kept under the reference this community paid
@@ -308,14 +420,18 @@ pub fn governor_view(record: &CardRecord, instrument: &Value, policy: &Value) ->
         .groups
         .iter()
         .map(|(group_id, g)| {
-            json!({
+            let mut group = json!({
                 "groupId": group_id,
                 "mandateId": g.mandate_id,
                 "policy": g.policy,
                 "sellers": g.sellers,
                 "notAfter": stamp(g.not_after),
                 "openedAt": stamp(g.opened_at),
-            })
+            });
+            if let Some(m) = &g.member_step_up {
+                group["memberStepUp"] = m.to_wire();
+            }
+            group
         })
         .collect();
     let mut card = json!({
@@ -337,6 +453,9 @@ pub fn governor_view(record: &CardRecord, instrument: &Value, policy: &Value) ->
     }
     if let Some(by) = &record.enrolled_by {
         card["enrolledBy"] = json!(by);
+    }
+    if let Some(m) = &record.member_step_up {
+        card["memberStepUp"] = m.to_wire();
     }
     card
 }
@@ -514,6 +633,7 @@ mod tests {
             frozen: None,
             owed_revocations: vec![],
             removed: false,
+            member_step_up: None,
         };
         assert_eq!(effective_status(&r, Some("active")), "active");
         r.frozen = Some(json!({"by": "did:key:x", "at": "2026-12-17T00:00:00Z"}));

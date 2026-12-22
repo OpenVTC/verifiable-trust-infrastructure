@@ -58,7 +58,12 @@ errorCodes:
     meaning: >-
       The member already holds five payment approvers. Remove one first.
     retryable: false
+  - code: payments:enrollmentCoolingOff
+    meaning: >-
+      The member's last payment approver was removed less than 72 hours ago. A new one can be enrolled after `details.retryAfter`.
+    retryable: true
 related:
+  - payments/community/approvers/notices
   - payments/community/approvers/enrol/start
   - payments/community/approvers/list
   - payments/community/approvers/revoke
@@ -160,6 +165,9 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 4. An approver DID is bound once, to one member, ever: one bound already, or bound and removed, is refused `payments:approverAlreadyBound`.
 5. The binding, the cap and the enrolment's use are one step: two finishes cannot both pass the cap or bind one approver twice.
 6. The bound approver answers the member's own `payments/community/pay` step-ups and nothing else (Abstract). The Community records the enrolment, naming the member and the approver, and MAY tell its administrators that a member enrolled one.
+7. **An existing approver approves a new one.** A member who holds a live payment approver when the finish arrives enrols another only with one of them approving it. After rules 1–3 pass, the Community refuses with `permissionDenied` carrying `details.stepUpRequest` (an `auth/step-up/approve-request` bound to this request's digest, offering only the member's live payment approvers, whose device shows the new approver's DID and label) and `details.stepUpHandoff`, keeps the enrolment open for up to fifteen minutes more, and tells the member's approvers (rule 9, `enrollmentHeld`). The answer is signed by the member's own identifier with the evidence of one of those approvers. The same request sent again after the answer spends the step-up once and binds the approver; the statement is not checked for freshness a second time, but it MUST be the statement first checked. A member holding no live payment approver enrols their first without this step, except while `enrol/start` rule 4 (72 hours after the last was removed) refuses it with `payments:enrollmentCoolingOff`.
+8. **The member's keys are recorded.** The Community records, with the binding, the keys of the member's DID document as the finish found them. When the keys of that document are found to differ, whenever the Community reads them for the member's approvers (an answer, a list, an enrolment, a step-up offered), it removes every payment approver of the member, as if the member had removed each (`removedBy: keysChanged`). A member whose identifier itself changes holds none of the old identifier's approvers.
+9. **Every change is told to the member's approvers.** Each enrolment held, each enrolment and each removal is kept as a notice for the member's payment approvers, live ones and ones removed in the last thirty days, which read it signing as themselves (`payments/community/approvers/notices`). The Community keeps notices for at least ninety days.
 
 ## Errors
 
@@ -170,12 +178,13 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 | `payments:approverNotDistinct` | The approver is the member's DID, a key in the member's DID document, a key that signs operations here, or a party with standing of its own. | no |
 | `payments:approverAlreadyBound` | The approver is bound already, here, to anyone, or was bound and removed. | no |
 | `payments:tooManyApprovers` | The member already holds five payment approvers. Remove one first. | no |
+| `payments:enrollmentCoolingOff` | The member's last payment approver was removed less than 72 hours ago. A new one can be enrolled after `details.retryAfter`. | yes |
 
 The framework's standard codes apply as well: `permissionDenied`, and `malformedRequest` for a payload that does not match the schema.
 
 ## Repeated requests
 
-The enrolment is single use: a repeat after success is `payments:enrollmentNotFound`, and the approver is listed by `payments/community/approvers/list`.
+The enrolment is single use: a repeat after success is `payments:enrollmentNotFound`, and the approver is listed by `payments/community/approvers/list`. A request held for an existing approver's approval (rule 7) is sent again unchanged to carry it on.
 
 ## Security & Privacy
 

@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/approvers/notices/0.1",
+  "title": "Payments — Community — Notices for a payment approver — payload",
+  "description": "The request payload of payments/community/approvers/notices. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "after": {
+      "type": "string",
+      "pattern": "^ntc_[0-9a-f]{32}$",
+      "description": "The last notice already read: only later ones are listed. Absent lists from the first the approver may read."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Notices for a payment approver — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "member",
+        "notices"
+      ],
+      "properties": {
+        "member": {
+          "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/Did",
+          "description": "The member the approver is, or was, bound to."
+        },
+        "notices": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/PaymentApproverNotice"
+          },
+          "description": "The notices after `after`, oldest first, at most one hundred. Fewer than one hundred means there are no more."
+        }
+      }
+    }
+  }
+}

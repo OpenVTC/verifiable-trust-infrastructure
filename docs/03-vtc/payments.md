@@ -139,15 +139,42 @@ them yourself, with no administrator involved:
   devices*). Your wallet signs as you (never the portal's sign-in key) and the
   device proves it holds its key (`payments/community/approvers/enrol/start`
   and `/finish`).
+- **Your first device** is enrolled on your DID's word alone. **Every later
+  one** waits for one of the devices you already have: the wallet's request is
+  held, that device approves adding the new one (it shows the new device's
+  name and DID), and the same request sent again binds it. Someone who has
+  taken over your DID cannot quietly add a device of their own.
 - **See and remove them** on the *Payment cards* page (*Your approval devices*),
   or with `payments/community/approvers/list` and `/revoke`. Remove a device
   you lose; its key is never accepted again. Up to five.
+- **After your last device is removed**, no new one can be enrolled for 72
+  hours (`payments:enrollmentCoolingOff`, with the time in `retryAfter`). This
+  is what stops a stolen DID from removing your devices and enrolling its own.
+- **If your DID's keys change** (rotation or revocation), every approval
+  device is removed — none stays bound to keys you no longer hold — and the
+  72 hours start. On a card that asks your device for every payment (below),
+  you cannot pay with it until a new device is enrolled.
+- **Every device is told.** Each enrolment, held enrolment and removal is a
+  notice your devices read with `payments/community/approvers/notices`, signed
+  by the device's own key (a device removed in the last 30 days still reads its
+  own removal). Your wallet app polls it and warns you of a device you did not
+  add: if you see one, remove it and assume someone else holds your DID.
 
 An approval device approves **only your own payments with community cards**.
 It is not a step-up approver: it never approves an administrator's act, and it
 does not count as a factor anywhere else. (A step-up approver or passkey an
 administrator invited you to enrol approves your payments too.) Without any,
-the page says so, and you can still pay from your own agent.
+the page says so, and you can still pay from your own agent — unless the card
+asks your device for every payment.
+
+**A card can ask your device even when you pay as yourself.** A governor may
+set `memberStepUp` on a card (`payments/community/cards/limits`) or on a
+group's opening (`payments/community/groups/open`): `always`, or `above` an
+amount. While it applies, a payment your own DID signs must name `maxAmount`
+(`payments:maxAmountRequired`) and waits for one of your devices exactly as a
+portal payment does; `mine` shows you the stricter of the card's and the
+group's setting. It is off unless set, and turning it off is held for the
+card's other governors like any change that widens spending.
 
 A member's agent (or `vtc-mcp`'s `vtc_call`) sends:
 

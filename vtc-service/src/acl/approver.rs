@@ -161,6 +161,12 @@ pub struct ApproverRecord {
     /// step-up, factor count or self-service enrolment ever sees it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub payments_only: bool,
+    /// For a payment approver: a digest of the keys the member's DID document
+    /// listed when it was bound (`enrol/finish` rule 8). When the document's
+    /// keys differ, every payment approver of the member is removed
+    /// (`payment_approvers::reconcile`). Absent on a step-up approver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_keys: Option<String>,
 }
 
 impl ApproverRecord {
@@ -271,12 +277,13 @@ pub async fn live_payment_approvers(
     state: &AppState,
     subject: &str,
 ) -> Result<Vec<ApproverRecord>, AppError> {
-    counting(
-        state,
-        subject,
-        stored_live_payment(&state.step_up_approvers_ks, subject).await?,
-    )
-    .await
+    // A change of the member's keys removes every payment approver first
+    // (`enrol/finish` rule 8): none rests on keys the member no longer holds.
+    #[cfg(feature = "payments")]
+    let stored = crate::payment_approvers::reconcile(state, subject).await?;
+    #[cfg(not(feature = "payments"))]
+    let stored = stored_live_payment(&state.step_up_approvers_ks, subject).await?;
+    counting(state, subject, stored).await
 }
 
 /// Of `stored`, the bindings that count: a current member's, each still
@@ -328,6 +335,25 @@ pub fn ed25519_did_key(did: &str) -> Option<[u8; 32]> {
 /// key at all, such as a `ConditionalProof2022`, is skipped; one whose key
 /// cannot be read is an error, since the approver's key could be the one
 /// hidden in it.
+/// A digest of every key `subject`'s DID document lists, in no particular
+/// order: what a payment approver's binding records of its member's keys
+/// (`payments/community/approvers/enrol/finish` rule 8). An error when the
+/// document cannot be read, which the caller must not read as "unchanged".
+pub(crate) async fn subject_keys_digest(
+    state: &AppState,
+    subject: &str,
+) -> Result<String, AppError> {
+    let mut keys = subject_keys(state, subject).await?;
+    keys.sort();
+    keys.dedup();
+    let mut hasher = Sha256::new();
+    for k in &keys {
+        hasher.update((k.len() as u64).to_be_bytes());
+        hasher.update(k);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 async fn subject_keys(state: &AppState, subject: &str) -> Result<Vec<Vec<u8>>, AppError> {
     if subject.starts_with("did:key:") {
         let mb = subject.trim_start_matches("did:key:");
@@ -824,6 +850,7 @@ pub async fn bind_for_test(
             revoked_at: None,
             revoked_by: None,
             payments_only: false,
+            member_keys: None,
         },
         None,
         subject,
@@ -863,6 +890,7 @@ mod tests {
             revoked_at: None,
             revoked_by: None,
             payments_only,
+            member_keys: None,
         }
     }
 
@@ -1013,6 +1041,7 @@ mod tests {
             revoked_at: None,
             revoked_by: None,
             payments_only: false,
+            member_keys: None,
         };
         let v = r.to_wire();
         assert_eq!(v["enrolledVia"], "selfService");

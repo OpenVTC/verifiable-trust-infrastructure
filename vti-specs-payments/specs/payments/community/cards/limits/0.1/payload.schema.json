@@ -17,6 +17,10 @@
     "policy": {
       "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/Policy",
       "description": "The card's new limits, replacing the old ones whole."
+    },
+    "memberStepUp": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/MemberStepUp",
+      "description": "When a payment a member signs with their own DID asks the member's device, for every group (CONVENTIONS rule 11). Absent leaves it as it is; `off` turns it off."
     }
   },
   "$defs": {

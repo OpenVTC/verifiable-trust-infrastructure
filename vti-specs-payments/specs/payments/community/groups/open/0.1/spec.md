@@ -211,6 +211,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 1. The Community MUST give the group its own open mandate at its Wallet (`payments/mandates/create`, to the Community's own identifier), so the Wallet counts the group's payments against the group's limits.
 2. A group the card is already open to gets the new terms: the Community gives the new mandate before revoking the old one, so the group is never left with neither.
 3. Only members of the group, while they are, pay under its mandate (`payments/community/pay`).
+4. `memberStepUp` sets, for this group, when a payment a member signs with their own DID waits for the member's own device (CONVENTIONS rule 11); absent, it is `off`. The card's own setting applies as well: the member's device is asked when either asks (`payments/community/pay`, rule 7). An `above` without an amount, or an amount with another mode, is `malformedRequest`.
 
 ## Errors
 

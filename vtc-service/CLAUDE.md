@@ -1829,6 +1829,22 @@ When adding a flow, add it here and a line to the root index.
   `redeem_or_request_member_payment` (the member's own pay) may offer them. The one
   rebinding `check_bindable_kind` allows is such a key enrolled again as the **same**
   member's step-up approver (a wallet holds one approver key per community); never widen it.
+  **Only the first is the member's DID alone** (fixes A–C, 2026-12-22): a later `finish` is
+  held (`Enrolment::held`, the approver and statement digest it must be sent again with) for
+  a step-up offered to the member's live payment approvers **only**
+  (`redeem_or_request_by_payment_approver` — no passkey, never the device being added); the
+  binding re-checks the cap, the cooling-off and that no approver appeared meanwhile under
+  `approver::lock`. Each binding records `member_keys` (a digest of the member's DID-document
+  keys); `payment_approvers::reconcile`, run by `live_payment_approvers` and every approver
+  task, removes every approver whose digest no longer matches (`keysChanged`) — never on a
+  document it cannot read. After the last approver is removed, by any cause, no enrolment for
+  72 hours (`payments:enrollmentCoolingOff`, `paylast:`): without it A is bypassed by removing
+  and re-enrolling. Every enrolment, hold and removal writes a notice (`paynote:`, keyed by a
+  digest of the member, never the DID) **under the approver lock**, read only by the
+  approvers themselves (`approvers/notices`, the signer's own `did:key`, live or removed
+  ≤ 30 days, nothing from before its enrolment or after its removal). A card or group
+  `memberStepUp` (`MemberStepUp`, rule 11) makes a member-DID-signed `pay` name `maxAmount`
+  and take `member_payment_step_up` too; `mine` shows the stricter of the two.
 - **Clients**: `vtc_client::payments`, `cnm payments …` (`cnm-cli/src/payments.rs`), and
   `vtc-mcp`'s `vtc_call` (every pinned URI; the guard classes them in
   `vti-mcp-common/src/guard.rs`) with the guide `vtc://guide/payments`.

@@ -201,6 +201,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 1. The Community MUST set the limits at its Wallet (`payments/policy/set`) with an approval rule of `never` for every currency of `policy`.
 2. A group's limits apply as well as the card's: a payment is checked against both.
+3. `memberStepUp`, when present, replaces the card's setting (CONVENTIONS rule 11); absent, the setting stays as it is. While it is `always`, or `above` an amount a payment exceeds, a payment a member signs with their own DID waits for the member's own device (`payments/community/pay`, rule 7). An `above` without an amount, or an amount with another mode, is `malformedRequest`. Turning it off widens what a member's DID can spend alone, so it is held for the card's other governors like any other change to the card.
 
 ## Errors
 

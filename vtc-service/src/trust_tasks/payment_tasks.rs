@@ -25,11 +25,12 @@ use vti_common::error::AppError;
 use vti_specs::affinidi::payments::community::{
     approvals::decide::v0_1 as decide, approvers::enrol::finish::v0_1 as approver_finish,
     approvers::enrol::start::v0_1 as approver_start, approvers::list::v0_1 as approver_list,
-    approvers::revoke::v0_1 as approver_revoke, cards::delete::v0_1 as card_delete,
-    cards::enrol::v0_1 as enrol, cards::freeze::v0_1 as freeze, cards::limits::v0_1 as limits,
-    cards::list::v0_1 as cards_list, cards::unfreeze::v0_1 as unfreeze,
-    groups::close::v0_1 as group_close, groups::open::v0_1 as group_open, mine::v0_1 as mine,
-    pay::v0_1 as pay, status::v0_1 as status, transactions::list::v0_1 as transactions,
+    approvers::notices::v0_1 as approver_notices, approvers::revoke::v0_1 as approver_revoke,
+    cards::delete::v0_1 as card_delete, cards::enrol::v0_1 as enrol, cards::freeze::v0_1 as freeze,
+    cards::limits::v0_1 as limits, cards::list::v0_1 as cards_list,
+    cards::unfreeze::v0_1 as unfreeze, groups::close::v0_1 as group_close,
+    groups::open::v0_1 as group_open, mine::v0_1 as mine, pay::v0_1 as pay, status::v0_1 as status,
+    transactions::list::v0_1 as transactions,
 };
 use vti_trust_task_server::reject::{extended_code, reject_with_code};
 
@@ -38,9 +39,9 @@ use super::{JoinAuthCtx, TrustTaskOutcome, app_error_to_reject, parse_spec_paylo
 use crate::acl::admin_consent::Act;
 use crate::acl::{AdminActor, Capability, ResourceQualifier};
 use crate::community_payments::{
-    self as cp, CardRecord, GroupOpening, PaymentRecord, WalletError, absorb, approval_for,
-    community_payment, effective_status, governor_view, member_payment, reads_as_card_number,
-    stamp,
+    self as cp, CardRecord, GroupOpening, MemberStepUp, PaymentRecord, WalletError, absorb,
+    approval_for, community_payment, effective_status, governor_view, member_payment,
+    reads_as_card_number, stamp, stricter,
 };
 use crate::server::AppState;
 
@@ -79,7 +80,8 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, approver_start::Payload => |state, ctx, doc| handle_approver_start(state, ctx, doc));
     let routes = on!(routes, approver_finish::Payload => |state, ctx, doc| handle_approver_finish(state, ctx, doc));
     let routes = on!(routes, approver_list::Payload => |state, ctx, doc| handle_approver_list(state, ctx, doc));
-    on!(routes, approver_revoke::Payload => |state, ctx, doc| handle_approver_revoke(state, ctx, doc))
+    let routes = on!(routes, approver_revoke::Payload => |state, ctx, doc| handle_approver_revoke(state, ctx, doc));
+    on!(routes, approver_notices::Payload => |state, ctx, doc| handle_approver_notices(state, ctx, doc))
 }
 
 // ─── shared ──────────────────────────────────────────────────────────────
@@ -376,6 +378,7 @@ async fn handle_enrol(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         frozen: None,
         owed_revocations: vec![],
         removed: false,
+        member_step_up: None,
     };
     absorb(&mut record, instrument);
     tracing::info!(card = %record.card_id, by = %actor.did, "community card enrolled");
@@ -411,6 +414,7 @@ async fn handle_cards_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
 
 async fn handle_limits(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
     gate!(parse_spec_payload::<limits::Payload>(&doc));
+    let member_step_up = gate!(member_step_up_of(&doc));
     let card_id = str_of(&doc.payload, "cardId").to_string();
     let (actor, _) = gate!(governed(state, ctx, &doc, &card_id).await);
     gate!(
@@ -440,8 +444,30 @@ async fn handle_limits(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             )
             .await
     );
+    if let Some(m) = member_step_up {
+        record.member_step_up = m;
+        tri!(&doc, payments.put_card(&record).await);
+    }
     payments.settle_owed(&mut record).await;
     card_answer::<limits::Response>(state, &doc, &mut record, json!({})).await
+}
+
+/// The payload's `memberStepUp`, if sent: `Ok(None)` when absent,
+/// `Ok(Some(None))` for `off`. An amount without `above`, or `above` without
+/// one, is `malformedRequest` (CONVENTIONS rule 11).
+#[allow(clippy::type_complexity)]
+fn member_step_up_of(doc: &Doc) -> Result<Option<Option<MemberStepUp>>, TrustTaskOutcome> {
+    match doc.payload.get("memberStepUp") {
+        None => Ok(None),
+        Some(v) => MemberStepUp::read(v)
+            .map(|m| Some(m.stored()))
+            .map_err(|reason| {
+                super::reject_with(
+                    doc,
+                    trust_tasks_rs::RejectReason::MalformedRequest { reason },
+                )
+            }),
+    }
 }
 
 /// The record again, under the lock, after a consent: it may have changed or gone.
@@ -596,6 +622,7 @@ async fn handle_group_open(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
             );
         }
     };
+    let member_step_up = gate!(member_step_up_of(&doc)).flatten();
     let vtc_did = gate!(community_did(state, &doc).await);
     gate!(
         consent(
@@ -639,6 +666,7 @@ async fn handle_group_open(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
             sellers: p["sellers"].clone(),
             not_after,
             opened_at: crate::clock::now(),
+            member_step_up,
         },
     ) {
         record.owed_revocations.push(old.mandate_id);
@@ -954,6 +982,19 @@ fn approver_outcome<R: serde::de::DeserializeOwned + serde::Serialize>(
         Err(crate::payment_approvers::Refusal::Code(code, message)) => {
             refuse(doc, code, message, None)
         }
+        Err(crate::payment_approvers::Refusal::CodeWith(code, message, details)) => {
+            refuse(doc, code, message, Some(details))
+        }
+        // Held for one of the member's payment approvers (`enrol/finish` rule 7).
+        Err(crate::payment_approvers::Refusal::StepUp(request)) => {
+            super::helpers::task_error_to_reject(doc, &crate::error::TaskError::step_up(request))
+        }
+        Err(crate::payment_approvers::Refusal::Denied(message)) => reject_with_code(
+            doc,
+            trust_tasks_rs::TrustTaskCode::Standard(trust_tasks_rs::StandardCode::PermissionDenied),
+            message,
+            None,
+        ),
         Err(crate::payment_approvers::Refusal::Internal(e)) => app_error_to_reject(doc, &e),
     }
 }
@@ -971,6 +1012,7 @@ async fn handle_approver_finish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -
     let member = gate!(own_did_member(state, ctx, &doc).await);
     let payload = gate!(parse_spec_payload::<approver_finish::Payload>(&doc));
     let statement = doc.payload.get("statement").cloned().unwrap_or(Value::Null);
+    let type_uri = doc.type_uri.to_string();
     approver_outcome::<approver_finish::Response>(
         &doc,
         crate::payment_approvers::finish(
@@ -980,6 +1022,10 @@ async fn handle_approver_finish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -
             payload.approver_did.as_str(),
             payload.label.as_ref().map(|l| l.to_string()),
             &statement,
+            crate::payment_approvers::Operation {
+                type_uri: &type_uri,
+                payload: &doc.payload,
+            },
         )
         .await,
     )
@@ -1030,6 +1076,12 @@ async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
             }
             if let Some(l) = &record.last_four {
                 card["lastFour"] = json!(l);
+            }
+            if let Some(m) = stricter(
+                record.member_step_up.as_ref(),
+                opening.member_step_up.as_ref(),
+            ) {
+                card["memberStepUp"] = m.to_wire();
             }
             cards.push(card);
         }
@@ -1094,6 +1146,22 @@ async fn handle_pay(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
             Some(json!({ "code": "payments:instrumentStopped" })),
         );
     }
+    // A payment the member signs with their own DID waits for their device
+    // where the card or the group asks (rule 7); a sign-in key's always does.
+    let asks = stricter(
+        record.member_step_up.as_ref(),
+        opening.member_step_up.as_ref(),
+    )
+    .is_some_and(|m| m.asks(max_amount.as_ref()));
+    if asks && max_amount.is_none() {
+        return refuse(
+            &doc,
+            MAX_AMOUNT_REQUIRED,
+            "this card asks your device to approve payments: name maxAmount",
+            None,
+        );
+    }
+    let step_up = delegated || asks;
     let reference = cp::vta_reference(&member_did, &member_reference);
     let payments = &state.community_payments;
     // Recorded before it is sent: a payment the VTA made always has its member here.
@@ -1115,7 +1183,7 @@ async fn handle_pay(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
         // Carrying on a payment already asked for takes no second step-up.
         Some(_) => {}
         None => {
-            if delegated {
+            if step_up {
                 gate!(
                     member_payment_step_up(
                         state,
@@ -1195,5 +1263,28 @@ async fn handle_status(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     answer::<status::Response>(
         &doc,
         json!({ "payment": member_payment(&got["payment"], &held) }),
+    )
+}
+
+/// `approvers/notices`: the signer is the approver itself, by its own
+/// `did:key` — never a member, never the portal's key. Who may read is
+/// `payment_approvers::notices`'s to decide.
+async fn handle_approver_notices(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    let Some(signer) = ctx.verified_signer.clone() else {
+        return super::reject_with(&doc, trust_tasks_rs::RejectReason::ProofRequired);
+    };
+    let payload = gate!(parse_spec_payload::<approver_notices::Payload>(&doc));
+    approver_outcome::<approver_notices::Response>(
+        &doc,
+        crate::payment_approvers::notices(
+            state,
+            &signer,
+            payload.after.as_ref().map(|a| a.as_str()),
+        )
+        .await,
     )
 }

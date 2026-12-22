@@ -25,5 +25,67 @@
       },
       "unknownMember": true
     }
+  },
+  {
+    "note": "memberStepUp with an unknown mode.",
+    "payload": {
+      "cardId": "ins_7f3k2m",
+      "policy": {
+        "lines": [
+          {
+            "currency": "USD",
+            "perPayment": 5000,
+            "day": {
+              "amount": 10000,
+              "count": 10
+            },
+            "week": {
+              "amount": 40000,
+              "count": 40
+            },
+            "month": {
+              "amount": 100000,
+              "count": 120
+            }
+          }
+        ]
+      },
+      "memberStepUp": {
+        "mode": "sometimes"
+      }
+    }
+  },
+  {
+    "note": "memberStepUp above a negative amount.",
+    "payload": {
+      "cardId": "ins_7f3k2m",
+      "policy": {
+        "lines": [
+          {
+            "currency": "USD",
+            "perPayment": 5000,
+            "day": {
+              "amount": 10000,
+              "count": 10
+            },
+            "week": {
+              "amount": 40000,
+              "count": 40
+            },
+            "month": {
+              "amount": 100000,
+              "count": 120
+            }
+          }
+        ]
+      },
+      "memberStepUp": {
+        "mode": "above",
+        "above": {
+          "amount": -1,
+          "currency": "USD"
+        }
+      }
+    }
   }
 ]

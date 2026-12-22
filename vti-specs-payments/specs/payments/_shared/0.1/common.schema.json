@@ -829,6 +829,10 @@
         },
         "openedAt": {
           "$ref": "#/$defs/Instant"
+        },
+        "memberStepUp": {
+          "$ref": "#/$defs/MemberStepUp",
+          "description": "When a payment the member signs with their own DID asks the member's device. Absent means `off`."
         }
       }
     },
@@ -892,6 +896,10 @@
         "enrolledBy": {
           "$ref": "#/$defs/Did",
           "description": "The governor who enrolled it."
+        },
+        "memberStepUp": {
+          "$ref": "#/$defs/MemberStepUp",
+          "description": "When a payment the member signs with their own DID asks the member's device. Absent means `off`."
         }
       }
     },
@@ -942,6 +950,10 @@
         "notAfter": {
           "$ref": "#/$defs/Instant",
           "description": "When the group's use of it ends."
+        },
+        "memberStepUp": {
+          "$ref": "#/$defs/MemberStepUp",
+          "description": "When the member's device is asked for a payment they sign with their own DID: the stricter of the card's and the group's. Absent means `off`."
         }
       }
     },
@@ -1008,6 +1020,75 @@
         "lastUsedAt": {
           "$ref": "#/$defs/Instant",
           "description": "When it last answered a payment step-up. Absent when it never has."
+        }
+      }
+    },
+    "MemberStepUp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ],
+      "description": "Whether a payment a member signs with their own DID waits for the member's operation-bound step-up (CONVENTIONS rule 11). `off`: it does not. `always`: every payment does. `above`: a payment whose `maxAmount` is more than `above`, or in another currency, or that names none, does. `above` is REQUIRED for `above` and MUST be absent otherwise. A payment from a sign-in key always does, whatever this says (rule 9).",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "always",
+            "above"
+          ],
+          "description": "When the member's device is asked."
+        },
+        "above": {
+          "$ref": "#/$defs/Money",
+          "description": "The amount above which it is asked."
+        }
+      }
+    },
+    "PaymentApproverNotice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "noticeId",
+        "at",
+        "kind",
+        "approverDid"
+      ],
+      "description": "Something that changed a member's payment approvers, told to their approvers (`payments/community/approvers/notices`).",
+      "properties": {
+        "noticeId": {
+          "type": "string",
+          "pattern": "^ntc_[0-9a-f]{32}$",
+          "description": "The notice's identifier; notices are listed in the order they were made."
+        },
+        "at": {
+          "$ref": "#/$defs/Instant",
+          "description": "When it happened."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "enrolled",
+            "enrollmentHeld",
+            "removed"
+          ],
+          "description": "`enrolled`: an approver was bound. `enrollmentHeld`: an enrolment waits for an existing approver's approval. `removed`: an approver was removed."
+        },
+        "approverDid": {
+          "$ref": "#/$defs/PaymentApproverDid",
+          "description": "The approver enrolled, waiting or removed."
+        },
+        "label": {
+          "$ref": "#/$defs/PaymentApproverLabel"
+        },
+        "removedBy": {
+          "type": "string",
+          "enum": [
+            "member",
+            "keysChanged"
+          ],
+          "description": "For `removed`: the member removed it, or the keys of the member's DID document changed."
         }
       }
     }

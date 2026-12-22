@@ -526,6 +526,8 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("payments/community/transactions/list", Risk::ReadOnly),
     ("payments/community/mine", Risk::ReadOnly),
     ("payments/community/status", Risk::ReadOnly),
+    // A payment approver reads what changed its member's approvers.
+    ("payments/community/approvers/notices", Risk::ReadOnly),
     ("payments/community/pay", Risk::Mutating),
     ("payments/community/cards/enrol", Risk::Mutating),
     ("payments/community/cards/limits", Risk::Mutating),

@@ -477,6 +477,37 @@ pub async fn redeem_or_request_member_payment(
     Ok(Gate::Required(Box::new(request)))
 }
 
+/// [`redeem_or_request`] for enrolling another payment approver
+/// (`payments/community/approvers/enrol/finish` rule 7): answered **only** by
+/// one of the member's live payment approvers — no passkey, no step-up
+/// approver — so a DID someone else has taken cannot approve its own device.
+#[cfg(feature = "payments")]
+pub async fn redeem_or_request_by_payment_approver(
+    state: &AppState,
+    member: &str,
+    type_uri: &str,
+    payload: &Value,
+    reason: &str,
+) -> Result<Gate, AppError> {
+    if let Some(gate) = spend_recorded(state, member, type_uri, payload).await? {
+        return Ok(match gate {
+            EvidencedGate::Satisfied(_) => Gate::Satisfied,
+            EvidencedGate::Required(r) => Gate::Required(r),
+        });
+    }
+    let approvers = super::approver::live_payment_approvers(state, member)
+        .await?
+        .into_iter()
+        .map(|r| r.approver_did)
+        .collect();
+    let factors = Factors {
+        approvers,
+        passkeys: Vec::new(),
+    };
+    let request = request_step_up_with(state, member, type_uri, payload, reason, factors).await?;
+    Ok(Gate::Required(Box::new(request)))
+}
+
 /// Spend the recorded gesture for `(subject, this operation)`, if one stands.
 async fn spend_recorded(
     state: &AppState,

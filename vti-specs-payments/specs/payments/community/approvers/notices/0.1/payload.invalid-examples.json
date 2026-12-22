@@ -1,0 +1,14 @@
+[
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "unknownMember": true
+    }
+  },
+  {
+    "note": "after that is not a notice identifier.",
+    "payload": {
+      "after": "notice-12"
+    }
+  }
+]

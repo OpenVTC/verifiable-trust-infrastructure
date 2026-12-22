@@ -122,7 +122,8 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 1. The approver stops answering at once: a payment step-up it has not yet answered is no longer answerable by it.
 2. The DID is never bound again, to anyone (enrol/finish rule 4).
 3. Removing the last approver leaves the member unable to pay from a sign-in key until they enrol another; nothing else changes.
-4. The Community records the removal, naming the member and the approver.
+4. The Community records the removal, naming the member and the approver, and tells the member's approvers, the removed one included (`payments/community/approvers/notices`).
+5. Removing the last approver starts 72 hours in which no new one can be enrolled (`enrol/start`, rule 4).
 
 ## Errors
 

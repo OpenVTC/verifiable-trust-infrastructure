@@ -14,7 +14,10 @@
 //!   Deciding a payment takes the decider's step-up, bound to that one request.
 //! - **Members**: `mine`, `pay` and `status`, and their own approval devices:
 //!   `approvers/{list,revoke}`. Enrolling one (`approvers/enrol/{start,finish}`) is the
-//!   wallet's: it needs the device's own enrolment statement, signed as the member.
+//!   wallet's: it needs the device's own enrolment statement, signed as the member, and,
+//!   once the member holds an approver, that approver's step-up.
+//! - **Approvers**: `approvers/notices`, signed by the approver's own `did:key`: every
+//!   enrolment, held enrolment and removal of its member's approvers.
 //!
 //! No request or answer here has a member for a card number, and the community refuses any
 //! request that carries what reads as one. A card is shown by brand and last four digits.
@@ -32,7 +35,10 @@ use crate::{HolderKey, VtcClient, VtcError};
 /// on `vti-specs` itself.
 pub use vti_specs::affinidi::payments::community::{
     approvals::decide::v0_1 as decide,
-    approvers::{list::v0_1 as approvers_list, revoke::v0_1 as approvers_revoke},
+    approvers::{
+        list::v0_1 as approvers_list, notices::v0_1 as approvers_notices,
+        revoke::v0_1 as approvers_revoke,
+    },
     cards::{
         delete::v0_1 as cards_delete, enrol::v0_1 as cards_enrol, freeze::v0_1 as cards_freeze,
         limits::v0_1 as cards_limits, list::v0_1 as cards_list, unfreeze::v0_1 as cards_unfreeze,
@@ -62,6 +68,7 @@ pub mod task {
     pub const PAY: &str = <super::pay::Payload as Payload>::TYPE_URI;
     pub const STATUS: &str = <super::status::Payload as Payload>::TYPE_URI;
     pub const APPROVERS_LIST: &str = <super::approvers_list::Payload as Payload>::TYPE_URI;
+    pub const APPROVERS_NOTICES: &str = <super::approvers_notices::Payload as Payload>::TYPE_URI;
     pub const APPROVERS_REVOKE: &str = <super::approvers_revoke::Payload as Payload>::TYPE_URI;
 }
 
@@ -422,6 +429,26 @@ impl VtcClient {
         )
         .await
     }
+
+    /// `payments/community/approvers/notices/0.1` — what changed the payment
+    /// approvers of the member `key` approves for, read by the approver itself:
+    /// `key` is the approver's own `did:key`. A device polls it and warns its
+    /// member of an enrolment it did not make (`after`: the last notice seen).
+    ///
+    /// # Errors
+    /// The VTC's refusal (`permissionDenied` to anyone but such an approver).
+    pub async fn payments_approvers_notices(
+        &self,
+        after: Option<&str>,
+        key: &HolderKey,
+    ) -> Result<approvers_notices::Response, VtcError> {
+        let payload = match after {
+            Some(a) => json!({ "after": a }),
+            None => json!({}),
+        };
+        self.payments_task(task::APPROVERS_NOTICES, payload, key)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -456,6 +483,7 @@ mod tests {
             task::STATUS,
             task::APPROVERS_LIST,
             task::APPROVERS_REVOKE,
+            task::APPROVERS_NOTICES,
         ] {
             assert!(uri.contains("/spec/payments/community/"), "{uri}");
             assert!(vti_specs::schema_index::is_pinned(uri), "{uri}");

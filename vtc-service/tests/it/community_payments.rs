@@ -1383,6 +1383,30 @@ async fn a_member_enrols_their_own_payment_approver_and_it_answers_only_their_pa
         "{doc}"
     );
 
+    // The last one removed: no new one for 72 hours, so a DID someone else
+    // has taken cannot clear the member's devices and enrol its own.
+    let (_, cooling) = post(
+        &fix.vtc,
+        &signed(&fix.member, &approvers("enrol/start"), json!({})).await,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&cooling),
+        "payments:enrollmentCoolingOff",
+        "{cooling}"
+    );
+    assert!(
+        cooling["payload"]["details"]["retryAfter"].is_string(),
+        "{cooling}"
+    );
+    vtc_service::payment_approvers::age_last_removal_for_test(
+        &fix.vtc.state,
+        &fix.member.did,
+        vtc_service::payment_approvers::COOLING_OFF_SECS,
+    )
+    .await
+    .unwrap();
+
     // A removed device is never bound again.
     let (_, again) = enrol_payment_approver(&fix, &device).await;
     assert_eq!(
@@ -1390,4 +1414,261 @@ async fn a_member_enrols_their_own_payment_approver_and_it_answers_only_their_pa
         "payments:approverAlreadyBound",
         "{again}"
     );
+}
+
+/// The notices `device` reads, signing as itself.
+async fn notices_of(fix: &Fixture, device: &Party) -> (StatusCode, Value) {
+    post(
+        &fix.vtc,
+        &signed(device, &approvers("notices"), json!({})).await,
+    )
+    .await
+}
+
+fn kinds(notices: &Value) -> Vec<(String, String)> {
+    notices["payload"]["notices"]
+        .as_array()
+        .unwrap_or_else(|| panic!("notices: {notices}"))
+        .iter()
+        .map(|n| {
+            (
+                n["kind"].as_str().unwrap().to_string(),
+                n["approverDid"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_second_payment_approver_waits_for_the_first_and_every_approver_is_told() {
+    let fix = fixture().await;
+    let first = Party::new();
+    // The first is trust on first use.
+    let (status, done) = enrol_payment_approver(&fix, &first).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+
+    // The second: the member's DID alone is not enough — held for the first.
+    let second = Party::new();
+    let (_, started) = post(
+        &fix.vtc,
+        &signed(&fix.member, &approvers("enrol/start"), json!({})).await,
+    )
+    .await;
+    let s = &started["payload"];
+    let st = statement(
+        &second,
+        json!({
+            "purpose": "enrol", "subject": fix.member.did, "audience": s["audience"],
+            "challenge": s["challenge"], "boundTo": s["enrollmentId"],
+        }),
+    )
+    .await;
+    let finish = signed(
+        &fix.member,
+        &approvers("enrol/finish"),
+        json!({
+            "enrollmentId": s["enrollmentId"], "approverDid": second.did,
+            "label": "Laptop", "statement": st,
+        }),
+    )
+    .await;
+    let (_, held) = post(&fix.vtc, &finish).await;
+    assert_eq!(tt_error_code(&held), "permissionDenied", "{held}");
+    let asked = crate::common::second_party::step_up_request(&held)
+        .unwrap_or_else(|| panic!("a step-up request: {held}"))
+        .clone();
+    // Offered to the first approver only, naming the device being added.
+    let offered = asked.to_string();
+    assert!(offered.contains(&first.did), "{asked}");
+    assert!(
+        held["payload"]["details"]["stepUpHandoff"].is_object(),
+        "{held}"
+    );
+
+    // The first approver hears of it before anything is bound.
+    let (status, heard) = notices_of(&fix, &first).await;
+    assert_eq!(status, StatusCode::OK, "{heard}");
+    assert_eq!(heard["payload"]["member"], json!(fix.member.did));
+    assert_eq!(
+        kinds(&heard),
+        vec![
+            ("enrolled".to_string(), first.did.clone()),
+            ("enrollmentHeld".to_string(), second.did.clone()),
+        ]
+    );
+    assert!(
+        vtc_service::acl::approver::live_payment_approvers(&fix.vtc.state, &fix.member.did)
+            .await
+            .unwrap()
+            .len()
+            == 1
+    );
+
+    // The device being added cannot approve itself: it is not offered.
+    let own = statement(
+        &second,
+        json!({
+            "purpose": "stepUp", "subject": fix.member.did, "audience": TEST_VTC_DID,
+            "challenge": asked["challenge"], "boundTo": asked["boundTo"],
+        }),
+    )
+    .await;
+    let answer = |st: Value| {
+        json!({
+            "subject": fix.member.did, "challenge": asked["challenge"], "decision": "approved",
+            "evidence": { "kind": "approverSigned", "statement": st },
+        })
+    };
+    let (_, refused) = post(
+        &fix.vtc,
+        &signed(&fix.member, APPROVE_RESPONSE, answer(own)).await,
+    )
+    .await;
+    assert!(!tt_error_code(&refused).is_empty(), "{refused}");
+
+    // A refused answer ends that step-up: the same request again asks afresh,
+    // still of the first approver alone.
+    let (_, held) = post(&fix.vtc, &finish).await;
+    assert_eq!(tt_error_code(&held), "permissionDenied", "{held}");
+    let asked = crate::common::second_party::step_up_request(&held)
+        .unwrap_or_else(|| panic!("a step-up request: {held}"))
+        .clone();
+    let answer = |st: Value| {
+        json!({
+            "subject": fix.member.did, "challenge": asked["challenge"], "decision": "approved",
+            "evidence": { "kind": "approverSigned", "statement": st },
+        })
+    };
+
+    // The first approves; the same request again binds the second.
+    let yes = statement(
+        &first,
+        json!({
+            "purpose": "stepUp", "subject": fix.member.did, "audience": TEST_VTC_DID,
+            "challenge": asked["challenge"], "boundTo": asked["boundTo"],
+        }),
+    )
+    .await;
+    let (status, ack) = post(
+        &fix.vtc,
+        &signed(&fix.member, APPROVE_RESPONSE, answer(yes)).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    let (status, bound) = post(&fix.vtc, &finish).await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    assert_eq!(
+        bound["payload"]["approver"]["approverDid"],
+        json!(second.did)
+    );
+
+    // Both are told; the new one sees nothing from before it was enrolled.
+    let (_, heard) = notices_of(&fix, &first).await;
+    assert_eq!(
+        kinds(&heard).last().unwrap(),
+        &("enrolled".to_string(), second.did.clone())
+    );
+    let (_, own_view) = notices_of(&fix, &second).await;
+    assert_eq!(
+        kinds(&own_view),
+        vec![("enrolled".to_string(), second.did.clone())]
+    );
+    // Paged by the last one seen.
+    let last = heard["payload"]["notices"][2]["noticeId"].clone();
+    let (_, after) = post(
+        &fix.vtc,
+        &signed(&first, &approvers("notices"), json!({ "after": last })).await,
+    )
+    .await;
+    assert_eq!(after["payload"]["notices"], json!([]), "{after}");
+
+    // Nobody else reads them: not the member, not a stranger.
+    for who in [&fix.member, &Party::new()] {
+        let (_, doc) = notices_of(&fix, who).await;
+        assert_eq!(tt_error_code(&doc), "permissionDenied", "{doc}");
+    }
+}
+
+#[tokio::test]
+async fn a_card_can_ask_the_members_device_for_their_own_payments() {
+    let mut fix = fixture().await;
+    let card = fix.enrol().await;
+    fix.group_with_member().await;
+    fix.open(&card).await;
+
+    // `above` without an amount says nothing a device could check.
+    let (_, doc) = fix
+        .send(
+            &fix.alice,
+            "cards/limits",
+            json!({ "cardId": card, "policy": policy(), "memberStepUp": { "mode": "above" } }),
+        )
+        .await;
+    assert_eq!(tt_error_code(&doc), "malformedRequest", "{doc}");
+
+    let (status, doc) = fix
+        .through(
+            "cards/limits",
+            json!({
+                "cardId": card, "policy": policy(),
+                "memberStepUp": { "mode": "above", "above": { "amount": 1_000, "currency": "USD" } },
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(
+        doc["payload"]["card"]["memberStepUp"]["mode"],
+        json!("above"),
+        "{doc}"
+    );
+    // The member is shown what applies to them.
+    let (_, mine) = fix.send(&fix.member, "mine", json!({})).await;
+    assert_eq!(
+        mine["payload"]["cards"][0]["memberStepUp"]["above"]["amount"],
+        json!(1_000),
+        "{mine}"
+    );
+
+    let order = |reference: &str, max: Option<u64>| {
+        let mut o = json!({
+            "cardId": card, "groupId": GROUP, "reference": reference,
+            "target": "https://shop.example.com/item",
+        });
+        if let Some(m) = max {
+            o["maxAmount"] = json!({ "amount": m, "currency": "USD" });
+        }
+        o
+    };
+    // Naming no ceiling is refused: the card asks for one.
+    let (_, doc) = fix.send(&fix.member, "pay", order("own-a", None)).await;
+    assert_eq!(tt_error_code(&doc), "payments:maxAmountRequired", "{doc}");
+    // Below the amount: the member's DID pays alone.
+    let (status, paid) = fix
+        .send(&fix.member, "pay", order("own-b", Some(800)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{paid}");
+    // Above it: the member's own step-up, and nothing sent to the VTA first.
+    let before = fix.vta.calls_of("pay").len();
+    let (_, doc) = fix
+        .send(&fix.member, "pay", order("own-c", Some(2_500)))
+        .await;
+    assert_eq!(tt_error_code(&doc), "permissionDenied", "{doc}");
+    assert_eq!(fix.vta.calls_of("pay").len(), before);
+
+    // Turned off again, held for the other governor like any widening.
+    let (status, doc) = fix
+        .through(
+            "cards/limits",
+            json!({ "cardId": card, "policy": policy(), "memberStepUp": { "mode": "off" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert!(
+        doc["payload"]["card"].get("memberStepUp").is_none(),
+        "{doc}"
+    );
+    let (status, paid) = fix
+        .send(&fix.member, "pay", order("own-d", Some(2_500)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{paid}");
 }
