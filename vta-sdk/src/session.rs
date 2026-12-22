@@ -77,6 +77,10 @@ struct PqClientKeys {
     /// [`SessionStore::upgrade_to_post_quantum`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ml_kem_1024_private_key: Option<crate::secret_string::SecretString>,
+    /// The `MLKEM768-X25519` key TSP to this identity is sealed to. `None` for
+    /// an identity minted before it was added, as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mlkem768_x25519_seed: Option<crate::secret_string::SecretString>,
 }
 
 /// Written by hand so no key reaches a log.
@@ -89,6 +93,10 @@ impl std::fmt::Debug for PqClientKeys {
                 "ml_kem_1024_private_key",
                 &self.ml_kem_1024_private_key.as_ref().map(|_| "<redacted>"),
             )
+            .field(
+                "mlkem768_x25519_seed",
+                &self.mlkem768_x25519_seed.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -98,6 +106,7 @@ const PQ_PEER_SIGNING_FRAGMENT: &str = "#key-1";
 const PQ_PEER_KEY_AGREEMENT_FRAGMENT: &str = "#key-2";
 const PQ_PEER_ML_DSA_FRAGMENT: &str = "#key-3";
 const PQ_PEER_ML_KEM_FRAGMENT: &str = "#key-4";
+const PQ_PEER_TSP_KEM_FRAGMENT: &str = "#key-5";
 
 impl PqClientKeys {
     /// The two keys of `bundle` beyond its Ed25519 `#key-1`, which must be
@@ -119,13 +128,17 @@ impl PqClientKeys {
                 })
         };
         let signing = find(PQ_PEER_SIGNING_FRAGMENT, KeyType::Ed25519)?;
-        // Optional: an identity minted before the ML-KEM key was added has
-        // none. A `#key-4` of another type is not that identity's layout, and
-        // is refused rather than silently dropped.
-        let ml_kem_id = format!("{}{PQ_PEER_ML_KEM_FRAGMENT}", bundle.did);
-        let ml_kem = match bundle.secrets.iter().find(|e| e.key_id == ml_kem_id) {
-            None => None,
-            Some(_) => Some(find(PQ_PEER_ML_KEM_FRAGMENT, KeyType::MlKem1024)?),
+        // Optional: an identity minted before the ML-KEM or the TSP key was
+        // added has none. A `#key-4` or `#key-5` of another type is not that
+        // identity's layout, and is refused rather than silently dropped.
+        let find_optional = |fragment: &str, kind: KeyType| {
+            let id = format!("{}{fragment}", bundle.did);
+            bundle
+                .secrets
+                .iter()
+                .any(|e| e.key_id == id)
+                .then(|| find(fragment, kind).map(crate::secret_string::SecretString::new))
+                .transpose()
         };
         let keys = Self {
             key_agreement_private_key: crate::secret_string::SecretString::new(find(
@@ -136,7 +149,8 @@ impl PqClientKeys {
                 PQ_PEER_ML_DSA_FRAGMENT,
                 KeyType::MlDsa65,
             )?),
-            ml_kem_1024_private_key: ml_kem.map(crate::secret_string::SecretString::new),
+            ml_kem_1024_private_key: find_optional(PQ_PEER_ML_KEM_FRAGMENT, KeyType::MlKem1024)?,
+            mlkem768_x25519_seed: find_optional(PQ_PEER_TSP_KEM_FRAGMENT, KeyType::MlKem768X25519)?,
         };
         Ok((signing, keys))
     }
@@ -149,7 +163,8 @@ enum ClientKeys {
     /// A `did:key`: both messaging keys come from its one Ed25519 seed.
     DidKey { did: String, private_key: String },
     /// A hybrid `did:peer:2` (Ed25519, X25519, ML-DSA-65 and, minted since
-    /// trust-tasks-tf #1648, ML-KEM-1024): independent keys, and an ML-DSA-65
+    /// trust-tasks-tf #1648, ML-KEM-1024 and later the TSP
+    /// `MLKEM768-X25519`): independent keys, and an ML-DSA-65
     /// proof beside every Ed25519 one.
     PqPeer(crate::did_secrets::DidSecretsBundle),
 }
@@ -262,6 +277,13 @@ impl Session {
                         PQ_PEER_ML_KEM_FRAGMENT,
                         KeyType::MlKem1024,
                         kem.expose(),
+                    ));
+                }
+                if let Some(seed) = &pq.mlkem768_x25519_seed {
+                    secrets.push(entry(
+                        PQ_PEER_TSP_KEM_FRAGMENT,
+                        KeyType::MlKem768X25519,
+                        seed.expose(),
                     ));
                 }
                 ClientKeys::PqPeer(DidSecretsBundle {
@@ -608,6 +630,17 @@ impl SessionStore {
         self.load_session(key)
             .and_then(|s| s.pq)
             .is_some_and(|pq| pq.ml_kem_1024_private_key.is_some())
+    }
+
+    /// Whether the session stored under `key` holds a post-quantum client
+    /// identity with an `MLKEM768-X25519` key, so TSP to it is sealed with the
+    /// hybrid KEM. `false` where [`Self::has_ml_kem_key`] is, and for an
+    /// identity minted before this key was added
+    /// ([`Self::upgrade_to_post_quantum`] moves it onto one).
+    pub fn has_tsp_kem_key(&self, key: &str) -> bool {
+        self.load_session(key)
+            .and_then(|s| s.pq)
+            .is_some_and(|pq| pq.mlkem768_x25519_seed.is_some())
     }
 
     /// Store a session marked for rotation on first successful authentication.
@@ -2069,19 +2102,19 @@ pub struct PostQuantumUpgrade {
 }
 
 /// Whether `session` may move onto a post-quantum identity: not one already
-/// post-quantum with an ML-KEM-1024 key, and not one still pending its first
-/// rotation. A post-quantum identity minted before the ML-KEM key was added
-/// may: it rotates onto one that holds it.
+/// post-quantum with an ML-KEM-1024 key and a TSP `MLKEM768-X25519` key, and
+/// not one still pending its first rotation. A post-quantum identity minted
+/// before either key was added may: it rotates onto one that holds both.
 fn check_upgradable(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
     if session
         .pq
         .as_ref()
-        .is_some_and(|pq| pq.ml_kem_1024_private_key.is_some())
+        .is_some_and(|pq| pq.ml_kem_1024_private_key.is_some() && pq.mlkem768_x25519_seed.is_some())
     {
         return Err(format!(
             "this session is already post-quantum ({}): its Trust Tasks are signed with an \
              Ed25519 + ML-DSA-65 proof set, and it publishes an ML-KEM-1024 key for hybrid \
-             DIDComm. Nothing to do.",
+             DIDComm and an MLKEM768-X25519 key for hybrid TSP. Nothing to do.",
             session.client_did
         )
         .into());
@@ -5348,10 +5381,9 @@ mod tests {
         // What an older pnm wrote: the same session without the member.
         let mut json = serde_json::to_value(store.load_session("full").unwrap()).unwrap();
         assert!(json["pq"]["ml_kem_1024_private_key"].is_string());
-        json["pq"]
-            .as_object_mut()
-            .unwrap()
-            .remove("ml_kem_1024_private_key");
+        let pq = json["pq"].as_object_mut().unwrap();
+        pq.remove("ml_kem_1024_private_key");
+        pq.remove("mlkem768_x25519_seed");
         let legacy: Session = serde_json::from_value(json).unwrap();
         store.save_session("legacy", &legacy).unwrap();
 
@@ -5374,6 +5406,45 @@ mod tests {
         // Written back, it stays without the member.
         let rewritten = serde_json::to_value(&session).unwrap();
         assert!(rewritten["pq"].get("ml_kem_1024_private_key").is_none());
+    }
+
+    /// A post-quantum session stored before the identity carried a TSP key
+    /// keeps working, hands messaging the three keys it has, and may be
+    /// upgraded onto an identity that has one.
+    #[test]
+    fn a_pq_session_stored_without_a_tsp_key_keeps_working() {
+        let store = test_store();
+        let bundle =
+            crate::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+        store
+            .store_direct_pq("full", &bundle, "did:key:zVTA")
+            .unwrap();
+        assert!(store.has_tsp_kem_key("full"));
+        let full = store.load_session("full").unwrap();
+        assert_eq!(full.keys().messaging_secrets().unwrap().len(), 4);
+        assert!(
+            !format!("{full:?}").contains(
+                bundle
+                    .secrets
+                    .iter()
+                    .find(|e| e.key_type == crate::keys::KeyType::MlKem768X25519)
+                    .unwrap()
+                    .private_key_multibase
+                    .as_str()
+            )
+        );
+
+        let mut json = serde_json::to_value(full).unwrap();
+        json["pq"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mlkem768_x25519_seed")
+            .expect("the member an older pnm did not write");
+        let legacy: Session = serde_json::from_value(json).unwrap();
+        store.save_session("legacy", &legacy).unwrap();
+        assert!(store.has_ml_kem_key("legacy") && !store.has_tsp_kem_key("legacy"));
+        assert_eq!(legacy.keys().messaging_secrets().unwrap().len(), 3);
+        check_upgradable(&legacy).expect("an identity without the TSP key may upgrade");
     }
 
     /// A bundle whose `#key-4` is not ML-KEM-1024 is not a post-quantum client
@@ -5511,8 +5582,8 @@ mod tests {
             .keys()
             .identity("did:key:zVTA");
         assert!(identity.holder_key().unwrap().signs_post_quantum());
-        // And its messaging secrets are the peer's own — Ed25519, X25519 and
-        // the ML-KEM-1024 key a hybrid envelope to it is opened with — not a
+        // And its messaging secrets are the peer's own — Ed25519, X25519,
+        // and the keys hybrid DIDComm and hybrid TSP to it are opened with — not a
         // did:key derivation of its Ed25519 seed.
         let secrets = store.messaging_secrets("pq").unwrap().unwrap();
         let ids: Vec<&str> = secrets.iter().map(|s| s.id.as_str()).collect();
@@ -5521,7 +5592,8 @@ mod tests {
             [
                 format!("{}#key-1", bundle.did),
                 format!("{}#key-2", bundle.did),
-                format!("{}#key-4", bundle.did)
+                format!("{}#key-4", bundle.did),
+                format!("{}#key-5", bundle.did)
             ]
         );
     }
