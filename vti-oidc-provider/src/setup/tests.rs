@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use vta_sdk::did_templates::{DidTemplate, TemplateVars};
+use vta_sdk::did_templates::{DidTemplate, TemplateVars, didcomm_service, tsp_service};
 
 use super::*;
 
@@ -74,7 +74,7 @@ fn a_setup_file_refuses_what_provider_toml_would() {
 fn the_ask_is_the_oidc_provider_template_with_no_admin_hand_off() {
     let extra = "webvh_server = \"prod\"\nwebvh_path = \"signin\"\n";
     let inputs = SetupInputs::from_toml_str(&setup_toml(extra)).unwrap();
-    let ask = provider_ask(&inputs);
+    let ask = provider_ask(&inputs).expect("an ask");
     assert_eq!(ask.integration_template.as_deref(), Some("oidc-provider"));
     assert_eq!(ask.context, "oidc-provider");
     assert_eq!(
@@ -90,6 +90,39 @@ fn the_ask_is_the_oidc_provider_template_with_no_admin_hand_off() {
         ask.admin_template.is_none(),
         "the provider takes no VTA admin credential"
     );
+    // No mediator configured: no messaging service is asked for.
+    assert!(!ask.integration_template_vars.contains_key("SERVICE_TSP"));
+    assert!(
+        !ask.integration_template_vars
+            .contains_key("SERVICE_DIDCOMM")
+    );
+}
+
+const MEDIATOR: &str = "did:webvh:QmMediator:mediator.example.org";
+
+/// With a mediator, the ask carries the TSP and DIDComm entries `vta-sdk`
+/// builds, both naming that one mediator.
+#[test]
+fn a_configured_mediator_fills_both_messaging_service_slots() {
+    let extra = format!("mediator_did = \"{MEDIATOR}\"\n");
+    let inputs = SetupInputs::from_toml_str(&setup_toml(&extra)).unwrap();
+    let ask = provider_ask(&inputs).expect("an ask");
+    assert_eq!(
+        ask.integration_template_vars["SERVICE_TSP"],
+        tsp_service(MEDIATOR).unwrap()
+    );
+    assert_eq!(
+        ask.integration_template_vars["SERVICE_DIDCOMM"],
+        didcomm_service(MEDIATOR).unwrap()
+    );
+}
+
+#[test]
+fn a_mediator_that_is_not_a_did_is_refused() {
+    let err = SetupInputs::from_toml_str(&setup_toml("mediator_did = \"https://m.example\"\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mediator_did"), "{err}");
 }
 
 #[test]
@@ -160,7 +193,17 @@ fn template() -> DidTemplate {
 }
 
 fn render(url: &str) -> Value {
+    render_with(url, None)
+}
+
+/// Render as the VTA does for `provider_ask`: the messaging entries are the
+/// ask's `SERVICE_TSP` and `SERVICE_DIDCOMM`, set only with a mediator.
+fn render_with(url: &str, mediator: Option<&str>) -> Value {
     let mut vars = TemplateVars::new();
+    if let Some(mediator) = mediator {
+        vars.insert("SERVICE_TSP", tsp_service(mediator).unwrap())
+            .insert("SERVICE_DIDCOMM", didcomm_service(mediator).unwrap());
+    }
     vars.insert_string("DID", DID)
         .insert_string("URL", url)
         .insert_string("SIGNING_KEY_MB", SIGNING_MB)
@@ -236,6 +279,55 @@ fn the_template_renders_trust_task_https_at_v1_and_sign_in_portal() {
     assert_eq!(
         by_type("SignInPortal")["id"],
         format!("{DID}#sign-in-portal")
+    );
+}
+
+/// The template advertises the transports the provider speaks, so a client
+/// choosing "the best transport both documents advertise" can pick one; with no
+/// mediator configured the slots are pruned and only the HTTPS services remain.
+#[test]
+fn the_template_lists_tsp_and_didcomm_when_configured_and_omits_them_when_not() {
+    let with = render_with("https://signin.example.org", Some(MEDIATOR));
+    let services = with["service"].as_array().expect("services");
+    let of_type = |t: &str| services.iter().filter(|s| s["type"] == t).count();
+    assert_eq!(of_type("TSPTransport"), 1, "{services:?}");
+    assert_eq!(of_type("DIDCommMessaging"), 1, "{services:?}");
+    assert_eq!(of_type("TrustTaskHTTPS"), 1);
+    assert_eq!(of_type("SignInPortal"), 1);
+    for s in services
+        .iter()
+        .filter(|s| s["type"] == "TSPTransport" || s["type"] == "DIDCommMessaging")
+    {
+        let text = s["serviceEndpoint"].to_string();
+        assert!(text.contains(MEDIATOR), "{s}");
+        // The entry carries the literal `{DID}` sentinel: the log builder
+        // (`didwebvh-rs`) resolves it to the minted DID, not the renderer.
+        assert!(
+            s["id"].as_str().unwrap().starts_with("{DID}#"),
+            "the id is a fragment of the DID: {s}"
+        );
+    }
+    let without = render_with("https://signin.example.org", None);
+    let services = without["service"].as_array().expect("services");
+    assert!(
+        services
+            .iter()
+            .all(|s| s["type"] != "TSPTransport" && s["type"] != "DIDCommMessaging"),
+        "{services:?}"
+    );
+}
+
+#[test]
+fn the_template_declares_the_messaging_slots_with_null_defaults() {
+    let raw: Value = serde_json::from_str(TEMPLATE_JSON).expect("JSON");
+    for var in ["SERVICE_TSP", "SERVICE_DIDCOMM"] {
+        assert_eq!(raw["optionalVars"][var], Value::Null, "{var}");
+        assert!(raw["optionalVars"].as_object().unwrap().contains_key(var));
+    }
+    let description = raw["description"].as_str().unwrap();
+    assert!(
+        !description.contains("No messaging service"),
+        "the description must not deny the messaging services: {description}"
     );
 }
 

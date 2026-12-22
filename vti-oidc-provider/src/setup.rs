@@ -30,6 +30,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
+use vta_sdk::did_templates::{
+    DIDCOMM_SERVICE_VAR, TSP_SERVICE_VAR, TemplateError, didcomm_service, tsp_service,
+};
 use vta_sdk::provision_client::{
     EphemeralSetupKey, OperatorMessages, ProvisionAsk, ProvisionResultV2, VtaEvent, VtaIntent,
     VtaReply, run_connection_test, run_provision_flight,
@@ -143,6 +146,16 @@ pub struct SetupInputs {
     /// `public_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub did_method: Option<String>,
+    /// The DID of the mediator the provider receives TSP and DIDComm
+    /// messages through. With it, the DID document advertises a `TSPTransport`
+    /// and a `DIDCommMessaging` service naming this one mediator, so a client
+    /// that picks "the best transport both documents advertise" can reach the
+    /// provider over them. Without it the document advertises HTTPS only, and
+    /// a VTC client on `transport = "auto"` that checks the provider's own
+    /// document finds no messaging transport in common. Set it only for a
+    /// mediator that routes both protocols to this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mediator_did: Option<String>,
 }
 
 fn default_context() -> String {
@@ -198,6 +211,11 @@ impl SetupInputs {
             None | Some("webvh" | "scid") => {}
             Some(other) => errors.push(format!("did_method must be webvh or scid (got {other:?})")),
         }
+        if let Some(mediator) = &self.mediator_did
+            && !mediator.starts_with("did:")
+        {
+            errors.push(format!("mediator_did must be a DID (got {mediator:?})"));
+        }
         if self.webvh_server.is_none() && (self.webvh_domain.is_some() || self.webvh_path.is_some())
         {
             errors.push("webvh_domain and webvh_path need webvh_server".to_string());
@@ -236,8 +254,15 @@ impl SetupInputs {
 }
 
 /// The provisioning ask: the `oidc-provider` template with `URL` set to the
-/// public URL, where its log is published, and no admin hand-off.
-pub fn provider_ask(inputs: &SetupInputs) -> ProvisionAsk {
+/// public URL, where its log is published, and no admin hand-off. With a
+/// `mediator_did`, `SERVICE_TSP` and `SERVICE_DIDCOMM` carry the two messaging
+/// entries (both name that mediator); without one they are left out and the
+/// template prunes them.
+///
+/// # Errors
+///
+/// A `mediator_did` the entries cannot be built for.
+pub fn provider_ask(inputs: &SetupInputs) -> Result<ProvisionAsk, TemplateError> {
     let mut ask = ProvisionAsk::for_template(
         inputs.template.clone(),
         BTreeMap::from([("URL".to_string(), Value::String(inputs.public_url.clone()))]),
@@ -256,10 +281,14 @@ pub fn provider_ask(inputs: &SetupInputs) -> ProvisionAsk {
             vars.insert(key.to_string(), Value::String(value.clone()));
         }
     }
+    if let Some(mediator) = &inputs.mediator_did {
+        vars.insert(TSP_SERVICE_VAR.to_string(), tsp_service(mediator)?);
+        vars.insert(DIDCOMM_SERVICE_VAR.to_string(), didcomm_service(mediator)?);
+    }
     // See the module docs: the provider takes no VTA admin credential.
     ask.admin_template = None;
     ask.admin_template_vars.clear();
-    ask
+    Ok(ask)
 }
 
 /// The configuration setup writes for a provisioned DID.
@@ -332,7 +361,7 @@ pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
     }
 
     eprintln!("Provisioning the provider from {} ...", inputs.vta_did);
-    let result = provision(&inputs.vta_did, &setup_key, provider_ask(&inputs))
+    let result = provision(&inputs.vta_did, &setup_key, provider_ask(&inputs)?)
         .await
         .map_err(|e| e.context("provision the OIDC provider"))?;
     let (Some(did), Some(bundle)) = (

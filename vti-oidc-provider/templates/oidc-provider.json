@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "name": "oidc-provider",
   "kind": "oidc-provider",
-  "description": "The DID of vti-oidc-provider, the optional OIDC provider for wallet sign-in (auth/oob). Four key slots: `signing` (Ed25519, #key-0; authentication and assertionMethod, it answers Trust Tasks), `ka` (X25519, #key-1; unused, but provision-integration expects it) and the ID-token keys `id-token-es256` (P-256) and `id-token-eddsa` (Ed25519). The ID-token keys are multibase verification methods in no relationship (a VTI verifier accepts neither for authentication or assertion; the JWKS publishes the same keys). Services: TrustTaskHTTPS at <URL>/v1 (endpoint <base>/trust-tasks) and SignInPortal at <URL>/signin, whose origin is URL's, which a wallet checks a trigger link against. No messaging service, no VTARest. URL: an https URL on a DNS name, no port. Upload with `pnm did-templates create --file`; not a vta-sdk built-in.",
+  "description": "The DID of vti-oidc-provider, the optional OIDC provider for wallet sign-in (auth/oob). Four key slots: `signing` (Ed25519, #key-0; authentication and assertionMethod, it answers Trust Tasks), `ka` (X25519, #key-1; unused, but provision-integration expects it) and the ID-token keys `id-token-es256` (P-256) and `id-token-eddsa` (Ed25519). The ID-token keys are multibase methods in no relationship (the JWKS publishes the same keys). Services: TrustTaskHTTPS at <URL>/v1 (endpoint <base>/trust-tasks) and SignInPortal at <URL>/signin, whose origin is URL's, which a wallet checks a trigger link against. Optional SERVICE_TSP and SERVICE_DIDCOMM (from tsp_service and didcomm_service, one mediator DID) add TSPTransport and DIDCommMessaging; omitted, they are pruned. No VTARest. URL: an https URL on a DNS name, no port. Upload with `pnm did-templates create --file`; not a vta-sdk built-in.",
   "methods": [
     "webvh"
   ],
@@ -11,7 +11,9 @@
   ],
   "optionalVars": {
     "TRUST_TASKS_BASE": "/v1",
-    "SIGN_IN_PORTAL_PATH": "/signin"
+    "SIGN_IN_PORTAL_PATH": "/signin",
+    "SERVICE_TSP": null,
+    "SERVICE_DIDCOMM": null
   },
   "keys": {
     "signing": {
@@ -94,7 +96,9 @@
         "id": "{DID}#sign-in-portal",
         "type": "SignInPortal",
         "serviceEndpoint": "{URL}{SIGN_IN_PORTAL_PATH}"
-      }
+      },
+      "{SERVICE_TSP}",
+      "{SERVICE_DIDCOMM}"
     ]
   }
 }
