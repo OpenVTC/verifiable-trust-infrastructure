@@ -727,6 +727,15 @@ impl SessionStore {
     /// Clear stored credentials and cached tokens.
     pub fn logout(&self, key: &str) {
         self.clear_session(key);
+        self.clear_session(&parked_upgrade_key(key));
+    }
+
+    /// The DID an unfinished [`Self::upgrade_to_post_quantum_with_transport`]
+    /// keeps for the session under `key`: what a mediator that admits only
+    /// registered DIDs must be told of before the upgrade can finish.
+    pub fn parked_upgrade_did(&self, key: &str) -> Option<String> {
+        self.load_session(&parked_upgrade_key(key))
+            .map(|s| s.client_did)
     }
 
     /// Load the stored session for diagnostics (DID resolution, etc.).
@@ -938,6 +947,7 @@ impl SessionStore {
                 // rotation itself.
                 MediatorProbe::best_effort(mediator_did.as_deref()),
                 RotationTarget::SameKind,
+                None,
             )
             .await?;
 
@@ -1009,6 +1019,7 @@ impl SessionStore {
             &session_vta_did,
             MediatorProbe::best_effort(mediator_did.as_deref()),
             RotationTarget::PostQuantum,
+            None,
         )
         .await?;
 
@@ -1027,6 +1038,160 @@ impl SessionStore {
         Ok(PostQuantumUpgrade {
             previous_did: session.client_did.clone(),
             client_did: upgraded.client_did.clone(),
+        })
+    }
+
+    /// [`Self::upgrade_to_post_quantum`] over whichever transport reaches the
+    /// VTA: the mediator it advertises (TSP, else DIDComm), else its REST
+    /// endpoint — `url_override`, or the one its DID document advertises,
+    /// never one guessed from the DID, whose host may only serve the document.
+    /// `transport` narrows the choice as for
+    /// [`Self::connect_with_transport`].
+    ///
+    /// Over a mediator the new identity is stored as soon as it is minted and
+    /// kept until the VTA has answered to it. An answer that is lost, or a
+    /// process that dies, is finished by calling this again: it finds which of
+    /// the two identities the VTA serves, and either completes the move or
+    /// repeats the swap onto the same new identity.
+    pub async fn upgrade_to_post_quantum_with_transport(
+        &self,
+        key: &str,
+        url_override: Option<&str>,
+        transport: TransportChoice,
+    ) -> Result<PostQuantumUpgrade, Box<dyn std::error::Error>> {
+        let session = self.load_session(key).ok_or(
+            "Not authenticated.\n\nRun `pnm setup` (or the equivalent) to provision an admin identity.",
+        )?;
+        check_upgradable(&session)?;
+        let session_vta_did = require_vta_did(&session)?.to_string();
+
+        if transport != TransportChoice::Rest
+            && let Some((via, vta_did, mediator_did, didcomm_mediator_did, rest_url)) =
+                rotation_endpoint(&session_vta_did, transport).await
+        {
+            let route = MediatorRoute {
+                via,
+                vta_did,
+                mediator_did,
+                didcomm_mediator_did,
+                rest_url,
+            };
+            return self.upgrade_over_mediator(key, &session, &route).await;
+        }
+
+        let url = match url_override {
+            Some(url) => url.to_string(),
+            None => rest_url_from_did_doc(&session_vta_did)
+                .await?
+                .ok_or_else(|| {
+                    format!(
+                        "VTA '{session_vta_did}' advertises no transport this can use (TSP or \
+                         DIDComm through a mediator, or a `#vta-rest` service), or its DID did \
+                         not resolve. Nothing was changed."
+                    )
+                })?,
+        };
+        self.upgrade_to_post_quantum(&url, key).await
+    }
+
+    async fn upgrade_over_mediator(
+        &self,
+        key: &str,
+        session: &Session,
+        route: &MediatorRoute,
+    ) -> Result<PostQuantumUpgrade, Box<dyn std::error::Error>> {
+        let parked_key = parked_upgrade_key(key);
+        // Another VTA's is not this upgrade's: the slot was set up again.
+        let parked = self
+            .load_session(&parked_key)
+            .filter(|p| p.vta_did == session.vta_did);
+
+        let client = route.connect(self.connect_options, &session.keys()).await?;
+        // An earlier attempt got as far as its swap. If the VTA no longer
+        // serves the old identity, that swap landed.
+        if parked.is_some() && vta_answers(&client).await.is_err() {
+            client.shutdown().await;
+            return self.adopt_parked_upgrade(key, session, route).await;
+        }
+
+        let probe = match route.via {
+            RotationTransport::Didcomm => MediatorProbe::Didcomm {
+                mediator_did: &route.mediator_did,
+                required: true,
+            },
+            RotationTransport::Tsp => MediatorProbe::Tsp {
+                mediator_did: &route.mediator_did,
+                didcomm_mediator_did: route.didcomm_mediator_did.as_deref(),
+            },
+        };
+        let save = |next: &Session| self.save_session(&parked_key, next);
+        let swapped = rotate_key_over_client(
+            &client,
+            session,
+            &route.vta_did,
+            probe,
+            RotationTarget::PostQuantum,
+            Some(Parking {
+                existing: parked.as_ref(),
+                save: &save,
+            }),
+        )
+        .await;
+        // A failed swap may still have landed, its answer lost on the way.
+        // The old identity being served says it did not.
+        let landed = match &swapped {
+            Ok(_) => true,
+            Err(_) => {
+                self.load_session(&parked_key).is_some() && vta_answers(&client).await.is_err()
+            }
+        };
+        client.shutdown().await;
+        match swapped {
+            Ok(upgraded) => self.save_session(&parked_key, &upgraded)?,
+            Err(e) if !landed => return Err(e),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "the swap did not answer and the old identity is no longer served; checking \
+                 the new one"
+            ),
+        }
+        self.adopt_parked_upgrade(key, session, route).await
+    }
+
+    /// Finish an upgrade whose swap was sent: confirm the VTA serves the
+    /// parked identity, then make it the session. Unconfirmed, both stay
+    /// stored and nothing is lost.
+    async fn adopt_parked_upgrade(
+        &self,
+        key: &str,
+        session: &Session,
+        route: &MediatorRoute,
+    ) -> Result<PostQuantumUpgrade, Box<dyn std::error::Error>> {
+        let parked_key = parked_upgrade_key(key);
+        let upgraded = self
+            .load_session(&parked_key)
+            .ok_or("the new identity could not be read back from the session store")?;
+        let confirmed = match route.connect(self.connect_options, &upgraded.keys()).await {
+            Ok(client) => {
+                let answered = vta_answers(&client).await.map_err(|e| e.to_string());
+                client.shutdown().await;
+                answered
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        confirmed.map_err(|e| {
+            format!(
+                "could not confirm that the VTA serves the new identity {}: {e}\n\nBoth \
+                 identities are still stored. Run the same command again to finish: it checks \
+                 which one the VTA serves.",
+                upgraded.client_did
+            )
+        })?;
+        self.save_session(key, &upgraded)?;
+        self.clear_session(&parked_key);
+        Ok(PostQuantumUpgrade {
+            previous_did: session.client_did.clone(),
+            client_did: upgraded.client_did,
         })
     }
 
@@ -1167,8 +1332,15 @@ impl SessionStore {
                 didcomm_mediator_did,
             },
         };
-        let rotated =
-            rotate_key_over_client(&temp, session, vta_did, probe, RotationTarget::SameKind).await;
+        let rotated = rotate_key_over_client(
+            &temp,
+            session,
+            vta_did,
+            probe,
+            RotationTarget::SameKind,
+            None,
+        )
+        .await;
 
         // Tear the temp client down on *every* path, success or not. There is
         // no `Drop` impl, and an abandoned session keeps auto-reconnecting while
@@ -1971,13 +2143,16 @@ async fn rotate_key_over_client(
     session_vta_did: &str,
     probe: MediatorProbe<'_>,
     target: RotationTarget,
+    parking: Option<Parking<'_>>,
 ) -> Result<Session, Box<dyn std::error::Error>> {
     use crate::protocols::acl_management::swap::build_swap_presentation_as;
 
     // 1. Mint the DID that replaces the temp one — of the same kind: a
     //    post-quantum session rotates to a fresh post-quantum did:peer, never
     //    down to a did:key whose single key cannot sign a proof set.
-    let (new_keys, new_pq) = if session.pq.is_some() || target == RotationTarget::PostQuantum {
+    let (new_keys, new_pq) = if let Some(parked) = parking.as_ref().and_then(|p| p.existing) {
+        (parked.keys(), parked.pq.clone())
+    } else if session.pq.is_some() || target == RotationTarget::PostQuantum {
         // Its DIDComm service names the mediator the VTA's own document
         // names for DIDComm, which is where this client's session lives.
         let bundle = crate::did_peer::mint_pq_client_peer(probe.didcomm_mediator())
@@ -1991,6 +2166,33 @@ async fn rotate_key_over_client(
     let new_did = new_keys.did().to_string();
     let (new_signing, new_method) = new_keys.swap_signer()?;
     debug!(%new_did, "minted rotation DID; swapping via acl/swap-key");
+
+    // Parked before anything can refuse it, so a retry uses the same DID: a
+    // mediator that admits only registered DIDs refuses it until an
+    // administrator has added it, which a fresh DID per attempt would defeat.
+    let new_private_key = match &new_keys {
+        ClientKeys::DidKey { private_key, .. } => private_key.clone(),
+        ClientKeys::PqPeer(bundle) => bundle
+            .trust_task_signing_key()
+            .map(|e| e.private_key_multibase.clone())
+            .ok_or("the rotated did:peer holds no Ed25519 key")?,
+    };
+    let mut rotated = Session {
+        client_did: new_did.clone(),
+        private_key: new_private_key,
+        vta_did: session.vta_did.clone(),
+        access_token: None,
+        access_expires_at: None,
+        token_origin: None,
+        needs_rotation: false,
+        // The entry moves with its `createdBy`, so until the swap's answer
+        // says it the granter is the one this session already knew.
+        granted_by: session.granted_by.clone(),
+        pq: new_pq,
+    };
+    if let Some(parking) = &parking {
+        (parking.save)(&rotated)?;
+    }
 
     // 2. Prove the new DID is reachable, and open its mediator account —
     //    both before anything is committed.
@@ -2020,6 +2222,18 @@ async fn rotate_key_over_client(
         .unwrap_or_else(|_| Err(format!("timed out after {}s", PROBE_TIMEOUT.as_secs())));
 
         if let Err(e) = reached {
+            // Not registered at a mediator that admits only registered DIDs:
+            // retrying alone cannot help, and the parked DID can be added.
+            if parking.is_some() && e.contains("authentication.blocked") {
+                return Err(format!(
+                    "the mediator ({mediator_did}) does not admit the new identity: it \
+                     accepts only DIDs its administrator has registered.\n\n\
+                     Nothing was changed; your existing credential is still valid. The new \
+                     identity is kept for the next attempt. Register it with `pnm messaging \
+                     admit`, acting as the mediator's administrator, then run this again."
+                )
+                .into());
+            }
             // The caller reconnects over this mediator, so committing to a DID
             // that cannot reach it is unrecoverable — the temp entry would be
             // gone. Refuse while refusing is still free.
@@ -2127,27 +2341,70 @@ async fn rotate_key_over_client(
             source,
         })?;
 
-    let new_private_key = match &new_keys {
-        ClientKeys::DidKey { private_key, .. } => private_key.clone(),
-        ClientKeys::PqPeer(bundle) => bundle
-            .trust_task_signing_key()
-            .map(|e| e.private_key_multibase.clone())
-            .ok_or("the rotated did:peer holds no Ed25519 key")?,
-    };
-    Ok(Session {
-        client_did: new_did,
-        private_key: new_private_key,
-        vta_did: session.vta_did.clone(),
-        access_token: None,
-        access_expires_at: None,
-        token_origin: None,
-        needs_rotation: false,
-        // The swap answers with the entry it moved; its `createdBy` is the
-        // granter, which the new DID cannot otherwise read (`acl/show` needs
-        // the admin or initiator role, and `whoami` does not carry it).
-        granted_by: (!swapped.created_by.is_empty()).then_some(swapped.created_by),
-        pq: new_pq,
-    })
+    // The swap answers with the entry it moved; its `createdBy` is the
+    // granter, which the new DID cannot otherwise read (`acl/show` needs the
+    // admin or initiator role, and `whoami` does not carry it).
+    rotated.granted_by = (!swapped.created_by.is_empty()).then_some(swapped.created_by);
+    Ok(rotated)
+}
+
+/// Keeps the new identity of a rotation somewhere durable from the moment it
+/// is minted, so a retry uses the same DID and an answer that never arrives cannot lose the only copy of
+/// the key the ACL entry moved to.
+struct Parking<'a> {
+    /// The identity an earlier, unfinished attempt parked: used again rather
+    /// than minting another, so that attempt's swap landing late still lands
+    /// on a key this client holds.
+    existing: Option<&'a Session>,
+    /// Stores the new identity. A failure stops the rotation there.
+    save: &'a (dyn Fn(&Session) -> Result<(), Box<dyn std::error::Error>> + Send + Sync),
+}
+
+/// Whether the VTA serves `client`'s identity, asked with `auth/whoami`.
+async fn vta_answers(client: &crate::client::VtaClient) -> Result<(), crate::error::VtaError> {
+    client
+        .rpc_tt::<serde_json::Value>(
+            crate::trust_tasks::TASK_AUTH_WHOAMI_0_1,
+            serde_json::json!({}),
+            30,
+        )
+        .await
+        .map(|_| ())
+}
+
+/// Where the identity of an unfinished [`SessionStore::upgrade_to_post_quantum_with_transport`]
+/// is kept, beside the session stored under `key`.
+fn parked_upgrade_key(key: &str) -> String {
+    format!("{key}.pq-upgrade")
+}
+
+/// How a session reaches its VTA through a mediator, as [`rotation_endpoint`]
+/// finds it.
+struct MediatorRoute {
+    via: RotationTransport,
+    vta_did: String,
+    mediator_did: String,
+    didcomm_mediator_did: Option<String>,
+    rest_url: Option<String>,
+}
+
+impl MediatorRoute {
+    async fn connect(
+        &self,
+        options: crate::didcomm_session::ConnectOptions,
+        keys: &ClientKeys,
+    ) -> Result<crate::client::VtaClient, Box<dyn std::error::Error>> {
+        let rest_url = self.rest_url.clone();
+        match self.via {
+            RotationTransport::Didcomm => {
+                connect_didcomm_bounded(options, keys, &self.vta_did, &self.mediator_did, rest_url)
+                    .await
+            }
+            RotationTransport::Tsp => {
+                connect_tsp_bounded(keys, &self.vta_did, &self.mediator_did, rest_url).await
+            }
+        }
+    }
 }
 
 /// `acl/swap-key` refused or failed during a pending rotation.

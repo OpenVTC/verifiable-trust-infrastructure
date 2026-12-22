@@ -375,7 +375,15 @@ async fn main() {
             }
             commands::health::run(effective_url_override, &keyring_key, fresh, cli.verbose).await
         }
-        Commands::Auth { command } => commands::auth::run(&keyring_key, command).await,
+        Commands::Auth { command } => {
+            commands::auth::run(
+                &keyring_key,
+                effective_url_override,
+                transport_override.into(),
+                command,
+            )
+            .await
+        }
         Commands::Config { command } => commands::config::run(&client, command).await,
         Commands::Services { command } => commands::services::run(&client, command).await,
         Commands::Contexts { command } => commands::contexts::run(&client, command).await,

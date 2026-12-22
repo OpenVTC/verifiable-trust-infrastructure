@@ -245,28 +245,16 @@ pub async fn show_token(keyring_key: &str) -> Result<(), Box<dyn std::error::Err
 }
 
 /// `pnm auth upgrade-pq`: move this session onto a fresh post-quantum
-/// did:peer ([`SessionStore::upgrade_to_post_quantum`]). Over the VTA's REST
-/// endpoint, resolved from the session's VTA DID as every other command does.
-pub async fn upgrade_pq(keyring_key: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let session = loaded_session(keyring_key).ok_or_else(|| -> Box<dyn std::error::Error> {
-        "no session — run `pnm setup` to provision an admin identity first".into()
-    })?;
-    let vta_did = session
-        .vta_did
-        .ok_or_else(|| -> Box<dyn std::error::Error> {
-            "session has no VTA DID bound — run `pnm setup continue` to finish setup".into()
-        })?;
-    let url = vta_sdk::session::resolve_vta_url(&vta_did).await.map_err(
-        |e| -> Box<dyn std::error::Error> {
-            format!(
-                "{e}\n\n`pnm auth upgrade-pq` moves the session over the VTA's REST endpoint, \
-                 which {vta_did} does not advertise. Enable it with `pnm services rest enable`, \
-                 or run this against a VTA that serves REST."
-            )
-            .into()
-        },
-    )?;
-    let upgrade = store().upgrade_to_post_quantum(&url, keyring_key).await?;
+/// did:peer ([`SessionStore::upgrade_to_post_quantum_with_transport`]), over
+/// the mediator the VTA advertises, else its REST endpoint.
+pub async fn upgrade_pq(
+    keyring_key: &str,
+    url_override: Option<&str>,
+    transport: vta_sdk::session::TransportChoice,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let upgrade = store()
+        .upgrade_to_post_quantum_with_transport(keyring_key, url_override, transport)
+        .await?;
     println!("Moved this session onto a post-quantum identity.");
     println!("  previous: {}", upgrade.previous_did);
     println!("  now:      {}", upgrade.client_did);
@@ -278,6 +266,11 @@ pub async fn upgrade_pq(keyring_key: &str) -> Result<(), Box<dyn std::error::Err
         );
     }
     Ok(())
+}
+
+/// The DID an unfinished `pnm auth upgrade-pq` is waiting with.
+pub fn parked_upgrade_did(keyring_key: &str) -> Option<String> {
+    store().parked_upgrade_did(keyring_key)
 }
 
 /// Connect to the VTA using the preferred transport (DIDComm or REST).
