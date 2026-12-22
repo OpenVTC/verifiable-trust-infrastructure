@@ -25,6 +25,8 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 tracing = { workspace = true }
 trust-tasks-rs = { workspace = true }
 url = { workspace = true }
+# The `id` of the `trust-task-next-step` `redeem/0.7` answers before approval.
+uuid = { workspace = true }
 # `AppError`, `KeyspaceHandle`, `now_epoch`.
 vti-common = { path = "../vti-common", version = "0.93" }
 # The generated `auth/oob/*` wire types, at the versions

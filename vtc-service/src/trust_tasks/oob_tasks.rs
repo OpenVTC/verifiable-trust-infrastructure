@@ -1,5 +1,5 @@
 //! Wallet sign-in started by a trigger link: `auth/oob/request/0.2`,
-//! `redeem/0.2` and `cancel/0.1`, and the wallet's tasks in two exchanges —
+//! `redeem/0.7` (and `0.2`, for a page that predates it) and `cancel/0.1`, and the wallet's tasks in two exchanges —
 //! the attested one, `claim/0.2`, `prove/0.3`, `respond/0.3` (carrying a
 //! `grant/0.3`), and the operational one, `claim/0.4`, `prove/0.6`,
 //! `respond/0.4` (carrying a `grant/0.4`) or `respond/0.5` (carrying a
@@ -47,7 +47,8 @@
 //!   ([`crate::member_portal::active_member`]); for the operator console, an
 //!   administrator in the ACL ([`crate::acl::resolve_auth_role`]), decided
 //!   only after the person approved — at `respond` and again at `redeem` —
-//!   and only then told to the console (`details.reason: notAdministrator`).
+//!   and only then told to the console (`redeem/0.7`'s `reason:
+//!   notAdministrator`; `details.reason` under `redeem/0.2`).
 //!   At `prove` a member who is not an administrator passes like any member:
 //!   they have not yet seen step 2's signals or approved, so a refusal there
 //!   would tell whoever relayed the code something they never agreed to
@@ -144,6 +145,7 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, oob::respond::v0_4::Payload => run);
     let routes = on!(routes, oob::respond::v0_5::Payload => run);
     let routes = on!(routes, oob::redeem::v0_2::Payload => run);
+    let routes = on!(routes, oob::redeem::v0_7::Payload => run);
     on!(routes, oob::cancel::v0_1::Payload => run)
 }
 
@@ -404,7 +406,7 @@ impl OobHost for VtcOobHost<'_> {
     ///   issues ([`crate::routes::auth::mint_admin_cookie_session`]), for a
     ///   DID the ACL holds as an administrator now, ending no later than the
     ///   grant's `sessionEndsAt`. Anyone else is `declined` with
-    ///   `details.reason: notAdministrator`, and the request stays spent.
+    ///   `reason: notAdministrator`, and the request stays spent.
     ///
     /// Either way the grant's `sessionEndsAt` is stored as the session's
     /// absolute end ([`vti_common::auth::session::Session::not_after`]):

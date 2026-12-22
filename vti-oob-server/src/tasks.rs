@@ -1,4 +1,4 @@
-//! The handlers: `auth/oob/request/0.2`, `redeem/0.2` and `cancel/0.1`, and
+//! The handlers: `auth/oob/request/0.2`, `redeem/0.2` and `0.7`, and `cancel/0.1`, and
 //! the approver's tasks in two exchanges ([`crate::types`]) — the attested
 //! one, `claim/0.2`, `prove/0.3` and `respond/0.3` (carrying a `grant/0.3`),
 //! and the operational one, `claim/0.4`, `prove/0.6` and `respond/0.4`
@@ -91,9 +91,10 @@ use crate::types::{
     ClaimPayloadV0_4, GRANT_TYPE, GRANT_V0_4_TYPE, GRANT_V0_5_TYPE, GrantDecision,
     GrantDecisionV0_4, GrantDecisionV0_5, GrantPayload, GrantPayloadV0_4, GrantPayloadV0_5,
     GrantPurposeV0_4, GrantPurposeV0_5, IDENTIFY_TYPE, IDENTIFY_V0_2_TYPE, IdentifyPayload,
-    IdentifyPayloadV0_2, PROVE_TYPE, PROVE_V0_6_TYPE, ProvePayload, ProvePayloadV0_6, REDEEM_TYPE,
-    REQUEST_TYPE, RESPOND_TYPE, RESPOND_V0_4_TYPE, RESPOND_V0_5_TYPE, RedeemPayload,
-    RedeemResponse, RequestPayload, RequestResponse, RespondPayload, RespondPayloadV0_4,
+    IdentifyPayloadV0_2, PROVE_TYPE, PROVE_V0_6_TYPE, PendingHintV0_7, ProvePayload,
+    ProvePayloadV0_6, REDEEM_TYPE, REDEEM_V0_7_TYPE, REQUEST_TYPE, RESPOND_TYPE, RESPOND_V0_4_TYPE,
+    RESPOND_V0_5_TYPE, RedeemPayload, RedeemPayloadV0_7, RedeemReasonV0_7, RedeemResponse,
+    RedeemResponseV0_7, RequestPayload, RequestResponse, RespondPayload, RespondPayloadV0_4,
     RespondPayloadV0_5, RespondResponse, RespondResponseV0_4, RespondResponseV0_5, Step1,
     Step1V0_4, Step2, Step2V0_6, StepProof,
 };
@@ -112,6 +113,7 @@ pub const URIS: &[&str] = &[
     RESPOND_V0_4_TYPE,
     RESPOND_V0_5_TYPE,
     REDEEM_TYPE,
+    REDEEM_V0_7_TYPE,
     CANCEL_TYPE,
 ];
 
@@ -240,7 +242,7 @@ fn task_of(type_uri: &str) -> &'static str {
         CLAIM_TYPE | CLAIM_V0_4_TYPE => "claim",
         PROVE_TYPE | PROVE_V0_6_TYPE => "prove",
         RESPOND_TYPE | RESPOND_V0_4_TYPE | RESPOND_V0_5_TYPE => "respond",
-        REDEEM_TYPE => "redeem",
+        REDEEM_TYPE | REDEEM_V0_7_TYPE => "redeem",
         _ => "cancel",
     }
 }
@@ -294,7 +296,8 @@ pub async fn dispatch<H: OobHost>(
             )
             .await
         }
-        REDEEM_TYPE => handle_redeem(host, doc, signer).await,
+        REDEEM_TYPE => handle_redeem(host, doc, signer, RedeemVersion::V0_2).await,
+        REDEEM_V0_7_TYPE => handle_redeem(host, doc, signer, RedeemVersion::V0_7).await,
         CANCEL_TYPE => handle_cancel(host, doc, signer).await,
         _ => return None,
     })
@@ -514,7 +517,7 @@ async fn decline<H: OobHost>(
 }
 
 /// [`decline`], recording a reason `redeem` passes on to the starter
-/// (`details.reason`). Only for a decline decided **after the approver
+/// (0.7's `reason`, 0.2's `details.reason`). Only for a decline decided **after the approver
 /// approved** — an approving grant at `respond` (`from` is
 /// [`OobState::Identified`]). A decline at `prove` (`from` is
 /// [`OobState::Claimed`]) never records one, whatever the caller passes: at
@@ -1523,7 +1526,7 @@ async fn handle_respond<H: OobHost>(
                 return not_authorized(&doc, "respond");
             }
             // The approver approved, having seen step 2's signals, so the
-            // starter may be told why (`redeem`'s `details.reason`); the
+            // starter may be told why (`redeem`'s `reason`); the
             // wallet's `notAuthorized` stays generic: no `details`, and the
             // family's own message, never one that says why.
             Ok(Eligibility::RefusedTelling { reason, told }) => {
@@ -1851,51 +1854,214 @@ async fn handle_cancel<H: OobHost>(
 
 // ── redeem ──────────────────────────────────────────────────────────────────
 
-fn pending<A: Audience>(doc: &TrustTask<Value>, rec: &OobRequest<A>, now: u64) -> TrustTaskOutcome {
+/// The `redeem` version a poll was sent as. It fixes the shape of every
+/// answer to that poll, never what is decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedeemVersion {
+    /// `redeem/0.2`: "not yet" is the error `pending`, a declined or
+    /// cancelled request the error `declined` (with `details.reason` when the
+    /// starter is told why, a recorded divergence), a consumed request
+    /// `alreadyDecided`, and a subject refused at the re-check
+    /// `notAuthorized`. Kept unchanged for browsers that predate 0.7.
+    V0_2,
+    /// `redeem/0.7` (trust-tasks-tf #1656): "not yet" is a
+    /// `trust-task-next-step/0.1` (service item 2), a declined or cancelled
+    /// request the response `{ state }` (item 3), with `reason` only for a
+    /// decline decided after the person approved (item 3b), a consumed
+    /// request `requestExpired` (item 3), and a failed re-check at redeem
+    /// `{ state: declined }` (item 4).
+    V0_7,
+}
+
+/// "Not yet": where the request stands and, once claimed, the number (T16:
+/// only the holder of `K_b` ever receives it).
+fn pending<A: Audience>(
+    doc: &TrustTask<Value>,
+    rec: &OobRequest<A>,
+    now: u64,
+    version: RedeemVersion,
+) -> TrustTaskOutcome {
     let state = rec.effective_state(now);
     let mut details = json!({ "state": state.as_str() });
-    // Only the holder of K_b ever receives the number (T16).
     if let Some(n) = &rec.match_number {
         details["matchNumber"] = Value::String(n.clone());
     }
-    reject_with_code(
-        doc,
-        code("redeem", "pending"),
-        "waiting for the wallet; poll again",
-        Some(details),
-    )
+    match version {
+        RedeemVersion::V0_2 => reject_with_code(
+            doc,
+            code("redeem", "pending"),
+            "waiting for the wallet; poll again",
+            Some(details),
+        ),
+        RedeemVersion::V0_7 => {
+            // The hint is the specification's `PendingHint`, checked by
+            // parsing it as the generated type before it goes out.
+            let hint = match wire::<PendingHintV0_7>(doc, "the redeem pending hint", details)
+                .and_then(|h| {
+                    serde_json::to_value(h).map_err(|e| {
+                        reject_with(
+                            doc,
+                            RejectReason::InternalError {
+                                reason: format!("the redeem pending hint: {e}"),
+                            },
+                        )
+                    })
+                }) {
+                Ok(h) => h,
+                Err(e) => return e,
+            };
+            let reason = if rec.match_number.is_some() {
+                "Approve on your phone."
+            } else {
+                "Waiting for the wallet to scan the code."
+            };
+            next_step_resubmit(doc, REDEEM_V0_7_TYPE, reason, hint)
+        }
+    }
 }
 
-/// `redeem`'s `declined`, with `details.reason` when the starter is told why
-/// ([`Eligibility::RefusedTelling`] at [`Gate::Decided`],
-/// [`Completion::Declined`]) — only ever for a decline decided after the
-/// approver approved ([`decline_telling`]).
+/// A `trust-task-next-step/0.1` answering `doc` (SPEC §8.6): continuation
+/// `resubmit`, one `expects` entry naming `type_uri` with `hint`. Addressed to
+/// the request's issuer on its thread, answered `202 Accepted` — neither a
+/// result nor a failure — and signed by the spine like every answer.
+fn next_step_resubmit(
+    doc: &TrustTask<Value>,
+    type_uri: &str,
+    reason: &str,
+    hint: Value,
+) -> TrustTaskOutcome {
+    use trust_tasks_rs::specs::trust_task_next_step::v0_1 as next_step;
+    let internal = |reason: String| reject_with(doc, RejectReason::InternalError { reason });
+    let payload: next_step::Payload = match serde_json::from_value(json!({
+        "continuation": "resubmit",
+        "expects": [{ "typeUri": type_uri, "reason": reason, "hint": hint }],
+        "inResponseTo": { "id": doc.id, "typeUri": doc.type_uri.to_string() },
+    })) {
+        Ok(p) => p,
+        Err(e) => {
+            return internal(format!(
+                "the next step does not match its specification: {e}"
+            ));
+        }
+    };
+    let mut next = doc.respond_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+    next.type_uri = match <next_step::Payload as trust_tasks_rs::Payload>::TYPE_URI.parse() {
+        Ok(t) => t,
+        Err(e) => return internal(format!("next-step type: {e}")),
+    };
+    match serde_json::to_vec(&next) {
+        Ok(body) => TrustTaskOutcome {
+            status: axum::http::StatusCode::ACCEPTED,
+            body,
+        },
+        Err(e) => internal(format!("next-step serialisation: {e}")),
+    }
+}
+
+/// `redeem`'s answer to a declined request, with the reason the starter is
+/// told when there is one ([`Eligibility::RefusedTelling`] at
+/// [`Gate::Decided`], [`Completion::Declined`]) — only ever for a decline
+/// decided after the approver approved ([`decline_telling`]).
 ///
-/// `redeem/0.2` declares no `reason` in `declined`'s `details`: sending it is
-/// a recorded divergence (dtgwg-vti-spec#208, Appendix F), kept until
-/// `redeem/0.7` (dtgwg-trust-tasks-tf#1656), which declares it for exactly
-/// this case, is published and pinned.
+/// - `redeem/0.2`: the error `declined`, with `details.reason`. 0.2 declares
+///   no `reason` in `declined`'s `details`: sending it is a recorded
+///   divergence (dtgwg-vti-spec Appendix F, `VTI-OPS-030`), kept until 0.2
+///   is retired.
+/// - `redeem/0.7`: the response `{ state: declined }`, with `reason` only
+///   when it is one 0.7 declares (a closed list: `notAdministrator`). Any
+///   other told reason is left out rather than invented into the list.
 fn declined<H: OobHost>(
     host: &H,
     doc: &TrustTask<Value>,
     reason: Option<&str>,
+    version: RedeemVersion,
 ) -> TrustTaskOutcome {
-    let mut details = json!({ "state": "declined" });
-    let message = match reason {
-        Some(r) => {
-            details["reason"] = Value::String(r.to_string());
-            host.told_message(r)
-                .unwrap_or_else(|| "the sign-in was declined".into())
+    match version {
+        RedeemVersion::V0_2 => {
+            let mut details = json!({ "state": "declined" });
+            let message = match reason {
+                Some(r) => {
+                    details["reason"] = Value::String(r.to_string());
+                    host.told_message(r)
+                        .unwrap_or_else(|| "the sign-in was declined".into())
+                }
+                None => "the sign-in was declined".into(),
+            };
+            reject_with_code(doc, code("redeem", "declined"), message, Some(details))
         }
-        None => "the sign-in was declined".into(),
-    };
-    reject_with_code(doc, code("redeem", "declined"), message, Some(details))
+        RedeemVersion::V0_7 => {
+            let mut body = json!({ "state": "declined" });
+            if let Some(r) = reason.and_then(|r| r.parse::<RedeemReasonV0_7>().ok()) {
+                body["reason"] = Value::String(r.to_string());
+            }
+            match wire::<RedeemResponseV0_7>(doc, "the redeem response", body) {
+                Ok(r) => success_response(doc, r),
+                Err(e) => e,
+            }
+        }
+    }
+}
+
+/// `redeem`'s answer to a cancelled request: 0.2's error `declined` with
+/// `details.state: cancelled` (contract C9), 0.7's response
+/// `{ state: cancelled }`, never with a reason (item 3b).
+fn cancelled(doc: &TrustTask<Value>, version: RedeemVersion) -> TrustTaskOutcome {
+    match version {
+        RedeemVersion::V0_2 => reject_with_code(
+            doc,
+            code("redeem", "declined"),
+            "the sign-in was cancelled",
+            Some(json!({ "state": "cancelled" })),
+        ),
+        RedeemVersion::V0_7 => {
+            match wire::<RedeemResponseV0_7>(
+                doc,
+                "the redeem response",
+                json!({ "state": "cancelled" }),
+            ) {
+                Ok(r) => success_response(doc, r),
+                Err(e) => e,
+            }
+        }
+    }
+}
+
+/// `redeem`'s answer to a request already consumed: 0.2's `alreadyDecided`,
+/// as it always was; 0.7's `requestExpired` (service item 3, starter item
+/// 3a — so a re-poll after a decline at redeem's re-check gets this).
+fn consumed(doc: &TrustTask<Value>, version: RedeemVersion) -> TrustTaskOutcome {
+    match version {
+        RedeemVersion::V0_2 => reject_with_code(
+            doc,
+            code("redeem", "alreadyDecided"),
+            "this sign-in has already been used",
+            None,
+        ),
+        RedeemVersion::V0_7 => expired(doc, "redeem"),
+    }
+}
+
+/// An approved request refused at redeem with nothing the starter may be
+/// told: the subject no longer qualifies (T18, [`Completion::NotAuthorized`])
+/// or the consumed record cannot be issued from. 0.2's vague
+/// `notAuthorized`; 0.7's `{ state: declined }` with no reason (service item
+/// 4).
+fn refused_at_redeem<H: OobHost>(
+    host: &H,
+    doc: &TrustTask<Value>,
+    version: RedeemVersion,
+) -> TrustTaskOutcome {
+    match version {
+        RedeemVersion::V0_2 => not_authorized(doc, "redeem"),
+        RedeemVersion::V0_7 => declined(host, doc, None, version),
+    }
 }
 
 async fn handle_redeem<H: OobHost>(
     host: &H,
     doc: TrustTask<Value>,
     starter: String,
+    version: RedeemVersion,
 ) -> TrustTaskOutcome {
     let Some(http) = HttpContext::current() else {
         return reject_with_code(
@@ -1905,12 +2071,20 @@ async fn handle_redeem<H: OobHost>(
             None,
         );
     };
-    let payload: RedeemPayload = match parse_payload(&doc) {
-        Ok(p) => p,
-        Err(e) => return e,
+    // The two versions' requests are the same shape; each is still parsed as
+    // its own generated type.
+    let request_id = match version {
+        RedeemVersion::V0_2 => match parse_payload::<RedeemPayload>(&doc) {
+            Ok(p) => p.request_id.to_string(),
+            Err(e) => return e,
+        },
+        RedeemVersion::V0_7 => match parse_payload::<RedeemPayloadV0_7>(&doc) {
+            Ok(p) => p.request_id.to_string(),
+            Err(e) => return e,
+        },
     };
     let ks = host.records();
-    let rec: OobRequest<H::Audience> = match record::load(ks, &payload.request_id).await {
+    let rec: OobRequest<H::Audience> = match record::load(ks, &request_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return not_found(&doc, "redeem"),
         Err(e) => return host.reject_app_error(&doc, &e),
@@ -1953,27 +2127,14 @@ async fn handle_redeem<H: OobHost>(
         };
         let now = now_epoch();
         match current.effective_state(now) {
-            OobState::Approved => return redeem_approved(host, &doc, &http, &current).await,
-            OobState::Consumed => {
-                return reject_with_code(
-                    &doc,
-                    code("redeem", "alreadyDecided"),
-                    "this sign-in has already been used",
-                    None,
-                );
+            OobState::Approved => {
+                return redeem_approved(host, &doc, &http, &current, version).await;
             }
+            OobState::Consumed => return consumed(&doc, version),
             OobState::Declined => {
-                return declined(host, &doc, current.decline_reason.as_deref());
+                return declined(host, &doc, current.decline_reason.as_deref(), version);
             }
-            // Contract C9: `declined`, with the state saying why.
-            OobState::Cancelled => {
-                return reject_with_code(
-                    &doc,
-                    code("redeem", "declined"),
-                    "the sign-in was cancelled",
-                    Some(json!({ "state": "cancelled" })),
-                );
-            }
+            OobState::Cancelled => return cancelled(&doc, version),
             OobState::Expired => {
                 if let Ok(true) =
                     record::settle_expiry::<H::Audience>(ks, &current.request_id).await
@@ -1981,8 +2142,8 @@ async fn handle_redeem<H: OobHost>(
                     audit(host, &starter, "expired", &current, None, None, None).await;
                 }
                 // A told refusal that landed past the deadline keeps its
-                // reason on the record and in the audit only: redeem 0.2
-                // declares no `details` for `requestExpired`, and a code
+                // reason on the record and in the audit only: no version of
+                // redeem declares `details` for `requestExpired`, and a code
                 // carries `details` only where its specification says so
                 // (framework §8.5).
                 return expired(&doc, "redeem");
@@ -1998,7 +2159,7 @@ async fn handle_redeem<H: OobHost>(
                             })
                             .await;
                     }
-                    return pending(&doc, &current, now);
+                    return pending(&doc, &current, now, version);
                 }
             }
         }
@@ -2007,7 +2168,7 @@ async fn handle_redeem<H: OobHost>(
                 Ok(Some(r)) => r,
                 _ => return not_found(&doc, "redeem"),
             };
-            return pending(&doc, &current, now_epoch());
+            return pending(&doc, &current, now_epoch(), version);
         }
     }
 }
@@ -2017,12 +2178,15 @@ async fn handle_redeem<H: OobHost>(
 /// `amr = ["did", "oob", "uv"]`, ending no later than the grant's
 /// `sessionEndsAt` ([`OobHost::complete`]).
 ///
-/// Never another audience's result (T19).
+/// Never another audience's result (T19). Every refusal here leaves the
+/// request consumed, so under 0.7 a re-poll is answered `requestExpired`
+/// (starter item 3a).
 async fn redeem_approved<H: OobHost>(
     host: &H,
     doc: &TrustTask<Value>,
     http: &HttpContext,
     rec: &OobRequest<H::Audience>,
+    version: RedeemVersion,
 ) -> TrustTaskOutcome {
     let ks = host.records();
     let now = now_epoch();
@@ -2034,28 +2198,21 @@ async fn redeem_approved<H: OobHost>(
         Ok(())
     })
     .await;
-    let consumed = match res {
+    let consumed_rec = match res {
         Ok((_, r)) => r,
         Err(TransitionError::Store(e)) => return host.reject_app_error(doc, &e),
-        Err(_) => {
-            return reject_with_code(
-                doc,
-                code("redeem", "alreadyDecided"),
-                "this sign-in has already been used",
-                None,
-            );
-        }
+        Err(_) => return consumed(doc, version),
     };
-    let Some(subject) = consumed.identified_did.clone() else {
-        return not_authorized(doc, "redeem");
+    let Some(subject) = consumed_rec.identified_did.clone() else {
+        return refused_at_redeem(host, doc, version);
     };
     // What is issued is what the approver approved: the audience on the
     // record must be the one signed into step 1, which step 2 repeats and the
     // grant's `contextDigest` covers. They are written once and never apart,
     // so a difference means the record was altered; issue nothing.
-    if consumed.signed_audience() != Some(consumed.audience) {
+    if consumed_rec.signed_audience() != Some(consumed_rec.audience) {
         tracing::error!(
-            request_id = %consumed.request_id,
+            request_id = %consumed_rec.request_id,
             security_alert = true,
             "auth/oob/redeem: the stored audience differs from the one the member approved"
         );
@@ -2063,15 +2220,15 @@ async fn redeem_approved<H: OobHost>(
             host,
             &subject,
             "proofFailed",
-            &consumed,
+            &consumed_rec,
             Some(&subject),
             Some("audience differs from the approved one"),
             None,
         )
         .await;
-        return not_authorized(doc, "redeem");
+        return refused_at_redeem(host, doc, version);
     }
-    let not_after = consumed
+    let not_after = consumed_rec
         .grant
         .as_ref()
         .and_then(|g| g.get("payload"))
@@ -2079,13 +2236,13 @@ async fn redeem_approved<H: OobHost>(
         .and_then(util::epoch_of)
         .unwrap_or(now);
     if not_after <= now {
-        return not_authorized(doc, "redeem");
+        return refused_at_redeem(host, doc, version);
     }
     let completion = host
         .complete(Approved {
             doc,
             http,
-            record: &consumed,
+            record: &consumed_rec,
             subject: &subject,
             not_after,
         })
@@ -2099,7 +2256,7 @@ async fn redeem_approved<H: OobHost>(
                 host,
                 &subject,
                 "redeemed",
-                &consumed,
+                &consumed_rec,
                 Some(&subject),
                 None,
                 None,
@@ -2113,16 +2270,19 @@ async fn redeem_approved<H: OobHost>(
             });
             // Says which audience this is, so the page can refuse to carry on
             // if it ever got anything else. None for the default.
-            if let Some(ext) = consumed.audience.to_ext() {
+            if let Some(ext) = consumed_rec.audience.to_ext() {
                 body["ext"] = ext;
             }
-            match wire::<RedeemResponse>(doc, "the redeem response", body) {
-                Ok(r) => success_response(doc, r),
-                Err(e) => e,
-            }
+            let answer = match version {
+                RedeemVersion::V0_2 => wire::<RedeemResponse>(doc, "the redeem response", body)
+                    .map(|r| success_response(doc, r)),
+                RedeemVersion::V0_7 => wire::<RedeemResponseV0_7>(doc, "the redeem response", body)
+                    .map(|r| success_response(doc, r)),
+            };
+            answer.unwrap_or_else(|e| e)
         }
-        Ok(Completion::NotAuthorized) => not_authorized(doc, "redeem"),
-        Ok(Completion::Declined { told }) => declined(host, doc, Some(&told)),
+        Ok(Completion::NotAuthorized) => refused_at_redeem(host, doc, version),
+        Ok(Completion::Declined { told }) => declined(host, doc, Some(&told), version),
         Err(e) => host.reject_app_error(doc, &e),
     }
 }

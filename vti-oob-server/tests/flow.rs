@@ -80,6 +80,9 @@ struct NetworkHost {
     /// starter is to be told ([`Eligibility::RefusedTelling`]); `None` lets
     /// every known approver through.
     tell: Option<(Gate, String)>,
+    /// What [`OobHost::complete`] answers instead of issuing: the re-check at
+    /// `redeem` failing. `None` issues.
+    complete_with: Option<Completion>,
 }
 
 #[async_trait::async_trait]
@@ -175,6 +178,9 @@ impl OobHost for NetworkHost {
         }
     }
     async fn complete(&self, approved: Approved<'_, Only>) -> Result<Completion, AppError> {
+        if let Some(c) = &self.complete_with {
+            return Ok(c.clone());
+        }
         let Some(scope) = approved.signing_scope() else {
             return Ok(Completion::NotAuthorized);
         };
@@ -346,6 +352,7 @@ async fn host_at(approvers: &[&str], attested: bool) -> (NetworkHost, tempfile::
             resolve_delay: std::time::Duration::ZERO,
             carried_timeout: vti_oob_server::DEFAULT_CARRIED_PROOF_TIMEOUT,
             tell: None,
+            complete_with: None,
         },
         dir,
     )
@@ -2170,4 +2177,405 @@ async fn a_forged_prove_cancelled_mid_resolution_is_still_audited() {
             .any(|r| r.contains("does not verify") && r.contains("already ended")),
         "{reasons:?}"
     );
+}
+
+// ── redeem 0.7 (trust-tasks-tf #1656) ──────────────────────────────────────
+
+const REDEEM_0_7: &str = "https://trusttasks.org/spec/auth/oob/redeem/0.7";
+const NEXT_STEP: &str = "https://trusttasks.org/spec/trust-task-next-step/0.1";
+
+/// One `redeem/0.7` poll by `k_b`.
+async fn redeem_0_7(h: &NetworkHost, k_b: &str, id: &str) -> Value {
+    let (answer, cookies) = send(
+        h,
+        typed(
+            k_b,
+            REDEEM_0_7,
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        Some(ORIGIN),
+    )
+    .await;
+    assert!(cookies.is_empty(), "this host sets no cookies");
+    answer
+}
+
+/// A `redeem/0.7` `#response` whose payload the specification's schema
+/// accepts (all three shapes, the `oneOf` included).
+fn response_0_7(answer: &Value) -> &Value {
+    assert_eq!(answer["type"], format!("{REDEEM_0_7}#response"), "{answer}");
+    <vti_oob_server::types::RedeemResponseV0_7 as trust_tasks_rs::validate::ValidatedPayload>::validate_value(&answer["payload"])
+        .unwrap_or_else(|e| panic!("not a redeem 0.7 response: {e}: {answer}"));
+    &answer["payload"]
+}
+
+/// A `trust-task-next-step/0.1` asking for another `redeem/0.7` poll (service
+/// item 2), returning its `hint`, checked against `PendingHint`.
+fn next_step_hint(answer: &Value) -> &Value {
+    assert_eq!(answer["type"], NEXT_STEP, "{answer}");
+    <trust_tasks_rs::specs::trust_task_next_step::v0_1::Payload as trust_tasks_rs::validate::ValidatedPayload>::validate_value(&answer["payload"])
+        .unwrap_or_else(|e| panic!("not a next step: {e}: {answer}"));
+    let p = &answer["payload"];
+    assert_eq!(p["continuation"], "resubmit", "{answer}");
+    let expects = p["expects"].as_array().unwrap();
+    assert_eq!(expects.len(), 1, "{answer}");
+    assert_eq!(expects[0]["typeUri"], REDEEM_0_7, "{answer}");
+    let hint = &expects[0]["hint"];
+    serde_json::from_value::<vti_oob_server::types::PendingHintV0_7>(hint.clone())
+        .unwrap_or_else(|e| panic!("not a PendingHint: {e}: {answer}"));
+    hint
+}
+
+/// Over 0.7, "not yet" is a next step, never an error (service item 2): the
+/// state before a wallet claims, then the number once it has — to `K_b` only.
+#[tokio::test]
+async fn redeem_0_7_answers_not_yet_with_a_next_step() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let (h, _dir) = host(&[]).await;
+    let (k_b, k_a) = (did_key(71), did_key(72));
+    let (r, _) = send(
+        &h,
+        typed(
+            &k_b,
+            &t("request"),
+            json!({ "purpose": "login", "mode": "scan" }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        Some(ORIGIN),
+    )
+    .await;
+    let id = r["payload"]["requestId"].as_str().unwrap().to_string();
+
+    let held = redeem_0_7(&h, &k_b, &id).await;
+    let hint = next_step_hint(&held);
+    assert_eq!(*hint, json!({ "state": "pending" }), "{held}");
+    assert_eq!(held["recipient"], k_b, "{held}");
+
+    let claim = typed(
+        &k_a,
+        &t2("claim"),
+        json!({ "requestId": id }),
+        Some(&id),
+        "authentication",
+    );
+    send(&h, claim, "192.0.2.40", None).await;
+    let held = redeem_0_7(&h, &k_b, &id).await;
+    let hint = next_step_hint(&held);
+    assert_eq!(hint["state"], "claimed", "{held}");
+    let n = hint["matchNumber"].as_str().unwrap();
+    assert!(
+        n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()),
+        "{held}"
+    );
+
+    // Only the starter key redeems.
+    let other = redeem_0_7(&h, &did_key(73), &id).await;
+    assert_eq!(code(&other), "auth/oob:notStarter", "{other}");
+}
+
+/// Over 0.7, an approved request is the session's response; a re-poll of the
+/// consumed request is `requestExpired` (service item 3).
+#[tokio::test]
+async fn redeem_0_7_signs_in_and_a_re_poll_is_expired() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (h, _dir) = host_at(&[alice], false).await;
+    let (id, rs, k_b) = respond_with(
+        &h,
+        alice,
+        (74, 75),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+    )
+    .await;
+    assert_eq!(rs["payload"]["status"], "approved", "{rs}");
+    let answer = redeem_0_7(&h, &k_b, &id).await;
+    let p = response_0_7(&answer);
+    assert_eq!(p["subject"], alice, "{answer}");
+    assert_eq!(p["amr"], json!(["did", "oob", "uv"]), "{answer}");
+    assert!(
+        p.get("state").is_none() && p.get("reason").is_none(),
+        "{answer}"
+    );
+    assert!(h.audited.lock().unwrap().contains(&"redeemed".to_string()));
+
+    let again = redeem_0_7(&h, &k_b, &id).await;
+    assert_eq!(code(&again), "auth/oob:requestExpired", "{again}");
+    assert!(again["payload"].get("details").is_none(), "{again}");
+}
+
+/// Over 0.7, a decline at `prove` — before the person approved — is
+/// `{ state: declined }` with no reason, whatever the gate would tell
+/// (service item 3b), and a re-poll answers the same.
+#[tokio::test]
+async fn redeem_0_7_a_decline_before_approval_has_no_reason() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.tell = Some((Gate::Proved, "notAdministrator".into()));
+    let (id, answer, k_b, _) = claim_then_prove(
+        &h,
+        alice,
+        (76, 77),
+        &t2("claim"),
+        &t2("prove"),
+        &t2("identify"),
+    )
+    .await;
+    assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+    for _ in 0..2 {
+        let redeemed = redeem_0_7(&h, &k_b, &id).await;
+        assert_eq!(
+            *response_0_7(&redeemed),
+            json!({ "state": "declined" }),
+            "{redeemed}"
+        );
+    }
+}
+
+/// Over 0.7, the person declining in the wallet is `{ state: declined }`
+/// with no reason (service item 3b: never for the person declining).
+#[tokio::test]
+async fn redeem_0_7_the_person_declining_has_no_reason() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.tell = Some((Gate::Decided, "notAdministrator".into()));
+    let (id, rs, k_b) = respond_deciding(
+        &h,
+        alice,
+        (78, 79),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+        "decline",
+    )
+    .await;
+    assert_eq!(rs["payload"]["status"], "declined", "{rs}");
+    let redeemed = redeem_0_7(&h, &k_b, &id).await;
+    assert_eq!(
+        *response_0_7(&redeemed),
+        json!({ "state": "declined" }),
+        "{redeemed}"
+    );
+}
+
+/// Over 0.7, a decline at `respond` on an approving grant carries
+/// `reason: notAdministrator` (service item 3b); the wallet's answer stays
+/// the generic `notAuthorized`. The request stays `declined`, so a re-poll
+/// is `{ state: declined }` again with the reason the service kept (starter
+/// item 3a).
+#[tokio::test]
+async fn redeem_0_7_a_decline_after_approval_says_not_administrator() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.tell = Some((Gate::Decided, "notAdministrator".into()));
+    let (id, rs, k_b) = respond_with(
+        &h,
+        alice,
+        (80, 81),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+    )
+    .await;
+    assert_eq!(code(&rs), "auth/oob:notAuthorized", "{rs}");
+    assert!(rs["payload"].get("details").is_none(), "{rs}");
+    for _ in 0..2 {
+        let redeemed = redeem_0_7(&h, &k_b, &id).await;
+        assert_eq!(
+            *response_0_7(&redeemed),
+            json!({ "state": "declined", "reason": "notAdministrator" }),
+            "{redeemed}"
+        );
+    }
+}
+
+/// Over 0.7, a failed membership re-check at redeem is `{ state: declined }`
+/// with no reason (service item 4), and the request is already consumed, so
+/// a re-poll is `requestExpired` (starter item 3a).
+#[tokio::test]
+async fn redeem_0_7_a_failed_re_check_is_declined_without_a_reason() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.complete_with = Some(Completion::NotAuthorized);
+    let (id, rs, k_b) = respond_with(
+        &h,
+        alice,
+        (82, 83),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+    )
+    .await;
+    assert_eq!(rs["payload"]["status"], "approved", "{rs}");
+    let redeemed = redeem_0_7(&h, &k_b, &id).await;
+    assert_eq!(
+        *response_0_7(&redeemed),
+        json!({ "state": "declined" }),
+        "{redeemed}"
+    );
+    let again = redeem_0_7(&h, &k_b, &id).await;
+    assert_eq!(code(&again), "auth/oob:requestExpired", "{again}");
+}
+
+/// Over 0.7, an entitlement re-checked at redeem and refused after approval
+/// carries the reason (service items 3b, 4); a re-poll of the consumed
+/// request is `requestExpired` (starter item 3a).
+#[tokio::test]
+async fn redeem_0_7_a_told_re_check_says_why_once_then_expires() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.complete_with = Some(Completion::Declined {
+        told: "notAdministrator".into(),
+    });
+    let (id, _, k_b) = respond_with(
+        &h,
+        alice,
+        (84, 85),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+    )
+    .await;
+    let redeemed = redeem_0_7(&h, &k_b, &id).await;
+    assert_eq!(
+        *response_0_7(&redeemed),
+        json!({ "state": "declined", "reason": "notAdministrator" }),
+        "{redeemed}"
+    );
+    let again = redeem_0_7(&h, &k_b, &id).await;
+    assert_eq!(code(&again), "auth/oob:requestExpired", "{again}");
+}
+
+/// Over 0.7, a told reason 0.7 does not declare is left out rather than sent:
+/// its `reason` is a closed list.
+#[tokio::test]
+async fn redeem_0_7_sends_only_a_declared_reason() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.complete_with = Some(Completion::Declined {
+        told: "notAGoodDay".into(),
+    });
+    let (id, _, k_b) = respond_with(
+        &h,
+        alice,
+        (86, 87),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+    )
+    .await;
+    let redeemed = redeem_0_7(&h, &k_b, &id).await;
+    assert_eq!(
+        *response_0_7(&redeemed),
+        json!({ "state": "declined" }),
+        "{redeemed}"
+    );
+}
+
+/// Over 0.7, a cancelled request is `{ state: cancelled }`, and an expired
+/// one `requestExpired`.
+#[tokio::test]
+async fn redeem_0_7_cancelled_and_expired() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let (h, _dir) = host(&[]).await;
+    let mut ids = Vec::new();
+    for seed in [88u8, 89] {
+        let k_b = did_key(seed);
+        let (r, _) = send(
+            &h,
+            typed(
+                &k_b,
+                &t("request"),
+                json!({ "purpose": "login", "mode": "scan" }),
+                None,
+                "authentication",
+            ),
+            "192.0.2.40",
+            Some(ORIGIN),
+        )
+        .await;
+        ids.push((k_b, r["payload"]["requestId"].as_str().unwrap().to_string()));
+    }
+
+    let (k_b, id) = &ids[0];
+    let (c, _) = send(
+        &h,
+        doc(
+            k_b,
+            "cancel",
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        Some(ORIGIN),
+    )
+    .await;
+    assert!(c["type"].as_str().unwrap().ends_with("#response"), "{c}");
+    let redeemed = redeem_0_7(&h, k_b, id).await;
+    assert_eq!(
+        *response_0_7(&redeemed),
+        json!({ "state": "cancelled" }),
+        "{redeemed}"
+    );
+
+    let (k_b, id) = &ids[1];
+    let key = vti_oob_server::record_key(id);
+    let mut rec: vti_oob_server::OobRequest<Only> = h.ks.get(key.clone()).await.unwrap().unwrap();
+    rec.claim_deadline = now_epoch().saturating_sub(1);
+    h.ks.insert(key, &rec).await.unwrap();
+    let redeemed = redeem_0_7(&h, k_b, id).await;
+    assert_eq!(code(&redeemed), "auth/oob:requestExpired", "{redeemed}");
+    assert!(redeemed["payload"].get("details").is_none(), "{redeemed}");
+}
+
+/// `redeem/0.2` is unchanged beside 0.7: a failed re-check is still
+/// `notAuthorized`, and a consumed request still `alreadyDecided`.
+#[tokio::test]
+async fn redeem_0_2_is_unchanged_beside_0_7() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.complete_with = Some(Completion::NotAuthorized);
+    let (id, _, k_b) = respond_with(
+        &h,
+        alice,
+        (90, 91),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+    )
+    .await;
+    let redeem = || {
+        typed(
+            &k_b,
+            &t("redeem"),
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        )
+    };
+    let (first, _) = send(&h, redeem(), "192.0.2.40", Some(ORIGIN)).await;
+    assert_eq!(code(&first), "auth/oob:notAuthorized", "{first}");
+    let (again, _) = send(&h, redeem(), "192.0.2.40", Some(ORIGIN)).await;
+    assert_eq!(code(&again), "auth/oob:alreadyDecided", "{again}");
 }

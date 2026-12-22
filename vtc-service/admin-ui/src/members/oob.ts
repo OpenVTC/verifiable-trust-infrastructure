@@ -3,7 +3,7 @@
 //
 // The browser holds a non-extractable WebCrypto Ed25519 key `K_b`, signs
 // `auth/oob/request`, shows the trigger link as a QR code that is also a link,
-// and long-polls `auth/oob/redeem` signed with `K_b`. Only `K_b`'s holder can
+// and long-polls `auth/oob/redeem/0.7` signed with `K_b`. Only `K_b`'s holder can
 // redeem the member's grant, so nothing here is a bearer secret: the request
 // id is public, and the session arrives as HttpOnly cookies.
 //
@@ -23,7 +23,7 @@ import { guardPreviewRequest } from "@/lib/theme-preview";
 // TODO: replace with generated trust-tasks types
 export const OOB_TYPES = {
   request: "https://trusttasks.org/spec/auth/oob/request/0.2",
-  redeem: "https://trusttasks.org/spec/auth/oob/redeem/0.2",
+  redeem: "https://trusttasks.org/spec/auth/oob/redeem/0.7",
   cancel: "https://trusttasks.org/spec/auth/oob/cancel/0.1",
 } as const;
 
@@ -37,9 +37,14 @@ export type SessionAudience = "member" | "admin";
  *  `auth/oob/request`'s `purpose` is a closed enum, so it is not a purpose. */
 export const SESSION_EXT = "org.openvtc.session";
 
-/** The decline reason `redeem` reports for an identity that approved a
- *  console sign-in but is not an administrator. The VTC tells it only after
- *  the person approved, never at `prove` (VTI-OPS-035). */
+/** The framework's "not yet": `redeem/0.7` answers a poll before approval
+ *  with one, asking for another poll (SPEC §8.6). */
+export const NEXT_STEP_TYPE = "https://trusttasks.org/spec/trust-task-next-step/0.1";
+
+/** The decline reason `redeem/0.7` reports for an identity that approved a
+ *  console sign-in but is not an administrator (`reason`, service item 3b).
+ *  The VTC tells it only after the person approved, never at `prove`
+ *  (VTI-OPS-035). */
 export const NOT_ADMINISTRATOR = "notAdministrator";
 
 /** Whether the community's published DID document lists what a wallet needs
@@ -79,6 +84,22 @@ export interface RedeemResult {
    *  it says nothing. */
   audience: SessionAudience;
 }
+
+/** Where a request stands before approval: `redeem/0.7`'s `PendingHint`. */
+export type PendingState = "pending" | "claimed" | "identified";
+
+/** One `redeem/0.7` poll's answer. Refusals — `requestExpired`,
+ *  `requestNotFound`, `rateLimited`, … — are thrown as [`OobError`]. */
+export type RedeemOutcome =
+  /** Approved and redeemed: the session, for "Continue as …?". */
+  | { kind: "signedIn"; result: RedeemResult }
+  /** Not yet: poll again. `matchNumber` once a wallet has claimed it. */
+  | { kind: "pending"; state: PendingState; matchNumber?: string }
+  /** Declined. `notAdministrator` only when the VTC says so (after the
+   *  person approved); otherwise the page learns only that it was declined. */
+  | { kind: "declined"; reason?: typeof NOT_ADMINISTRATOR }
+  /** Cancelled, by either party. */
+  | { kind: "cancelled" };
 
 /** The audience an `ext` names, or `member` when it names none. */
 export function audienceOf(ext: unknown): SessionAudience {
@@ -223,18 +244,19 @@ export function epochOf(v: unknown): number | null {
 
 interface WireReply {
   ok: boolean;
+  type: string;
   payload: Record<string, unknown>;
 }
 
-/** Sign `payload` as `K_b` and post it to the trust-task door. A refusal
- *  becomes an [`OobError`] carrying the local part of its code (the VTC
- *  emits `auth/oob/<task>:<local>`). */
-async function send(
+/** Sign `payload` as `K_b` and post it to the trust-task door, returning the
+ *  answer's type and payload. A refusal becomes an [`OobError`] carrying the
+ *  local part of its code (the VTC emits `auth/oob/<task>:<local>`). */
+async function sendTyped(
   type: string,
   payload: unknown,
   cfg: SignInConfig,
   signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
+): Promise<{ type: string; payload: Record<string, unknown> }> {
   if (!sessionKey) throw new Error("No sign-in key; start again.");
   // Signing in is a write; a theme preview never does it.
   guardPreviewRequest("POST", "/v1/trust-tasks");
@@ -262,9 +284,10 @@ async function send(
   if (res.status === 429) throw rateLimited(res, body);
   const reply: WireReply = {
     ok: res.ok && !(body?.type ?? "").includes("/trust-task-error/"),
+    type: typeof body?.type === "string" ? body.type : "",
     payload: body?.payload ?? {},
   };
-  if (reply.ok) return reply.payload;
+  if (reply.ok) return { type: reply.type, payload: reply.payload };
   const raw = typeof reply.payload.code === "string" ? reply.payload.code : `http${res.status}`;
   const local = raw.includes(":") ? raw.slice(raw.lastIndexOf(":") + 1) : raw;
   throw new OobError(
@@ -274,6 +297,37 @@ async function send(
       : `The community refused the sign-in (HTTP ${res.status}).`,
     (reply.payload.details as Record<string, unknown>) ?? {},
   );
+}
+
+/** [`sendTyped`], for a task whose answer has one shape: its payload. */
+async function send(
+  type: string,
+  payload: unknown,
+  cfg: SignInConfig,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  return (await sendTyped(type, payload, cfg, signal)).payload;
+}
+
+/** The community answered in a shape this page does not read. */
+function unexpectedShape(): OobError {
+  return new OobError(
+    "unexpectedShape",
+    "The community answered the sign-in in a shape this page can't read.",
+  );
+}
+
+/** A next step's `hint`, checked against `redeem/0.7`'s `PendingHint` before
+ *  the number is shown (starter item 1): a known `state`, and a two-digit
+ *  `matchNumber` (a `login`'s) or none; nothing else. */
+function pendingHint(hint: unknown): { state: PendingState; matchNumber?: string } | null {
+  if (typeof hint !== "object" || hint === null || Array.isArray(hint)) return null;
+  const h = hint as Record<string, unknown>;
+  if (Object.keys(h).some((k) => k !== "state" && k !== "matchNumber")) return null;
+  if (h.state !== "pending" && h.state !== "claimed" && h.state !== "identified") return null;
+  if (h.matchNumber === undefined) return { state: h.state };
+  if (typeof h.matchNumber !== "string" || !/^[0-9]{2}$/.test(h.matchNumber)) return null;
+  return { state: h.state, matchNumber: h.matchNumber };
 }
 
 /** `auth/oob/request`: open a request. Returns its id and claim deadline.
@@ -304,22 +358,50 @@ export async function openRequest(
   return { requestId, claimDeadline };
 }
 
-/** One `redeem` long poll: the result on success, or an [`OobError`] —
- *  `pending` (with `details.state` and, once claimed, `details.matchNumber`),
- *  `declined` (`details.state` is `cancelled` for a cancellation),
- *  `requestExpired`, … */
+/** One `redeem/0.7` long poll ([`RedeemOutcome`]). "Not yet" is a next step
+ *  naming this task with a `PendingHint`; a declined or cancelled request is
+ *  a response carrying its `state`; refusals (`requestExpired`, …) throw. */
 export async function redeemOnce(
   cfg: SignInConfig,
   requestId: string,
   signal?: AbortSignal,
-): Promise<RedeemResult> {
-  const p = await send(OOB_TYPES.redeem, { requestId }, cfg, signal);
+): Promise<RedeemOutcome> {
+  const { type, payload: p } = await sendTyped(OOB_TYPES.redeem, { requestId }, cfg, signal);
+  if (type === NEXT_STEP_TYPE) {
+    // Act only on a next step that asks for this task again (starter item 1).
+    const expects = Array.isArray(p.expects) ? (p.expects as Array<Record<string, unknown>>) : [];
+    if (
+      p.continuation !== "resubmit" ||
+      expects.length === 0 ||
+      expects.some((e) => e?.typeUri !== OOB_TYPES.redeem)
+    ) {
+      throw unexpectedShape();
+    }
+    const hint = pendingHint(expects[0]!.hint);
+    if (!hint) throw unexpectedShape();
+    return { kind: "pending", ...hint };
+  }
+  if (type !== `${OOB_TYPES.redeem}#response`) throw unexpectedShape();
+  if (p.state !== undefined) {
+    // `reason` is read only beside `declined` (starter item 3a).
+    if (p.state === "declined") {
+      return p.reason === NOT_ADMINISTRATOR
+        ? { kind: "declined", reason: NOT_ADMINISTRATOR }
+        : { kind: "declined" };
+    }
+    if (p.state === "cancelled") return { kind: "cancelled" };
+    throw unexpectedShape();
+  }
+  if (typeof p.subject !== "string" || !p.subject) throw unexpectedShape();
   return {
-    subject: String(p.subject ?? ""),
-    displayName: typeof p.displayName === "string" ? p.displayName : null,
-    notAfter: epochOf(p.sessionEndsAt) ?? 0,
-    amr: Array.isArray(p.amr) ? (p.amr as string[]) : [],
-    audience: audienceOf(p.ext),
+    kind: "signedIn",
+    result: {
+      subject: p.subject,
+      displayName: typeof p.displayName === "string" ? p.displayName : null,
+      notAfter: epochOf(p.sessionEndsAt) ?? 0,
+      amr: Array.isArray(p.amr) ? (p.amr as string[]) : [],
+      audience: audienceOf(p.ext),
+    },
   };
 }
 
