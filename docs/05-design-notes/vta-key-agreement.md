@@ -800,6 +800,20 @@ needs one, at least:
   wrap handlers through `key_custody`, and the fail-closed audit; the SDK gains
   a backend that sends the request in place of reading a local key.
 
+## First delivery
+
+The first delivery for the Agent Gateway uses custody as today: the VTA creates
+the service's `messaging` keys and delivers them, and the service holds them
+where decryption happens (VTI-VTA-033, VTI-KEY-114; [key roles](key-roles.md)).
+
+The mode this note proposes remains open, for deployments that want the key
+never to leave the VTA. It would be separate, later work, and nothing in the
+proposed decisions above changes.
+
+A key delivered to the service makes the service a holder of record
+(VTI-KEY-227). Moving that identity to the VTA mode later is therefore a
+rotation to a fresh key, not a re-marking of the delivered one.
+
 ## Open questions
 
 1. **The old-hybrid arm in v1.** Serving `ECDH-ES/1PU+MLKEM1024+A256KW`
