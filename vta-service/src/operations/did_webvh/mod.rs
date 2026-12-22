@@ -790,8 +790,11 @@ impl From<CreateDidWebvhBody> for CreateDidWebvhParams {
 
 /// Load an existing key record and return it as a `Secret` for use in DID creation.
 ///
-/// Validates key type, status, and context access. Returns the Secret,
-/// public key multibase, and the original KeyRecord.
+/// Validates key type, status, and context access, and that the key is
+/// `target_context`'s own (`key_custody::require_key_of_context`): the DID's
+/// records are written in `target_context` carrying this key's derivation
+/// path. Returns the Secret, public key multibase, and the original KeyRecord.
+#[allow(clippy::too_many_arguments)]
 async fn load_key_as_secret(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
@@ -801,11 +804,15 @@ async fn load_key_as_secret(
     key_id: &str,
     expected_type: KeyType,
     auth: &AuthClaims,
+    target_context: &str,
 ) -> Result<(Secret, String, KeyRecord), AppError> {
-    let record: KeyRecord = keys_ks
-        .get(keys::store_key(key_id))
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
+    // Scope first, through the keys surface's own door: it resolves a name the
+    // caller gave a key in its own namespace (VTI-B084), so a key `keys/create`
+    // returned is reachable here by that name, and it answers a key out of the
+    // caller's reach as it answers a missing one. Then the key as stored.
+    let record =
+        crate::operations::keys::load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    let key_id = record.key_id.as_str();
 
     // Validate key type
     if record.key_type != expected_type {
@@ -823,14 +830,22 @@ async fn load_key_as_secret(
         )));
     }
 
-    // Validate context access
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can use keys without a context".into(),
-        ));
-    }
+    // The new DID's records live in `target_context` and carry this key's
+    // derivation path, so the key must be that context's own: a key from
+    // another context the caller also reaches would otherwise be planted under
+    // `target_context`'s holders, and every later release or export there would
+    // hand out the other context's key (VTI-KEY-030, VTI-KEY-032; custody
+    // rule 9). After the scope check, so a refusal says nothing about a key the
+    // caller could not reach.
+    crate::operations::key_custody::require_key_of_context(
+        contexts_ks,
+        &record,
+        target_context,
+        audit,
+        &auth.did,
+        "did-webvh",
+    )
+    .await?;
 
     // A key bound to a role of an identity serves that identity alone
     // (CONVENTIONS §2.1 item 3; VTI-KEY-113): it never becomes the update
@@ -1123,6 +1138,21 @@ pub async fn create_did_webvh(
     // `KeyMint` decides *whether*; the context check below still bounds *where*.
     ensure_may_mint(acl_ks, auth).await?;
     auth.require_context(&params.context_id)?;
+
+    // Minting is not naming: setting (or replacing) the context's primary DID
+    // is an administrator's act (VTI-CTX-028), and `setPrimary` is true unless
+    // sent false, so without this every `key-mint` holder repointed the primary
+    // DID of each context it reaches. Checked before anything is minted.
+    if params.set_primary {
+        crate::operations::dids::primary::require_primary_authority(
+            auth,
+            audit,
+            &params.context_id,
+            "did:webvh",
+            channel,
+        )
+        .await?;
+    }
 
     // No create repoints the context that holds this VTA's own identity: that
     // is a re-identification (new keys installed, peers told), which setup
@@ -1450,6 +1480,7 @@ pub async fn create_did_webvh(
             signing_key_id,
             KeyType::Ed25519,
             auth,
+            &params.context_id,
         )
         .await?;
 
@@ -1470,6 +1501,7 @@ pub async fn create_did_webvh(
                     ka_key_id,
                     KeyType::X25519,
                     auth,
+                    &params.context_id,
                 )
                 .await?;
                 named_ka_seed_id = Some(ka_record.seed_id);

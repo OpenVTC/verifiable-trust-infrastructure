@@ -436,6 +436,45 @@ pub async fn require_referenced_key_in_scope(
     Ok(())
 }
 
+/// Rule 9: require that `record` is `context_id`'s own key, by its record and
+/// by the owner of its derivation path. Audits a refusal.
+///
+/// Call this **after** the caller's scope check on the key, so a caller learns
+/// it only of a key it could already reach, and:
+///
+/// - before recording an existing key again in `context_id` (a new DID's
+///   verification method named by `signingKeyId` / `kaKeyId`), so no record in
+///   one context carries a key from another's hierarchy;
+/// - before releasing a stored record, with `context_id` = the record's own,
+///   so a record whose path another context owns is never exported even where
+///   rule 6 (inside the record's base) passes it.
+pub async fn require_key_of_context(
+    contexts_ks: &KeyspaceHandle,
+    record: &KeyRecord,
+    context_id: &str,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    let contexts = list_contexts(contexts_ks).await?;
+    let pairs = contexts
+        .iter()
+        .map(|c| (c.id.as_str(), c.base_path.as_str()));
+    if let Err(v) = custody::check_key_of_context(record, context_id, pairs) {
+        report(
+            audit_sink,
+            actor,
+            &v,
+            Some(&record.key_id),
+            Some(context_id),
+            channel,
+        )
+        .await;
+        return Err(v.into());
+    }
+    Ok(())
+}
+
 /// Authorize a caller-chosen derivation path for a new key record (rules 3–5).
 ///
 /// Only a super-admin may choose a path at all. Everyone else is allocated one
@@ -2392,6 +2431,118 @@ mod tests {
 
         let honest = record("fine", Some("tenant-a"), "m/26'/2'/1'/3'");
         assert!(derive(&honest).await.is_ok());
+    }
+
+    /// Rule 9 at release: a record planted in a parent carrying its child's
+    /// path is inside the parent's base, so rule 6 derives it — but it is the
+    /// child's key, and it is never exported under the parent. Neither by
+    /// `keys/export-secret` nor by `vta/contexts/secrets`, which releases
+    /// through the same door.
+    #[tokio::test]
+    async fn a_record_carrying_a_descendants_path_is_never_released() {
+        let h = harness().await;
+        store_context(
+            &h.contexts_ks,
+            &ContextRecord {
+                id: "tenant-a/child".into(),
+                name: "child".into(),
+                did: None,
+                description: None,
+                parent: Some("tenant-a".into()),
+                base_path: "m/26'/2'/1'/0'".into(),
+                index: 0,
+                created_at: crate::clock::now(),
+                updated_at: crate::clock::now(),
+                context_policy: None,
+            },
+        )
+        .await
+        .unwrap();
+        let planted = record("copied", Some("tenant-a"), "m/26'/2'/1'/0'/2'");
+        h.keys_ks
+            .insert(crate::keys::store_key("copied"), &planted)
+            .await
+            .unwrap();
+        let honest = record("own", Some("tenant-a"), "m/26'/2'/1'/3'");
+        h.keys_ks
+            .insert(crate::keys::store_key("own"), &honest)
+            .await
+            .unwrap();
+
+        // Rule 6 alone passes it: the path is inside tenant-a's base.
+        assert!(
+            derive_record_key(
+                &h.contexts_ks,
+                &h.keys_ks,
+                &h.engine,
+                &h.audit,
+                "did:key:z6MkTenant",
+                &planted,
+                "t",
+            )
+            .await
+            .is_ok()
+        );
+
+        let acl_dir = tempfile::tempdir().unwrap();
+        let acl_ks = Store::open(&StoreConfig {
+            data_dir: acl_dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS)
+        .keyspace(crate::keyspaces::ACL)
+        .unwrap();
+        let auth = claims(&["tenant-a"]);
+        let export = async |key_id: &str| {
+            crate::operations::keys::get_key_secret(
+                &h.keys_ks,
+                &h.imported_ks,
+                &h.contexts_ks,
+                &acl_ks,
+                &h.engine,
+                &h.audit,
+                &auth,
+                key_id,
+                crate::operations::keys::ExportChannel::Local("t"),
+            )
+            .await
+        };
+        let err = export("copied").await.unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        assert_eq!(denied_rows(&h, CUSTODY_VIOLATION_ACTION).await.len(), 1);
+
+        assert!(export("own").await.is_ok(), "the context's own key exports");
+    }
+
+    /// Rule 9 at reuse: a key of another context (or of a child, or the VTA's
+    /// own) is refused for a new record in tenant-a, and audited.
+    #[tokio::test]
+    async fn a_key_of_another_context_is_not_recorded_again_elsewhere() {
+        let h = harness().await;
+        let check = async |r: &KeyRecord| {
+            require_key_of_context(
+                &h.contexts_ks,
+                r,
+                "tenant-a",
+                &h.audit,
+                "did:key:z6MkT",
+                "t",
+            )
+            .await
+        };
+        assert!(
+            check(&record("own", Some("tenant-a"), "m/26'/2'/1'/3'"))
+                .await
+                .is_ok()
+        );
+        for r in [
+            record("vta-ctx", Some("vta"), "m/26'/2'/0'/3'"),
+            record(VTA_KEY, None, "m/26'/0'/0'/0'"),
+        ] {
+            let err = check(&r).await.unwrap_err();
+            assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        }
+        assert_eq!(denied_rows(&h, CUSTODY_VIOLATION_ACTION).await.len(), 2);
     }
 
     /// The signing path reads a key's context once, through

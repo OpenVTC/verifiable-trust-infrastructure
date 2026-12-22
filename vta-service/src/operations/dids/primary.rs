@@ -107,3 +107,69 @@ pub async fn class_conflict(
 pub fn is_node_identity(config: &vta_config::AppConfig, current: Option<&str>) -> bool {
     current.is_some() && config.vta_did.as_deref() == current
 }
+
+/// Audit action for a create refused because its caller may not set the
+/// context's primary DID.
+pub const PRIMARY_DID_DENIED_ACTION: &str = "context.primary_did_denied";
+
+/// VTI-CTX-028: may `auth` make the DID a create mints (`method`: a
+/// `did:webvh`, `did:scid` or `did:webs`) `context_id`'s primary DID?
+///
+/// Setting or replacing a context's primary DID is an act of administrative
+/// authority. The one exception VTI-CTX-028 makes — the entry that created the
+/// context under `context-create`, naming a `did:key` of a signing key the
+/// context holds, while the context has none — never applies to a create here,
+/// because none of these methods is a `did:key`; that path is
+/// `vta/contexts/update-did` (`operations::contexts::provision_context_did`).
+/// So the answer is the administrator role, the same authority `update-did`
+/// requires, within the act scope the caller's context check already proved.
+///
+/// Without this, a create's `setPrimary` (true unless sent false, for
+/// `did:webvh`) let any `key-mint` holder — an initiator — repoint the primary
+/// DID of every context it reaches, including one it did not create and one
+/// whose primary DID was already set.
+///
+/// A refusal is audited and logged as a security alert: an honest client of a
+/// non-administrator sends `setPrimary: false`.
+pub async fn require_primary_authority(
+    auth: &crate::auth::AuthClaims,
+    audit_sink: &vta_audit::SharedAuditSink,
+    context_id: &str,
+    method: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    if auth.require_admin().is_ok() {
+        return Ok(());
+    }
+    let reason = format!(
+        "setting the primary DID of context `{context_id}` is an act of administrative \
+         authority (VTI-CTX-028); a {method} create by a non-administrator must send \
+         setPrimary false"
+    );
+    tracing::error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        role = %auth.role,
+        context_id,
+        method,
+        channel,
+        "primary DID change refused: caller is not an administrator",
+    );
+    vta_audit::record_with_detail_best_effort(
+        audit_sink,
+        PRIMARY_DID_DENIED_ACTION,
+        &auth.did,
+        Some(context_id),
+        "denied",
+        Some(channel),
+        Some(context_id),
+        Some(&reason),
+    )
+    .await;
+    Err(AppError::Forbidden(format!(
+        "{reason}. Create the DID with setPrimary false (pnm: `--no-primary`), and ask an \
+         administrator of `{context_id}` to set it as the context's DID: \
+         `pnm contexts update-did {context_id} <DID>`"
+    )))
+}

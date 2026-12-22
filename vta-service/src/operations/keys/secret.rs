@@ -358,6 +358,22 @@ pub(super) async fn release_key_secret(
         // so a record carrying a foreign path is refused here rather than
         // exported (VTI-KEY-032, `vta_keys::custody` rule 6).
         KeyOrigin::Derived => {
+            // And the path must be its context's *own*, not a descendant's:
+            // a child context's path lies inside its parent's base, so rule 6
+            // alone would release a child's key through a record planted in the
+            // parent. A release leaves the VTA for good, so it pays for the
+            // owner test that derivation for use skips (custody rule 9).
+            if let Some(ctx) = record.context_id.as_deref() {
+                crate::operations::key_custody::require_key_of_context(
+                    contexts_ks,
+                    &record,
+                    ctx,
+                    audit,
+                    &auth.did,
+                    channel,
+                )
+                .await?;
+            }
             let key = crate::operations::key_custody::derive_record_key(
                 contexts_ks,
                 keys_ks,
