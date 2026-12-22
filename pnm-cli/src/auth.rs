@@ -268,6 +268,11 @@ pub async fn upgrade_pq(
     Ok(())
 }
 
+/// The DID an unfinished `pnm auth upgrade-pq` is waiting with.
+pub fn parked_upgrade_did(keyring_key: &str) -> Option<String> {
+    store().parked_upgrade_did(keyring_key)
+}
+
 /// Connect to the VTA using the preferred transport (DIDComm or REST).
 ///
 /// Transport selection priority:

@@ -801,6 +801,34 @@ pub(crate) enum MessagingCommands {
         #[arg(long, conflicts_with = "context")]
         as_session: bool,
     },
+
+    /// Register a new pnm identity at a mediator that admits only registered
+    /// DIDs (`mediator_acl_mode = "explicit_allow"`).
+    ///
+    /// For `pnm auth upgrade-pq`, which such a mediator stops until its new
+    /// identity is known. Without a DID, registers the identity that upgrade
+    /// is waiting with. The account is a standard one with the same
+    /// permissions as this pnm's current account; it gives no role.
+    ///
+    /// Two identities are involved. The one registered is pnm's own. The one
+    /// acting is the mediator's administrator, a different DID held in one of
+    /// your contexts: it is chosen as for `console` (pnm's own is not
+    /// offered), needs the same key export, and is not changed.
+    Admit {
+        /// The DID to register. Defaults to the one an unfinished
+        /// `pnm auth upgrade-pq` is waiting with.
+        target: Option<String>,
+        /// Context whose DID to act as.
+        #[arg(long)]
+        context: Option<String>,
+        /// The DID to act as, when a context holds several.
+        #[arg(long)]
+        did: Option<String>,
+        /// Mediator DID. Defaults to the acting DID's DIDCommMessaging
+        /// service, then this pnm's configured mediator.
+        #[arg(long)]
+        mediator: Option<String>,
+    },
 }
 
 /// The roles `pnm messaging grant` may give.
@@ -5245,6 +5273,9 @@ pub(crate) enum AuthCommands {
     /// its REST service; `--transport` picks one. If it is interrupted or an
     /// answer is lost, run it again: the new identity is kept until the VTA
     /// has answered to it.
+    ///
+    /// A mediator that admits only registered DIDs refuses the new identity
+    /// at first. Register it with `pnm messaging admit`, then run this again.
     UpgradePq,
 }
 

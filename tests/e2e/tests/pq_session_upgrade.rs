@@ -191,3 +191,52 @@ async fn a_pq_did_peer_is_served_over_tsp() {
     assert!(acl.entries.iter().any(|e| e.did == bundle.did));
     mock.shutdown().await;
 }
+
+/// A mediator that admits only registered DIDs refuses the new identity until
+/// its administrator has added it. The refused attempt moves nothing and keeps
+/// that identity, so once it is registered the next attempt finishes with it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test mediator that admits a DID over 2,048 bytes (affinidi-messaging-mediator after 0.70.3)"]
+async fn a_closed_mediator_is_told_of_the_new_identity_first() {
+    use affinidi_messaging_test_mediator::{AccessListModeType, MediatorACLSet};
+    let mock = MockVta::start_with_transports_using(|b| {
+        b.acl_mode(AccessListModeType::ExplicitAllow)
+            .global_acl_default(
+                MediatorACLSet::from_string_ruleset("ALLOW_ALL").expect("the ACL parses"),
+            )
+    })
+    .await;
+    let (did, private_key) = vta_cli_common::local_keygen::generate_unbound_admin_did_key();
+    mock.grant_super_admin(&did).await;
+    mock.register_mediator_account(&did).await;
+    let backend = SharedBackend::default();
+    let store = SessionStore::with_backend(Box::new(backend.clone()));
+    store
+        .store_direct("k", &did, &private_key, mock.vta_did())
+        .unwrap();
+    assert_eq!(store.parked_upgrade_did("k"), None);
+
+    let mut waiting = None;
+    for _ in 0..2 {
+        let refused = store
+            .upgrade_to_post_quantum_with_transport("k", None, TransportChoice::Auto)
+            .await
+            .expect_err("the new identity is not registered")
+            .to_string();
+        assert!(refused.contains("pnm messaging admit"), "{refused}");
+        assert_eq!(store.loaded_session("k").unwrap().client_did, did);
+        let parked = store.parked_upgrade_did("k").expect("it is kept");
+        // The same one every time: what was registered must be what is used.
+        assert_eq!(*waiting.get_or_insert(parked.clone()), parked);
+    }
+    let waiting = waiting.unwrap();
+
+    mock.register_mediator_account(&waiting).await;
+    let upgrade = store
+        .upgrade_to_post_quantum_with_transport("k", None, TransportChoice::Auto)
+        .await
+        .expect("once registered, the upgrade completes");
+    assert_eq!(upgrade.client_did, waiting);
+    assert_eq!(store.parked_upgrade_did("k"), None);
+    mock.shutdown().await;
+}

@@ -730,6 +730,14 @@ impl SessionStore {
         self.clear_session(&parked_upgrade_key(key));
     }
 
+    /// The DID an unfinished [`Self::upgrade_to_post_quantum_with_transport`]
+    /// keeps for the session under `key`: what a mediator that admits only
+    /// registered DIDs must be told of before the upgrade can finish.
+    pub fn parked_upgrade_did(&self, key: &str) -> Option<String> {
+        self.load_session(&parked_upgrade_key(key))
+            .map(|s| s.client_did)
+    }
+
     /// Load the stored session for diagnostics (DID resolution, etc.).
     pub fn loaded_session(&self, key: &str) -> Option<SessionInfo> {
         self.load_session(key).map(|s| SessionInfo {
@@ -1040,7 +1048,7 @@ impl SessionStore {
     /// `transport` narrows the choice as for
     /// [`Self::connect_with_transport`].
     ///
-    /// Over a mediator the new identity is stored before the swap is sent and
+    /// Over a mediator the new identity is stored as soon as it is minted and
     /// kept until the VTA has answered to it. An answer that is lost, or a
     /// process that dies, is finished by calling this again: it finds which of
     /// the two identities the VTA serves, and either completes the move or
@@ -2159,6 +2167,33 @@ async fn rotate_key_over_client(
     let (new_signing, new_method) = new_keys.swap_signer()?;
     debug!(%new_did, "minted rotation DID; swapping via acl/swap-key");
 
+    // Parked before anything can refuse it, so a retry uses the same DID: a
+    // mediator that admits only registered DIDs refuses it until an
+    // administrator has added it, which a fresh DID per attempt would defeat.
+    let new_private_key = match &new_keys {
+        ClientKeys::DidKey { private_key, .. } => private_key.clone(),
+        ClientKeys::PqPeer(bundle) => bundle
+            .trust_task_signing_key()
+            .map(|e| e.private_key_multibase.clone())
+            .ok_or("the rotated did:peer holds no Ed25519 key")?,
+    };
+    let mut rotated = Session {
+        client_did: new_did.clone(),
+        private_key: new_private_key,
+        vta_did: session.vta_did.clone(),
+        access_token: None,
+        access_expires_at: None,
+        token_origin: None,
+        needs_rotation: false,
+        // The entry moves with its `createdBy`, so until the swap's answer
+        // says it the granter is the one this session already knew.
+        granted_by: session.granted_by.clone(),
+        pq: new_pq,
+    };
+    if let Some(parking) = &parking {
+        (parking.save)(&rotated)?;
+    }
+
     // 2. Prove the new DID is reachable, and open its mediator account —
     //    both before anything is committed.
     //
@@ -2187,6 +2222,18 @@ async fn rotate_key_over_client(
         .unwrap_or_else(|_| Err(format!("timed out after {}s", PROBE_TIMEOUT.as_secs())));
 
         if let Err(e) = reached {
+            // Not registered at a mediator that admits only registered DIDs:
+            // retrying alone cannot help, and the parked DID can be added.
+            if parking.is_some() && e.contains("authentication.blocked") {
+                return Err(format!(
+                    "the mediator ({mediator_did}) does not admit the new identity: it \
+                     accepts only DIDs its administrator has registered.\n\n\
+                     Nothing was changed; your existing credential is still valid. The new \
+                     identity is kept for the next attempt. Register it with `pnm messaging \
+                     admit`, acting as the mediator's administrator, then run this again."
+                )
+                .into());
+            }
             // The caller reconnects over this mediator, so committing to a DID
             // that cannot reach it is unrecoverable — the temp entry would be
             // gone. Refuse while refusing is still free.
@@ -2283,29 +2330,6 @@ async fn rotate_key_over_client(
         300,
         None,
     );
-    let new_private_key = match &new_keys {
-        ClientKeys::DidKey { private_key, .. } => private_key.clone(),
-        ClientKeys::PqPeer(bundle) => bundle
-            .trust_task_signing_key()
-            .map(|e| e.private_key_multibase.clone())
-            .ok_or("the rotated did:peer holds no Ed25519 key")?,
-    };
-    let mut rotated = Session {
-        client_did: new_did,
-        private_key: new_private_key,
-        vta_did: session.vta_did.clone(),
-        access_token: None,
-        access_expires_at: None,
-        token_origin: None,
-        needs_rotation: false,
-        // The entry moves with its `createdBy`, so until the swap's answer
-        // says it the granter is the one this session already knew.
-        granted_by: session.granted_by.clone(),
-        pq: new_pq,
-    };
-    if let Some(parking) = &parking {
-        (parking.save)(&rotated)?;
-    }
     let swapped = client
         .swap_acl_for(
             &session.client_did,
@@ -2324,15 +2348,15 @@ async fn rotate_key_over_client(
     Ok(rotated)
 }
 
-/// Keeps the new identity of a rotation somewhere durable from before its
-/// swap is sent, so an answer that never arrives cannot lose the only copy of
+/// Keeps the new identity of a rotation somewhere durable from the moment it
+/// is minted, so a retry uses the same DID and an answer that never arrives cannot lose the only copy of
 /// the key the ACL entry moved to.
 struct Parking<'a> {
     /// The identity an earlier, unfinished attempt parked: used again rather
     /// than minting another, so that attempt's swap landing late still lands
     /// on a key this client holds.
     existing: Option<&'a Session>,
-    /// Stores the new identity. A failure stops the rotation before the swap.
+    /// Stores the new identity. A failure stops the rotation there.
     save: &'a (dyn Fn(&Session) -> Result<(), Box<dyn std::error::Error>> + Send + Sync),
 }
 

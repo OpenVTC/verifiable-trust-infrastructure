@@ -26,7 +26,7 @@ use vta_sdk::client::VtaClient;
 use vta_sdk::did_secrets::select_secret_kid;
 
 use affinidi_messaging_mediator_admin::account_hash;
-use affinidi_messaging_mediator_admin::specs::account::update::v0_2::AccountType;
+use affinidi_messaging_mediator_admin::specs::account::{self, update::v0_2::AccountType};
 
 use crate::cli::{GrantRole, MessagingCommands};
 
@@ -97,6 +97,78 @@ pub(crate) async fn run(
                     grant_role_wire(role)
                 )
                 .into());
+            }
+            Ok(())
+        }
+        MessagingCommands::Admit {
+            target,
+            context,
+            did,
+            mediator,
+        } => {
+            let target = match target {
+                Some(did) if did.starts_with("did:") => did,
+                Some(other) => return Err(format!("{other} is not a DID").into()),
+                None => crate::auth::parked_upgrade_did(keyring_key).ok_or(
+                    "no `pnm auth upgrade-pq` is waiting for its identity to be registered; \
+                     name the DID to register",
+                )?,
+            };
+            let own = crate::auth::loaded_session(keyring_key)
+                .ok_or("this pnm has no session")?
+                .client_did;
+            let source = VtaIdentitySource {
+                client,
+                keyring_key: keyring_key.to_string(),
+            };
+            // Two different identities: pnm's own DID (`own`, what the upgrade
+            // replaces) and the mediator's administrator, which only acts
+            // here. pnm's own is never offered as the administrator.
+            let choices = without_session(source.list().await?, &own);
+            let choice = choose(
+                &choices,
+                context.as_deref(),
+                did.as_deref(),
+                false,
+                mediator.as_deref().or(mediator_hint),
+                &mut Star::none(),
+                None,
+            )?;
+            eprintln!("connecting to the mediator as {} …", choice_line(&choice));
+            let console = connect(&source, &choice, mediator.as_deref(), mediator_hint).await?;
+            if !console.capabilities().mediator_wide {
+                return Err(format!(
+                    "{} is a {:?} account at {}, and only an administrator can register an \
+                     account. Act as the mediator's administrator (its admin_did).",
+                    console.did(),
+                    console.mode(),
+                    console.mediator_did()
+                )
+                .into());
+            }
+            let current = console
+                .account_of(Some(account_hash(&own)))
+                .await
+                .map_err(|e| format!("reading this pnm's current account: {e}"))?;
+            let hash = account_hash(&target);
+            let added = console
+                .add_account(
+                    hash.clone(),
+                    account::add::v0_2::AccountType::Standard,
+                    Some(same_acl(&current.acl)?),
+                )
+                .await;
+            let already = match added {
+                Ok(_) => false,
+                Err(ConsoleError::Refused { code, .. }) if code.ends_with(":alreadyExists") => true,
+                Err(e) => return Err(e.into()),
+            };
+            println!("account {hash}");
+            println!("  at {}", console.mediator_did());
+            if already {
+                println!("  was already registered; its permissions were not changed");
+            } else {
+                println!("  registered, with the permissions of this pnm's current account");
             }
             Ok(())
         }
@@ -224,6 +296,23 @@ async fn connect(
         }
         other => Ok(other?),
     }
+}
+
+/// The identities that may act as a mediator's administrator: `choices` less
+/// pnm's own session and any entry holding its DID.
+fn without_session(choices: Vec<IdentityChoice>, own: &str) -> Vec<IdentityChoice> {
+    choices
+        .into_iter()
+        .filter(|c| c.id != SESSION_CHOICE && c.did.as_deref() != Some(own))
+        .collect()
+}
+
+/// The permissions of an existing account, as `messaging/account/add` takes
+/// them. The two tasks generate the same ACL shape as separate types.
+fn same_acl(
+    acl: &account::get::v0_2::MediatorAcl,
+) -> Result<account::add::v0_2::MediatorAcl, serde_json::Error> {
+    serde_json::from_value(serde_json::to_value(acl)?)
 }
 
 fn account_type(role: GrantRole) -> AccountType {
@@ -856,6 +945,27 @@ fn order_dids(mut dids: std::collections::BTreeSet<String>, primary: Option<&str
 mod tests {
     use super::*;
 
+    /// `admit` gives the new account what the current one has, refusals
+    /// included: a dropped `false` would fall back to the mediator's default.
+    #[test]
+    fn an_admitted_account_gets_the_current_accounts_permissions() {
+        let wire = serde_json::json!({
+            "accessListMode": "explicitDeny",
+            "local": true,
+            "sendMessages": true,
+            "receiveMessages": true,
+            "sendForwarded": true,
+            "receiveForwarded": true,
+            "anonReceive": false,
+            "blocked": false,
+        });
+        let current = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(same_acl(&current).unwrap()).unwrap(),
+            wire
+        );
+    }
+
     fn choice(id: &str) -> IdentityChoice {
         IdentityChoice {
             id: id.into(),
@@ -870,6 +980,26 @@ mod tests {
             did: Some(did.into()),
             ..choice(id)
         }
+    }
+
+    /// pnm's own DID and the mediator's administrator are two identities:
+    /// `admit` registers the first and never acts as it.
+    #[test]
+    fn admit_never_offers_pnms_own_identity_as_the_administrator() {
+        let own = "did:key:z6MkPnm";
+        let left = without_session(
+            vec![
+                in_context(SESSION_CHOICE, own),
+                in_context("elsewhere", own),
+                in_context("mediator", "did:webvh:QmS:example.com:admin"),
+            ],
+            own,
+        );
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            left[0].did.as_deref(),
+            Some("did:webvh:QmS:example.com:admin")
+        );
     }
 
     const ROOM: &str =
