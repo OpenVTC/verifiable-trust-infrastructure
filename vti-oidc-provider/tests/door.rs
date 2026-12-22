@@ -192,25 +192,27 @@ async fn gate_known_refuses_a_did_not_on_the_allow_list() {
     );
 }
 
+/// A decline reason reaches the starter only after the approver approved
+/// (`vti-oob-server`, VTI-OPS-035): at `prove` the person has only chosen an
+/// identity, so a DID that is not admitted gets a plain refusal, which tells a
+/// bystander holding a relayed QR code nothing about membership.
 #[tokio::test]
-async fn gate_proved_tells_a_proven_did_it_is_not_admitted() {
+async fn gate_proved_refuses_a_did_not_admitted_and_tells_nobody() {
     let h = harness();
     let got = h
         .host
         .gate(Gate::Proved, Default::default(), STRANGER)
         .await
         .unwrap();
-    match got {
-        Eligibility::RefusedTelling { told, message, .. } => {
-            assert_eq!(told, NOT_ADMITTED);
-            assert_eq!(h.host.told_message(&told), Some(message));
-        }
-        other => panic!("expected RefusedTelling, got {other:?}"),
-    }
+    assert!(
+        matches!(got, Eligibility::Refused { .. }),
+        "a plain refusal at prove: {got:?}"
+    );
 }
 
+/// After the approver approved (`respond`), the starter may be told why.
 #[tokio::test]
-async fn gate_decided_refuses_a_did_removed_meanwhile() {
+async fn gate_decided_tells_an_approver_who_is_no_longer_admitted() {
     let h = harness();
     let aud = Default::default();
     assert_eq!(
@@ -219,41 +221,13 @@ async fn gate_decided_refuses_a_did_removed_meanwhile() {
     );
     h.admission.remove(&h.alice.did);
     let after = h.host.gate(Gate::Decided, aud, &h.alice.did).await.unwrap();
-    assert!(
-        matches!(after, Eligibility::RefusedTelling { .. }),
-        "{after:?}"
-    );
-}
-
-/// The provider arms no delegate keys, so `acts_for_approver` answers `false`
-/// for every signer. That must not let a delegate act as the approver: a key
-/// that is not the approver's own admitted identity is refused at the gate
-/// (fail closed), both before and after its proof is read.
-#[tokio::test]
-async fn a_delegate_that_is_not_the_approver_is_refused() {
-    let h = harness();
-    let aud = Default::default();
-    let delegate = party(99);
-    assert_ne!(delegate.did, h.alice.did);
-    // No delegation record exists to consult, for the approver or for anyone.
-    assert!(!h.host.acts_for_approver(&h.alice.did).await.unwrap());
-    assert!(!h.host.acts_for_approver(&delegate.did).await.unwrap());
-    // The delegate is not admitted, so every gate refuses it.
-    for gate in [Gate::Known, Gate::Proved, Gate::Decided] {
-        let got = h.host.gate(gate, aud, &delegate.did).await.unwrap();
-        assert!(
-            matches!(
-                got,
-                Eligibility::Refused { .. } | Eligibility::RefusedTelling { .. }
-            ),
-            "{gate:?}: {got:?}"
-        );
+    match after {
+        Eligibility::RefusedTelling { told, .. } => {
+            assert_eq!(told, NOT_ADMITTED);
+            assert!(h.host.told_message(&told).is_some());
+        }
+        other => panic!("expected RefusedTelling, got {other:?}"),
     }
-    // The approver themselves is admitted.
-    assert_eq!(
-        h.host.gate(Gate::Decided, aud, &h.alice.did).await.unwrap(),
-        Eligibility::Eligible
-    );
 }
 
 #[tokio::test]

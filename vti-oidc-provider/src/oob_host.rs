@@ -154,6 +154,20 @@ impl ProviderOobHost {
     }
 }
 
+impl ProviderOobHost {
+    /// Admission could not answer: fail closed, and say nothing of why. The
+    /// reason (which may be a `subject_conflict` with its fix) goes to the
+    /// audit row and the log only.
+    fn unavailable(&self, unavailable: impl std::fmt::Display) -> Eligibility {
+        self.inner
+            .metrics
+            .sign_in_refused(Refusal::AdmissionUnavailable);
+        Eligibility::Refused {
+            reason: unavailable.to_string(),
+        }
+    }
+}
+
 /// A short reference to a DID for logs: the first 8 hex digits of its SHA-256.
 fn did_ref(did: &str) -> String {
     hex::encode(&Sha256::digest(did.as_bytes())[..4])
@@ -264,27 +278,33 @@ impl OobHost for ProviderOobHost {
                     reason: "not on the allow list".into(),
                 }
             }),
-            // The DID has proved it is the signer's (`Proved`) or is approving
-            // now (`Decided`): the allow list is read again, each time.
-            Gate::Proved | Gate::Decided => Ok(match self.inner.admission.decide(did).await {
+            // `prove`, after the DID proved it is the signer's: the person has
+            // only chosen an identity and has not approved, so a refusal is a
+            // plain one (a bystander holding a relayed QR code learns nothing
+            // about membership; VTI-OPS-035). The allow list is read again.
+            Gate::Proved => Ok(match self.inner.admission.decide(did).await {
+                Ok(Decision::Admit { .. }) => Eligibility::Eligible,
+                Ok(Decision::Refuse) => {
+                    self.inner.metrics.sign_in_refused(Refusal::NotAllowed);
+                    Eligibility::Refused {
+                        reason: "not on the allow list".into(),
+                    }
+                }
+                Err(unavailable) => self.unavailable(unavailable),
+            }),
+            // `respond`, after the approver approved: the starter may be told
+            // why, at `redeem` (the wallet is told nothing). The allow list is
+            // read again, each time.
+            Gate::Decided => Ok(match self.inner.admission.decide(did).await {
                 Ok(Decision::Admit { .. }) => Eligibility::Eligible,
                 Ok(Decision::Refuse) => {
                     self.inner.metrics.sign_in_refused(Refusal::NotAllowed);
                     Eligibility::RefusedTelling {
                         reason: "not on the allow list".into(),
                         told: NOT_ADMITTED.into(),
-                        message: NOT_ADMITTED_MESSAGE.into(),
                     }
                 }
-                // Fail closed, and say nothing of why.
-                Err(unavailable) => {
-                    self.inner
-                        .metrics
-                        .sign_in_refused(Refusal::AdmissionUnavailable);
-                    Eligibility::Refused {
-                        reason: unavailable.to_string(),
-                    }
-                }
+                Err(unavailable) => self.unavailable(unavailable),
             }),
         }
     }

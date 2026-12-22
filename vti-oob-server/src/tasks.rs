@@ -486,30 +486,17 @@ fn expired(doc: &TrustTask<Value>, task: &str) -> TrustTaskOutcome {
 
 /// The one refusal for an identity the service does not accept, a bad
 /// signature, a stale or replayed carried document, or a mismatched lock
-/// (T15): which of them failed is not the caller's to learn.
+/// (T15): which of them failed is not the caller's to learn. Also the
+/// wallet's answer to an approver refused after approving
+/// ([`Eligibility::RefusedTelling`] at [`Gate::Decided`]): the wallet is told
+/// no reason, in `details` or in the message (CONVENTIONS §5 rule 7, §6;
+/// `redeem/0.7`); only the starter is, at `redeem`.
 fn not_authorized(doc: &TrustTask<Value>, task: &str) -> TrustTaskOutcome {
     reject_with_code(
         doc,
         code(task, "notAuthorized"),
         "this sign-in was not authorised",
         None,
-    )
-}
-
-/// The refusal for an identity that has proved it holds its DID but may not
-/// sign in for this audience, saying why: the family's generic
-/// `notAuthorized` code, with `details.reason`.
-fn refused_telling(
-    doc: &TrustTask<Value>,
-    task: &str,
-    told: &str,
-    message: &str,
-) -> TrustTaskOutcome {
-    reject_with_code(
-        doc,
-        code(task, "notAuthorized"),
-        message,
-        Some(json!({ "reason": told })),
     )
 }
 
@@ -527,9 +514,14 @@ async fn decline<H: OobHost>(
 }
 
 /// [`decline`], recording a reason `redeem` passes on to the starter
-/// (`details.reason`). Only for a reason the identity that signed has
-/// already proved it holds, never one that would tell a bystander anything
-/// about someone else's DID (T15).
+/// (`details.reason`). Only for a decline decided **after the approver
+/// approved** — an approving grant at `respond` (`from` is
+/// [`OobState::Identified`]). A decline at `prove` (`from` is
+/// [`OobState::Claimed`]) never records one, whatever the caller passes: at
+/// `prove` the person has only chosen an identity and typed the number, and
+/// has not yet seen step 2's requester and `sameNetwork` signals, so a
+/// starter who relayed the code to them would learn something about their DID
+/// they never agreed to tell (VTI-OPS-035, dtgwg-vti-spec#208).
 ///
 /// A request whose window lapsed while the step ran is settled as expired,
 /// not declined, keeping `starter_reason` on the record (`redeem` answers
@@ -544,6 +536,13 @@ async fn decline_telling<H: OobHost>(
     reason: &str,
     starter_reason: Option<&str>,
 ) {
+    // Told only after an approval (VTI-OPS-035): enforced here, for every
+    // host, not left to each host's gate.
+    debug_assert!(
+        starter_reason.is_none() || from == OobState::Identified,
+        "a starter reason is told only for a decline after approval"
+    );
+    let starter_reason = starter_reason.filter(|_| from == OobState::Identified);
     let now = now_epoch();
     let lock = rec.approver_key.clone();
     let res = record::transition::<H::Audience, _, _>(host.records(), &rec.request_id, |r| {
@@ -1259,31 +1258,20 @@ async fn prove_claimed<H: OobHost>(
         );
     }
 
-    // 5a. The audience's own gate, now the DID has proved it is theirs, so
-    //     saying why is no oracle about anyone else (T15), and the browser
-    //     that started it is told too (`redeem`'s `details.reason`).
+    // 5a. The audience's own gate, now the DID has proved it is theirs. A
+    //     refusal here is told to no one: the person has not yet seen step 2's
+    //     requester and `sameNetwork` signals, nor approved, so a starter who
+    //     relayed the code would learn something about their DID they never
+    //     agreed to tell (VTI-OPS-035, CONVENTIONS §5 rule 7,
+    //     dtgwg-vti-spec#208). [`Eligibility::RefusedTelling`] is read as
+    //     [`Eligibility::Refused`]: the wallet gets the vague `notAuthorized`,
+    //     the starter a plain `declined`. A host that wants to say why decides
+    //     it after approval ([`Gate::Decided`], [`Completion::Declined`]).
     match host.gate(Gate::Proved, rec.audience, &member).await {
         Ok(Eligibility::Eligible) => {}
-        Ok(Eligibility::Refused { reason }) => {
+        Ok(Eligibility::Refused { reason } | Eligibility::RefusedTelling { reason, .. }) => {
             fail(Some(member), reason).await;
             return not_authorized(doc, "prove");
-        }
-        Ok(Eligibility::RefusedTelling {
-            reason,
-            told,
-            message,
-        }) => {
-            declined.store(true, Ordering::Relaxed);
-            decline_telling(
-                host,
-                &rec,
-                OobState::Claimed,
-                Some(&member),
-                &reason,
-                Some(&told),
-            )
-            .await;
-            return refused_telling(doc, "prove", &told, &message);
         }
         Err(e) => return host.reject_app_error(doc, &e),
     }
@@ -1534,11 +1522,11 @@ async fn handle_respond<H: OobHost>(
                 fail(reason).await;
                 return not_authorized(&doc, "respond");
             }
-            Ok(Eligibility::RefusedTelling {
-                reason,
-                told,
-                message,
-            }) => {
+            // The approver approved, having seen step 2's signals, so the
+            // starter may be told why (`redeem`'s `details.reason`); the
+            // wallet's `notAuthorized` stays generic: no `details`, and the
+            // family's own message, never one that says why.
+            Ok(Eligibility::RefusedTelling { reason, told }) => {
                 decline_telling(
                     host,
                     &rec,
@@ -1548,7 +1536,7 @@ async fn handle_respond<H: OobHost>(
                     Some(&told),
                 )
                 .await;
-                return refused_telling(&doc, "respond", &told, &message);
+                return not_authorized(&doc, "respond");
             }
             Err(e) => return host.reject_app_error(&doc, &e),
         }
@@ -1879,7 +1867,14 @@ fn pending<A: Audience>(doc: &TrustTask<Value>, rec: &OobRequest<A>, now: u64) -
 }
 
 /// `redeem`'s `declined`, with `details.reason` when the starter is told why
-/// ([`Eligibility::RefusedTelling`], [`Completion::Declined`]).
+/// ([`Eligibility::RefusedTelling`] at [`Gate::Decided`],
+/// [`Completion::Declined`]) — only ever for a decline decided after the
+/// approver approved ([`decline_telling`]).
+///
+/// `redeem/0.2` declares no `reason` in `declined`'s `details`: sending it is
+/// a recorded divergence (dtgwg-vti-spec#208, Appendix F), kept until
+/// `redeem/0.7` (dtgwg-trust-tasks-tf#1656), which declares it for exactly
+/// this case, is published and pinned.
 fn declined<H: OobHost>(
     host: &H,
     doc: &TrustTask<Value>,

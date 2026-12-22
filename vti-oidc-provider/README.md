@@ -283,7 +283,7 @@ previous_dids = ["did:key:z6Mk…"]  # oldest first; the oldest is the subject_k
 
 The file admits nobody; it only supplies the key where the ledger has none. It is read at start-up (and by `check`): a
 change needs a restart, a DID listed twice is refused, and an entry that contradicts the ledger makes that member's
-sign-ins fail (`subject_conflict`) rather than change a `sub`. A member removed and admitted again gets a new slot and join
+sign-ins fail (`subject_conflict`) rather than change a `sub`. The reason, with what to do, is written to the provider's log and audit line; the person is told only that the account is not allowed (a refusal that cannot be answered is never explained to the person; a refusal decided after they approved says "This account is not allowed to sign in here."). A member removed and admitted again gets a new slot and join
 time, so a new `sub` unless the file names their old DID.
 
 ### 11. Back-channel logout
