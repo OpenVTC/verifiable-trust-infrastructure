@@ -21,8 +21,8 @@ use vti_common::auth::session::now_epoch;
 use vti_common::error::AppError;
 
 use super::errors::{
-    FORM_PAGE_REFERRER_POLICY, PLAIN_PAGE_CSP, error_page, escape, harden_page, html, redirect,
-    redirect_error, with_header,
+    FORM_PAGE_REFERRER_POLICY, PLAIN_PAGE_CSP, error_page, error_page_back, escape, harden_page,
+    html, redirect, redirect_error, with_header,
 };
 use super::rows::HintRecord;
 use super::{OpState, Params, single_cookie};
@@ -391,19 +391,37 @@ struct Resume {
     approval: AuthzApproval,
 }
 
+/// The page for a sign-in the browser no longer holds. It links back to an
+/// application only when the browser's live provider session already
+/// confirmed one that is registered here (the origin of its registered
+/// redirect address, never a value from the request), so there is no open
+/// redirect and a stranger's browser gets no link.
+async fn gone_page(st: &OpState, headers: &HeaderMap, now: u64) -> Response {
+    let app = match live_session(st, headers, now).await {
+        Ok(Some(s)) => s
+            .record
+            .confirmed_client_ids
+            .last()
+            .and_then(|id| st.client(id))
+            .and_then(|c| c.origin().map(|o| (c.client_id.clone(), o))),
+        _ => None,
+    };
+    error_page_back(
+        StatusCode::BAD_REQUEST,
+        "This sign-in was not started in this browser, or it has already been used or has \
+         expired. If you were signing in, go back to the application and start again.",
+        app.as_ref().map(|(n, o)| (n.as_str(), o.as_str())),
+    )
+}
+
 /// Load and check the authorization request the browser's cookie names. `Err`
 /// is the response to give: a page when no trusted redirect URI is left, else a
 /// redirected `access_denied` (a sign-in that ended without approval, or that
 /// admission no longer allows) or `login_required` (a hint for another person).
 async fn load_resume(st: &OpState, headers: &HeaderMap, now: u64) -> Result<Resume, Box<Response>> {
-    let gone = || {
-        error_page(
-            StatusCode::BAD_REQUEST,
-            "This sign-in was not started in this browser, or it has expired. Start again from the application.",
-        )
-    };
+    let gone = || gone_page(st, headers, now);
     let Some(id) = single_cookie(headers, AUTHZ_COOKIE) else {
-        return Err(Box::new(gone()));
+        return Err(Box::new(gone().await));
     };
     let live = st
         .store()
@@ -411,10 +429,10 @@ async fn load_resume(st: &OpState, headers: &HeaderMap, now: u64) -> Result<Resu
         .await
         .map_err(|e| Box::new(internal(e)))?;
     let Some(request) = live else {
-        return Err(Box::new(gone()));
+        return Err(Box::new(gone().await));
     };
     let Some(client) = st.client(&request.client_id).cloned() else {
-        return Err(Box::new(gone()));
+        return Err(Box::new(gone().await));
     };
     let clear = [clear_cookie(AUTHZ_COOKIE)];
     let end = |error: &'static str, description: &'static str| {

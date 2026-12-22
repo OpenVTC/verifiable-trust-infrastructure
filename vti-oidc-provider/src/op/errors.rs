@@ -7,8 +7,9 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use url::Url;
 
-/// The `Content-Security-Policy` of a page with no script and no style.
-pub const PLAIN_PAGE_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+/// The `Content-Security-Policy` of a page with no script: the provider's own
+/// stylesheet (`/signin/signin.css`, no inline style) and nothing else.
+pub const PLAIN_PAGE_CSP: &str = "default-src 'none'; style-src 'self'; frame-ancestors 'none'";
 
 /// The `Referrer-Policy` of a page that posts a form to this provider. Under
 /// `no-referrer` Chrome serializes the `Origin` of even a same-origin POST as
@@ -64,18 +65,44 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// A page a person reads: a viewport (so a phone does not render it tiny) and
+/// the provider's own stylesheet, no script and nothing from another site.
+/// `title` and `body` are HTML the caller has already escaped.
+pub fn page_shell(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{title}</title><link rel=\"stylesheet\" href=\"/signin/signin.css\">\
+         </head><body><main>{body}</main></body></html>"
+    )
+}
+
 /// The provider's own error page: for an error that must not be redirected
 /// (an unknown client, an unregistered redirect URI, a `response_mode` it does
 /// not serve, an authorization request that is gone; RFC 6749 §4.1.2.1).
 pub fn error_page(status: StatusCode, message: &str) -> Response {
+    error_page_back(status, message, None)
+}
+
+/// As [`error_page`], with a link back to an application: `(name, origin)` of
+/// a client the provider already holds. The origin is the one of its first
+/// registered redirect address, never a value the request carried, so the
+/// link is no open redirect. The caller passes `None` when no registered
+/// application is known.
+pub fn error_page_back(status: StatusCode, message: &str, app: Option<(&str, &str)>) -> Response {
+    let link = app.map_or_else(String::new, |(name, origin)| {
+        format!(
+            "<p><a href=\"{}\">Back to {}</a></p>",
+            escape(origin),
+            escape(name)
+        )
+    });
     html(
         status,
         PLAIN_PAGE_CSP,
-        format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-             <title>Sign-in error</title></head><body><h1>Sign-in error</h1>\
-             <p>{}</p></body></html>",
-            escape(message)
+        page_shell(
+            "Sign-in problem",
+            &format!("<h1>Sign-in problem</h1><p>{}</p>{link}", escape(message)),
         ),
     )
 }

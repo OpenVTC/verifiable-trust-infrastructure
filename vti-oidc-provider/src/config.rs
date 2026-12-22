@@ -295,6 +295,17 @@ impl ClientConfig {
         self.token_endpoint_auth_method == "none"
     }
 
+    /// The origin (with a trailing `/`) of the first registered redirect URI:
+    /// where a page may send a person back to this application. Taken from the
+    /// registration, never from a request.
+    pub fn origin(&self) -> Option<String> {
+        let url = self
+            .redirect_uris
+            .first()
+            .and_then(|u| Url::parse(u).ok())?;
+        Some(format!("{}/", url.origin().ascii_serialization()))
+    }
+
     /// The sector identifier: as configured, or the host of the first redirect
     /// URI.
     pub fn sector(&self) -> Option<String> {

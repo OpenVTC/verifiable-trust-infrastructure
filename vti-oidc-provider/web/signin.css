@@ -4,3 +4,6 @@ h1 { font-size: 1.25rem; margin-top: 0; }
 img { display: block; max-width: 100%; height: auto; margin: 1rem auto; }
 [hidden] { display: none; }
 code, strong { font-size: 1.1rem; }
+p { line-height: 1.5; }
+a { color: #1a56c4; }
+button { font: inherit; padding: 0.6rem 1rem; margin: 0.25rem 0.25rem 0.25rem 0; border-radius: 0.5rem; border: 1px solid #8a8a93; background: #fff; color: inherit; cursor: pointer; }

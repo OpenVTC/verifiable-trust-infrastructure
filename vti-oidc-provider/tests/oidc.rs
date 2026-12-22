@@ -3331,3 +3331,68 @@ async fn a_form_post_refused_on_its_origin_logs_a_warning_without_secrets() {
     assert!(!text.contains(&id), "{text}");
     assert!(!text.contains("continue"), "{text}");
 }
+
+// ── polish: error pages ─────────────────────────────────────────────────────
+
+/// A page a person reads: a viewport, the provider's own stylesheet and nothing else loaded.
+fn assert_readable_page(r: &Resp) {
+    let text = r.text();
+    assert!(text.contains("name=\"viewport\""), "{text}");
+    assert!(text.contains("href=\"/signin/signin.css\""), "{text}");
+    assert!(!text.contains("<script"), "{text}");
+    assert!(!text.contains("http://"), "{text}");
+    let csp = r.header("content-security-policy");
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(csp.contains("style-src 'self'"), "{csp}");
+    assert!(!csp.contains("unsafe-inline"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert_eq!(r.header("x-frame-options"), "DENY");
+}
+
+#[tokio::test]
+async fn error_pages_are_styled_have_a_viewport_and_no_open_redirect() {
+    let op = op();
+    // No cookie at all.
+    let gone = Browser::default().get(&op, "/authorize/resume").await;
+    assert_eq!(gone.status, StatusCode::BAD_REQUEST);
+    assert_readable_page(&gone);
+    assert!(
+        !gone.text().contains("href=\"https:"),
+        "no application is known"
+    );
+    // An unregistered client, an unregistered redirect address.
+    for query in [
+        q(&[("client_id", "nobody")]),
+        q(&[("redirect_uri", "https://evil.example.org/cb")]),
+    ] {
+        let r = Browser::default().authorize(&op, &query).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_readable_page(&r);
+        assert!(!r.text().contains("evil.example.org"));
+        assert!(
+            !r.text().contains("href=\"https:"),
+            "never a link to what the request named"
+        );
+    }
+}
+
+#[tokio::test]
+async fn back_from_a_signed_in_page_links_only_to_the_registered_application() {
+    let op = op();
+    let mut br = Browser::default();
+    let done = br.full(&op, &q(&[])).await;
+    assert!(done.param("code").is_some());
+    // The sign-in is spent and its cookie is gone; Back lands on resume again.
+    let back = br.get(&op, "/authorize/resume").await;
+    assert_eq!(back.status, StatusCode::BAD_REQUEST);
+    assert_readable_page(&back);
+    let text = back.text();
+    // The provider session confirmed `app-1`: the link is the origin of its
+    // registered redirect address, nothing taken from the request.
+    assert!(text.contains("href=\"https://app.example.org/\""), "{text}");
+    assert_eq!(text.matches("href=\"https:").count(), 1, "{text}");
+    assert!(
+        !text.contains("Start again from the application"),
+        "plain wording: {text}"
+    );
+}
