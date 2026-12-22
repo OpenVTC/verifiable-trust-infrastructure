@@ -777,11 +777,8 @@ pub async fn cmd_context_provision(
         );
         // Key-agreement key
         secrets.push(client.get_key_secret(&did_result.ka_key_id).await?.into());
-        // Pre-rotation keys
-        for i in 0..did_result.pre_rotation_key_count {
-            let pre_rot_id = format!("{}#pre-rotation-{i}", did_result.did);
-            secrets.push(client.get_key_secret(&pre_rot_id).await?.into());
-        }
+        // Not the pre-rotation keys: they authorize the DID's next update, which
+        // the VTA signs. The service only operates the two above.
 
         Some(ProvisionedDid {
             id: did_result.did,

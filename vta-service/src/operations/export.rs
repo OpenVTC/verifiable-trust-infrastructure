@@ -117,7 +117,9 @@ pub async fn get_context_secrets(
 /// that aren't verification methods of the context DID (admin `did:key`
 /// rolled into the same context, free-text-labelled records) are
 /// excluded; including them would corrupt the operating-secret set the
-/// mediator matches inbound JWE recipients against.
+/// mediator matches inbound JWE recipients against. So are the DID's update
+/// keys (`#pre-rotation-<n>`): the VTA signs the DID's log, and the service
+/// that operates the DID's keys has no use for them.
 pub async fn build_did_secrets_bundle(
     deps: &ExportDeps<'_>,
     auth: &AuthClaims,
@@ -158,6 +160,19 @@ pub async fn build_did_secrets_bundle(
             break;
         }
         for key in &page.keys {
+            // Update authority is never an operating key (VTI-KEY-021): with
+            // a `did:webvh`'s pre-rotated key a service could write the next
+            // entry of the identifier's log. Left out before its secret is
+            // loaded, so none is derived or audited as exported.
+            if key.effective_purpose() == Some(vta_sdk::keys::KeyPurpose::DidUpdate) {
+                debug!(
+                    channel,
+                    %context_id,
+                    key_id = %key.key_id,
+                    "excluding a DID update key from the did-secrets bundle"
+                );
+                continue;
+            }
             // A key-role identity's `attestation` and `update` keys are never
             // exported (CONVENTIONS §5.5 item 2; VTI-KEY-110): they are not
             // operating secrets, so the bundle leaves them out rather than
@@ -771,6 +786,65 @@ mod tests {
                 .any(|s| s.key_id.contains(ADMIN_DID_KEY)),
             "admin did:key must not appear in the operating-secret bundle"
         );
+    }
+
+    /// A `did:webvh`'s pre-rotated key authorizes the next entry of its log,
+    /// so it never reaches the service: neither a record that states its
+    /// purpose, nor one written before purposes existed, nor one renamed.
+    #[tokio::test]
+    async fn vti_key_021_a_did_webvh_bundle_carries_no_update_key() {
+        use crate::keys::{KeyRecord, store_key};
+        use vta_sdk::keys::{KeyOrigin, KeyPurpose, KeyStatus, KeyType};
+
+        let env = open_env().await;
+        let did = seed_context_with_keys(&env, "med-ctx").await;
+        let rec = crate::contexts::get_context(&env.contexts_ks, "med-ctx")
+            .await
+            .unwrap()
+            .unwrap();
+        for (key_id, purpose) in [
+            (format!("{did}#pre-rotation-0"), Some(KeyPurpose::DidUpdate)),
+            (format!("{did}#pre-rotation-1"), None),
+            (format!("{did}#renamed"), Some(KeyPurpose::DidUpdate)),
+        ] {
+            let path = crate::keys::paths::allocate_path(&env.keys_ks, &rec.base_path)
+                .await
+                .unwrap();
+            let now = crate::clock::now();
+            let record = KeyRecord {
+                owner: None,
+                owner_handle: None,
+                exportable: None,
+                key_id: key_id.clone(),
+                derivation_path: path,
+                key_type: KeyType::Ed25519,
+                status: KeyStatus::Active,
+                public_key: "zPlaceholderNotUnderTest".into(),
+                label: None,
+                context_id: Some("med-ctx".into()),
+                seed_id: None,
+                origin: KeyOrigin::Derived,
+                purpose,
+                created_at: now,
+                updated_at: now,
+            };
+            env.keys_ks
+                .insert(store_key(&key_id), &record)
+                .await
+                .unwrap();
+        }
+
+        let bundle = build_did_secrets_bundle(
+            &deps_of(&env),
+            &super_admin(),
+            "med-ctx",
+            ExportChannel::Local("test"),
+        )
+        .await
+        .expect("bundle builds");
+        let mut kids: Vec<&str> = bundle.secrets.iter().map(|s| s.key_id.as_str()).collect();
+        kids.sort_unstable();
+        assert_eq!(kids, [format!("{did}#key-0"), format!("{did}#key-1")]);
     }
 
     /// A mediator whose DID this VTA manages receives the hybrid post-quantum
