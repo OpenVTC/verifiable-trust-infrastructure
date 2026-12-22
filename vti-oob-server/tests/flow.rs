@@ -28,6 +28,8 @@ const SERVICE: &str = "did:webvh:scidvtn:vtn.example.org";
 const ORIGIN: &str = "https://vtn.example.org";
 const BASE: &str = "https://trusttasks.org/spec/auth/oob";
 const SCOPE: &str = "vtn/groups";
+/// A `proofValue` the test host's verifier refuses.
+const FORGED: &str = "zForged";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum Only {
@@ -52,6 +54,10 @@ struct NetworkHost {
     accepted: InMemoryAcceptedIds,
     approvers: HashSet<String>,
     audited: Mutex<Vec<String>>,
+    /// The reasons of the audited events that carry one.
+    reasons: Mutex<Vec<String>>,
+    /// `(stage, member)` of every audited event.
+    members: Mutex<Vec<(String, Option<String>)>>,
     /// Whether this host may sign for `assertionMethod` (key assurance level
     /// 1); `false` is a level-2 identity (VTI-KEY-087).
     attested: bool,
@@ -62,6 +68,17 @@ struct NetworkHost {
     approver_documents: HashMap<String, Value>,
     /// Keys this host records as acting for an approver (VTI-KEY-235).
     acting_keys: HashSet<String>,
+    /// [`OobHost::prove_refusal_floor`]: zero unless a test measures it.
+    prove_floor: std::time::Duration,
+    /// How long verifying a carried proof takes: the resolution of a DID the
+    /// host knows, which a DID it does not know never reaches (T15).
+    resolve_delay: std::time::Duration,
+    /// [`OobHost::carried_proof_timeout`]: the default unless a test
+    /// shortens it.
+    carried_timeout: std::time::Duration,
+    /// A reason the starter is told when an approver is refused at
+    /// [`Gate::Proved`]; `None` lets every known approver through.
+    tell_at_proved: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -94,7 +111,17 @@ impl OobHost for NetworkHost {
         Ok(())
     }
     async fn verify_authentication(&self, received: &Value) -> Result<String, AppError> {
+        tokio::time::sleep(self.resolve_delay).await;
+        if received["proof"]["proofValue"] == FORGED {
+            return Err(AppError::Unauthorized("the proof does not verify".into()));
+        }
         signed_for(received, "authentication")
+    }
+    fn prove_refusal_floor(&self) -> std::time::Duration {
+        self.prove_floor
+    }
+    fn carried_proof_timeout(&self) -> std::time::Duration {
+        self.carried_timeout
     }
     /// The approval verifier's two rules, over a trusted issuer: the
     /// relationship the version names, and an `operational` method from an
@@ -116,7 +143,16 @@ impl OobHost for NetworkHost {
     fn accepted_ids(&self) -> &dyn AcceptedIdStore {
         &self.accepted
     }
-    async fn gate(&self, _: Gate, _: Only, did: &str) -> Result<Eligibility, AppError> {
+    async fn gate(&self, gate: Gate, _: Only, did: &str) -> Result<Eligibility, AppError> {
+        if let (Gate::Proved, Some(told), true) =
+            (gate, &self.tell_at_proved, self.approvers.contains(did))
+        {
+            return Ok(Eligibility::RefusedTelling {
+                reason: "refused at the proved gate".into(),
+                told: told.clone(),
+                message: "you may not sign in here".into(),
+            });
+        }
         Ok(if self.approvers.contains(did) {
             Eligibility::Eligible
         } else {
@@ -130,6 +166,13 @@ impl OobHost for NetworkHost {
     }
     async fn audit(&self, event: SignInEvent<'_, Only>) {
         self.audited.lock().unwrap().push(event.stage.to_string());
+        self.members
+            .lock()
+            .unwrap()
+            .push((event.stage.to_string(), event.member.map(str::to_string)));
+        if let Some(reason) = event.reason {
+            self.reasons.lock().unwrap().push(reason.to_string());
+        }
     }
     async fn complete(&self, approved: Approved<'_, Only>) -> Result<Completion, AppError> {
         let Some(scope) = approved.signing_scope() else {
@@ -293,10 +336,16 @@ async fn host_at(approvers: &[&str], attested: bool) -> (NetworkHost, tempfile::
             accepted: InMemoryAcceptedIds::default(),
             approvers: approvers.iter().map(|s| s.to_string()).collect(),
             audited: Mutex::new(Vec::new()),
+            reasons: Mutex::new(Vec::new()),
+            members: Mutex::new(Vec::new()),
             attested,
             level_unreadable: false,
             approver_documents: HashMap::new(),
             acting_keys: HashSet::new(),
+            prove_floor: std::time::Duration::ZERO,
+            resolve_delay: std::time::Duration::ZERO,
+            carried_timeout: vti_oob_server::DEFAULT_CARRIED_PROOF_TIMEOUT,
+            tell_at_proved: None,
         },
         dir,
     )
@@ -1618,4 +1667,373 @@ async fn vti_key_235_a_key_acting_for_an_approver_never_signs_a_grant() {
             .unwrap();
         assert_eq!(rec.state, vti_oob_server::OobState::Declined);
     }
+}
+
+/// Prove on a fresh request as `issuer`, with `edit` applied to the carried
+/// identify. Returns the answer and how long the `prove` took.
+async fn timed_prove(
+    h: &NetworkHost,
+    seeds: (u8, u8),
+    issuer: &str,
+    edit: impl FnOnce(&mut Value),
+) -> (Value, std::time::Duration) {
+    let (k_b, k_a) = (did_key(seeds.0), did_key(seeds.1));
+    let (id, _, _, number) = open_and_claim(h, &k_b, &k_a, &t2("claim")).await;
+    let mut identify = typed(
+        issuer,
+        &t2("identify"),
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    edit(&mut identify);
+    let prove = typed(
+        &k_a,
+        &t2("prove"),
+        json!({ "identify": identify }),
+        None,
+        "authentication",
+    );
+    let started = std::time::Instant::now();
+    let (answer, _) = send(h, prove, "192.0.2.40", None).await;
+    (answer, started.elapsed())
+}
+
+/// T15, VTI-OPS-035, prove/0.6 service item 7: a DID the service does not
+/// know is refused after one local lookup, a known DID with a bad signature
+/// only after its resolution. Both get the same `notAuthorized`, and both are
+/// held to the floor, so neither the answer nor its timing says whether the
+/// DID is in the service's records. A success is not held.
+#[tokio::test]
+async fn t15_every_refused_prove_is_held_to_the_floor_and_a_success_is_not() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let floor = std::time::Duration::from_millis(1500);
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.prove_floor = floor;
+    h.resolve_delay = std::time::Duration::from_millis(50);
+
+    let (stranger, stranger_took) =
+        timed_prove(&h, (91, 92), "did:webvh:scidm:mallory.example.org", |_| {}).await;
+    let (forged, forged_took) = timed_prove(&h, (93, 94), alice, |identify| {
+        identify["proof"]["proofValue"] = json!(FORGED);
+    })
+    .await;
+    for (answer, took) in [(&stranger, stranger_took), (&forged, forged_took)] {
+        assert_eq!(code(answer), "auth/oob:notAuthorized", "{answer}");
+        assert!(
+            took >= floor,
+            "a refusal answered in {took:?}, under the floor"
+        );
+    }
+    // Which check failed is not the caller's to learn: the answers differ only
+    // in the document they answer.
+    let without_thread = |answer: &Value| {
+        let mut payload = answer["payload"].clone();
+        payload.as_object_mut().unwrap().remove("inResponseTo");
+        payload
+    };
+    assert_eq!(without_thread(&stranger), without_thread(&forged));
+
+    let (ok, ok_took) = timed_prove(&h, (95, 96), alice, |_| {}).await;
+    assert_eq!(ok["payload"]["identifiedAs"], alice, "{ok}");
+    assert!(ok_took < floor, "a success was held ({ok_took:?})");
+}
+
+/// A carried document's `expiresAt` only shortens the window (the default
+/// `freshness_policy`): one past its `expiresAt` is refused though young, and
+/// one older than five minutes is refused whatever later `expiresAt` it
+/// states.
+#[tokio::test]
+async fn a_carried_expires_at_only_shortens_the_window() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (h, _dir) = host_at(&[alice], false).await;
+    let now = now_epoch();
+    let (expired, _) = timed_prove(&h, (81, 82), alice, |identify| {
+        identify["issuedAt"] = json!(vti_oob_server::rfc3339(now - 30));
+        identify["expiresAt"] = json!(vti_oob_server::rfc3339(now - 5));
+    })
+    .await;
+    assert_eq!(code(&expired), "auth/oob:notAuthorized", "{expired}");
+    let (stretched, _) = timed_prove(&h, (83, 84), alice, |identify| {
+        identify["issuedAt"] = json!(vti_oob_server::rfc3339(now - 400));
+        identify["expiresAt"] = json!(vti_oob_server::rfc3339(now + 29 * 86_400));
+    })
+    .await;
+    assert_eq!(code(&stretched), "auth/oob:notAuthorized", "{stretched}");
+}
+
+/// The floor holds the reply, never a shared slot: a refused prove run under
+/// a transport's inbound permit (`vti_common::inbound_slot::hold`) gives the
+/// permit back before it waits, so a burst of held refusals cannot pin the
+/// pool other frames need. The answer still comes at the floor.
+#[tokio::test]
+async fn a_held_refusal_gives_back_the_transports_inbound_slot() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let floor = std::time::Duration::from_millis(1500);
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.prove_floor = floor;
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::clone(&pool).acquire_owned().await.unwrap();
+    let answered = AtomicBool::new(false);
+    let prove = async {
+        let r = vti_common::inbound_slot::hold(
+            permit,
+            timed_prove(&h, (71, 72), "did:webvh:scidm:mallory.example.org", |_| {}),
+        )
+        .await;
+        answered.store(true, Ordering::SeqCst);
+        r
+    };
+    let other_frame = async {
+        let slot = tokio::time::timeout(std::time::Duration::from_secs(10), pool.acquire())
+            .await
+            .expect("the slot came back")
+            .unwrap();
+        assert!(
+            !answered.load(Ordering::SeqCst),
+            "the slot came back only after the held answer"
+        );
+        drop(slot);
+    };
+    let ((answer, took), ()) = tokio::join!(prove, other_frame);
+    assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+    assert!(took >= floor, "answered in {took:?}, under the floor");
+}
+
+/// Availability wins over the floor: an approver whose DID resolves slower
+/// than the floor still signs in, a refusal after such a resolution is
+/// answered when it is reached (`max(floor, elapsed)`, the accepted residual
+/// leak), and only the overall resource bound refuses a resolution, with a
+/// reason of its own.
+#[tokio::test]
+async fn a_resolution_slower_than_the_floor_still_signs_in_and_only_the_resource_bound_refuses() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let floor = std::time::Duration::from_millis(500);
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.prove_floor = floor;
+    h.resolve_delay = std::time::Duration::from_millis(1200);
+
+    let (ok, ok_took) = timed_prove(&h, (61, 62), alice, |_| {}).await;
+    assert_eq!(ok["payload"]["identifiedAs"], alice, "{ok}");
+    assert!(ok_took >= h.resolve_delay, "{ok_took:?}");
+
+    let (forged, forged_took) = timed_prove(&h, (63, 64), alice, |identify| {
+        identify["proof"]["proofValue"] = json!(FORGED);
+    })
+    .await;
+    assert_eq!(code(&forged), "auth/oob:notAuthorized", "{forged}");
+    assert!(forged_took >= h.resolve_delay, "{forged_took:?}");
+    assert!(
+        forged_took < h.resolve_delay + floor,
+        "a refusal past the floor was held again ({forged_took:?})"
+    );
+
+    h.carried_timeout = std::time::Duration::from_millis(300);
+    let (late, late_took) = timed_prove(&h, (65, 66), alice, |_| {}).await;
+    assert_eq!(code(&late), "auth/oob:notAuthorized", "{late}");
+    assert!(
+        late_took >= floor,
+        "answered in {late_took:?}, under the floor"
+    );
+    assert!(
+        late_took < h.resolve_delay,
+        "the resource bound did not fire ({late_took:?})"
+    );
+    let reasons = h.reasons.lock().unwrap();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("approver DID did not resolve in time")),
+        "{reasons:?}"
+    );
+}
+
+/// Claim a request, bring its decision deadline to `secs` from now, and prove
+/// as `issuer`. Returns the request id and the prove's answer.
+async fn prove_with_deadline_in(
+    h: &NetworkHost,
+    seeds: (u8, u8),
+    issuer: &str,
+    secs: u64,
+) -> (String, Value) {
+    let (k_b, k_a) = (did_key(seeds.0), did_key(seeds.1));
+    let (id, _, _, number) = open_and_claim(h, &k_b, &k_a, &t2("claim")).await;
+    let key = vti_oob_server::record_key(&id);
+    let mut rec: vti_oob_server::OobRequest<Only> = h.ks.get(key.clone()).await.unwrap().unwrap();
+    rec.decision_deadline = Some(now_epoch() + secs);
+    h.ks.insert(key, &rec).await.unwrap();
+    let identify = typed(
+        issuer,
+        &t2("identify"),
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    let prove = typed(
+        &k_a,
+        &t2("prove"),
+        json!({ "identify": identify }),
+        None,
+        "authentication",
+    );
+    let (answer, _) = send(h, prove, "192.0.2.40", None).await;
+    (id, answer)
+}
+
+async fn redeem_of(h: &NetworkHost, id: &str, seed: u8) -> Value {
+    let (answer, _) = send(
+        h,
+        typed(
+            &did_key(seed),
+            &t("redeem"),
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        Some(ORIGIN),
+    )
+    .await;
+    answer
+}
+
+/// Every refusal is audited: a prove whose request lapses while its
+/// approver's DID resolves still records `proofFailed` with its reason (the
+/// request settled as expired, not declined), so a forged prove timed to land
+/// just past the deadline is not lost.
+#[tokio::test]
+async fn a_refusal_landing_past_the_deadline_is_still_audited() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.resolve_delay = std::time::Duration::from_secs(10);
+    h.carried_timeout = std::time::Duration::from_secs(3);
+    let (id, answer) = prove_with_deadline_in(&h, (51, 52), alice, 1).await;
+    assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+    let audited = h.audited.lock().unwrap().clone();
+    assert!(
+        audited.ends_with(&["proofFailed".to_string(), "expired".to_string()]),
+        "{audited:?}"
+    );
+    let reasons = h.reasons.lock().unwrap().clone();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("approver DID did not resolve in time")
+                && r.contains("already expired")),
+        "{reasons:?}"
+    );
+    let redeemed = redeem_of(&h, &id, 51).await;
+    assert_eq!(code(&redeemed), "auth/oob:requestExpired", "{redeemed}");
+    assert!(
+        redeemed["payload"]["details"].get("reason").is_none(),
+        "{redeemed}"
+    );
+}
+
+/// A refusal the starter is told that lands past the deadline settles the
+/// request as expired. The told reason stays in the record and the audit:
+/// redeem 0.2 declares no `details` for `requestExpired` (framework §8.5).
+#[tokio::test]
+async fn a_told_refusal_past_the_deadline_is_audited_and_redeem_says_expired() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.resolve_delay = std::time::Duration::from_secs(3);
+    h.tell_at_proved = Some("notAnAdmin".into());
+    let (id, answer) = prove_with_deadline_in(&h, (53, 54), alice, 1).await;
+    assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+    assert!(
+        h.audited
+            .lock()
+            .unwrap()
+            .contains(&"proofFailed".to_string()),
+        "{:?}",
+        h.audited.lock().unwrap()
+    );
+    assert!(
+        h.reasons
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("told notAnAdmin")),
+        "{:?}",
+        h.reasons.lock().unwrap()
+    );
+    let rec: vti_oob_server::OobRequest<Only> =
+        h.ks.get(vti_oob_server::record_key(&id))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(rec.decline_reason.as_deref(), Some("notAnAdmin"));
+    let redeemed = redeem_of(&h, &id, 53).await;
+    assert_eq!(code(&redeemed), "auth/oob:requestExpired", "{redeemed}");
+    assert!(redeemed["payload"].get("details").is_none(), "{redeemed}");
+}
+
+/// A forged prove whose request the starter cancels while the approver's DID
+/// resolves is still audited, naming the DID: cancelling cannot hide it.
+#[tokio::test]
+async fn a_forged_prove_cancelled_mid_resolution_is_still_audited() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.resolve_delay = std::time::Duration::from_millis(1500);
+    let (k_b, k_a) = (did_key(55), did_key(56));
+    let (id, _, _, number) = open_and_claim(&h, &k_b, &k_a, &t2("claim")).await;
+    let mut identify = typed(
+        alice,
+        &t2("identify"),
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    identify["proof"]["proofValue"] = json!(FORGED);
+    let prove = typed(
+        &k_a,
+        &t2("prove"),
+        json!({ "identify": identify }),
+        None,
+        "authentication",
+    );
+    let cancel = doc(
+        &k_b,
+        "cancel",
+        json!({ "requestId": id }),
+        None,
+        "authentication",
+    );
+    let ((proved, _), (cancelled, _)) = tokio::join!(send(&h, prove, "192.0.2.40", None), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        send(&h, cancel, "192.0.2.40", Some(ORIGIN)).await
+    });
+    assert_eq!(cancelled["payload"]["status"], "cancelled", "{cancelled}");
+    assert_eq!(code(&proved), "auth/oob:notAuthorized", "{proved}");
+    let members = h.members.lock().unwrap().clone();
+    assert!(
+        members
+            .iter()
+            .any(|(stage, member)| stage == "proofFailed" && member.as_deref() == Some(alice)),
+        "{members:?}"
+    );
+    assert_eq!(
+        members
+            .iter()
+            .filter(|(stage, _)| stage == "proofFailed")
+            .count(),
+        1,
+        "{members:?}"
+    );
+    let reasons = h.reasons.lock().unwrap().clone();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("does not verify") && r.contains("already ended")),
+        "{reasons:?}"
+    );
 }

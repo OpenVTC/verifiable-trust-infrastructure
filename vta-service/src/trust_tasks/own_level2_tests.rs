@@ -337,6 +337,69 @@ async fn a_level_two_vta_issues_proof_sets_a_level_two_verifier_accepts() {
     assert!(format!("{err:?}").contains("VTI-KEY-222"), "{err:?}");
 }
 
+/// VTI-VTA-009, VTI-KEY-080: a level-2 VTA whose document binds no
+/// `attestation` key issues no credential — `vta/credentials/issue` goes
+/// through the attestation door and is refused as `noAttestationKey`, never
+/// signed with another key — while its `operational` key still loads and
+/// signs its replies.
+#[tokio::test]
+async fn a_level_two_vta_without_an_attestation_key_issues_nothing_and_still_authenticates() {
+    let h = H::booted().await;
+    // The stored document, its `attestation` role and keys removed.
+    let log = crate::webvh_store::get_did_log(&h.state.webvh_ks, &h.did)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut lines: Vec<String> = log.lines().map(str::to_string).collect();
+    let mut entry: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    let attestation: Vec<Value> = entry["state"]["keyRoles"]["attestation"]
+        .as_array()
+        .expect("attestation keys")
+        .clone();
+    entry["state"]["keyRoles"]
+        .as_object_mut()
+        .unwrap()
+        .remove("attestation");
+    entry["state"]["assertionMethod"] = json!([]);
+    *lines.last_mut().unwrap() = entry.to_string();
+    crate::webvh_store::store_did_log(&h.state.webvh_ks, &h.did, &lines.join("\n"))
+        .await
+        .unwrap();
+    assert!(!attestation.is_empty());
+
+    let auth = AuthClaims {
+        acr: "aal2".into(),
+        ..crate::test_support::super_admin_claims()
+    };
+    let out = crate::trust_tasks::credentials::handle_issue(
+        &h.state,
+        &auth,
+        doc_with(
+            &auth.did,
+            vta_sdk::trust_tasks::TASK_VTA_CREDENTIALS_ISSUE_0_2,
+            json!({
+                "holder": "did:key:z6MkHolderOfALevelTwoCredential",
+                "claims": { "role": "member" },
+                "validitySeconds": 3600u64,
+            }),
+        ),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&out.body).unwrap();
+    assert!(!out.status.is_success(), "{body}");
+    assert!(
+        body.to_string()
+            .contains("vta/dids/attest:noAttestationKey"),
+        "{body}"
+    );
+
+    // The operational key still loads from the document and signs.
+    let keys = crate::self_keys::self_keys(&h.did, Some(&h.state.webvh_ks), None).await;
+    assert_eq!(keys.authentication.vm_id, h.operational());
+    assert!(keys.attestation.is_empty());
+    assert_eq!(reply_signer(&h.state).await, h.operational());
+}
+
 /// VTI-KEY-103 and the #3328 consumer: a provision-integration bundle from a
 /// level-2 VTA — its authorization credential signed through the attestation
 /// door by every attestation key, its producer assertion by the operational

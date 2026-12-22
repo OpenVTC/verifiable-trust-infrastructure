@@ -112,11 +112,15 @@ pub struct VtcMessaging {
 /// ran with **messaging disabled** — an easy trap, since the only symptom is
 /// a single warn line and outbound `send_to_member` failing forever after.
 ///
-/// Resolution order: the document's first `authentication` relationship (then
-/// any bare `verificationMethod`) for signing, and its first `keyAgreement`
-/// for key agreement. The historical `#key-0`/`#key-1` convention remains the
-/// fallback when no resolver is configured or the DID can't be resolved, so
-/// the production `did:webvh` path is unchanged either way — a `did:webvh`
+/// Resolution order: by role (`vta_sdk::node_keys`) — a key-role document's
+/// `operational` and `messaging` keys and nothing else, a level-1 document's
+/// first `authentication` and first `keyAgreement` entries. The historical
+/// `#key-0`/`#key-1` convention is the fallback only where nothing says the
+/// VTC is a key-role identity: no local key-role ids, and no resolver, a DID
+/// that cannot be resolved, or a resolved level-1 document that lists no key
+/// at all. A resolved key-role document never falls back (its missing role is
+/// an error), and a key-role VTC's own bundle gives its ids locally (below).
+/// The production level-1 `did:webvh` path is unchanged either way — its
 /// document lists those exact ids, so resolution returns them anyway.
 ///
 /// A `did:webs` VTC — level 1 or a key-role identity — passes `key_roles`, the
@@ -124,21 +128,47 @@ pub struct VtcMessaging {
 /// — and they are used without resolving: local state, not an answer the host
 /// serving the document could shape, and no fallback to `#key-0` / `#key-1`,
 /// which such a document does not have.
+///
+/// The receive key is read apart from the sending key: a key-role VTC without
+/// a `messaging` key still signs, and [`VtcKeyIds::key_agreement`] names the
+/// missing role to every receive path, which never takes `#key-1` or another
+/// key in its place.
+///
+/// # Errors
+/// The VTC's resolved document separates its keys by role but gives no usable
+/// `operational` key, or its `keyRoles` / `keyAssurance` cannot be read
+/// ([`vta_sdk::node_keys::NodeKeyError`]). Nothing positional —
+/// `#key-0` included — is used in its place (VTI-KEY-081, VTI-VTA-009,
+/// VTI-KEY-234).
 pub(crate) async fn vtc_key_ids(
     did_resolver: Option<&DIDCacheClient>,
     vtc_did: &str,
     key_roles: Option<&vta_sdk::node_keys::NodeKeyIds>,
-) -> (String, Option<String>) {
+) -> Result<VtcKeyIds, vta_sdk::node_keys::NodeKeyError> {
+    use vta_sdk::node_keys::{NodeKeyError, NodeKeyIds};
     if let Some(ids) = key_roles {
-        return (ids.authentication.clone(), ids.key_agreement.clone());
+        // Local key-role ids (the bundle's): a key-role identity's receive key
+        // is its `messaging` key, never absent in silence.
+        let key_agreement = match &ids.key_agreement {
+            Some(ka) => Ok(Some(ka.clone())),
+            None if ids.attestation.is_empty() => Ok(None),
+            None => Err(NodeKeyError::NoMessagingKey(vtc_did.to_string())),
+        };
+        return Ok(VtcKeyIds {
+            authentication: ids.authentication.clone(),
+            key_agreement,
+        });
     }
     let conventional = || {
-        let ids = vta_sdk::node_keys::NodeKeyIds::conventional(vtc_did);
-        (ids.authentication, ids.key_agreement)
+        let ids = NodeKeyIds::conventional(vtc_did);
+        VtcKeyIds {
+            authentication: ids.authentication,
+            key_agreement: Ok(ids.key_agreement),
+        }
     };
 
     let Some(resolver) = did_resolver else {
-        return conventional();
+        return Ok(conventional());
     };
     let resolved = match resolver.resolve(vtc_did).await {
         Ok(r) => r,
@@ -148,21 +178,40 @@ pub(crate) async fn vtc_key_ids(
                 error = %e,
                 "could not resolve the VTC DID for its key ids — falling back to #key-0/#key-1",
             );
-            return conventional();
+            return Ok(conventional());
         }
     };
     // By relationship and role (`vta_sdk::node_keys`): DIDComm signs with the
     // authentication key and decrypts with the key agreement key.
-    let ids = serde_json::to_value(&resolved.doc)
-        .ok()
-        .and_then(|doc| vta_sdk::node_keys::NodeKeyIds::from_document(vtc_did, &doc).ok());
-    match ids {
-        Some(ids) => (ids.authentication, ids.key_agreement),
+    let Ok(doc) = serde_json::to_value(&resolved.doc) else {
+        return Ok(conventional());
+    };
+    match NodeKeyIds::operational_from_document(vtc_did, &doc) {
+        Ok(authentication) => Ok(VtcKeyIds {
+            authentication,
+            key_agreement: NodeKeyIds::messaging_from_document(vtc_did, &doc),
+        }),
         // A document with no usable verification method at all — keep the old
         // behaviour so the failure surfaces as the existing "signing secret
         // not found" warn rather than some new path.
-        None => conventional(),
+        Err(NodeKeyError::NoSigningKey(_)) => Ok(conventional()),
+        // A key-role identity without its operational key: never a position
+        // instead.
+        Err(e) => Err(e),
     }
+}
+
+/// The VTC's own key ids, as [`vtc_key_ids`] reads them.
+#[derive(Debug)]
+pub(crate) struct VtcKeyIds {
+    /// The key DIDComm and the mediator session authenticate with.
+    pub authentication: String,
+    /// The key the VTC receives with: `Ok(None)` only for a level-1 document
+    /// that lists none (the `#key-1` convention then applies), and
+    /// [`vta_sdk::node_keys::NodeKeyError::NoMessagingKey`] for a key-role
+    /// identity that binds no `messaging` key, which only a receive path
+    /// refuses on.
+    pub key_agreement: Result<Option<String>, vta_sdk::node_keys::NodeKeyError>,
 }
 
 /// Build the delivery-layer [`MessagingService`] over a `DidCommTransport`
@@ -492,8 +541,24 @@ pub async fn run_didcomm_service(
         .credential_signer
         .as_ref()
         .and_then(|s| s.key_role_ids().cloned());
+    // Messaging receives, so it needs the receive key as well as the
+    // authentication key.
     let (signing_id, ka_id) =
-        vtc_key_ids(state.did_resolver.as_ref(), vtc_did, key_roles.as_ref()).await;
+        match vtc_key_ids(state.did_resolver.as_ref(), vtc_did, key_roles.as_ref()).await {
+            Ok(VtcKeyIds {
+                authentication,
+                key_agreement: Ok(ka),
+            }) => (authentication, ka),
+            Ok(VtcKeyIds {
+                key_agreement: Err(e),
+                ..
+            })
+            | Err(e) => {
+                error!(%vtc_did, error = %e, "VTC key ids unreadable — messaging disabled");
+                let _ = shutdown_rx.changed().await;
+                return;
+            }
+        };
     let mut secrets = Vec::new();
     if let Some(s) = secrets_resolver.get_secret(&signing_id).await {
         secrets.push(s);
@@ -791,8 +856,7 @@ async fn run_inbound_loop<S, H, Fut>(
                 let ticket = sender_order
                     .admit(inbound.message.sender.as_deref(), frame_order(&inbound));
                 let work = handle(inbound);
-                tokio::spawn(async move {
-                    let _permit = permit;
+                spawn_holding(permit, async move {
                     // Held to the end of the handler: dropping a barrier's
                     // ticket releases the frames queued behind it.
                     ticket.ready().await;
@@ -806,6 +870,18 @@ async fn run_inbound_loop<S, H, Fut>(
             }
         }
     }
+}
+
+/// Run one frame's handler on its own task, holding `permit` until it ends —
+/// or until it gives the permit back before a deliberate wait
+/// ([`vti_common::inbound_slot::release`]): `auth/oob/prove` holds a refusal
+/// to a time floor (T15), and a burst of those must not pin the pool every
+/// other frame needs.
+fn spawn_holding<F>(permit: tokio::sync::OwnedSemaphorePermit, handler: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(vti_common::inbound_slot::hold(permit, handler));
 }
 
 /// How one inbound frame takes part in per-sender ordering: a TSP
@@ -1816,6 +1892,7 @@ pub(crate) fn parse_disposition(s: &str) -> Result<Disposition, String> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::clock;
     use serde_json::json;
@@ -1837,6 +1914,54 @@ mod tests {
             None,
             affinidi_messaging_core::InboundAck(id.into()),
         )
+    }
+
+    /// T15's floor must not pin the inbound pool (MAX_INFLIGHT_INBOUND): a
+    /// burst of held refusals — handlers that, as a refused `auth/oob/prove`
+    /// does, give their permit back (`inbound_slot::release`) and then hold
+    /// their answer — does not stall the frames after them. DIDComm, so no
+    /// per-sender ordering is involved.
+    #[tokio::test]
+    async fn held_refusals_do_not_block_other_inbound_frames() {
+        let burst = MAX_INFLIGHT_INBOUND * 4;
+        let mut frames: Vec<Inbound> = (0..burst)
+            .map(|i| {
+                frame(
+                    &format!("held-{i}"),
+                    &format!("did:key:z{i}"),
+                    Protocol::DIDComm,
+                )
+            })
+            .collect();
+        frames.push(frame("ordinary", "did:key:zOther", Protocol::DIDComm));
+        let stream = futures_util::stream::iter(frames).chain(futures_util::stream::pending());
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (release_held, held) = watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = Arc::new(std::sync::Mutex::new(Some(done_tx)));
+
+        let loop_task = tokio::spawn(async move {
+            run_inbound_loop(Box::pin(stream), &mut shutdown_rx, move |inbound| {
+                let mut held = held.clone();
+                let done_tx = done_tx.clone();
+                async move {
+                    if inbound.message.id == "ordinary" {
+                        let _ = done_tx.lock().unwrap().take().unwrap().send(());
+                    } else {
+                        assert!(vti_common::inbound_slot::release());
+                        let _ = held.changed().await;
+                    }
+                }
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("the frame after a burst of held refusals was handled at once")
+            .unwrap();
+        let _ = release_held.send(true);
+        loop_task.abort();
     }
 
     /// The deadlock this loop had: a handler that waits on a frame arriving
