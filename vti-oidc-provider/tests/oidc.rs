@@ -3537,3 +3537,33 @@ async fn the_sign_in_page_names_the_application_and_has_a_visible_open_link() {
 fn op_plain() -> Op {
     op()
 }
+
+// ── polish: one term ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_pages_say_your_vta_and_explain_the_wallet_app_once() {
+    let op = op();
+    let alice = op.h.alice.clone();
+    let signin = Browser::default().authorize(&op, &q(&[])).await.text();
+    let confirm = Browser::default()
+        .sign_in_as(&op, &q(&[]), &alice, in_secs(600))
+        .await
+        .text();
+    let phrase = "approve on your phone in your wallet app (it holds your VTA sign-in)";
+    assert_eq!(signin.matches(phrase).count(), 1, "{signin}");
+    for (name, text) in [("sign-in", &signin), ("confirmation", &confirm)] {
+        let bare = text
+            .to_lowercase()
+            .replace(&phrase.to_lowercase(), "")
+            .matches("wallet")
+            .count();
+        assert_eq!(bare, 0, "{name} has an unexplained 'wallet': {text}");
+        assert!(text.contains("your VTA"), "{name}: {text}");
+    }
+    // The script's own words too.
+    let js = Browser::default()
+        .get(&op, "/signin/signin.js")
+        .await
+        .text();
+    assert!(!js.contains("your wallet"), "signin.js says 'wallet'");
+}

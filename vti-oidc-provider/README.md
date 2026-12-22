@@ -1,7 +1,8 @@
 # vti-oidc-provider
 
-The optional OIDC provider: a person signs in to an existing web app with their wallet. The app talks OpenID Connect to
-this provider; the provider talks `auth/oob` to the wallet. Only the DIDs on an allow list can sign in.
+The optional OIDC provider: a person signs in to an existing web app with their VTA. The app talks OpenID Connect to
+this provider; the provider talks `auth/oob` to the person's wallet app, which holds their VTA sign-in. Only the DIDs on
+an allow list can sign in.
 
 Design: [`docs/05-design-notes/oidc-provider.md`](../docs/05-design-notes/oidc-provider.md). Plan:
 [`oidc-provider-plan.md`](../docs/05-design-notes/oidc-provider-plan.md). This crate is `publish = false` and not a
@@ -81,7 +82,9 @@ sign-in until it is fixed; a removed DID is refused at the next step.
 `[identity]`, `[store]`, `[secrets]` and `[admission]` tables. Add one `[[clients]]` table per app: its `client_id`, the
 SHA-256 of its secret (from `vti-oidc-provider clients new-secret`, which prints the secret once and the digest to put here), its `redirect_uris` (absolute `https`,
 no fragment), and optionally `sector_identifier`, `id_token_signed_response_alg` (`ES256`, the default, `EdDSA` or
-`Ed25519`; **never RS256**: an app that accepts only RS256 cannot sign in), `refresh_tokens`, `groups` and `email`, and
+`Ed25519`; **never RS256**: an app that accepts only RS256 cannot sign in), `refresh_tokens`, `groups` and `email`,
+`app_name` (what the sign-in and confirmation pages call the app, for example `"Lakeside School"`; 1 to 80 characters,
+no control characters; without it the pages show the `client_id`; display only, never a claim), and
 for an app that can receive a logout token, `backchannel_logout_uri` and `backchannel_logout_session_secs` (section 11).
 
 ```sh
@@ -335,3 +338,18 @@ cargo clippy -p vti-oidc-provider --all-targets -- -D warnings
 cargo tree -p vti-oidc-provider -e normal -i rsa          # must find nothing
 cargo tree -p vti-oidc-provider -e normal -i openssl-sys  # must find nothing
 ```
+
+### 12. What a person sees, and what logging out does not do
+
+The sign-in page names the app (`app_name`, else `client_id`), shows the QR code and an **Open on this device** button
+(the same link the QR encodes), and the number to enter once the phone has scanned. A code nobody scans expires after about
+two minutes; the page then offers **Get a new code**. The confirmation page names the app, shows the person's DID
+shortened (the full value is under "Show the full identifier") and has **Continue** and **Not me**. Every page carries a
+viewport and the provider's own stylesheet; there is no script on the confirmation and error pages and no asset from
+another site.
+
+**Sign-out is not end-to-end.** The provider has no end-session endpoint. An app's own "Log out" ends the app's session
+only; the provider session (up to `session_max_secs`, default one hour) stays, so the next person at the same browser can
+sign in to that app again with one click and without a phone. Only **Not me** on the confirmation page ends the provider
+session (and tells the apps that can receive a logout token). The confirmation page says so. On a shared computer, use
+`prompt=login` in the app's authorization request, or set `session_max_secs = 0`, to require the phone every time.

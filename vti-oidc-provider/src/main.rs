@@ -11,7 +11,7 @@ use vti_oidc_provider::{check, config, keys_cli, op, serve, setup};
 #[command(
     name = "vti-oidc-provider",
     version,
-    about = "Optional OIDC provider: wallet sign-in for existing web apps, admitting only the DIDs on an allow list"
+    about = "Optional OIDC provider: VTA sign-in for existing web apps, admitting only the DIDs on an allow list"
 )]
 struct Cli {
     #[command(subcommand)]

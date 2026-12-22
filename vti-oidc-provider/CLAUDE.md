@@ -56,7 +56,7 @@ vti-oidc-provider-conformance`, which must find nothing.
 | `src/binding.rs`, `src/cookie.rs` | the request-to-browser binding (note §3.2 rule 3); the `__Host-` cookies |
 | `src/serve.rs` | `serve`: builds the door and the OIDC state from the configuration and runs both, with the 60 s sweeper |
 | `src/op/mod.rs` | `OpState` (clients, store, admission, keys, subject secret, the door), `Params`, `router` |
-| `src/op/authorize.rs` | `/authorize` (all of note §3.2 rule 1, the session and `prompt` logic, the rate limit on the door's limiter) and `/authorize/resume` (confirmation, code, "Not me") |
+| `src/op/authorize.rs` | `/authorize` (all of note §3.2 rule 1, the session and `prompt` logic, the rate limit on the door's limiter) and `/authorize/resume` (confirmation, code, "Not me"; the confirmation names the app by `ClientConfig::display_name`, shows the DID shortened with the full value under a disclosure, and says that "Not me" also ends the provider session and an app's own Log out does not; a refused form `Origin` is logged at `warn` with no secret) |
 | `src/op/token.rs`, `src/op/userinfo.rs` | `/token` (client authentication, PKCE, reuse detection, refresh rotation) and `/userinfo` |
 | `src/op/discovery.rs`, `src/op/errors.rs`, `src/op/rows.rs`, `src/op/clients.rs` | discovery and JWKS; pages, redirected errors, no-store JSON; one-shot markers, the family revocation and the sweeper; `clients new-secret` |
 | `src/op/link.rs`, `web/link.{js,test.js}` | `GET /link` (a session at most 10 minutes past its `auth_time`; the `sub` for each configured client for the session's person only; no DID) and its copy-button script |
@@ -72,6 +72,10 @@ vti-oidc-provider-conformance`, which must find nothing.
 | `templates/oidc-provider.json` | the DID template the operator uploads (`vti-oidc-provider template`) |
 
 ## Invariants to preserve
+
+- **Pages a person reads share one shell** (`op::errors::page_shell`: viewport meta, `/signin/signin.css`, no script). Their CSP is `PLAIN_PAGE_CSP` = `default-src 'none'; style-src 'self'; frame-ancestors 'none'`: no inline style, no external asset. An error page links back to an application only when the browser's live provider session already confirmed a registered client, and the link is the origin of that client's first registered redirect URI (`ClientConfig::origin`), never a value from the request.
+- **One word for the person's identity: "your VTA".** The phone app is named once, on the sign-in page ("approve on your phone in your wallet app (it holds your VTA sign-in)"); no page says a bare "wallet". `the_pages_say_your_vta_and_explain_the_wallet_app_once` and `web/signin.test.js` hold it.
+- **One authorization cookie, one sign-in per browser at a time.** A second sign-in started in another tab replaces `__Host-oidc_authz`, so the first tab's resume reads the second's request. This is known and open (the fix changes the browser binding of note §3.2 rule 3); see the polish results note.
 
 - **VTC admission fails closed** (`src/vtc/`): only the VTC's declared `notFound` is "not a member"; a timeout, a refusal of the provider's own entry, a malformed reply or a reply about another DID is `Unavailable`. `decide` always asks the VTC; `known`/`standing` read the in-memory snapshot (DID and role only; a roster label or extension is dropped in the adapter). A snapshot is replaced only by a complete walk. `Standing::Withdrawn` only from a fresh snapshot.
 - **The continuity ledger is the one durable keyspace** (`vtc_subjects`, `c:<cid>` and `d:<did>`): the continuity id is a digest of join time and slot, so the slot is never stored in clear. A contradiction (`subject_conflict`) refuses; it never rewrites a `sub`. The continuity file is read at start-up. No DID or roster field in a log.
