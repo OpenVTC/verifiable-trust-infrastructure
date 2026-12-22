@@ -6374,4 +6374,15 @@ mod tsp_send_assertions {
         assert_send(s.announce("did:vta", "did:mediator"));
         assert_send(s.shutdown());
     }
+
+    /// A session store keeps ML-DSA-65 identities only: an ML-DSA-87 bundle
+    /// is refused, not stored as something it is not.
+    #[test]
+    fn an_ml_dsa_87_bundle_is_refused_by_the_session_store_layout() {
+        use crate::did_peer::{PqSignatureLevel, mint_pq_client_peer_with};
+        let b87 = mint_pq_client_peer_with(None, PqSignatureLevel::MlDsa87, false).unwrap();
+        assert!(super::PqClientKeys::from_bundle(&b87).is_err());
+        let b65 = mint_pq_client_peer_with(None, PqSignatureLevel::MlDsa65, true).unwrap();
+        assert!(super::PqClientKeys::from_bundle(&b65).is_ok());
+    }
 }
