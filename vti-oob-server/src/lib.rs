@@ -20,6 +20,7 @@
 //! | Carried proofs | [`OobHost::verify_authentication`], [`OobHost::verify_assertion`] | Its DID resolver |
 //! | Replay of carried documents | [`OobHost::accepted_ids`], [`OobHost::freshness_policy`] | Its accepted-id record; the window, by default [`carried_freshness_policy`] (five minutes, an `expiresAt` only shortening it) |
 //! | Refusal timing | [`OobHost::prove_refusal_floor`] | Nothing: every refused `prove` is held to [`DEFAULT_PROVE_REFUSAL_FLOOR`] unless a test lowers it (T15) |
+//! | Carried-proof resolution | [`OobHost::carried_proof_timeout`] | Nothing: verifying a carried `identify` is bounded by [`DEFAULT_CARRIED_PROOF_TIMEOUT`] |
 //! | Audiences | [`Audience`] | What a request may ask for (`ext["org.openvtc.session"]`) |
 //! | Who may approve | [`OobHost::gate`] | The eligibility rule per audience and the refusal it gives |
 //! | Delegation offered | [`OobHost::signing_scope`] | The `signingScope` step 2 offers, per audience |
@@ -46,8 +47,9 @@ pub mod util;
 
 pub use audience::{Audience, SESSION_EXT};
 pub use host::{
-    Approved, CARRIED_MAX_AGE, Completion, DEFAULT_PROVE_REFUSAL_FLOOR, Eligibility, Gate, OobHost,
-    OobMessages, SignInEvent, carried_freshness_policy,
+    Approved, CARRIED_MAX_AGE, Completion, DEFAULT_CARRIED_PROOF_TIMEOUT,
+    DEFAULT_PROVE_REFUSAL_FLOOR, Eligibility, Gate, OobHost, OobMessages, SignInEvent,
+    carried_freshness_policy,
 };
 pub use http::HttpContext;
 pub use poll::{NOTIFIER, Notifier, PollGuard, PollRefused};

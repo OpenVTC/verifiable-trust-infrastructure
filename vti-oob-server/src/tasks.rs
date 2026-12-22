@@ -539,7 +539,10 @@ async fn decline_telling<H: OobHost>(
     let now = now_epoch();
     let lock = rec.approver_key.clone();
     let res = record::transition::<H::Audience, _, _>(host.records(), &rec.request_id, |r| {
-        if r.state != from || r.approver_key != lock {
+        // The effective state, not the stored one: a request whose window
+        // lapsed is expired (settled as such by its next reader or the
+        // sweep), never turned into a declined one.
+        if r.effective_state(now) != from || r.approver_key != lock {
             return Err(());
         }
         r.decline_reason = starter_reason.map(str::to_string);
@@ -643,15 +646,17 @@ async fn verify_carried<H: OobHost>(
             .verify_grant(received, expected_type)
             .await
             .map_err(|_| "carried document proof does not verify")?,
-        // Bounded below the refusal floor, so a resolution slower than the
-        // floor cannot show through it (T15): past the bound it is refused
-        // like any proof that does not verify.
-        Carried::Identify => match resolution_bound(host.prove_refusal_floor()) {
-            Some(bound) => tokio::time::timeout(bound, host.verify_authentication(received))
-                .await
-                .map_err(|_| "carried document proof did not verify in time")?,
-            None => host.verify_authentication(received).await,
-        }
+        // Bounded only as a resource (`OobHost::carried_proof_timeout`), well
+        // past the floor: a cold approver DID that takes longer than the floor
+        // to resolve still signs in. The cost, accepted, is that a resolution
+        // slower than the floor shows through it (T15; see
+        // `OobHost::prove_refusal_floor`).
+        Carried::Identify => tokio::time::timeout(
+            host.carried_proof_timeout(),
+            host.verify_authentication(received),
+        )
+        .await
+        .map_err(|_| "approver DID did not resolve in time")?
         .map_err(|_| "carried document proof does not verify")?,
     };
     if signer != issuer {
@@ -684,13 +689,6 @@ async fn verify_carried<H: OobHost>(
         }
         _ => Err("carried document replayed"),
     }
-}
-
-/// How long verifying a carried `identify` (resolving its issuer) may take:
-/// three quarters of the refusal floor, so a refusal after it still answers
-/// at the floor. `None` with no floor (a test host), when nothing is bounded.
-fn resolution_bound(floor: std::time::Duration) -> Option<std::time::Duration> {
-    (!floor.is_zero()).then(|| floor * 3 / 4)
 }
 
 /// Which carried document [`verify_carried`] is checking.
@@ -1055,7 +1053,15 @@ async fn handle_prove<H: OobHost>(
         // inbound pool's permit) before waiting: the wait holds the reply,
         // never a slot every other frame needs (`vti_common::inbound_slot`).
         // Over HTTPS only the caller's own connection waits.
-        vti_common::inbound_slot::release();
+        if !vti_common::inbound_slot::release() && HttpContext::current().is_none() {
+            // Off HTTPS a transport with a shared pool should have handed this
+            // handler its slot (`inbound_slot::hold`). None here means it
+            // installs none — or it links another copy of `vti-common`, whose
+            // slot this one cannot see — and the wait keeps its permit.
+            tracing::debug!("auth/oob/prove: no inbound slot to release before the refusal floor");
+        }
+        // Held to max(floor, elapsed): a refusal already slower than the
+        // floor is answered at once.
         tokio::time::sleep_until(started + host.prove_refusal_floor()).await;
     }
     outcome

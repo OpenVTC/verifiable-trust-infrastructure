@@ -35,6 +35,12 @@ use crate::types::{GRANT_TYPE, GRANT_V0_4_TYPE, GRANT_V0_5_TYPE, StepProof};
 /// held: only the approver's own key reaches it.
 pub const DEFAULT_PROVE_REFUSAL_FLOOR: Duration = Duration::from_secs(2);
 
+/// The default [`OobHost::carried_proof_timeout`]: how long resolving an
+/// approver's DID to verify its carried `identify` may take. Generous, as the
+/// workspace's other resolution bounds are (5 to 10 s): it bounds a resource,
+/// it is not a timing defence.
+pub const DEFAULT_CARRIED_PROOF_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The greatest age of a carried document's `issuedAt` the default
 /// [`OobHost::freshness_policy`] accepts, before the clock-skew tolerance.
 ///
@@ -345,13 +351,26 @@ pub trait OobHost: Send + Sync {
     /// held answers cannot pin the pool every other inbound frame needs. A
     /// transport that bounds its handlers with a shared pool **must** run
     /// each one inside [`vti_common::inbound_slot::hold`]; over HTTPS only
-    /// the caller's own connection waits. Verifying the carried identify is
-    /// bounded to three quarters of the floor, so a slower resolution does
-    /// not show through it.
+    /// the caller's own connection waits.
+    ///
+    /// A refusal is answered at `max(floor, elapsed)`. A resolution of the
+    /// approver's DID slower than the floor therefore still shows through it:
+    /// accepted, because bounding resolution below the floor would refuse a
+    /// legitimate approver whose DID is slow to resolve (availability wins).
+    /// Resolution is bounded only as a resource, by
+    /// [`Self::carried_proof_timeout`].
     ///
     /// Lower it only in tests.
     fn prove_refusal_floor(&self) -> Duration {
         DEFAULT_PROVE_REFUSAL_FLOOR
+    }
+
+    /// The longest verifying a carried `identify` (resolving the approver's
+    /// DID) may take before the `prove` is refused, with the audited reason
+    /// "approver DID did not resolve in time". A resource bound, far past
+    /// any ordinary resolution: [`DEFAULT_CARRIED_PROOF_TIMEOUT`].
+    fn carried_proof_timeout(&self) -> Duration {
+        DEFAULT_CARRIED_PROOF_TIMEOUT
     }
 
     /// The accepted-id record the spine keeps for outer documents: a carried

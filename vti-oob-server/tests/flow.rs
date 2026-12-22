@@ -54,6 +54,8 @@ struct NetworkHost {
     accepted: InMemoryAcceptedIds,
     approvers: HashSet<String>,
     audited: Mutex<Vec<String>>,
+    /// The reasons of the audited events that carry one.
+    reasons: Mutex<Vec<String>>,
     /// Whether this host may sign for `assertionMethod` (key assurance level
     /// 1); `false` is a level-2 identity (VTI-KEY-087).
     attested: bool,
@@ -69,6 +71,9 @@ struct NetworkHost {
     /// How long verifying a carried proof takes: the resolution of a DID the
     /// host knows, which a DID it does not know never reaches (T15).
     resolve_delay: std::time::Duration,
+    /// [`OobHost::carried_proof_timeout`]: the default unless a test
+    /// shortens it.
+    carried_timeout: std::time::Duration,
 }
 
 #[async_trait::async_trait]
@@ -110,6 +115,9 @@ impl OobHost for NetworkHost {
     fn prove_refusal_floor(&self) -> std::time::Duration {
         self.prove_floor
     }
+    fn carried_proof_timeout(&self) -> std::time::Duration {
+        self.carried_timeout
+    }
     /// The approval verifier's two rules, over a trusted issuer: the
     /// relationship the version names, and an `operational` method from an
     /// approver that separates its keys by role (VTI-KEY-234).
@@ -144,6 +152,9 @@ impl OobHost for NetworkHost {
     }
     async fn audit(&self, event: SignInEvent<'_, Only>) {
         self.audited.lock().unwrap().push(event.stage.to_string());
+        if let Some(reason) = event.reason {
+            self.reasons.lock().unwrap().push(reason.to_string());
+        }
     }
     async fn complete(&self, approved: Approved<'_, Only>) -> Result<Completion, AppError> {
         let Some(scope) = approved.signing_scope() else {
@@ -307,12 +318,14 @@ async fn host_at(approvers: &[&str], attested: bool) -> (NetworkHost, tempfile::
             accepted: InMemoryAcceptedIds::default(),
             approvers: approvers.iter().map(|s| s.to_string()).collect(),
             audited: Mutex::new(Vec::new()),
+            reasons: Mutex::new(Vec::new()),
             attested,
             level_unreadable: false,
             approver_documents: HashMap::new(),
             acting_keys: HashSet::new(),
             prove_floor: std::time::Duration::ZERO,
             resolve_delay: std::time::Duration::ZERO,
+            carried_timeout: vti_oob_server::DEFAULT_CARRIED_PROOF_TIMEOUT,
         },
         dir,
     )
@@ -1771,22 +1784,51 @@ async fn a_held_refusal_gives_back_the_transports_inbound_slot() {
     assert!(took >= floor, "answered in {took:?}, under the floor");
 }
 
-/// A resolution slower than the floor does not show through it: verifying a
-/// carried identify is bounded below the floor, and past the bound the prove
-/// is refused like a bad proof, at the floor.
+/// Availability wins over the floor: an approver whose DID resolves slower
+/// than the floor still signs in, a refusal after such a resolution is
+/// answered when it is reached (`max(floor, elapsed)`, the accepted residual
+/// leak), and only the overall resource bound refuses a resolution, with a
+/// reason of its own.
 #[tokio::test]
-async fn a_resolution_slower_than_the_floor_is_refused_at_the_floor() {
+async fn a_resolution_slower_than_the_floor_still_signs_in_and_only_the_resource_bound_refuses() {
     vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
-    let floor = std::time::Duration::from_millis(1000);
+    let floor = std::time::Duration::from_millis(500);
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.prove_floor = floor;
-    h.resolve_delay = std::time::Duration::from_secs(4);
-    let (answer, took) = timed_prove(&h, (61, 62), alice, |_| {}).await;
-    assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
-    assert!(took >= floor, "answered in {took:?}, under the floor");
+    h.resolve_delay = std::time::Duration::from_millis(1200);
+
+    let (ok, ok_took) = timed_prove(&h, (61, 62), alice, |_| {}).await;
+    assert_eq!(ok["payload"]["identifiedAs"], alice, "{ok}");
+    assert!(ok_took >= h.resolve_delay, "{ok_took:?}");
+
+    let (forged, forged_took) = timed_prove(&h, (63, 64), alice, |identify| {
+        identify["proof"]["proofValue"] = json!(FORGED);
+    })
+    .await;
+    assert_eq!(code(&forged), "auth/oob:notAuthorized", "{forged}");
+    assert!(forged_took >= h.resolve_delay, "{forged_took:?}");
     assert!(
-        took < std::time::Duration::from_millis(3000),
-        "answered in {took:?}: the slow resolution showed"
+        forged_took < h.resolve_delay + floor,
+        "a refusal past the floor was held again ({forged_took:?})"
+    );
+
+    h.carried_timeout = std::time::Duration::from_millis(300);
+    let (late, late_took) = timed_prove(&h, (65, 66), alice, |_| {}).await;
+    assert_eq!(code(&late), "auth/oob:notAuthorized", "{late}");
+    assert!(
+        late_took >= floor,
+        "answered in {late_took:?}, under the floor"
+    );
+    assert!(
+        late_took < h.resolve_delay,
+        "the resource bound did not fire ({late_took:?})"
+    );
+    let reasons = h.reasons.lock().unwrap();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("approver DID did not resolve in time")),
+        "{reasons:?}"
     );
 }
