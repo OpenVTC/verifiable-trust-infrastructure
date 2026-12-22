@@ -337,10 +337,17 @@ pub trait OobHost: Send + Sync {
     /// `prove` is never held.
     ///
     /// Only a `prove` from the request's lock holder, on a claimed request,
-    /// is held, and each request takes one proof attempt, so the held answers
-    /// are bounded by the requests a caller can open and claim — which
-    /// `request`'s own limits already bound. Nothing is locked while it is
-    /// held: the request has already been declined.
+    /// is held, and every refusal declines the request, so a held answer is
+    /// one per request a caller has opened and claimed. Nothing shared is
+    /// held during the wait: the request has been declined, and the handler
+    /// gives back the slot a messaging transport handed it
+    /// ([`vti_common::inbound_slot::release`]) before it waits, so a burst of
+    /// held answers cannot pin the pool every other inbound frame needs. A
+    /// transport that bounds its handlers with a shared pool **must** run
+    /// each one inside [`vti_common::inbound_slot::hold`]; over HTTPS only
+    /// the caller's own connection waits. Verifying the carried identify is
+    /// bounded to three quarters of the floor, so a slower resolution does
+    /// not show through it.
     ///
     /// Lower it only in tests.
     fn prove_refusal_floor(&self) -> Duration {

@@ -204,7 +204,9 @@ impl DidSecretsBundle {
     #[must_use]
     pub fn trust_task_signing_key_for(&self, document: &serde_json::Value) -> Option<&SecretEntry> {
         let did = crate::did_scid::strip_src(&self.did);
-        let ids = crate::node_keys::NodeKeyIds::from_document(&did, document).ok()?;
+        // The operational key alone: a Trust Task proof needs nothing else.
+        let authentication =
+            crate::node_keys::NodeKeyIds::operational_from_document(&did, document).ok()?;
         // A document listing no `authentication` falls back to its signing key
         // in `NodeKeyIds`; a Trust Task proof is an authentication proof, so
         // only a key the document lists for it answers here.
@@ -221,7 +223,7 @@ impl DidSecretsBundle {
         }
         self.secrets
             .iter()
-            .find(|e| e.key_id == ids.authentication && matches!(e.key_type, KeyType::Ed25519))
+            .find(|e| e.key_id == authentication && matches!(e.key_type, KeyType::Ed25519))
     }
 
     /// Move the key [`Self::trust_task_signing_key_for`] picks to the front, so

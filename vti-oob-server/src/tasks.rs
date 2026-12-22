@@ -547,6 +547,14 @@ async fn decline_telling<H: OobHost>(
         Ok(())
     })
     .await;
+    if let Err(TransitionError::Store(e)) = &res {
+        tracing::warn!(
+            request_id = %rec.request_id,
+            stage = from.as_str(),
+            error = %e,
+            "wallet sign-in could not be declined"
+        );
+    }
     if let Ok((_, ended)) = res {
         // The operator's half of the story: the wire answer stays the
         // deliberately vague `notAuthorized` (T15), and until this line the
@@ -631,10 +639,21 @@ async fn verify_carried<H: OobHost>(
         return Err("carried document signed for the wrong purpose");
     }
     let signer = match carried {
-        Carried::Grant => host.verify_grant(received, expected_type).await,
-        Carried::Identify => host.verify_authentication(received).await,
-    }
-    .map_err(|_| "carried document proof does not verify")?;
+        Carried::Grant => host
+            .verify_grant(received, expected_type)
+            .await
+            .map_err(|_| "carried document proof does not verify")?,
+        // Bounded below the refusal floor, so a resolution slower than the
+        // floor cannot show through it (T15): past the bound it is refused
+        // like any proof that does not verify.
+        Carried::Identify => match resolution_bound(host.prove_refusal_floor()) {
+            Some(bound) => tokio::time::timeout(bound, host.verify_authentication(received))
+                .await
+                .map_err(|_| "carried document proof did not verify in time")?,
+            None => host.verify_authentication(received).await,
+        }
+        .map_err(|_| "carried document proof does not verify")?,
+    };
     if signer != issuer {
         return Err("carried document signed by another DID");
     }
@@ -665,6 +684,13 @@ async fn verify_carried<H: OobHost>(
         }
         _ => Err("carried document replayed"),
     }
+}
+
+/// How long verifying a carried `identify` (resolving its issuer) may take:
+/// three quarters of the refusal floor, so a refusal after it still answers
+/// at the floor. `None` with no floor (a test host), when nothing is bounded.
+fn resolution_bound(floor: std::time::Duration) -> Option<std::time::Duration> {
+    (!floor.is_zero()).then(|| floor * 3 / 4)
 }
 
 /// Which carried document [`verify_carried`] is checking.
@@ -1015,13 +1041,21 @@ async fn handle_prove<H: OobHost>(
     // checks below read the carried identify, and a DID the service does not
     // know is refused at the cost of one local lookup, while one it knows is
     // resolved first. The refusal is the same `notAuthorized` either way, and
-    // the floor makes it take the same time. A success is not held. Nothing
-    // is locked or reserved during the wait: every refusal has already
-    // declined the request, and the caller had to open and claim it, which
-    // `request`'s limits bound, to get one held answer.
+    // the floor makes it take the same time. A success is not held.
     let started = tokio::time::Instant::now();
-    let outcome = prove_claimed(host, &doc, rec, approver, exchange, identify).await;
+    let outcome = prove_claimed(host, &doc, rec.clone(), approver, exchange, identify).await;
     if !outcome.status.is_success() {
+        // Every refusal from here declines the request, so a held answer is
+        // one per request: a lock holder cannot resend the prove and be held
+        // again. The handled refusals have declined it already; this covers
+        // the rest (a gate or store error, an internal one), and leaves a
+        // request another caller has moved on alone.
+        decline(host, &rec, OobState::Claimed, None, "prove refused").await;
+        // Give back any shared slot the transport handed this handler (its
+        // inbound pool's permit) before waiting: the wait holds the reply,
+        // never a slot every other frame needs (`vti_common::inbound_slot`).
+        // Over HTTPS only the caller's own connection waits.
+        vti_common::inbound_slot::release();
         tokio::time::sleep_until(started + host.prove_refusal_floor()).await;
     }
     outcome

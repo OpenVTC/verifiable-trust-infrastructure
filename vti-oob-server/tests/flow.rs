@@ -1730,3 +1730,63 @@ async fn a_carried_expires_at_only_shortens_the_window() {
     .await;
     assert_eq!(code(&stretched), "auth/oob:notAuthorized", "{stretched}");
 }
+
+/// The floor holds the reply, never a shared slot: a refused prove run under
+/// a transport's inbound permit (`vti_common::inbound_slot::hold`) gives the
+/// permit back before it waits, so a burst of held refusals cannot pin the
+/// pool other frames need. The answer still comes at the floor.
+#[tokio::test]
+async fn a_held_refusal_gives_back_the_transports_inbound_slot() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let floor = std::time::Duration::from_millis(1500);
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.prove_floor = floor;
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::clone(&pool).acquire_owned().await.unwrap();
+    let answered = AtomicBool::new(false);
+    let prove = async {
+        let r = vti_common::inbound_slot::hold(
+            permit,
+            timed_prove(&h, (71, 72), "did:webvh:scidm:mallory.example.org", |_| {}),
+        )
+        .await;
+        answered.store(true, Ordering::SeqCst);
+        r
+    };
+    let other_frame = async {
+        let slot = tokio::time::timeout(std::time::Duration::from_secs(10), pool.acquire())
+            .await
+            .expect("the slot came back")
+            .unwrap();
+        assert!(
+            !answered.load(Ordering::SeqCst),
+            "the slot came back only after the held answer"
+        );
+        drop(slot);
+    };
+    let ((answer, took), ()) = tokio::join!(prove, other_frame);
+    assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+    assert!(took >= floor, "answered in {took:?}, under the floor");
+}
+
+/// A resolution slower than the floor does not show through it: verifying a
+/// carried identify is bounded below the floor, and past the bound the prove
+/// is refused like a bad proof, at the floor.
+#[tokio::test]
+async fn a_resolution_slower_than_the_floor_is_refused_at_the_floor() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let floor = std::time::Duration::from_millis(1000);
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.prove_floor = floor;
+    h.resolve_delay = std::time::Duration::from_secs(4);
+    let (answer, took) = timed_prove(&h, (61, 62), alice, |_| {}).await;
+    assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+    assert!(took >= floor, "answered in {took:?}, under the floor");
+    assert!(
+        took < std::time::Duration::from_millis(3000),
+        "answered in {took:?}: the slow resolution showed"
+    );
+}

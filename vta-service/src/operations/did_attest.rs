@@ -355,13 +355,16 @@ fn kind_name(kind: ArtefactKind) -> &'static str {
     }
 }
 
-/// Whether `did`, held by this VTA, binds key roles with at least one
-/// `attestation` key in its current document: where an artefact issued as it
-/// goes through [`attest`]. A level-1 identity — the case this task does not
-/// apply to (VTI-KEY-195) — answers `false`, and so does one whose document
-/// this VTA does not hold.
+/// Whether `did`, held by this VTA, separates its keys by role in its current
+/// document (`vta_sdk::key_assurance::separates_keys_by_role`): where an
+/// artefact issued as it goes through [`attest`], which refuses it as
+/// `noAttestationKey` when it binds no `attestation` key — never a level-1
+/// signer in its place. A document whose roles cannot be read answers `true`
+/// too (fails closed into the door). A level-1 identity — the case this task
+/// does not apply to (VTI-KEY-195) — answers `false`, and so does one whose
+/// document this VTA does not hold.
 pub async fn is_key_role_identity(deps: &AttestDeps<'_>, did: &str) -> bool {
-    matches!(attestation_keys(deps, did).await, Ok(Some(keys)) if !keys.is_empty())
+    !matches!(attestation_keys(deps, did).await, Ok(None))
 }
 
 /// `did`'s `attestation` keys, from its own document in this VTA's store —

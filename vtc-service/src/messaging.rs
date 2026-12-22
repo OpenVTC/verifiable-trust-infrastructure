@@ -112,11 +112,15 @@ pub struct VtcMessaging {
 /// ran with **messaging disabled** — an easy trap, since the only symptom is
 /// a single warn line and outbound `send_to_member` failing forever after.
 ///
-/// Resolution order: the document's first `authentication` relationship (then
-/// any bare `verificationMethod`) for signing, and its first `keyAgreement`
-/// for key agreement. The historical `#key-0`/`#key-1` convention remains the
-/// fallback when no resolver is configured or the DID can't be resolved, so
-/// the production `did:webvh` path is unchanged either way — a `did:webvh`
+/// Resolution order: by role (`vta_sdk::node_keys`) — a key-role document's
+/// `operational` and `messaging` keys and nothing else, a level-1 document's
+/// first `authentication` and first `keyAgreement` entries. The historical
+/// `#key-0`/`#key-1` convention is the fallback only where nothing says the
+/// VTC is a key-role identity: no local key-role ids, and no resolver, a DID
+/// that cannot be resolved, or a resolved level-1 document that lists no key
+/// at all. A resolved key-role document never falls back (its missing role is
+/// an error), and a key-role VTC's own bundle gives its ids locally (below).
+/// The production level-1 `did:webvh` path is unchanged either way — its
 /// document lists those exact ids, so resolution returns them anyway.
 ///
 /// A `did:webs` VTC — level 1 or a key-role identity — passes `key_roles`, the
@@ -852,8 +856,7 @@ async fn run_inbound_loop<S, H, Fut>(
                 let ticket = sender_order
                     .admit(inbound.message.sender.as_deref(), frame_order(&inbound));
                 let work = handle(inbound);
-                tokio::spawn(async move {
-                    let _permit = permit;
+                spawn_holding(permit, async move {
                     // Held to the end of the handler: dropping a barrier's
                     // ticket releases the frames queued behind it.
                     ticket.ready().await;
@@ -867,6 +870,18 @@ async fn run_inbound_loop<S, H, Fut>(
             }
         }
     }
+}
+
+/// Run one frame's handler on its own task, holding `permit` until it ends —
+/// or until it gives the permit back before a deliberate wait
+/// ([`vti_common::inbound_slot::release`]): `auth/oob/prove` holds a refusal
+/// to a time floor (T15), and a burst of those must not pin the pool every
+/// other frame needs.
+fn spawn_holding<F>(permit: tokio::sync::OwnedSemaphorePermit, handler: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(vti_common::inbound_slot::hold(permit, handler));
 }
 
 /// How one inbound frame takes part in per-sender ordering: a TSP
@@ -1877,6 +1892,7 @@ pub(crate) fn parse_disposition(s: &str) -> Result<Disposition, String> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::clock;
     use serde_json::json;
@@ -1898,6 +1914,54 @@ mod tests {
             None,
             affinidi_messaging_core::InboundAck(id.into()),
         )
+    }
+
+    /// T15's floor must not pin the inbound pool (MAX_INFLIGHT_INBOUND): a
+    /// burst of held refusals — handlers that, as a refused `auth/oob/prove`
+    /// does, give their permit back (`inbound_slot::release`) and then hold
+    /// their answer — does not stall the frames after them. DIDComm, so no
+    /// per-sender ordering is involved.
+    #[tokio::test]
+    async fn held_refusals_do_not_block_other_inbound_frames() {
+        let burst = MAX_INFLIGHT_INBOUND * 4;
+        let mut frames: Vec<Inbound> = (0..burst)
+            .map(|i| {
+                frame(
+                    &format!("held-{i}"),
+                    &format!("did:key:z{i}"),
+                    Protocol::DIDComm,
+                )
+            })
+            .collect();
+        frames.push(frame("ordinary", "did:key:zOther", Protocol::DIDComm));
+        let stream = futures_util::stream::iter(frames).chain(futures_util::stream::pending());
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (release_held, held) = watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = Arc::new(std::sync::Mutex::new(Some(done_tx)));
+
+        let loop_task = tokio::spawn(async move {
+            run_inbound_loop(Box::pin(stream), &mut shutdown_rx, move |inbound| {
+                let mut held = held.clone();
+                let done_tx = done_tx.clone();
+                async move {
+                    if inbound.message.id == "ordinary" {
+                        let _ = done_tx.lock().unwrap().take().unwrap().send(());
+                    } else {
+                        assert!(vti_common::inbound_slot::release());
+                        let _ = held.changed().await;
+                    }
+                }
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("the frame after a burst of held refusals was handled at once")
+            .unwrap();
+        let _ = release_held.send(true);
+        loop_task.abort();
     }
 
     /// The deadlock this loop had: a handler that waits on a frame arriving
