@@ -40,6 +40,8 @@ pub const MAX_TOKEN_TTL_SECS: u64 = 3600;
 pub const MAX_REFRESH_SECS: u64 = 8 * 3600;
 /// The longest a provider session may last (note §3.7).
 pub const MAX_SESSION_SECS: u64 = 24 * 3600;
+/// The longest `app_name`, in characters.
+pub const MAX_APP_NAME_CHARS: usize = 80;
 /// The longest `backchannel_logout_session_secs`: 30 days.
 pub const MAX_LOGOUT_SESSION_SECS: u64 = 30 * 24 * 3600;
 
@@ -254,6 +256,12 @@ pub struct ClientConfig {
     /// record of what the app was given for this long.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backchannel_logout_session_secs: Option<u64>,
+    /// The application's name as a person knows it ("Lakeside School"), shown
+    /// on the sign-in and confirmation pages. Absent: the page shows the
+    /// client id. 1 to [`MAX_APP_NAME_CHARS`] characters, no control
+    /// characters. Display only: it is never a claim and never an identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
 }
 
 fn default_auth_method() -> String {
@@ -293,6 +301,12 @@ impl ClientConfig {
     /// Whether the client holds no secret.
     pub fn is_public(&self) -> bool {
         self.token_endpoint_auth_method == "none"
+    }
+
+    /// What a person is told they are signing in to: `app_name`, else the
+    /// client id.
+    pub fn display_name(&self) -> &str {
+        self.app_name.as_deref().unwrap_or(&self.client_id)
     }
 
     /// The origin (with a trailing `/`) of the first registered redirect URI:
@@ -536,6 +550,7 @@ impl ProviderConfig {
             }
             self.check_alg(c, &who, errors);
             check_logout(c, &who, errors);
+            check_app_name(c, &who, errors);
             let hosts = check_redirects(c, &who, errors);
             if hosts.len() > 1 && c.sector_identifier.is_none() {
                 errors.push(format!(
@@ -724,6 +739,25 @@ fn check_redirects(c: &ClientConfig, who: &str, errors: &mut Vec<String>) -> BTr
         }
     }
     hosts
+}
+
+/// A client's display name: shown to people, so bounded and free of control
+/// characters (the page escapes it too).
+fn check_app_name(c: &ClientConfig, who: &str, errors: &mut Vec<String>) {
+    let Some(name) = &c.app_name else {
+        return;
+    };
+    let chars = name.chars().count();
+    if name.trim().is_empty()
+        || chars > MAX_APP_NAME_CHARS
+        || name.chars().any(char::is_control)
+        || name.trim() != name
+    {
+        errors.push(format!(
+            "{who}: app_name must be 1 to {MAX_APP_NAME_CHARS} characters, with no control \
+             characters and no space at either end"
+        ));
+    }
 }
 
 /// A client's back-channel logout settings.

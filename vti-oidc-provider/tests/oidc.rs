@@ -72,6 +72,7 @@ fn client(id: &str, method: &str, secret: Option<&str>, uri: &str) -> ClientConf
         backchannel_logout_uri: None,
         backchannel_logout_session_required: true,
         backchannel_logout_session_secs: None,
+        app_name: None,
     }
 }
 
@@ -3420,4 +3421,86 @@ async fn an_expired_sign_in_says_so_and_differs_from_one_not_started_here() {
     let text = expired.text();
     assert!(text.contains("expired"), "{text}");
     assert!(!text.contains("not started in this browser"), "{text}");
+}
+
+// ── polish: the confirmation page ───────────────────────────────────────────
+
+fn named(mut c: ClientConfig, name: &str) -> ClientConfig {
+    let mut v = serde_json::to_value(&c).unwrap();
+    v["app_name"] = json!(name);
+    c = serde_json::from_value(v).unwrap();
+    c
+}
+
+fn op_with_app_name(name: &str) -> Op {
+    let mut cs = clients();
+    cs[0] = named(cs[0].clone(), name);
+    build(3600, unlimited, cs, false)
+}
+
+#[tokio::test]
+async fn the_confirmation_page_names_the_application_and_is_readable() {
+    let op = op_with_app_name("Lakeside School");
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    let page = br.sign_in_as(&op, &q(&[]), &alice, in_secs(600)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let text = page.text();
+    assert!(text.contains("Lakeside School"), "{text}");
+    assert!(text.contains("name=\"viewport\""), "{text}");
+    assert!(text.contains("href=\"/signin/signin.css\""), "{text}");
+    // Hardening is unchanged.
+    assert_eq!(page.header("referrer-policy"), "same-origin");
+    let csp = page.header("content-security-policy");
+    assert!(
+        csp.contains("default-src 'none'") && csp.contains("style-src 'self'"),
+        "{csp}"
+    );
+    assert!(!csp.contains("unsafe-inline"), "{csp}");
+    assert!(!text.contains("<script"));
+    assert!(text.contains("action=\"/authorize/resume\""));
+    // Not me ends the provider sign-in, and the page says so; so is the limit
+    // of the application's own "Log out".
+    assert!(text.contains("Not me"), "{text}");
+    assert!(
+        text.contains("also signs you out of this provider"),
+        "{text}"
+    );
+    assert!(
+        text.contains("does not sign you out of this provider"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn the_confirmation_page_falls_back_to_the_client_id_and_shortens_the_did() {
+    let op = op();
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    let page = br.sign_in_as(&op, &q(&[]), &alice, in_secs(600)).await;
+    let text = page.text();
+    assert!(text.contains(APP), "{text}");
+    // The full DID is still on the page, but the shortened form leads.
+    let did = &alice.did;
+    assert!(text.contains(did.as_str()), "{text}");
+    let short = text.find("&hellip;").expect("a shortened DID");
+    let full = text.find(did.as_str()).unwrap();
+    assert!(short < full, "the short form comes first: {text}");
+    assert!(text.contains("VTA"), "{text}");
+}
+
+#[tokio::test]
+async fn an_app_name_is_escaped_on_the_confirmation_page() {
+    let op = op_with_app_name("<b>x</b> & \"y\"");
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    let text = br
+        .sign_in_as(&op, &q(&[]), &alice, in_secs(600))
+        .await
+        .text();
+    assert!(!text.contains("<b>x</b>"), "{text}");
+    assert!(
+        text.contains("&lt;b&gt;x&lt;/b&gt; &amp; &quot;y&quot;"),
+        "{text}"
+    );
 }

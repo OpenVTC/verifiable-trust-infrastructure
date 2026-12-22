@@ -154,6 +154,7 @@ impl HarnessClient {
             backchannel_logout_uri: self.backchannel_logout_uri.clone(),
             backchannel_logout_session_required: true,
             backchannel_logout_session_secs: self.backchannel_logout_session_secs,
+            app_name: None,
         }
     }
 }

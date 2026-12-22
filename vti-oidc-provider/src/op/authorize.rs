@@ -22,7 +22,7 @@ use vti_common::error::AppError;
 
 use super::errors::{
     FORM_PAGE_REFERRER_POLICY, PLAIN_PAGE_CSP, error_page, error_page_back, escape, harden_page,
-    html, redirect, redirect_error, with_header,
+    html, page_shell, redirect, redirect_error, with_header,
 };
 use super::rows::HintRecord;
 use super::{OpState, Params, single_cookie};
@@ -403,7 +403,7 @@ async fn gone_page(st: &OpState, headers: &HeaderMap, now: u64, expired: bool) -
             .confirmed_client_ids
             .last()
             .and_then(|id| st.client(id))
-            .and_then(|c| c.origin().map(|o| (c.client_id.clone(), o))),
+            .and_then(|c| c.origin().map(|o| (c.display_name().to_string(), o))),
         _ => None,
     };
     let message = if expired {
@@ -490,6 +490,18 @@ async fn load_resume(st: &OpState, headers: &HeaderMap, now: u64) -> Result<Resu
     })
 }
 
+/// A DID for reading: the start and the end, escaped, with the middle left
+/// out when it is long. The full value stays on the page beside it.
+fn shorten_did(did: &str) -> String {
+    let chars: Vec<char> = did.chars().collect();
+    if chars.len() <= 28 {
+        return escape(did);
+    }
+    let head: String = chars[..16].iter().collect();
+    let tail: String = chars[chars.len() - 8..].iter().collect();
+    format!("{}&hellip;{}", escape(&head), escape(&tail))
+}
+
 /// `GET /authorize/resume`: the confirmation.
 pub async fn resume_get(State(st): State<Arc<OpState>>, request: Request) -> Response {
     let now = now_epoch();
@@ -499,22 +511,32 @@ pub async fn resume_get(State(st): State<Arc<OpState>>, request: Request) -> Res
     };
     // The page posts a form: `same-origin`, so the browser sends the real
     // `Origin` (not `null`) that `resume_post` checks.
+    let app = escape(resume.client.display_name());
+    let did = &resume.approval.did;
     let page = html(
         StatusCode::OK,
         PLAIN_PAGE_CSP,
-        format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-             <title>Confirm sign-in</title></head><body><h1>Confirm sign-in</h1>\
-             <p>You are signed in as <strong>{did}</strong>.</p>\
-             <p>Continue to <strong>{app}</strong>?</p>\
-             <form method=\"post\" action=\"/authorize/resume\">\
-             <input type=\"hidden\" name=\"authz_id\" value=\"{id}\">\
-             <button type=\"submit\" name=\"action\" value=\"continue\">Continue</button> \
-             <button type=\"submit\" name=\"action\" value=\"not_me\">Not me</button>\
-             </form></body></html>",
-            did = escape(&resume.approval.did),
-            app = escape(&resume.client.client_id),
-            id = escape(&resume.id),
+        page_shell(
+            "Confirm sign-in",
+            &format!(
+                "<h1>Confirm sign-in</h1>\
+                 <p>Sign in to <strong>{app}</strong> with your VTA?</p>\
+                 <p>Your VTA is <span>{short}</span>.</p>\
+                 <details><summary>Show the full identifier</summary><p><code>{did}</code></p></details>\
+                 <form method=\"post\" action=\"/authorize/resume\">\
+                 <input type=\"hidden\" name=\"authz_id\" value=\"{id}\">\
+                 <button type=\"submit\" name=\"action\" value=\"continue\">Continue to {app}</button> \
+                 <button type=\"submit\" name=\"action\" value=\"not_me\">Not me</button>\
+                 </form>\
+                 <p><strong>Not me</strong> cancels this sign-in and also signs you out of this \
+                 provider in this browser.</p>\
+                 <p>Signing out of {app} does not sign you out of this provider. Until you choose \
+                 Not me here, or this session ends, anyone using this browser can sign in to {app} \
+                 again without your VTA.</p>",
+                short = shorten_did(did),
+                did = escape(did),
+                id = escape(&resume.id),
+            ),
         ),
     );
     with_header(page, header::REFERRER_POLICY, FORM_PAGE_REFERRER_POLICY)

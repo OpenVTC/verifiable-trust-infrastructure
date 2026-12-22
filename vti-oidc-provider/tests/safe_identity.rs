@@ -72,6 +72,7 @@ fn client(id: &str, method: &str, secret: Option<&str>, uri: &str) -> ClientConf
         backchannel_logout_uri: None,
         backchannel_logout_session_required: true,
         backchannel_logout_session_secs: None,
+        app_name: None,
     }
 }
 

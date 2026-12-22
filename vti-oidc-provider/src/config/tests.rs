@@ -791,3 +791,40 @@ fn a_randomly_damaged_file_never_panics_and_what_it_accepts_is_still_https_only(
     // files; a run that accepted nothing would mean the generator is broken.
     assert!(accepted > 0, "no mutated file was accepted");
 }
+
+// ── polish: the application's display name ──────────────────────────────────
+
+#[test]
+fn an_app_name_parses_and_defaults_to_the_client_id() {
+    let plain = parse(&format!("{BASE}{CLIENT}")).unwrap().clients.remove(0);
+    assert_eq!(plain.app_name, None);
+    assert_eq!(plain.display_name(), plain.client_id);
+    let named = parse(&with_logout("app_name = \"Lakeside School\"\n"))
+        .unwrap()
+        .clients
+        .remove(0);
+    assert_eq!(named.display_name(), "Lakeside School");
+}
+
+#[test]
+fn an_app_name_is_bounded_and_has_no_control_characters() {
+    for bad in [
+        "\"\"",
+        "\"   \"",
+        "\"two\\nlines\"",
+        "\" padded\"",
+        &format!("\"{}\"", "x".repeat(81)),
+    ] {
+        let raw = with_logout(&format!("app_name = {bad}\n"));
+        assert!(
+            err_of(&raw).contains("app_name must be"),
+            "{bad}: {}",
+            err_of(&raw)
+        );
+    }
+    parse(&with_logout(&format!(
+        "app_name = \"{}\"\n",
+        "x".repeat(80)
+    )))
+    .expect("80 is the limit");
+}
