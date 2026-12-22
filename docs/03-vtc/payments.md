@@ -173,7 +173,14 @@ group's opening (`payments/community/groups/open`): `always`, or `above` an
 amount. While it applies, a payment your own DID signs must name `maxAmount`
 (`payments:maxAmountRequired`) and waits for one of your devices exactly as a
 portal payment does; `mine` shows you the stricter of the card's and the
-group's setting. It is off unless set, and turning it off is held for the
+group's setting. Governors set it in the console (*Change the card's limits*,
+*Open to a group*) or with `cnm`:
+
+```sh
+cnm payments cards limits <card-id> limits.json --member-step-up above:2500:USD
+cnm payments groups open <card-id> <group-id> --limits group-limits.json --member-step-up always
+cnm payments cards limits <card-id> limits.json --member-step-up off
+``` It is off unless set, and turning it off is held for the
 card's other governors like any change that widens spending.
 
 A member's agent (or `vtc-mcp`'s `vtc_call`) sends:

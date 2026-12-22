@@ -13,6 +13,7 @@ import { CreditCard, Smartphone } from "lucide-react";
 import { StepUpHandoffMessage } from "@/components/StepUpHandoff";
 import { formatDate } from "@/lib/format";
 import { minorDigits, toMinor, formatMoney } from "@/lib/money";
+import type { MemberStepUp } from "@/lib/member-step-up";
 import { stepUpHandoffOf, stepUpLink, type StepUpLink } from "@/lib/step-up-link";
 
 import { vtcDid } from "./api";
@@ -34,9 +35,19 @@ import {
   type PayRequest,
 } from "./payments-api";
 
+/** The card's setting, in the member's words. */
+function memberStepUpForMember(m: MemberStepUp): string {
+  if (m.mode === "always") return "your device approves every payment";
+  if (m.mode === "above" && m.above)
+    return `your device approves payments over ${formatMoney(m.above.amount, m.above.currency)}`;
+  return "your device is asked";
+}
+
 function refusal(error: unknown): string {
   if (error instanceof DirectoryError) {
     if (error.code === "maxAmountRequired") return "Say the most you agree to pay.";
+    if (error.code === "enrollmentCoolingOff")
+      return "Your last approval device was removed less than 72 hours ago; a new one can be added after that.";
     if (error.code === "referenceReused") return "That payment was already asked for differently. Start a new one.";
     return error.message;
   }
@@ -182,6 +193,14 @@ function enrolRefusal(error: unknown): string {
   if (code === "approverAlreadyBound")
     return "Your wallet's approver is already set up here: it approves your payments already, or belongs to another identity you use here.";
   if (code === "tooManyApprovers") return "You have five approval devices already. Remove one first.";
+  if (code === "enrollmentCoolingOff") {
+    const after = (error as { details?: { retryAfter?: unknown } } | null)?.details?.retryAfter;
+    return `Your last approval device was removed less than 72 hours ago, so a new one cannot be added yet${
+      typeof after === "string" ? ` (from ${formatDate(after)})` : ""
+    }. This stops someone who has taken your identity from adding a device of their own.`;
+  }
+  if (code === "enrollmentNotFound")
+    return "The request to add it ran out before one of your other devices approved it. Start again.";
   return error instanceof Error ? error.message : "Your wallet did not add itself.";
 }
 
@@ -205,7 +224,8 @@ export function ApprovalDevices({ hostDid, member }: { hostDid?: string; member?
       <p className="muted">
         A payment from this page waits for your approval on one of these. They are yours to manage: add one from your
         wallet app (Payments → Approval devices) or the browser plugin, signed as you; remove one here if you lose it.
-        They approve only your own payments with community cards.
+        They approve only your own payments with community cards. Your first device is added on your word; each one
+        after that must be approved on a device you already have, and every device is told of each change.
       </p>
       {devices.isPending && <p className="muted">Loading…</p>}
       {devices.isError && <p className="muted">{refusal(devices.error)}</p>}
@@ -235,7 +255,11 @@ export function ApprovalDevices({ hostDid, member }: { hostDid?: string; member?
       {wallet && hostDid && (
         <p>
           <button type="button" className="btn btn-sm" disabled={enrol.isPending} onClick={() => enrol.mutate()}>
-            {enrol.isPending ? "Approve in your wallet…" : "Add this browser's wallet"}
+            {enrol.isPending
+              ? list.length > 0
+                ? "Approve in your wallet, then on one of your other devices…"
+                : "Approve in your wallet…"
+              : "Add this browser's wallet"}
           </button>
         </p>
       )}
@@ -275,6 +299,11 @@ export function PaymentsHome({ hostDid, member }: { hostDid?: string; member?: s
                   · {cardNumber(c)} · for {groupName(c.groupId)} · until {formatDate(c.notAfter)}
                   {c.status !== "active" ? ` · ${c.status}` : ""}
                 </span>{" "}
+                {c.memberStepUp && c.memberStepUp.mode !== "off" && (
+                  <span className="muted">
+                    · paying from your own wallet or agent: {memberStepUpForMember(c.memberStepUp)}
+                  </span>
+                )}{" "}
                 {c.status === "active" && paying !== key && (
                   <button type="button" className="btn btn-ghost btn-sm" onClick={() => setPaying(key)}>
                     Pay with this card

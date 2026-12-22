@@ -15,6 +15,7 @@
 
 import { postSignedRead, postSignedTrustTask } from "./api";
 import { postSignedWithStepUp, type ConfirmGesture } from "./signed-act";
+import { memberStepUpWire, type MemberStepUp } from "./member-step-up";
 
 // Spelled out in full: the list-limit census and the VTC's console census match the literal.
 export const PAYMENTS_TASK = {
@@ -69,6 +70,8 @@ export interface CardGroup {
   sellers: SellerRule;
   notAfter: string;
   openedAt: string;
+  /** Whether the group's members' own payments ask their device (rule 11). Absent: off. */
+  memberStepUp?: MemberStepUp;
 }
 
 /** `CommunityCard`. */
@@ -82,6 +85,8 @@ export interface CommunityCard {
   groups: CardGroup[];
   freeze?: { by: string; at: string; reason?: string };
   enrolledBy?: string;
+  /** Whether a member's own payments ask their device (rule 11). Absent: off. */
+  memberStepUp?: MemberStepUp;
 }
 
 export interface Money {
@@ -136,8 +141,16 @@ export function enrolCard(
   return postSignedWithStepUp<CardAnswer>(PAYMENTS_TASK.enrol, body, confirmGesture);
 }
 
-export function setLimits(cardId: string, policy: Policy, confirmGesture: ConfirmGesture): Promise<CardAnswer> {
-  return postSignedWithStepUp<CardAnswer>(PAYMENTS_TASK.limits, { cardId, policy }, confirmGesture);
+/** The card's limits, and — when given — its `memberStepUp`, which replaces the card's
+ *  setting (`off` turns it off). Absent leaves the setting as it is. */
+export function setLimits(
+  cardId: string,
+  policy: Policy,
+  confirmGesture: ConfirmGesture,
+  memberStepUp?: MemberStepUp,
+): Promise<CardAnswer> {
+  const body = memberStepUp ? { cardId, policy, memberStepUp: memberStepUpWire(memberStepUp) } : { cardId, policy };
+  return postSignedWithStepUp<CardAnswer>(PAYMENTS_TASK.limits, body, confirmGesture);
 }
 
 export function freezeCard(cardId: string, reason?: string): Promise<CardAnswer> {
@@ -153,10 +166,13 @@ export function deleteCard(cardId: string, confirmGesture: ConfirmGesture): Prom
 }
 
 export function openToGroup(
-  body: { cardId: string; groupId: string; policy: Policy; sellers: SellerRule; notAfter: string },
+  body: { cardId: string; groupId: string; policy: Policy; sellers: SellerRule; notAfter: string; memberStepUp?: MemberStepUp },
   confirmGesture: ConfirmGesture,
 ): Promise<CardAnswer> {
-  return postSignedWithStepUp<CardAnswer>(PAYMENTS_TASK.open, body, confirmGesture);
+  // `off` is what absent means for an opening: sent only when it asks something.
+  const { memberStepUp, ...rest } = body;
+  const sent = memberStepUp && memberStepUp.mode !== "off" ? { ...rest, memberStepUp: memberStepUpWire(memberStepUp) } : rest;
+  return postSignedWithStepUp<CardAnswer>(PAYMENTS_TASK.open, sent, confirmGesture);
 }
 
 export function closeToGroup(cardId: string, groupId: string): Promise<CardAnswer> {
@@ -237,6 +253,8 @@ export function paymentsRefusalHint(code: string | undefined): string | null {
       return "That payment is no longer waiting for a decision.";
     case "payments:cardDataRefused":
       return "The request carried what reads as a card number, so nothing was stored or sent. A card number is entered only on the provider's page.";
+    case "payments:maxAmountRequired":
+      return "This card asks the member's device for their payments, so a payment must name the most the member agrees to pay.";
     case "payments:walletRefused":
       return "The community's VTA refused the change; its reason is below.";
     default:

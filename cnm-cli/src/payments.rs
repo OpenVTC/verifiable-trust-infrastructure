@@ -100,7 +100,15 @@ pub enum CardsCommands {
         limits: PathBuf,
     },
     /// Replace a card's limits. Waits for approval.
-    Limits { card_id: String, limits: PathBuf },
+    Limits {
+        card_id: String,
+        limits: PathBuf,
+        /// Whether a member paying as themselves (their wallet or agent) is asked for their
+        /// approval device: `off`, `always`, or `above:<minor units>:<currency>` (for
+        /// example `above:2500:USD`). Absent leaves the card's setting as it is.
+        #[arg(long, value_parser = parse_member_step_up)]
+        member_step_up: Option<serde_json::Value>,
+    },
     /// Stop a card at once: no payment from this moment, and its unused credentials revoked.
     Freeze {
         card_id: String,
@@ -131,6 +139,11 @@ pub enum GroupsCommands {
         /// How many days the group may use the card.
         #[arg(long, default_value_t = 90)]
         days: i64,
+        /// Whether the group's members paying as themselves are asked for their approval
+        /// device: `off` (the default), `always`, or `above:<minor units>:<currency>`. The
+        /// card's own setting applies as well.
+        #[arg(long, value_parser = parse_member_step_up)]
+        member_step_up: Option<serde_json::Value>,
     },
     /// End a group's use of a card at once.
     Close { card_id: String, group_id: String },
@@ -339,10 +352,14 @@ async fn run_command(command: PaymentsCommands, vtc: &Connected, keyring_key: &s
                 }
                 Ok(())
             }
-            CardsCommands::Limits { card_id, limits } => {
+            CardsCommands::Limits {
+                card_id,
+                limits,
+                member_step_up,
+            } => {
                 let policy = read_json(&limits)?;
                 let r = c
-                    .payments_cards_limits(&card_id, policy, &key)
+                    .payments_cards_limits(&card_id, policy, member_step_up, &key)
                     .await
                     .map_err(fail)?;
                 show(&r, "limits changed")
@@ -385,6 +402,7 @@ async fn run_command(command: PaymentsCommands, vtc: &Connected, keyring_key: &s
                 limits,
                 sellers,
                 days,
+                member_step_up,
             } => {
                 if !(1..=366).contains(&days) {
                     return Err("--days is 1 to 366".into());
@@ -407,6 +425,7 @@ async fn run_command(command: PaymentsCommands, vtc: &Connected, keyring_key: &s
                             policy: read_json(&limits)?,
                             sellers,
                             not_after: &not_after,
+                            member_step_up,
                         },
                         &key,
                     )
@@ -553,9 +572,47 @@ fn refusal(vtc: &Connected, err: VtcError) -> Box<dyn std::error::Error> {
     format!("the VTC refused {}: {text}", vtc.client_did).into()
 }
 
+/// `--member-step-up`: `off`, `always`, or `above:<minor units>:<currency>`, as the
+/// `MemberStepUp` the community reads (CONVENTIONS rule 11).
+fn parse_member_step_up(s: &str) -> Result<serde_json::Value, String> {
+    match s {
+        "off" | "always" => Ok(json!({ "mode": s })),
+        _ => {
+            let mut parts = s.splitn(3, ':');
+            let (Some("above"), Some(amount), Some(currency)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return Err("off, always, or above:<minor units>:<currency>".into());
+            };
+            let amount: u64 = amount
+                .parse()
+                .map_err(|_| "the amount is whole minor units (2500 is 25.00 USD)".to_string())?;
+            let currency = currency.to_ascii_uppercase();
+            if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) {
+                return Err("the currency is a three-letter code, such as USD".into());
+            }
+            Ok(json!({ "mode": "above", "above": { "amount": amount, "currency": currency } }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_step_up_reads_the_three_modes() {
+        assert_eq!(
+            parse_member_step_up("off").unwrap(),
+            json!({ "mode": "off" })
+        );
+        assert_eq!(
+            parse_member_step_up("above:2500:usd").unwrap(),
+            json!({ "mode": "above", "above": { "amount": 2500, "currency": "USD" } })
+        );
+        assert!(parse_member_step_up("above:25.00:USD").is_err());
+        assert!(parse_member_step_up("sometimes").is_err());
+    }
 
     #[test]
     fn starting_limits_are_a_policy_the_schema_admits() {

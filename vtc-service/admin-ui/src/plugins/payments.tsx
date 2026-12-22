@@ -10,6 +10,7 @@
 
 import { minorDigits } from "@/lib/money";
 import { useState } from "react";
+import { memberStepUpLabel, memberStepUpProblem, type MemberStepUp } from "@/lib/member-step-up";
 import { Link, Route, Routes, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CreditCard } from "lucide-react";
@@ -170,6 +171,58 @@ function CardList() {
 }
 
 /** One currency's limits, edited as major units and sent as minor ones. */
+/** Whether a member paying as themselves is asked for one of their approval devices
+ *  (CONVENTIONS rule 11): never, always, or above an amount in `currency`. */
+function MemberStepUpEditor({
+  value,
+  currency,
+  onChange,
+}: {
+  value: MemberStepUp;
+  currency: string;
+  onChange: (m: MemberStepUp) => void;
+}) {
+  const unit = 10 ** minorDigits(currency);
+  const above = value.above ?? { amount: 0, currency };
+  return (
+    <fieldset className="choice-group">
+      <legend className="field-label">A member paying as themselves</legend>
+      <p className="muted">
+        A payment from the member portal always waits for the member's own approval device. This decides whether one
+        the member signs with their own DID (their wallet or agent) does too.
+      </p>
+      {(
+        [
+          ["off", "Pays without asking a device"],
+          ["always", "Asks the member's device for every payment"],
+          ["above", "Asks the member's device above an amount"],
+        ] as const
+      ).map(([mode, label]) => (
+        <label key={mode} className="choice">
+          <input
+            type="radio"
+            name="member-step-up"
+            checked={value.mode === mode}
+            onChange={() => onChange(mode === "above" ? { mode, above: { ...above, currency } } : { mode })}
+          />{" "}
+          {label}
+        </label>
+      ))}
+      {value.mode === "above" && (
+        <Field label={`Above (${currency})`} hint="A payment naming more than this, or another currency, or no ceiling, asks.">
+          <input
+            type="number"
+            min={0}
+            step={1 / unit}
+            value={String(above.amount / unit)}
+            onChange={(e) => onChange({ mode: "above", above: { amount: Math.round(Number(e.target.value) * unit), currency } })}
+          />
+        </Field>
+      )}
+    </fieldset>
+  );
+}
+
 function LimitsEditor({ line, onChange }: { line: LimitsLine; onChange: (l: LimitsLine) => void }) {
   // The currency's own decimal places (none for JPY, three for KWD).
   const unit = 10 ** minorDigits(line.currency);
@@ -364,6 +417,8 @@ function CardSummary({ card }: { card: CommunityCard }) {
           <PolicyList policy={card.policy} />
           <span className="muted">These count every group's payments together.</span>
         </dd>
+        <dt>A member paying as themselves</dt>
+        <dd>{memberStepUpLabel(card.memberStepUp)}</dd>
         {card.freeze && (
           <>
             <dt>Frozen</dt>
@@ -413,7 +468,9 @@ function GroupsSection({ card }: { card: CommunityCard }) {
   const [days, setDays] = useState(90);
   const [sellers, setSellers] = useState("");
   const [line, setLine] = useState<LimitsLine>(card.policy.lines[0] ?? startingLimits("USD", 5_000, 20_000, 10));
-  const problem = limitsProblem(line) ?? (days < 1 || days > 366 ? "Between 1 and 366 days." : null);
+  const [stepUp, setStepUp] = useState<MemberStepUp>({ mode: "off" });
+  const problem =
+    limitsProblem(line) ?? memberStepUpProblem(stepUp) ?? (days < 1 || days > 366 ? "Between 1 and 366 days." : null);
 
   const close = useMutation({
     mutationFn: (gid: string) => closeToGroup(card.cardId, gid),
@@ -433,6 +490,7 @@ function GroupsSection({ card }: { card: CommunityCard }) {
           policy: { lines: [line] },
           sellers: list.length ? { kind: "only", sellers: list } : { kind: "anyVerified" },
           notAfter: new Date(Date.now() + days * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+          memberStepUp: stepUp,
         },
         gestureFromConfirm(confirm),
       );
@@ -455,6 +513,7 @@ function GroupsSection({ card }: { card: CommunityCard }) {
               <strong>{name(g.groupId)}</strong> until {formatIso(g.notAfter)} —{" "}
               {g.sellers.kind === "only" ? `only ${g.sellers.sellers.join(", ")}` : "any verified seller"}
               <PolicyList policy={g.policy} />
+              {g.memberStepUp && g.memberStepUp.mode !== "off" && <p className="muted">{memberStepUpLabel(g.memberStepUp)}</p>}
               <button type="button" className="secondary" disabled={close.isPending} onClick={() => close.mutate(g.groupId)}>
                 Close now
               </button>
@@ -492,6 +551,8 @@ function GroupsSection({ card }: { card: CommunityCard }) {
           <input value={sellers} onChange={(e) => setSellers(e.target.value)} />
         </Field>
         <LimitsEditor line={line} onChange={setLine} />
+        <MemberStepUpEditor value={stepUp} currency={line.currency} onChange={setStepUp} />
+        <p className="muted">The card's own setting applies as well: the stricter of the two is what a member gets.</p>
         {problem && <p className="field-error">{problem}</p>}
         <div className="form-actions">
           <button type="submit" className="primary" disabled={!!problem || !groupId || open.isPending}>
@@ -590,16 +651,17 @@ function LimitsSection({ card }: { card: CommunityCard }) {
   const toast = useToast();
   const queryClient = useQueryClient();
   const [line, setLine] = useState<LimitsLine>(card.policy.lines[0] ?? startingLimits("USD", 5_000, 20_000, 10));
-  const problem = limitsProblem(line);
+  const [stepUp, setStepUp] = useState<MemberStepUp>(card.memberStepUp ?? { mode: "off" });
+  const problem = limitsProblem(line) ?? memberStepUpProblem(stepUp);
   const save = useMutation({
-    mutationFn: () => setLimits(card.cardId, { lines: [line] }, gestureFromConfirm(confirm)),
+    mutationFn: () => setLimits(card.cardId, { lines: [line] }, gestureFromConfirm(confirm), stepUp),
     onSuccess: () => toast.push("success", "Limits changed."),
     onSettled: () => void queryClient.invalidateQueries({ queryKey: PAYMENTS_KEY }),
   });
   return (
     <section className="card">
       <h2>Change the card's limits</h2>
-      <p className="muted">Waits for the other approvers.</p>
+      <p className="muted">Waits for the other approvers, as does no longer asking a member's device.</p>
       <form
         className="form-stack"
         onSubmit={(e) => {
@@ -608,6 +670,7 @@ function LimitsSection({ card }: { card: CommunityCard }) {
         }}
       >
         <LimitsEditor line={line} onChange={setLine} />
+        <MemberStepUpEditor value={stepUp} currency={line.currency} onChange={setStepUp} />
         {problem && <p className="field-error">{problem}</p>}
         <div className="form-actions">
           <button type="submit" className="primary" disabled={!!problem || save.isPending}>

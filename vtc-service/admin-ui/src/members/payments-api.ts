@@ -7,6 +7,7 @@
 // and the identical request sent again pays once. A sign-in key never spends alone.
 
 import { send } from "./directory-api";
+import type { MemberStepUp } from "@/lib/member-step-up";
 
 // Spelled out in full: the VTC's console census matches the literal.
 export const PAYMENTS_MINE_TASK = "https://trust-tasks.affinidi.com/spec/payments/community/mine/0.1";
@@ -36,6 +37,9 @@ export const listMyApprovers = () =>
  *  enrols its own approver for this community, signed as the member after they
  *  approve with its gesture. The page never names the key. */
 export interface WalletPayments {
+  /** Resolves once the device is bound. The member's first device is bound on their
+   *  word; a later one waits, in the wallet's own window, for one the member already
+   *  has to approve it (`enrol/finish` rule 7). */
   enrolApprover(p: { hostDid: string; member?: string; label?: string }): Promise<PaymentApprover>;
 }
 
@@ -58,6 +62,9 @@ export interface MemberCard {
   status: string;
   groupId: string;
   notAfter: string;
+  /** Whether a payment the member signs as themselves asks their device: the stricter
+   *  of the card's and the group's setting (rule 11). Absent: it does not. */
+  memberStepUp?: MemberStepUp;
 }
 
 export const listMyCards = () => send<{ cards: MemberCard[] }>(PAYMENTS_MINE_TASK, {}).then((r) => r.cards);

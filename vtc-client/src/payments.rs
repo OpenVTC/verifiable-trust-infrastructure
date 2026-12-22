@@ -137,6 +137,9 @@ pub struct GroupOpening<'a> {
     pub sellers: Value,
     /// When the group's use of the card ends (RFC 3339).
     pub not_after: &'a str,
+    /// Whether the group's members' own payments ask their device (`MemberStepUp`,
+    /// CONVENTIONS rule 11). `None` is off; the card's own setting applies as well.
+    pub member_step_up: Option<Value>,
 }
 
 impl VtcClient {
@@ -192,18 +195,22 @@ impl VtcClient {
     /// # Errors
     /// As [`Self::payments_cards_enrol`]; `instrumentNotFound` for a card the signer does not
     /// govern.
+    ///
+    /// `member_step_up` (`MemberStepUp`: `{"mode": "off" | "always" | "above", "above"?: Money}`)
+    /// replaces whether a member's own payments ask their device (CONVENTIONS rule 11);
+    /// `None` leaves it as it is.
     pub async fn payments_cards_limits(
         &self,
         card_id: &str,
         policy: Value,
+        member_step_up: Option<Value>,
         key: &HolderKey,
     ) -> Result<cards_limits::Response, VtcError> {
-        self.payments_task(
-            task::CARDS_LIMITS,
-            json!({ "cardId": card_id, "policy": policy }),
-            key,
-        )
-        .await
+        let mut body = json!({ "cardId": card_id, "policy": policy });
+        if let Some(m) = member_step_up {
+            body["memberStepUp"] = m;
+        }
+        self.payments_task(task::CARDS_LIMITS, body, key).await
     }
 
     /// `payments/community/cards/freeze/0.1` — stop a card at once. Never parked: it holds at
@@ -263,18 +270,17 @@ impl VtcClient {
         opening: GroupOpening<'_>,
         key: &HolderKey,
     ) -> Result<groups_open::Response, VtcError> {
-        self.payments_task(
-            task::GROUPS_OPEN,
-            json!({
-                "cardId": opening.card_id,
-                "groupId": opening.group_id,
-                "policy": opening.policy,
-                "sellers": opening.sellers,
-                "notAfter": opening.not_after,
-            }),
-            key,
-        )
-        .await
+        let mut body = json!({
+            "cardId": opening.card_id,
+            "groupId": opening.group_id,
+            "policy": opening.policy,
+            "sellers": opening.sellers,
+            "notAfter": opening.not_after,
+        });
+        if let Some(m) = opening.member_step_up {
+            body["memberStepUp"] = m;
+        }
+        self.payments_task(task::GROUPS_OPEN, body, key).await
     }
 
     /// `payments/community/groups/close/0.1` — end a group's use of a card at once. Never
