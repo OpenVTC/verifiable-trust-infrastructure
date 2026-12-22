@@ -85,21 +85,27 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// The sign-in page's HTML for a provider named `service_name` with DID
-/// `service_did` (the recipient of the page's documents), showing a trigger
-/// link on `link_host`.
-pub fn page_html(service_name: &str, service_did: &str, link_host: &str) -> String {
-    PAGE.replace("{{service_name}}", &escape(service_name))
+/// The sign-in page's HTML for a person signing in to `app_name` through a
+/// provider named `service_name` with DID `service_did` (the recipient of the
+/// page's documents), showing a trigger link on `link_host`.
+pub fn page_html(app_name: &str, service_name: &str, service_did: &str, link_host: &str) -> String {
+    PAGE.replace("{{app_name}}", &escape(app_name))
+        .replace("{{service_name}}", &escape(service_name))
         .replace("{{service_did}}", &escape(service_did))
         .replace("{{link_host}}", &escape(link_host))
 }
 
 /// The sign-in page as a response, with the headers of every HTML page and
 /// `Cache-Control: no-store` (the page is tied to one authorization request).
-pub fn page_response(service_name: &str, service_did: &str, link_host: &str) -> Response {
+pub fn page_response(
+    app_name: &str,
+    service_name: &str,
+    service_did: &str,
+    link_host: &str,
+) -> Response {
     let mut response = (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        page_html(service_name, service_did, link_host),
+        page_html(app_name, service_name, service_did, link_host),
     )
         .into_response();
     page_headers(&mut response);
@@ -249,8 +255,14 @@ mod tests {
 
     #[test]
     fn the_page_escapes_what_it_embeds() {
-        let html = page_html("A \"<b>\" & co", "did:web:x\"y", "link.example.org");
-        assert!(!html.contains("<b>"));
+        let html = page_html(
+            "App <i>x</i>",
+            "A \"<b>\" & co",
+            "did:web:x\"y",
+            "link.example.org",
+        );
+        assert!(!html.contains("<b>") && !html.contains("<i>"));
+        assert!(html.contains("App &lt;i&gt;x&lt;/i&gt;"));
         assert!(html.contains("A &quot;&lt;b&gt;&quot; &amp; co"));
         assert!(html.contains("did:web:x&quot;y"));
         assert!(!html.contains("{{"));

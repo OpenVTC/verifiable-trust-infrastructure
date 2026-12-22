@@ -175,7 +175,7 @@ async fn rate_limit_applies_per_ip_to_the_qr_route() {
 
 #[test]
 fn the_page_forbids_framing_and_runs_no_inline_code() {
-    let page = signin::page_response("Example sign-in", SERVICE_DID, LINK_HOST);
+    let page = signin::page_response("app-1", "Example sign-in", SERVICE_DID, LINK_HOST);
     let headers = page.headers();
     assert_eq!(headers[header::CONTENT_SECURITY_POLICY], PAGE_CSP);
     assert!(PAGE_CSP.contains("frame-ancestors 'none'"));
@@ -186,7 +186,7 @@ fn the_page_forbids_framing_and_runs_no_inline_code() {
     assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
 
-    let html = signin::page_html("Example sign-in", SERVICE_DID, LINK_HOST);
+    let html = signin::page_html("app-1", "Example sign-in", SERVICE_DID, LINK_HOST);
     // Every script has a `src`; no handler attributes; no inline style.
     for script in html.match_indices("<script") {
         let tag = &html[script.0..html[script.0..].find('>').unwrap() + script.0];

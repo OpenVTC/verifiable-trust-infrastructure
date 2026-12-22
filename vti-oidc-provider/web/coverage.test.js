@@ -35,6 +35,7 @@ function fakeRoot() {
       setAttribute(k, v) {
         this.attrs[k] = v;
       },
+      addEventListener() {},
     });
   return {
     nodes,
@@ -80,4 +81,6 @@ test("start wires the page: request, link, QR path, then the browser goes to res
   assert.equal(root.nodes["[data-oob-qr]"].attrs.src, `/signin/qr/${id}`);
   assert.match(root.nodes["[data-oob-link]"].attrs.href, /^https:\/\/link\.trustoverip\.org\//);
   assert.equal(root.nodes["[data-oob-prompt]"].hidden, false);
+  // The visible "Open on this device" link has the QR's target.
+  assert.equal(root.nodes["[data-oob-open]"].attrs.href, root.nodes["[data-oob-link]"].attrs.href);
 });

@@ -302,9 +302,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * Run one sign-in from the page's side.
  *
  * `ctx` is `{ serviceDid, linkHost, fetch, ui, navigate, sleep?, makeKey? }`;
- * `ui` has `status(text)`, `showRequest({ requestId, link, qrPath })` and
- * `showNumber(number)`. Resolves with `"resume"` once the page has gone to
- * [`RESUME_PATH`], or `"failed"` when the request could not be started.
+ * `ui` has `status(text)`, `showRequest({ requestId, link, qrPath })`,
+ * `showNumber(number)` and `expired()`. Resolves with `"resume"` once the page
+ * has gone to [`RESUME_PATH`], `"expired"` when the code ran out unscanned (the
+ * page offers a new one), or `"failed"` when the request could not be started.
  *
  * After the `redeem` long poll ends in anything but "still pending" (success,
  * a refusal of any kind, a lost response) the page goes to `/authorize/resume`,
@@ -324,26 +325,37 @@ export async function runSignIn(ctx) {
       link,
       qrPath: `/signin/qr/${started.requestId}`,
     });
-    ui.status("Waiting for your wallet.");
+    ui.status("Waiting for you to approve on your phone.");
   } catch (e) {
     ui.status(e instanceof Error ? e.message : "Sign-in could not start.");
     return "failed";
   }
+  let claimed = false;
   for (;;) {
     try {
       await send(ctx, OOB_TYPES.redeem, { requestId: started.requestId });
       break;
     } catch (e) {
       if (e instanceof OobError && e.code === "pending") {
-        if (typeof e.details.matchNumber === "string") ui.showNumber(e.details.matchNumber);
+        if (e.details.state === "claimed") claimed = true;
+        if (typeof e.details.matchNumber === "string") {
+          claimed = true;
+          ui.showNumber(e.details.matchNumber);
+        }
         continue;
       }
       if (e instanceof OobError && e.code === "rateLimited") {
         await wait(retryAfterMs(e));
         continue;
       }
-      // Approved, declined, expired, already used or unknown, or the response
-      // was lost: resume decides.
+      // A code nobody scanned ran out: nothing was decided, so there is
+      // nothing for resume to report. Offer a new one.
+      if (e instanceof OobError && e.code === "requestExpired" && !claimed) {
+        ui.expired();
+        return "expired";
+      }
+      // Approved, declined, expired after a scan, already used or unknown, or
+      // the response was lost: resume decides.
       break;
     }
   }
@@ -353,8 +365,10 @@ export async function runSignIn(ctx) {
 
 // ── The page ───────────────────────────────────────────────────────────────
 
-function pageUi(root) {
+/** The page's own words and controls. `env.reload` starts a new sign-in. */
+export function pageUi(root, env = {}) {
   const q = (selector) => root.querySelector(selector);
+  q("[data-oob-renew]").addEventListener("click", () => env.reload?.());
   return {
     status: (text) => {
       q("[data-oob-status]").textContent = text;
@@ -362,11 +376,21 @@ function pageUi(root) {
     showRequest: ({ requestId, link, qrPath }) => {
       q("[data-oob-request-id]").textContent = requestId;
       q("[data-oob-qr]").setAttribute("src", qrPath);
+      // The QR image is one link to the trigger link, the visible button is
+      // the other: the same target.
       q("[data-oob-link]").setAttribute("href", link);
+      q("[data-oob-open]").setAttribute("href", link);
+      q("[data-oob-open]").hidden = false;
       q("[data-oob-prompt]").hidden = false;
     },
     showNumber: (number) => {
       q("[data-oob-match-number]").textContent = number;
+    },
+    expired: () => {
+      q("[data-oob-prompt]").hidden = true;
+      q("[data-oob-status]").textContent =
+        "This code has expired because it was not scanned in time. Nothing was signed in.";
+      q("[data-oob-renew]").hidden = false;
     },
   };
 }
@@ -379,7 +403,7 @@ export function start(doc = globalThis.document) {
     serviceDid: root.dataset.serviceDid,
     linkHost: root.dataset.linkHost,
     fetch: (...args) => globalThis.fetch(...args),
-    ui: pageUi(root),
+    ui: pageUi(root, { reload: () => globalThis.location.reload() }),
     navigate: (path) => globalThis.location.assign(path),
   });
 }

@@ -7,3 +7,7 @@ code, strong { font-size: 1.1rem; }
 p { line-height: 1.5; }
 a { color: #1a56c4; }
 button { font: inherit; padding: 0.6rem 1rem; margin: 0.25rem 0.25rem 0.25rem 0; border-radius: 0.5rem; border: 1px solid #8a8a93; background: #fff; color: inherit; cursor: pointer; }
+.small { font-size: 0.85rem; color: #55555d; }
+a.button { display: inline-block; padding: 0.6rem 1rem; border-radius: 0.5rem; border: 1px solid #1a56c4; text-decoration: none; }
+details { margin: 1rem 0; }
+code { overflow-wrap: anywhere; }

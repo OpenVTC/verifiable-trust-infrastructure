@@ -3504,3 +3504,36 @@ async fn an_app_name_is_escaped_on_the_confirmation_page() {
         "{text}"
     );
 }
+
+// ── polish: the sign-in page ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_sign_in_page_names_the_application_and_has_a_visible_open_link() {
+    let op = op_with_app_name("Lakeside School");
+    let page = Browser::default().authorize(&op, &q(&[])).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let text = page.text();
+    assert!(text.contains("Lakeside School"), "{text}");
+    assert!(text.contains("data-oob-open"), "{text}");
+    assert!(text.contains("Open on this device"), "{text}");
+    assert!(
+        text.contains("The number will appear here after you scan"),
+        "{text}"
+    );
+    assert!(
+        text.contains("not a secret"),
+        "the request id is explained: {text}"
+    );
+    assert!(!text.contains("&ndash;"), "no bare dash: {text}");
+    assert!(text.contains("data-oob-renew"), "{text}");
+    // Without a name the client id is shown.
+    let plain = Browser::default()
+        .authorize(&op_plain(), &q(&[]))
+        .await
+        .text();
+    assert!(plain.contains(APP), "{plain}");
+}
+
+fn op_plain() -> Op {
+    op()
+}

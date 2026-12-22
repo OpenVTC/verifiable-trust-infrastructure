@@ -10,17 +10,20 @@
 </head>
 <body>
 <main id="signin" data-service-did="{{service_did}}" data-link-host="{{link_host}}">
-<h1>Sign in to {{service_name}}</h1>
+<h1>Sign in to {{app_name}}</h1>
+<p>{{app_name}} uses {{service_name}} to sign you in with your VTA.</p>
 <noscript>
-<p>Signing in with your wallet needs JavaScript in this browser: the page makes a one-time key and signs your request with it. Turn JavaScript on for this site and reload.</p>
+<p>Signing in with your VTA needs JavaScript in this browser: the page makes a one-time key and signs your request with it. Turn JavaScript on for this site and reload.</p>
 </noscript>
 <p data-oob-status role="status">Starting.</p>
 <section data-oob-prompt hidden>
-<p>Scan this code with your wallet, or open it on this device.</p>
-<a data-oob-link href="#"><img data-oob-qr alt="Sign-in code for your wallet" width="256" height="256"></a>
-<p>Request <code data-oob-request-id></code></p>
-<p>Number to enter in your wallet: <strong data-oob-match-number>&ndash;</strong></p>
+<p>Scan this code, or open it on this device, and approve on your phone in your wallet app (it holds your VTA sign-in).</p>
+<a data-oob-link href="#"><img data-oob-qr alt="Sign-in code to scan with your phone" width="256" height="256"></a>
+<p><a data-oob-open class="button" href="#">Open on this device</a></p>
+<p>Number to enter on your phone: <strong data-oob-match-number>The number will appear here after you scan</strong></p>
+<p class="small">Reference for this sign-in: <code data-oob-request-id></code>. It is not a secret; it only tells this attempt apart if you ask for help.</p>
 </section>
+<p><button type="button" data-oob-renew hidden>Get a new code</button></p>
 </main>
 </body>
 </html>

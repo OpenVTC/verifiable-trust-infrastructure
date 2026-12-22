@@ -205,6 +205,7 @@ function harness(redeems) {
         shown.request = r;
       },
       showNumber: (n) => shown.numbers.push(n),
+      expired: () => shown.status.push("EXPIRED"),
     },
     navigate: (p) => navigated.push(p),
     sleep: async () => {},
@@ -245,7 +246,7 @@ test("a lost redeem response goes to resume", async () => {
 });
 
 test("a redeem answered as already used or unknown goes to resume", async () => {
-  for (const code of ["alreadyDecided", "requestNotFound", "declined", "requestExpired"]) {
+  for (const code of ["alreadyDecided", "requestNotFound", "declined"]) {
     const h = harness([refusal(code, {})]);
     assert.equal(await runSignIn(h.ctx), "resume", code);
     assert.deepEqual(h.navigated, [RESUME_PATH], code);
@@ -281,4 +282,72 @@ test("a request answer in a shape the page cannot read is not shown", async () =
   assert.equal(await runSignIn(h.ctx), "failed");
   assert.equal(h.shown.request, null);
   await assert.rejects(openRequest({ ...h.ctx, key: await generateSessionKey() }), /shape/);
+});
+
+// ── polish: the page's words and actions ──
+
+import * as page from "./signin.js";
+
+function fakeRoot() {
+  const nodes = {};
+  const node = (name) => {
+    nodes[name] ??= {
+      hidden: true,
+      textContent: "",
+      attrs: {},
+      listeners: {},
+      setAttribute(k, v) {
+        this.attrs[k] = v;
+      },
+      addEventListener(ev, fn) {
+        this.listeners[ev] = fn;
+      },
+    };
+    return nodes[name];
+  };
+  return { nodes, querySelector: (sel) => node(sel) };
+}
+
+test("the QR and the visible open link carry the same trigger link", () => {
+  const root = fakeRoot();
+  const ui = page.pageUi(root, { reload: () => {} });
+  ui.showRequest({ requestId: ID, link: "https://link.example/t#x", qrPath: `/signin/qr/${ID}` });
+  assert.equal(root.nodes["[data-oob-link]"].attrs.href, "https://link.example/t#x");
+  assert.equal(root.nodes["[data-oob-open]"].attrs.href, "https://link.example/t#x");
+  assert.equal(root.nodes["[data-oob-open]"].hidden, false);
+});
+
+test("no page string says a bare 'wallet'", async () => {
+  const h = harness([refusal("pending", { state: "pending" }), reply(200, { payload: {} })]);
+  await runSignIn(h.ctx);
+  for (const s of h.shown.status) assert.doesNotMatch(s, /wallet/i, s);
+});
+
+test("a code that expires unscanned shows the notice and a way to get a new one", async () => {
+  const h = harness([refusal("requestExpired", {})]);
+  h.ctx.ui.expired = () => h.shown.status.push("EXPIRED");
+  assert.equal(await runSignIn(h.ctx), "expired");
+  assert.deepEqual(h.navigated, []);
+  assert.equal(h.shown.status.at(-1), "EXPIRED");
+});
+
+test("a request that expired after the number was shown still goes to resume", async () => {
+  const h = harness([
+    refusal("pending", { state: "claimed", matchNumber: "42" }),
+    refusal("requestExpired", {}),
+  ]);
+  h.ctx.ui.expired = () => assert.fail("not an unscanned code");
+  assert.equal(await runSignIn(h.ctx), "resume");
+  assert.deepEqual(h.navigated, [RESUME_PATH]);
+});
+
+test("the expired notice shows the renew button, which reloads the page", () => {
+  const root = fakeRoot();
+  let reloaded = 0;
+  const ui = page.pageUi(root, { reload: () => reloaded++ });
+  ui.expired();
+  assert.equal(root.nodes["[data-oob-renew]"].hidden, false);
+  assert.match(root.nodes["[data-oob-status]"].textContent, /expired/i);
+  root.nodes["[data-oob-renew]"].listeners.click();
+  assert.equal(reloaded, 1);
 });

@@ -344,6 +344,7 @@ async fn authorize_inner(
     }
     let settings = st.settings();
     let mut response = crate::signin::page_response(
+        client.display_name(),
         &settings.service_name,
         &settings.service_did,
         &settings.link_host,
