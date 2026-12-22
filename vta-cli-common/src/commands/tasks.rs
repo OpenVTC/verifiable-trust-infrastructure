@@ -755,7 +755,8 @@ mod tests {
     #[tokio::test]
     async fn vtc_tasks_reads_both_entry_forms_of_a_discovery_answer() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        const VTC_DID: &str = "did:webvh:QmTest:vtc.example.com";
+        // The fake community signs its replies as this did:key.
+        const VTC_DID: &str = vtc_client::test_support::CLASSICAL_DID;
 
         let signing = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         let did = format!(
@@ -811,6 +812,14 @@ mod tests {
                         }
                     }
                 }
+                let body_at = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map_or(buf.len(), |i| i + 4);
+                let reply = vtc_client::test_support::FakeVtc::classical()
+                    .await
+                    .seal(&buf[body_at..], &reply)
+                    .await;
                 let _ = sock
                     .write_all(
                         format!(

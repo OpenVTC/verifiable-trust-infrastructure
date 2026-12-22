@@ -1460,7 +1460,7 @@ mod tests {
     use vti_mcp_common::guard::{ConfirmLevel, Guard};
     use vti_mcp_common::observability::Recorder;
 
-    const VTC_DID: &str = "did:web:vtc.example.com";
+    const VTC_DID: &str = "did:key:z6MkuEUybFgDhSyrmvPMUbezRNH8hHdv8PYpg6PsTcrLXswS";
 
     /// Every URI a workflow sends is pinned, so none can be refused unsent.
     #[test]
@@ -1534,6 +1534,10 @@ mod tests {
                     request.extend_from_slice(&chunk[..n]);
                 }
                 request.truncate(length);
+                let body = vtc_client::test_support::FakeVtc::classical()
+                    .await
+                    .seal(&request, &body)
+                    .await;
                 received.push(serde_json::from_slice::<Value>(&request).unwrap());
                 sock.write_all(
                     format!(

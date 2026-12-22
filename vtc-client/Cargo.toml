@@ -34,6 +34,17 @@ didcomm = ["vta-sdk/client", "vta-sdk/didcomm"]
 # session rather than replacing it (VTI #803/#810).
 tsp = ["didcomm", "vta-sdk/tsp"]
 
+# `test_support::FakeVtc`: a community that signs its replies, for the tests of
+# crates that stand a fake one up on a loopback port. A client believes an HTTPS
+# answer only when it is signed as the community, so an unsigned fake no longer
+# does. Off by default; not for production builds.
+test-support = [
+  "dep:affinidi-data-integrity",
+  "dep:affinidi-secrets-resolver",
+  "dep:affinidi-did-resolver-cache-sdk",
+  "dep:uuid",
+]
+
 [dependencies]
 # Reuses the VTA SDK's challenge-response auth (audience-agnostic) and the
 # published join-request protocol types. `session` gates `auth_light` +
@@ -68,11 +79,22 @@ thiserror = { workspace = true }
 # The portal origin a wallet sign-in request presents (`signin`).
 url = { workspace = true }
 affinidi-time = { workspace = true }
+# Only with the `test-support` feature (see there).
+affinidi-data-integrity = { workspace = true, optional = true }
+affinidi-secrets-resolver = { workspace = true, optional = true }
+affinidi-did-resolver-cache-sdk = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 # A room read waits out a short `Retry-After` before asking again (`rooms::room_task`).
 tokio = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+# The fake community that signs replies in tests (`reply` tests): a
+# `did:key` for the classical case, a seeded DID document for the hybrid one.
+affinidi-data-integrity = { workspace = true }
+affinidi-secrets-resolver = { workspace = true }
+affinidi-did-resolver-cache-sdk = { workspace = true }
+uuid = { workspace = true }
 
 [lints]
 workspace = true

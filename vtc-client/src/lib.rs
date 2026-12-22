@@ -40,6 +40,21 @@
 //! idempotency key and reply-proof verification. A second copy of that here
 //! would be a second thing to keep correct.
 //!
+//! ## HTTPS replies are verified
+//!
+//! A reply over HTTPS is believed only if its proof checks out ([`ReplyRefusal`]
+//! says how it can fail): every proof in it verifies, it was made with the
+//! `authentication` key of **this client's own community DID** (not another
+//! DID's), its `threadId` is the id of the document this client sent, and its
+//! cryptosuite is one of [`ACCEPTED_SUITES`] (`eddsa-jcs-2022` alone, or that
+//! with `mldsa44-jcs-2024` as a set in which every member must verify). Anything
+//! else is [`VtcError::UnverifiedReply`], a refusal rather than a degraded read,
+//! and an error reply is held to the same rule so a forged refusal cannot steer a
+//! fallback. The DID is resolved through the SDK's resolver
+//! ([`VtcClient::with_reply_resolver`] supplies another). Before this check
+//! existed, **HTTPS replies were not verified**; the session transports always
+//! were, by `VtaClient`.
+//!
 //! ## Any DID method can be the holder
 //!
 //! [`VtcClient::submit_join_as`] takes a [`HolderKey`] and so signs as any DID
@@ -107,12 +122,16 @@ mod connect;
 pub mod elections;
 pub mod git_ns;
 pub mod members;
+mod reply;
 pub mod rooms;
 mod send;
 pub mod signin;
 pub mod step_up;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use connect::SessionIdentity;
+pub use reply::{ACCEPTED_SUITES, ReplyRefusal};
 pub use send::{VtcTransport, supported_type_uris};
 
 /// The Trust Task type URI of each admin verb this client sends as a signed
@@ -429,6 +448,22 @@ pub enum VtcError {
     Refused {
         /// The `trust-task-error` document, serialized.
         document: String,
+    },
+    /// A reply received over HTTPS was not believed: it carries no proof that
+    /// verifies as the community's DID, or it is not the answer to the request
+    /// that was sent. The reply was discarded; `reason` says which rule failed.
+    ///
+    /// Not a refusal by the community. A caller must not read it as "the
+    /// request did not happen": the community may have acted before the answer
+    /// was lost or altered, so check state before sending it again.
+    #[error("the reply from {vtc_did} (HTTP {status}) was not believed: {reason}")]
+    UnverifiedReply {
+        /// The community this client is bound to.
+        vtc_did: String,
+        /// The HTTP status the reply came with.
+        status: u16,
+        /// The rule the reply failed.
+        reason: ReplyRefusal,
     },
     /// The operation was not refused: it needs other administrators'
     /// approval, and the VTC parked it in its action list
@@ -820,6 +855,9 @@ pub struct VtcClient {
     ///
     /// Never printed: `VtcClient`'s `Debug` reports only whether one is held.
     signer: Option<HolderKey>,
+    /// Where the keys a reply's proof names are resolved, when not the
+    /// process's shared resolver ([`with_reply_resolver`](Self::with_reply_resolver)).
+    reply_resolver: Option<vta_sdk::trust_task_proof::TrustTaskVmResolver>,
     /// A messaging session to the VTC, when this client has one.
     ///
     /// Present only on a client built by [`connect_didcomm`](Self::connect_didcomm)
@@ -905,6 +943,7 @@ impl VtcClient {
             base_url,
             vtc_did: vtc_did.to_string(),
             signer: Some(signer),
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -925,6 +964,7 @@ impl VtcClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             vtc_did: vtc_did.to_string(),
             signer: Some(key),
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -949,6 +989,7 @@ impl VtcClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             vtc_did: vtc_did.to_string(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -1052,6 +1093,7 @@ impl VtcClient {
                 .to_string(),
             vtc_did: vtc_did.to_string(),
             signer,
+            reply_resolver: None,
             documents: Some(documents),
             session_did: Some(client_did.to_string()),
         }
@@ -1170,6 +1212,7 @@ impl VtcClient {
         declared: &[trust_tasks_rs::DeclaredErrorCode],
         max_bytes: usize,
     ) -> Result<serde_json::Value, VtcError> {
+        let request_id = reply::request_id_of_text(&doc)?;
         let resp = self
             .http
             .post(format!("{}/trust-tasks", self.base_url))
@@ -1185,6 +1228,9 @@ impl VtcClient {
                 body: e.to_string(),
             })?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
+        // Before anything in the body is read: over HTTPS nothing else says the
+        // community wrote it (see `reply`).
+        self.verify_https_reply(&request_id, status, &text).await?;
         let response_doc: trust_tasks_rs::TrustTask<serde_json::Value> =
             match serde_json::from_str(&text) {
                 Ok(d) => d,
@@ -2693,6 +2739,7 @@ mod tests {
             base_url: "https://vtc.example.com/v1".into(),
             vtc_did: "did:web:vtc.example.com".into(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -2747,6 +2794,7 @@ mod tests {
             base_url: "https://vtc.example.com/v1".into(),
             vtc_did: "did:web:vtc.example.com".into(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -2825,6 +2873,7 @@ mod tests {
             base_url: "https://vtc.example.com/v1".into(),
             vtc_did: "did:web:vtc.example.com".into(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]

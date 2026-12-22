@@ -91,6 +91,8 @@ thiserror = { workspace = true }
 qrcode = { workspace = true }
 
 [dev-dependencies]
+# Signs the fake community's replies; a client refuses an unsigned one.
+vtc-client = { path = "../vtc-client", features = ["test-support"] }
 # `test-util` for `#[tokio::test(start_paused = true)]`: the consent loop sleeps
 # between polls, and a paused clock lets its tests assert the poll/stop
 # behaviour without spending the real interval on every run.

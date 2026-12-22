@@ -231,7 +231,8 @@ async fn git_ns_tasks_answer_over_https() {
     let (did, key) = did_key_from_seed(0x63);
     seed(&mock.vtc.state, &did).await;
     // No session and no token: each task is signed with the key and posted.
-    let client = VtcClient::anonymous(&format!("{}/v1", mock.base_url()), TEST_VTC_DID);
+    let client = VtcClient::anonymous(&format!("{}/v1", mock.base_url()), TEST_VTC_DID)
+        .with_reply_resolver(mock.vtc.reply_resolver().await);
     let holder = HolderKey::from_did_key(&did, &key).unwrap();
 
     bind_view_refuse_unbind(&client, &holder, "HTTPS").await;

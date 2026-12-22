@@ -1207,7 +1207,7 @@ mod tests {
             "Alpha",
             "alpha",
             &CommunityIdentity::Fresh,
-            Some("did:webvh:QmVtc:vtc.example.com"),
+            Some(vtc_client::test_support::CLASSICAL_DID),
             None,
             false,
         )
@@ -1255,7 +1255,7 @@ mod tests {
             &mut config,
             &store,
             "alpha",
-            Some("did:webvh:QmVtc:vtc.example.com"),
+            Some(vtc_client::test_support::CLASSICAL_DID),
             Some("did:webvh:QmCommunityVta:vta.example.com"),
             Some(&base),
         )
@@ -1273,7 +1273,7 @@ mod tests {
         let c = &config.communities["alpha"];
         assert_eq!(
             c.vtc_did.as_deref(),
-            Some("did:webvh:QmVtc:vtc.example.com")
+            Some(vtc_client::test_support::CLASSICAL_DID)
         );
         assert_eq!(
             c.vta_did.as_deref(),
@@ -1303,27 +1303,33 @@ mod tests {
     /// Answer `acl/swap-key/0.1` on `server`: success (`accept`), or the
     /// refusal a VTC sends when the link proof does not verify.
     async fn mock_swap(server: &wiremock::MockServer, accept: bool) {
+        use wiremock::Mock;
         use wiremock::matchers::{body_string_contains, method, path};
-        use wiremock::{Mock, ResponseTemplate};
         let reply = if accept {
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "id": "urn:uuid:22222222-2222-2222-2222-222222222222",
-                "type": "https://trusttasks.org/spec/acl/swap-key/0.1#response",
-                "payload": {
-                    "entry": { "subject": "did:key:z6MkNew", "role": "admin" },
-                    "previousSubject": "did:key:z6MkOld",
-                },
-            }))
+            crate::signed_replies::Signed::new(
+                200,
+                serde_json::json!({
+                    "id": "urn:uuid:22222222-2222-2222-2222-222222222222",
+                    "type": "https://trusttasks.org/spec/acl/swap-key/0.1#response",
+                    "payload": {
+                        "entry": { "subject": "did:key:z6MkNew", "role": "admin" },
+                        "previousSubject": "did:key:z6MkOld",
+                    },
+                }),
+            )
         } else {
-            ResponseTemplate::new(403).set_body_json(serde_json::json!({
-                "id": "urn:uuid:33333333-3333-3333-3333-333333333333",
-                "type": "https://trusttasks.org/spec/trust-task-error/0.6",
-                "payload": {
-                    "code": "acl/swap-key:linkProofInvalid",
-                    "message": "the link proof is not signed by newSubject",
-                    "retryable": false,
-                },
-            }))
+            crate::signed_replies::Signed::new(
+                403,
+                serde_json::json!({
+                    "id": "urn:uuid:33333333-3333-3333-3333-333333333333",
+                    "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+                    "payload": {
+                        "code": "acl/swap-key:linkProofInvalid",
+                        "message": "the link proof is not signed by newSubject",
+                        "retryable": false,
+                    },
+                }),
+            )
         };
         Mock::given(method("POST"))
             .and(path("/v1/trust-tasks"))
@@ -1355,7 +1361,7 @@ mod tests {
             "Alpha",
             "alpha",
             &CommunityIdentity::Fresh,
-            Some("did:webvh:QmVtc:vtc.example.com"),
+            Some(vtc_client::test_support::CLASSICAL_DID),
             None,
             false,
         )
@@ -1439,7 +1445,7 @@ mod tests {
                 name: "Alpha".into(),
                 context_id: None,
                 vta_did: vta_did.map(str::to_string),
-                vtc_did: Some("did:webvh:QmVtc:vtc.example.com".into()),
+                vtc_did: Some(vtc_client::test_support::CLASSICAL_DID.into()),
             },
         );
         (config, did)
@@ -1519,7 +1525,7 @@ mod tests {
             .store_pending_vta_binding(&rotation_slot(&key), &new_did, &new_key)
             .unwrap();
         let target = crate::vtc::VtcTarget {
-            did: "did:webvh:QmVtc:vtc.example.com".into(),
+            did: vtc_client::test_support::CLASSICAL_DID.into(),
             base: format!("{}/v1", server.uri()),
         };
         let adopted = recover_rotation(&store, &key, &target).await.unwrap();

@@ -256,6 +256,7 @@ impl VtcClient {
             vta_sdk::trust_task_sign::build_signed_with(type_uri, payload, key, &self.vtc_did)
                 .await
                 .map_err(|e| VtcError::Signing(e.to_string()))?;
+        let request_id = crate::reply::request_id_of_text(&doc)?;
         let resp = self
             .http
             .post(format!("{}/trust-tasks", self.base_url))
@@ -273,6 +274,7 @@ impl VtcClient {
                 body: e.to_string(),
             })?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
+        self.verify_https_reply(&request_id, status, &text).await?;
         let body: Value = serde_json::from_str(&text).map_err(|_| VtcError::Http {
             status,
             body: text.clone(),

@@ -234,6 +234,7 @@ impl VtcClient {
     /// # Errors
     /// [`VtcError::Http`] for a refusal, carrying the `trust-task-error` document as its body.
     pub async fn send_signed_document(&self, document: &Value) -> Result<Value, VtcError> {
+        let request_id = crate::reply::request_id(document)?;
         let resp = self
             .http
             .post(format!("{}/trust-tasks", self.base_url))
@@ -243,6 +244,8 @@ impl VtcClient {
             .await?;
         let status = resp.status();
         let text = resp.text().await?;
+        self.verify_https_reply(&request_id, status.as_u16(), &text)
+            .await?;
         if !status.is_success() {
             return Err(VtcError::Http {
                 status: status.as_u16(),

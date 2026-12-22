@@ -123,7 +123,8 @@ async fn vetting_admin_verbs_round_trip() {
 
     let client = VtcClient::connect(&base, &vtc_did(&mock).await, &admin, &private_key_multibase)
         .await
-        .expect("connect");
+        .expect("connect")
+        .with_reply_resolver(mock.vtc.reply_resolver().await);
 
     // Grant converges: the second call returns the first grant.
     let grant = |payload: serde_json::Value| {
@@ -219,7 +220,8 @@ async fn connect_then_list_members_round_trips() {
 
     let client = VtcClient::connect(&base, &vtc_did(&mock).await, &did, &private_key_multibase)
         .await
-        .expect("connect must authenticate against a live VTC");
+        .expect("connect must authenticate against a live VTC")
+        .with_reply_resolver(mock.vtc.reply_resolver().await);
 
     // An authenticated admin read. A fresh community has no members; the point
     // is that the call is *accepted* — a missing Trust-Task header would be a
@@ -256,7 +258,8 @@ async fn join_queue_reads_and_decide_reaches_the_handler() {
 
     let client = VtcClient::connect(&base, &vtc_did(&mock).await, &did, &private_key_multibase)
         .await
-        .expect("connect");
+        .expect("connect")
+        .with_reply_resolver(mock.vtc.reply_resolver().await);
 
     let queue = client
         .list_join_requests(Some("pending"))
@@ -308,7 +311,8 @@ async fn submit_join_signs_and_gets_a_verdict() {
 
     // No token: an applicant is by definition not yet a member. The client is
     // built with the VTC's real DID because the document is addressed to it.
-    let client = VtcClient::anonymous(&base, vtc_service::test_support::TEST_VTC_DID);
+    let client = VtcClient::anonymous(&base, vtc_service::test_support::TEST_VTC_DID)
+        .with_reply_resolver(mock.vtc.reply_resolver().await);
 
     let body = vtc_client::join_requests::JoinRequestSubmitBody {
         vp: serde_json::json!({
@@ -353,7 +357,8 @@ async fn submitted_request_is_attributed_to_the_signing_did() {
         .await
         .expect("seed admin acl row");
 
-    let applicant = VtcClient::anonymous(&base, vtc_service::test_support::TEST_VTC_DID);
+    let applicant = VtcClient::anonymous(&base, vtc_service::test_support::TEST_VTC_DID)
+        .with_reply_resolver(mock.vtc.reply_resolver().await);
     let body = vtc_client::join_requests::JoinRequestSubmitBody {
         vp: serde_json::json!({
             "type": "VerifiablePresentation",
@@ -376,7 +381,8 @@ async fn submitted_request_is_attributed_to_the_signing_did() {
         &admin_key,
     )
     .await
-    .expect("admin connect");
+    .expect("admin connect")
+    .with_reply_resolver(mock.vtc.reply_resolver().await);
     let queue = admin
         .list_join_requests(Some("pending"))
         .await
@@ -456,6 +462,7 @@ async fn admin_client(mock: &MockVtc, seed: u8) -> VtcClient {
     VtcClient::connect(&base, &vtc_did(mock).await, &did, &private_key_multibase)
         .await
         .expect("connect")
+        .with_reply_resolver(mock.vtc.reply_resolver().await)
 }
 
 /// `upload_policy` sends the canonical `policy/upsert/0.3` body the VTC's

@@ -276,6 +276,8 @@ fn session_reply(
 mod tests {
     use super::*;
     use crate::HolderKey;
+    use crate::ReplyRefusal;
+    use crate::test_support::FakeVtc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const VTC_DID: &str = "did:web:vtc.example.com";
@@ -408,29 +410,29 @@ mod tests {
         (head, body)
     }
 
-    /// A one-request VTC that answers the given `#response` document and hands
-    /// back what it received.
-    async fn one_shot_vtc(
-        reply_type: &str,
-        reply_payload: Value,
-    ) -> (String, tokio::task::JoinHandle<(String, Value)>) {
+    /// How a one-request VTC answers: given the request it received, the HTTP
+    /// status and body to send.
+    type Responder = Box<
+        dyn FnOnce(
+                Value,
+            )
+                -> std::pin::Pin<Box<dyn std::future::Future<Output = (u16, String)> + Send>>
+            + Send,
+    >;
+
+    /// A one-request VTC on a loopback port: `respond` writes the answer to
+    /// the request it reads, and the head and document received are handed back.
+    async fn serve_once(respond: Responder) -> (String, tokio::task::JoinHandle<(String, Value)>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let reply = serde_json::json!({
-            "id": "urn:uuid:4d2c3f4e-1b2a-4c3d-8e9f-0a1b2c3d4e5f",
-            "type": reply_type,
-            "issuer": VTC_DID,
-            "issuedAt": "2026-11-06T00:00:00Z",
-            "payload": reply_payload,
-        })
-        .to_string();
         let served = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let (head, body) = read_request(&mut sock).await;
             let document: Value = serde_json::from_slice(&body).expect("a JSON request body");
+            let (status, reply) = respond(document.clone()).await;
             sock.write_all(
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 )
                 .as_bytes(),
@@ -441,6 +443,31 @@ mod tests {
             (head, document)
         });
         (format!("http://127.0.0.1:{port}/v1"), served)
+    }
+
+    /// A one-request VTC that answers the given `#response` document, signed
+    /// as the community ([`FakeVtc::classical`]) and threaded to the request,
+    /// and hands back what it received.
+    async fn one_shot_vtc(
+        reply_type: &str,
+        reply_payload: Value,
+    ) -> (String, tokio::task::JoinHandle<(String, Value)>) {
+        let reply_type = reply_type.trim_end_matches("#response").to_string();
+        serve_once(Box::new(move |request| {
+            Box::pin(async move {
+                let vtc = FakeVtc::classical().await;
+                let thread = request["id"].as_str().unwrap().to_string();
+                let answer = vtc.answer(&reply_type, &thread, reply_payload).await;
+                (200, answer.to_string())
+            })
+        }))
+        .await
+    }
+
+    /// A client of the community [`FakeVtc::classical`] is, for `base`.
+    async fn client_of(base: &str, key: HolderKey) -> VtcClient {
+        let vtc = FakeVtc::classical().await;
+        vtc.trusted_by(VtcClient::with_key(base, &vtc.did, key))
     }
 
     #[tokio::test]
@@ -523,7 +550,7 @@ mod tests {
             serde_json::json!({ "group": { "groupId": "g1" } }),
         )
         .await;
-        let client = VtcClient::with_key(&base, VTC_DID, key);
+        let client = client_of(&base, key).await;
         assert_eq!(client.transport(), Some(VtcTransport::Https));
 
         let payload = serde_json::json!({
@@ -546,41 +573,31 @@ mod tests {
         assert_eq!(document["type"], GROUPS_CREATE);
         assert_eq!(document["payload"], payload);
         assert_eq!(document["issuer"], did);
-        assert_eq!(document["recipient"], VTC_DID);
+        assert_eq!(document["recipient"], FakeVtc::classical().await.did);
         assert!(document["proof"].is_object(), "the document is signed");
     }
 
     #[tokio::test]
     async fn a_declared_not_found_is_typed() {
         let (_, key) = holder();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let refusal = serde_json::json!({
-            "id": "urn:uuid:4d2c3f4e-1b2a-4c3d-8e9f-0a1b2c3d4e50",
-            "type": "https://trusttasks.org/spec/trust-task-error/0.3",
-            "issuer": VTC_DID,
-            "issuedAt": "2026-11-06T00:00:00Z",
-            "payload": {
-                "code": "vtc/groups/show:notFound",
-                "message": "no such group",
-                "details": { "reason": "notFound" }
-            },
-        })
-        .to_string();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = read_request(&mut sock).await;
-            sock.write_all(
-                format!(
-                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
-                    refusal.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        });
-        let client = VtcClient::with_key(&format!("http://127.0.0.1:{port}/v1"), VTC_DID, key);
+        let (base, _) = serve_once(Box::new(|request| {
+            Box::pin(async move {
+                let vtc = FakeVtc::classical().await;
+                let mut refusal = vtc.reply(
+                    "https://trusttasks.org/spec/trust-task-error/0.3",
+                    request["id"].as_str().unwrap(),
+                    serde_json::json!({
+                        "code": "vtc/groups/show:notFound",
+                        "message": "no such group",
+                        "details": { "reason": "notFound" }
+                    }),
+                );
+                refusal["type"] = "https://trusttasks.org/spec/trust-task-error/0.3".into();
+                (404, vtc.sign(refusal).await.to_string())
+            })
+        }))
+        .await;
+        let client = client_of(&base, key).await;
         let err = client
             .send_task(
                 "https://trusttasks.org/spec/vtc/groups/show/0.1",
@@ -592,6 +609,153 @@ mod tests {
             matches!(err, VtcError::NotFound { ref code, .. } if code == "vtc/groups/show:notFound"),
             "{err}"
         );
+    }
+
+    /// Over HTTPS nothing but the proof says who wrote the answer, so an answer
+    /// that is unsigned, altered, by another community or to another request is
+    /// refused as [`VtcError::UnverifiedReply`] and its payload never returned.
+    #[tokio::test]
+    async fn a_forged_https_reply_is_refused() {
+        let payload = || serde_json::json!({ "items": [{ "did": "did:example:forged" }] });
+        let cases: Vec<(&str, ReplyRefusal, Responder)> = vec![
+            (
+                "unsigned",
+                ReplyRefusal::Unsigned,
+                Box::new(move |request| {
+                    Box::pin(async move {
+                        let vtc = FakeVtc::classical().await;
+                        let reply =
+                            vtc.reply(MEMBERS_LIST, request["id"].as_str().unwrap(), payload());
+                        (200, reply.to_string())
+                    })
+                }),
+            ),
+            (
+                "altered after signing",
+                ReplyRefusal::BadProof(String::new()),
+                Box::new(move |request| {
+                    Box::pin(async move {
+                        let vtc = FakeVtc::classical().await;
+                        let mut reply = vtc
+                            .answer(
+                                MEMBERS_LIST,
+                                request["id"].as_str().unwrap(),
+                                serde_json::json!({ "items": [] }),
+                            )
+                            .await;
+                        reply["payload"] = payload();
+                        (200, reply.to_string())
+                    })
+                }),
+            ),
+            (
+                "signed by another community",
+                ReplyRefusal::WrongSigner {
+                    signer: String::new(),
+                },
+                Box::new(move |request| {
+                    Box::pin(async move {
+                        let other = FakeVtc::classical_seeded(0x66).await;
+                        let reply = other
+                            .answer(MEMBERS_LIST, request["id"].as_str().unwrap(), payload())
+                            .await;
+                        (200, reply.to_string())
+                    })
+                }),
+            ),
+            (
+                "a genuine answer to an earlier request",
+                ReplyRefusal::NotThisRequest {
+                    expected: String::new(),
+                    got: None,
+                },
+                Box::new(move |_| {
+                    Box::pin(async move {
+                        let vtc = FakeVtc::classical().await;
+                        let reply = vtc
+                            .answer(MEMBERS_LIST, "urn:uuid:earlier", payload())
+                            .await;
+                        (200, reply.to_string())
+                    })
+                }),
+            ),
+            (
+                "not a document",
+                ReplyRefusal::NotADocument,
+                Box::new(|_| Box::pin(async { (200, "{}".to_string()) })),
+            ),
+        ];
+        for (name, expected, respond) in cases {
+            let (_, key) = holder();
+            let (base, _) = serve_once(respond).await;
+            let client = client_of(&base, key).await;
+            let err = client
+                .send_task(MEMBERS_LIST, serde_json::json!({}))
+                .await
+                .expect_err(name);
+            let VtcError::UnverifiedReply { reason, status, .. } = err else {
+                panic!("{name}: {err}");
+            };
+            assert_eq!(status, 200, "{name}");
+            assert_eq!(
+                std::mem::discriminant(&reason),
+                std::mem::discriminant(&expected),
+                "{name}: {reason}"
+            );
+        }
+    }
+
+    /// A refusal decides what a caller does next, so a forged one is refused
+    /// like a forged success: it must not become a typed `NotFound`.
+    #[tokio::test]
+    async fn a_forged_https_refusal_is_not_believed() {
+        let (_, key) = holder();
+        let (base, _) = serve_once(Box::new(|request| {
+            Box::pin(async move {
+                let vtc = FakeVtc::classical().await;
+                let mut refusal = vtc.reply(
+                    "https://trusttasks.org/spec/trust-task-error/0.3",
+                    request["id"].as_str().unwrap(),
+                    serde_json::json!({
+                        "code": "vtc/groups/show:notFound",
+                        "message": "no such group",
+                        "details": { "reason": "notFound" }
+                    }),
+                );
+                refusal["type"] = "https://trusttasks.org/spec/trust-task-error/0.3".into();
+                (404, refusal.to_string())
+            })
+        }))
+        .await;
+        let client = client_of(&base, key).await;
+        let err = client
+            .send_task(
+                "https://trusttasks.org/spec/vtc/groups/show/0.1",
+                serde_json::json!({ "groupId": "grp_0123456789abcdef" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, VtcError::UnverifiedReply { status: 404, .. }),
+            "{err}"
+        );
+    }
+
+    /// A failure that is not a document, such as a proxy's `502`, stays the
+    /// plain HTTP error it was.
+    #[tokio::test]
+    async fn a_non_document_failure_is_still_an_http_error() {
+        let (_, key) = holder();
+        let (base, _) = serve_once(Box::new(|_| {
+            Box::pin(async { (502, "bad gateway".to_string()) })
+        }))
+        .await;
+        let client = client_of(&base, key).await;
+        let err = client
+            .send_task(MEMBERS_LIST, serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VtcError::Http { status: 502, .. }), "{err}");
     }
 
     #[tokio::test]
@@ -611,7 +775,7 @@ mod tests {
             }),
         )
         .await;
-        let client = VtcClient::with_key(&base, VTC_DID, key);
+        let client = client_of(&base, key).await;
         let answer = client.discover(&["vtc/*"]).await.unwrap();
         assert_eq!(
             supported_type_uris(&answer),

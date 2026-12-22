@@ -85,7 +85,9 @@ async fn community() -> TestVtc {
 }
 
 async fn connect_as_cnm(mock: &MockVtc, did: &str, key: &str) -> Result<VtcClient, VtcError> {
-    VtcClient::connect(&format!("{}/v1", mock.base_url()), VTC_DID, did, key).await
+    let client = VtcClient::connect(&format!("{}/v1", mock.base_url()), VTC_DID, did, key).await?;
+    // The replies it reads are checked against the VTC's own key.
+    Ok(client.with_reply_resolver(mock.vtc.reply_resolver().await))
 }
 
 /// `cnm audit verify`: authenticate with the VTC's DID as the audience, then
