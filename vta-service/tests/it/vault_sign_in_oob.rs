@@ -2613,7 +2613,7 @@ async fn an_unanswered_or_uncollected_remote_key_change_expires() {
     );
 
     // A decision the browser never collected lapses too.
-    let other = prf_sealed_enrolment(&prf_sealed_key(0x71).0);
+    let other = prf_sealed_enrolment(&prf_sealed_key(0x7a).0);
     let other_digest = uv_key_change_digest(&did_for_seed(DEVICE_SEED).0, &other).unwrap();
     let (_, b) = remote_change(&app, &other).await;
     assert!(b.to_string().contains("uvKeyChangePending"), "{b}");

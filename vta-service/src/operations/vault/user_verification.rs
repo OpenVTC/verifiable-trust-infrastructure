@@ -568,6 +568,15 @@ pub async fn verify(
         _ => None,
     });
     let kind = if enrolled_uv_did == Some(signer.as_str()) {
+        // A UV key that is the device's own transport key is no second
+        // factor: anything holding the device key could approve. Enrolment
+        // refuses one now; a binding stored before that is refused here.
+        if uv_key.is_some_and(|k| k.enrolment.is_device_key(device_did)) {
+            return Err(invalid(
+                "the device's enrolled user-verification key is its own transport key, which \
+                 verifies no user; enrol a separate user-verification key",
+            ));
+        }
         if !matches!(view.evidence, Evidence::None) {
             return Err(invalid(
                 "a decision by the device's user-verification key carries no evidence",
@@ -1078,6 +1087,36 @@ mod form_one_tests {
         let f = fixture(|b| b.wiped_at = Some("2026-12-02T00:00:00Z".into())).await;
         let d = f.decision(|_| {}).await;
         refused_for(f.verify(&d).await, "disabled");
+    }
+
+    /// A binding stored before enrolment refused it, whose UV key is the
+    /// device's own transport key, approves nothing.
+    #[tokio::test]
+    async fn a_uv_key_that_is_the_devices_own_key_is_refused_at_use() {
+        let (device, device_key) = ed25519(DEVICE_SEED);
+        let f = fixture(|b| {
+            b.uv_key = Some(UvKey {
+                enrolment: serde_json::from_value(json!({
+                    "kind": "prfSealedKey",
+                    "did": device,
+                    "hardwareBacked": false,
+                    "biometricGated": false,
+                }))
+                .unwrap(),
+                enrolled_at: "2026-12-01T00:00:00Z".into(),
+            });
+        })
+        .await;
+        let mut f = f;
+        f.uv_did = f.device.clone();
+        f.uv = device_key;
+        let d = f.decision(|_| {}).await;
+        let r = f.verify(&d).await;
+        assert!(
+            matches!(&r, Err(e) if e.security_alert()),
+            "an alerting refusal: {r:?}"
+        );
+        refused_for(r, "own transport key");
     }
 
     /// A consumer holding `SignTrustTask` that is no enrolled device (an agent

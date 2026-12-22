@@ -441,6 +441,11 @@ pub async fn heartbeat_device_with_remote(
                 ))
                 .into());
             }
+            // Structural, before the change is authorized: a replacement that
+            // could never be enrolled counts no wrong PIN and resets no count.
+            enrolment
+                .validate_for_device(&did)
+                .map_err(|e| AppError::Validation(format!("device:uvKeyInvalid — {e}")))?;
             if let Some(current) = binding.uv_key.as_ref() {
                 if matches!(current.enrolment.key, UvKeyMaterial::VtaPin { .. }) {
                     authorize_pin_change(

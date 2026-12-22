@@ -383,6 +383,35 @@ fn is_p256_multikey(multibase_value: &str) -> bool {
     }
 }
 
+/// The public keys (multicodec-prefixed bytes) a DID carries in itself: a
+/// `did:key`, a `did:peer:0` (the same encoding), or the verification and
+/// authentication keys (`V`, `A` purposes) of a `did:peer:2`. Empty for any
+/// other DID, whose keys come from resolution.
+fn embedded_keys(did: &str) -> Vec<Vec<u8>> {
+    let did = did.split('#').next().unwrap_or(did);
+    let decode = |mb: &str| match multibase::decode(mb) {
+        Ok((multibase::Base::Base58Btc, bytes)) if bytes.len() > 2 => Some(bytes),
+        _ => None,
+    };
+    if let Some(mb) = did
+        .strip_prefix("did:key:")
+        .or_else(|| did.strip_prefix("did:peer:0"))
+    {
+        return decode(mb).into_iter().collect();
+    }
+    if let Some(rest) = did.strip_prefix("did:peer:2") {
+        return rest
+            .split('.')
+            .filter_map(|part| {
+                part.strip_prefix('V')
+                    .or_else(|| part.strip_prefix('A'))
+                    .and_then(decode)
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
 fn is_ed25519_multikey(multibase_value: &str) -> bool {
     match multibase::decode(multibase_value) {
         Ok((multibase::Base::Base58Btc, bytes)) => {
@@ -425,17 +454,34 @@ impl UvKeyEnrolment {
     /// approve without the person.
     pub fn validate_for_device(&self, device_did: &str) -> Result<(), UvKeyError> {
         self.validate()?;
-        if let UvKeyMaterial::HardwareKey { did } | UvKeyMaterial::PrfSealedKey { did } = &self.key
-        {
-            let bare = |d: &str| d.split('#').next().unwrap_or(d).to_string();
-            if bare(did) == bare(device_did) {
-                return Err(UvKeyError(
-                    "a UV key must not be the device's own transport key; enrol a separate key \
-                     the platform uses only after user verification",
-                ));
-            }
+        if self.is_device_key(device_did) {
+            return Err(UvKeyError(
+                "a UV key must not be the device's own transport key; enrol a separate key \
+                 the platform uses only after user verification",
+            ));
         }
         Ok(())
+    }
+
+    /// Whether this is a `hardwareKey` or `prfSealedKey` UV key whose public
+    /// key is one the device's own DID `device_did` carries: compared as key
+    /// bytes, not DID strings, so a device whose DID is a `did:peer` cannot
+    /// enrol its own key under a `did:key`. A DID that carries no key in
+    /// itself (one resolved over the network) is compared as a string.
+    #[must_use]
+    pub fn is_device_key(&self, device_did: &str) -> bool {
+        let (UvKeyMaterial::HardwareKey { did } | UvKeyMaterial::PrfSealedKey { did }) = &self.key
+        else {
+            return false;
+        };
+        let bare = |d: &str| d.split('#').next().unwrap_or(d).to_string();
+        if bare(did) == bare(device_did) {
+            return true;
+        }
+        let Some(uv) = embedded_keys(did).into_iter().next() else {
+            return false;
+        };
+        embedded_keys(device_did).contains(&uv)
     }
 
     /// The structural rules: a key the VTA can verify, and for a raw hardware
@@ -622,6 +668,42 @@ pub struct DeviceSetWakeBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn uv(kind: &str, did: &str) -> UvKeyEnrolment {
+        serde_json::from_value(serde_json::json!({
+            "kind": kind, "did": did, "hardwareBacked": kind == "hardwareKey",
+            "biometricGated": true,
+        }))
+        .unwrap()
+    }
+
+    /// A UV key is compared with the device's DID by key bytes: the device's
+    /// own key under another DID method is refused as its UV key too.
+    #[test]
+    fn a_uv_key_that_is_the_devices_own_key_is_recognised_across_methods() {
+        let a = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let b = "z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        let x = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+        for kind in ["hardwareKey", "prfSealedKey"] {
+            let key = uv(kind, &format!("did:key:{a}"));
+            for device in [
+                format!("did:key:{a}"),
+                format!("did:key:{a}#{a}"),
+                format!("did:peer:0{a}"),
+                format!("did:peer:2.E{x}.V{a}"),
+            ] {
+                assert!(key.is_device_key(&device), "{kind} {device}");
+                assert!(key.validate_for_device(&device).is_err(), "{kind} {device}");
+            }
+            for device in [
+                format!("did:key:{b}"),
+                format!("did:peer:2.E{x}.V{b}"),
+                "did:webvh:Qm:example.com".to_string(),
+            ] {
+                assert!(!key.is_device_key(&device), "{kind} {device}");
+            }
+        }
+    }
 
     /// The property the fold exists to make enforceable: an unset optional is
     /// absent, so a bare heartbeat is `{}` rather than a map of nulls.

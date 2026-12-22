@@ -249,6 +249,11 @@ async fn read(
 #[serde(rename_all = "camelCase")]
 struct SaltClaim {
     device: String,
+    /// Set by the boot migration when it found a second enrolment using this
+    /// salt: neither enrolment's PIN is accepted any more (each enrolment's
+    /// salt must be its own), and the collision has been alerted once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    collided: bool,
 }
 
 /// Record that `device_did` uses the PIN salt `salt_b64` (base64url), or say
@@ -275,11 +280,12 @@ pub async fn claim_salt(
     if enrolling {
         let claim = SaltClaim {
             device: device_did.to_string(),
+            collided: false,
         };
         return acl_ks.insert_if_absent(key, &claim).await;
     }
     let held: Option<SaltClaim> = acl_ks.get(key).await?;
-    Ok(held.is_some_and(|h| h.device == device_did))
+    Ok(held.is_some_and(|h| h.device == device_did && !h.collided))
 }
 
 fn decode_salt(salt_b64: &str) -> Result<Vec<u8>, AppError> {
@@ -295,8 +301,10 @@ fn decode_salt(salt_b64: &str) -> Result<Vec<u8>, AppError> {
 pub struct SaltMigration {
     /// PIN enrolments whose salt was claimed now.
     pub claimed: usize,
-    /// PIN enrolments whose salt another device had already claimed: their
-    /// PIN is refused at use (fails closed) until the device enrols a new one.
+    /// Salts found shared by two enrolments on this pass, for the first time:
+    /// both enrolments' PINs are refused at use (fails closed) until each
+    /// device enrols a new one. A collision found on an earlier boot is not
+    /// counted, or alerted, again.
     pub collisions: usize,
 }
 
@@ -304,10 +312,11 @@ pub struct SaltMigration {
 /// at boot and before anything is served (decision/0.3 consumer item 7).
 ///
 /// Idempotent: a salt already claimed by its own device is left alone. A salt
-/// two enrolments share is claimed by the first one read; the other is
-/// counted as a collision and refused at use, never quietly accepted. A store
-/// error aborts the pass; an enrolment left unclaimed is refused at use until
-/// a later boot claims it.
+/// two enrolments share belongs to neither: its claim is marked collided, so
+/// both PINs are refused at use, whatever order the ACL is read in, and the
+/// collision is alerted once, when it is first found. A store error aborts
+/// the pass; an enrolment left unclaimed is refused at use until a later boot
+/// claims it.
 pub async fn claim_enrolled_salts(acl_ks: &KeyspaceHandle) -> Result<SaltMigration, AppError> {
     let mut out = SaltMigration::default();
     for entry in vti_common::acl::list_acl_entries(acl_ks).await? {
@@ -319,29 +328,36 @@ pub async fn claim_enrolled_salts(acl_ks: &KeyspaceHandle) -> Result<SaltMigrati
         else {
             continue;
         };
+        // Enrolment validation admits no undecodable salt; left unclaimed,
+        // it is refused at use.
         let Ok(salt) = decode_salt(salt) else {
-            // Enrolment validation admits no such salt; refused at use.
-            out.collisions += 1;
             continue;
         };
         let key = salt_key(&salt);
         let claim = SaltClaim {
             device: entry.did.clone(),
+            collided: false,
         };
         if acl_ks.insert_if_absent(key.clone(), &claim).await? {
             out.claimed += 1;
             continue;
         }
-        let held: Option<SaltClaim> = acl_ks.get(key).await?;
-        if held.is_none_or(|h| h.device != entry.did) {
-            out.collisions += 1;
-            tracing::warn!(
-                security_alert = true,
-                device = %entry.did,
-                "uv-pin: this device's PIN salt is claimed by another enrolment; its PIN is \
-                 refused until it enrols a new one"
-            );
+        let Some(mut held) = acl_ks.get::<SaltClaim>(key.clone()).await? else {
+            continue;
+        };
+        if held.device == entry.did || held.collided {
+            continue;
         }
+        held.collided = true;
+        acl_ks.insert(key, &held).await?;
+        out.collisions += 1;
+        tracing::warn!(
+            security_alert = true,
+            device = %entry.did,
+            other_device = %held.device,
+            "uv-pin: two PIN enrolments share a salt; both PINs are refused until each \
+             device enrols a new one"
+        );
     }
     Ok(out)
 }
@@ -752,21 +768,22 @@ mod tests {
         check(&ts.acl_ks, a, &key_a, "m", &proof(&RIGHT, "m"), 1)
             .await
             .expect("a's salt is claimed");
+        // A shared salt is neither enrolment's.
         let shared = pin_key(&RIGHT, 0x52, "2025-01-01T00:00:00Z");
-        let mut ok = 0;
         for d in [b, c] {
-            if check(&ts.acl_ks, d, &shared, "m", &proof(&RIGHT, "m"), 1)
-                .await
-                .is_ok()
-            {
-                ok += 1;
-            }
+            let r = check(&ts.acl_ks, d, &shared, "m", &proof(&RIGHT, "m"), 1).await;
+            assert!(matches!(r, Err(PinRefusal::SaltReused)), "{d}: {r:?}");
         }
-        assert_eq!(ok, 1, "exactly one of the two sharing a salt keeps its PIN");
+        // Nor can a new enrolment take it.
+        assert!(
+            !claim_salt(&ts.acl_ks, b, &salt_of(&shared), true)
+                .await
+                .unwrap()
+        );
 
-        // Idempotent.
+        // Idempotent, and the collision is not found (or alerted) again.
         let m = claim_enrolled_salts(&ts.acl_ks).await.unwrap();
-        assert_eq!((m.claimed, m.collisions), (0, 1), "{m:?}");
+        assert_eq!((m.claimed, m.collisions), (0, 0), "{m:?}");
     }
 
     #[test]
