@@ -143,7 +143,10 @@ them yourself, with no administrator involved:
   one** waits for one of the devices you already have: the wallet's request is
   held, that device approves adding the new one (it shows the new device's
   name and DID), and the same request sent again binds it. Someone who has
-  taken over your DID cannot quietly add a device of their own.
+  taken over your DID cannot quietly add a device of their own. From the
+  portal, *Add this browser's wallet* then shows a link and QR code for one of
+  your other devices; approve there, choose *I approved it, continue*, and the
+  browser plugin sends its same request again (within 15 minutes).
 - **See and remove them** on the *Payment cards* page (*Your approval devices*),
   or with `payments/community/approvers/list` and `/revoke`. Remove a device
   you lose; its key is never accepted again. Up to five.
@@ -157,8 +160,10 @@ them yourself, with no administrator involved:
 - **Every device is told.** Each enrolment, held enrolment and removal is a
   notice your devices read with `payments/community/approvers/notices`, signed
   by the device's own key (a device removed in the last 30 days still reads its
-  own removal). Your wallet app polls it and warns you of a device you did not
-  add: if you see one, remove it and assume someone else holds your DID.
+  own removal). A wallet that can use its device key unattended polls it and
+  warns you of a device you did not add: if you see one, remove it and assume
+  someone else holds your DID. The browser plugin does not: its device key
+  takes your gesture for every use, so it reads nothing in the background.
 
 An approval device approves **only your own payments with community cards**.
 It is not a step-up approver: it never approves an administrator's act, and it

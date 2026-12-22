@@ -23,6 +23,7 @@ import { Crumbs } from "./member-card";
 import {
   PAYMENTS_PAY_TASK,
   cardNumber,
+  heldOf,
   listMyApprovers,
   listMyCards,
   walletPayments,
@@ -208,9 +209,29 @@ function enrolRefusal(error: unknown): string {
 export function ApprovalDevices({ hostDid, member }: { hostDid?: string; member?: string }) {
   const client = useQueryClient();
   const wallet = walletPayments();
+  // A later device waits for one the member already has: the wallet answers
+  // `held`, the page shows the link, and the same enrolment is sent again once
+  // they say they approved it there.
+  const [held, setHeld] = useState<{ id: string; link: StepUpLink | null; again: boolean } | null>(null);
   const enrol = useMutation({
-    mutationFn: () => wallet!.enrolApprover({ hostDid: hostDid!, ...(member ? { member } : {}), label: "Browser wallet" }),
+    mutationFn: async (resume?: string) => {
+      const outcome = await wallet!.enrolApprover({
+        hostDid: hostDid!,
+        ...(member ? { member } : {}),
+        label: "Browser wallet",
+        ...(resume ? { resume } : {}),
+      });
+      const h = heldOf(outcome);
+      if (h) {
+        const handoff = stepUpHandoffOf({ details: { stepUpHandoff: h.stepUpHandoff } });
+        setHeld({ id: h.enrollmentId, link: handoff ? stepUpLink(hostDid!, handoff) : null, again: !!resume });
+      } else {
+        setHeld(null);
+      }
+      return outcome;
+    },
     onSuccess: () => client.invalidateQueries({ queryKey: ["payments", "approvers"] }),
+    onError: () => setHeld(null),
   });
   const devices = useQuery({ queryKey: ["payments", "approvers"], queryFn: listMyApprovers, retry: false });
   const remove = useMutation({
@@ -252,14 +273,31 @@ export function ApprovalDevices({ hostDid, member }: { hostDid?: string; member?
         ))}
       </ul>
       {remove.isError && <p className="muted">{refusal(remove.error)}</p>}
-      {wallet && hostDid && (
+      {held && (
+        <div className="bw-section" aria-label="Approve on a device you already have">
+          {held.link ? (
+            <StepUpHandoffMessage
+              reason="Approve adding this browser's wallet as one of your payment approval devices"
+              link={held.link}
+              again={held.again}
+            />
+          ) : (
+            <p>Approve adding this browser's wallet on one of your other approval devices, then continue.</p>
+          )}
+          <p>
+            <button type="button" className="btn btn-sm" disabled={enrol.isPending} onClick={() => enrol.mutate(held.id)}>
+              I approved it, continue
+            </button>{" "}
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setHeld(null)}>
+              Not now
+            </button>
+          </p>
+        </div>
+      )}
+      {wallet && hostDid && !held && (
         <p>
-          <button type="button" className="btn btn-sm" disabled={enrol.isPending} onClick={() => enrol.mutate()}>
-            {enrol.isPending
-              ? list.length > 0
-                ? "Approve in your wallet, then on one of your other devices…"
-                : "Approve in your wallet…"
-              : "Add this browser's wallet"}
+          <button type="button" className="btn btn-sm" disabled={enrol.isPending} onClick={() => enrol.mutate(undefined)}>
+            {enrol.isPending ? "Approve in your wallet…" : "Add this browser's wallet"}
           </button>
         </p>
       )}

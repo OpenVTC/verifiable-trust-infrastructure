@@ -37,10 +37,28 @@ export const listMyApprovers = () =>
  *  enrols its own approver for this community, signed as the member after they
  *  approve with its gesture. The page never names the key. */
 export interface WalletPayments {
-  /** Resolves once the device is bound. The member's first device is bound on their
-   *  word; a later one waits, in the wallet's own window, for one the member already
-   *  has to approve it (`enrol/finish` rule 7). */
-  enrolApprover(p: { hostDid: string; member?: string; label?: string }): Promise<PaymentApprover>;
+  /** The device once bound, or `held`: the member's first device is bound on their
+   *  word, a later one waits until a device they already have approves it
+   *  (`enrol/finish` rule 7). Then show the `step-up` link built from
+   *  `stepUpHandoff`, and call again with `resume: held.enrollmentId` once they have. */
+  enrolApprover(p: { hostDid: string; member?: string; label?: string; resume?: string }): Promise<EnrolOutcome>;
+}
+
+/** A later device's enrolment, held by the community and kept by the wallet. */
+export interface HeldEnrolment {
+  enrollmentId: string;
+  stepUpHandoff: { handle: string; expiresAt: string; show: string };
+  heldUntil: string;
+}
+
+export type EnrolOutcome = PaymentApprover | { held: HeldEnrolment };
+
+/** The held enrolment an outcome names, if it names one in the shape the wallet gives. */
+export function heldOf(outcome: unknown): HeldEnrolment | null {
+  const h = (outcome as { held?: Partial<HeldEnrolment> } | null)?.held;
+  return h && typeof h.enrollmentId === "string" && typeof h.heldUntil === "string" && h.stepUpHandoff
+    ? (h as HeldEnrolment)
+    : null;
 }
 
 export function walletPayments(): WalletPayments | null {
