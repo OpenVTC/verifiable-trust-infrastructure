@@ -217,13 +217,22 @@ impl OobHost for ProviderOobHost {
         vti_trust_task_server::verify::verify_received_proof(&self.inner.resolver, received).await
     }
 
-    async fn verify_assertion(&self, received: &Value, type_uri: &str) -> Result<String, AppError> {
+    /// The approval verifier, which picks the relationship by the grant's
+    /// version and judges a key-role approver's method by role (VTI-KEY-089,
+    /// VTI-KEY-234).
+    async fn verify_grant(&self, received: &Value, type_uri: &str) -> Result<String, AppError> {
         vti_trust_task_server::verify::verify_received_approval_proof(
             &self.inner.resolver,
             received,
             type_uri,
         )
         .await
+    }
+
+    /// The provider arms no sign-in starter, console or session key as an
+    /// approver's delegate, so no signer acts for an approver (VTI-KEY-235).
+    async fn acts_for_approver(&self, _signer: &str) -> Result<bool, AppError> {
+        Ok(false)
     }
 
     fn accepted_ids(&self) -> &dyn AcceptedIdStore {

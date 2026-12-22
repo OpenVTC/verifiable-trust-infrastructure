@@ -49,7 +49,7 @@ What these **don't** cover (and why this plan exists): the live `atm.tsp().send_
 Confirms the reachability record and the TSP send arm against a real mediator,
 using `pnm` as a stand-in TSP sender.
 
-1. **Baseline reachability probe.** `pnm health` against the TSP VTA → the *VTA TSP → Trust-ping* line reads `✓ pong`. In the VTA log:
+1. **Baseline reachability probe.** `pnm health` against the TSP VTA → the VTA's *Reach* row reads `✓ TSP <n>ms`. In the VTA log:
    ```
    DEBUG … recorded TSP reachability (learn-from-inbound) sender=did:key:z<pnm-client>
    INFO  … TSP trust-task dispatched sender=did:key:z<pnm-client>

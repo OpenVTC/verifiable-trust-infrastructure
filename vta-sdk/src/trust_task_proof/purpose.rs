@@ -103,18 +103,19 @@ impl std::fmt::Display for ProofPurpose {
     }
 }
 
-/// Slugs whose documents the registry defines as the issuer's **attestation**
-/// — an approver's decision a third party relies on — and so requires to be
-/// signed for `assertionMethod`, by a key listed under that relationship:
+/// Slugs whose documents record an approver's own decision, or a subject's
+/// confirmation, and whose proof purpose is therefore decided **by version**:
 ///
-/// - `auth/step-up/approve-response` — "the approver's attestation of a
-///   decision" (0.1–0.5);
-/// - `task-consent/decision` — "the approver's attestation, not an operational
-///   message";
+/// - `auth/step-up/approve-response` — the approver's decision on a step-up;
+/// - `task-consent/decision` — the approver's decision on a parked task;
 /// - `confirm/response` — the subject's signed confirmation;
-/// - `auth/oob/grant` — "let this browser key act as me at this origin until
-///   `notAfter`": the approving DID's attestation, which the service relies on
-///   to open a session for that DID (sign-in trigger-link contract C5).
+/// - `auth/oob/grant` — the member's decision on a wallet sign-in.
+///
+/// Membership alone no longer decides the purpose: the versions in
+/// [`ASSERTION_METHOD_VERSIONS`] are signed for `assertionMethod`, the
+/// versions in [`AUTHENTICATION_APPROVAL_VERSIONS`] for `authentication`
+/// (VTI-KEY-089), and any other version of these slugs is not classified at
+/// all ([`required_proof_purpose`]).
 ///
 /// `auth/oob/identify` is deliberately **not** listed: it grants no authority
 /// on its own ("I am this DID and I hold this lock") and is signed for
@@ -129,27 +130,124 @@ pub const ATTESTATION_SLUGS: [&str; 4] = [
     "auth/oob/grant",
 ];
 
-/// The purpose a Trust Task document of type `type_uri` must be signed for.
+/// The versions of the [`ATTESTATION_SLUGS`] whose specifications require the
+/// document to verify under `assertionMethod`: `(slug, last minor)`, major 0,
+/// minors 1 to that one — `auth/oob/grant` 0.1–0.4,
+/// `auth/step-up/approve-response` 0.1–0.7, `task-consent/decision` 0.1–0.2
+/// and `confirm/response` 0.1. This is the closed list
+/// `vault/sign-trust-task/0.4` item 7 states.
+pub const ASSERTION_METHOD_VERSIONS: [(&str, u32); 4] = [
+    ("auth/oob/grant", 4),
+    ("auth/step-up/approve-response", 7),
+    ("task-consent/decision", 2),
+    ("confirm/response", 1),
+];
+
+/// The versions of the [`ATTESTATION_SLUGS`] whose specifications have the
+/// document verify under `authentication` — the versions VTI-KEY-089 names
+/// for an approver at key level 2 or 3: `auth/oob/grant/0.5` (carried in
+/// `auth/oob/respond/0.5`), `auth/step-up/approve-response/0.8` and
+/// `task-consent/decision/0.3`. `(slug, minor)`, major 0. `confirm/response`
+/// is retired and has none.
+pub const AUTHENTICATION_APPROVAL_VERSIONS: [(&str, u32); 3] = [
+    ("auth/oob/grant", 5),
+    ("auth/step-up/approve-response", 8),
+    ("task-consent/decision", 3),
+];
+
+/// A version of an [`ATTESTATION_SLUGS`] task whose proof purpose this build
+/// does not know: neither in [`ASSERTION_METHOD_VERSIONS`] nor in
+/// [`AUTHENTICATION_APPROVAL_VERSIONS`].
 ///
-/// `assertionMethod` only for a request document of a registry slug in
-/// [`ATTESTATION_SLUGS`]; `authentication` for everything else, including the
-/// `#response` variant of such a slug (the executor's reply, an operational
-/// message) and a private registry's reuse of the slug (only
-/// `https://trusttasks.org` slugs are classified). Nothing a requester
-/// supplies other than the type decides it, so an operational document can
-/// never be signed as an attestation.
+/// Refused rather than guessed. Either guess is wrong in a way a signer cannot
+/// see: `assertionMethod` would put an approver's `attestation` key on a
+/// document that is operational material (VTI-KEY-089, VTI-VTA-009), and
+/// `authentication` would sign or accept an approval under a relationship its
+/// specification may not name. Until the version is pinned and listed here,
+/// nothing signs it and nothing accepts it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the proof purpose of {type_uri} is not known to this build: it is a version of an \
+     approval task that is neither one signed for assertionMethod nor one signed for \
+     authentication"
+)]
+#[non_exhaustive]
+pub struct UnclassifiedVersion {
+    /// The bare Type URI that was not classified.
+    pub type_uri: String,
+}
+
+/// Whether `type_uri` names a document of the registry itself (not a private
+/// registry's reuse of a slug, not a lookalike authority).
+fn on_registry(type_uri: &trust_tasks_rs::TypeUri) -> bool {
+    trust_tasks_rs::TypeUri::canonical(type_uri.slug(), type_uri.major(), type_uri.minor())
+        .is_ok_and(|canonical| canonical == type_uri.bare())
+}
+
+/// Whether `type_uri` is a request document of an [`ATTESTATION_SLUGS`] task
+/// on the registry — an approver's decision or a subject's confirmation, in
+/// any version. VTI-KEY-235 binds every receiver of these, whatever version.
+#[must_use]
+pub fn is_approval_document_type(type_uri: &trust_tasks_rs::TypeUri) -> bool {
+    !type_uri.is_response() && on_registry(type_uri) && ATTESTATION_SLUGS.contains(&type_uri.slug())
+}
+
+/// The purpose a Trust Task document of type `type_uri` must be signed for,
+/// and the one its receiver verifies it under.
+///
+/// - A request document of an [`ATTESTATION_SLUGS`] task on the registry:
+///   `assertionMethod` for a version in [`ASSERTION_METHOD_VERSIONS`],
+///   `authentication` for one in [`AUTHENTICATION_APPROVAL_VERSIONS`]
+///   (VTI-KEY-089, `vault/sign-trust-task/0.4` item 7), and
+///   [`UnclassifiedVersion`] for any other version — see that type for why
+///   this fails closed rather than guessing.
+/// - Everything else: `authentication`, including the `#response` variant of
+///   such a slug (the executor's reply, an operational message) and a private
+///   registry's reuse of the slug (only `https://trusttasks.org` slugs are
+///   classified).
+///
+/// Nothing a requester supplies other than the type decides it, so an
+/// operational document can never be signed as an attestation.
+pub fn required_proof_purpose(
+    type_uri: &trust_tasks_rs::TypeUri,
+) -> Result<ProofPurpose, UnclassifiedVersion> {
+    if !is_approval_document_type(type_uri) {
+        return Ok(ProofPurpose::Authentication);
+    }
+    let (slug, major, minor) = (type_uri.slug(), type_uri.major(), type_uri.minor());
+    if major == 0 {
+        if ASSERTION_METHOD_VERSIONS
+            .iter()
+            .any(|&(s, last)| s == slug && (1..=last).contains(&minor))
+        {
+            return Ok(ProofPurpose::AssertionMethod);
+        }
+        if AUTHENTICATION_APPROVAL_VERSIONS
+            .iter()
+            .any(|&(s, m)| s == slug && m == minor)
+        {
+            return Ok(ProofPurpose::Authentication);
+        }
+    }
+    Err(UnclassifiedVersion {
+        type_uri: type_uri.bare().to_string(),
+    })
+}
+
+/// The purpose a Trust Task document of type `type_uri` must be signed for,
+/// for a caller that cannot refuse: [`required_proof_purpose`], with an
+/// [`UnclassifiedVersion`] answered `authentication`.
+///
+/// Prefer [`required_proof_purpose`], which refuses a version it does not
+/// know; this form remains for callers that predate it. Its answer for an
+/// unknown version is `vault/sign-trust-task/0.4` item 7's ("later versions
+/// are signed for authentication"), and the safe one of the two: it never
+/// puts an approver's `attestation` key on a Trust Task document
+/// (VTI-KEY-089, VTI-VTA-009), and a receiver whose version needs another
+/// purpose refuses the proof rather than relying on it.
 #[must_use]
 pub fn purpose_for_document_type(type_uri: &trust_tasks_rs::TypeUri) -> ProofPurpose {
-    let on_registry =
-        trust_tasks_rs::TypeUri::canonical(type_uri.slug(), type_uri.major(), type_uri.minor())
-            .is_ok_and(|canonical| canonical == type_uri.bare());
-    let is_attestation =
-        !type_uri.is_response() && on_registry && ATTESTATION_SLUGS.contains(&type_uri.slug());
-    if is_attestation {
-        ProofPurpose::AssertionMethod
-    } else {
-        ProofPurpose::Authentication
-    }
+    required_proof_purpose(type_uri).unwrap_or(ProofPurpose::Authentication)
 }
 
 /// Resolves a verification method to its key **only if** the DID that names

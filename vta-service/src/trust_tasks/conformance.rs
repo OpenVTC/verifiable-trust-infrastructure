@@ -996,6 +996,22 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 json!({ "status": "elevated", "session": session_json() })
             ),
         ),
+        (
+            uris::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8,
+            checked!(
+                specs::auth::step_up::approve_response::v0_8::Payload,
+                specs::auth::step_up::approve_response::v0_8::Response,
+                json!({
+                    "subject": SUBJECT,
+                    "sessionId": "sess-1",
+                    "challenge": "chal-0123456789abcdef",
+                    "decision": "approved",
+                    "grantedAcr": "aal2",
+                    "evidence": { "kind": "didSigned" },
+                }),
+                json!({ "status": "elevated", "session": session_json() })
+            ),
+        ),
         // `auth/step-up/policy/0.2` had a witness here until the VTA stopped
         // serving it. The task set `[auth.step_up]` — the config floors — and
         // there are none to set: the rules are the whole approvals model now,
@@ -1106,6 +1122,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::task_consent::decision::v0_2::Payload,
                 specs::task_consent::decision::v0_2::Response,
+                json!({
+                    "challenge": "chal-0123456789abcdef",
+                    "payloadDigest": DIGEST_MULTIBASE,
+                    "decision": "approve",
+                    "reason": "looks right",
+                }),
+                json!({
+                    "status": "pending",
+                    "payloadDigest": DIGEST_MULTIBASE,
+                    "approvals": 1,
+                    "needed": 2,
+                })
+            ),
+        ),
+        (
+            uris::TASK_TASK_CONSENT_DECISION_0_3,
+            checked!(
+                specs::task_consent::decision::v0_3::Payload,
+                specs::task_consent::decision::v0_3::Response,
                 json!({
                     "challenge": "chal-0123456789abcdef",
                     "payloadDigest": DIGEST_MULTIBASE,
@@ -2895,6 +2930,34 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 }),
                 json!({ "signedEnvelope": {
                     "id": "urn:uuid:7c11",
+                    "type": "https://trusttasks.org/spec/messaging/ping/0.2",
+                    "issuer": SUBJECT,
+                    "recipient": "did:web:vta.example",
+                    "issuedAt": TS,
+                    "payload": { "nonce": "n-1" },
+                    "proof": { "type": "DataIntegrityProof" },
+                } })
+            ),
+        ),
+        (
+            uris::TASK_VAULT_SIGN_TRUST_TASK_0_4,
+            checked!(
+                specs::vault::sign_trust_task::v0_4::Payload,
+                specs::vault::sign_trust_task::v0_4::Response,
+                json!({
+                    "entryId": "01HVAULTENTRY",
+                    "unsignedEnvelope": {
+                        "id": "urn:uuid:7c12",
+                        "type": "https://trusttasks.org/spec/messaging/ping/0.2",
+                        "issuer": SUBJECT,
+                        "recipient": "did:web:vta.example",
+                        "issuedAt": TS,
+                        "payload": { "nonce": "n-1" },
+                    },
+                    "userVerification": { "remote": true },
+                }),
+                json!({ "signedEnvelope": {
+                    "id": "urn:uuid:7c12",
                     "type": "https://trusttasks.org/spec/messaging/ping/0.2",
                     "issuer": SUBJECT,
                     "recipient": "did:web:vta.example",

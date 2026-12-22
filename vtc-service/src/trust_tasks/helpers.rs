@@ -225,10 +225,48 @@ pub(crate) async fn verify_received_approval_proof(
 
 /// Whether `type_uri` is a human approver's own decision, whose proof the
 /// spine holds to [`verify_received_approval_proof`] rather than
-/// [`verify_trust_task_proof`].
+/// [`verify_trust_task_proof`]: every version of the step-up approval and the
+/// task-consent decision this community serves — 0.7 and 0.2 signed for
+/// `assertionMethod`, 0.8 and 0.3 for `authentication` (VTI-KEY-089). The
+/// verifier picks the relationship by version.
 pub(crate) fn is_approval_type(type_uri: &str) -> bool {
     type_uri == super::STEP_UP_APPROVE_RESPONSE_TYPE
+        || type_uri == super::STEP_UP_APPROVE_RESPONSE_V0_8_TYPE
         || type_uri == crate::acl::admin_consent::DECISION_TYPE
+        || type_uri == crate::acl::admin_consent::DECISION_V0_3_TYPE
+}
+
+/// Whether `signer` is a key this community records as acting for someone
+/// else — an administrator's console signing key (`auth/signing-key/enroll`),
+/// or a member-portal sign-in key `K_b` armed to sign as a member
+/// (`auth/oob/grant` consumer item 4) — rather than an approver's own
+/// identity.
+///
+/// VTI-KEY-235: such a key's proof is never accepted on a sign-in grant, a
+/// step-up approval, a task-consent decision or a confirmation, in any
+/// version and whatever relationship it names. From `grant/0.5`,
+/// `approve-response/0.8` and `decision/0.3` the approver signs for
+/// `authentication`, as a delegated key does, so only this record tells them
+/// apart. Any recorded key counts, whether or not its delegation is still
+/// live. A console key's row is kept after revocation or expiry, so such a
+/// key stays refused for good; a portal sign-in key's row is deleted once its
+/// session is gone (`delegation::armed` removes it on the next lookup), after
+/// which the key is no longer known here. That is safe:
+/// `K_b` is a browser's ephemeral key, which publishes no DID document that
+/// could list it as anyone's verification method, so a proof by it can claim
+/// only its own `did:key` — never the member it signed as.
+pub(crate) async fn acts_for_approver(state: &AppState, signer: &str) -> Result<bool, AppError> {
+    if crate::acl::console_key::get_delegation(&state.console_keys_ks, signer)
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    Ok(state
+        .member_sessions_ks
+        .get_raw(vti_oob_server::delegation::delegation_key(signer))
+        .await?
+        .is_some())
 }
 
 #[cfg(test)]

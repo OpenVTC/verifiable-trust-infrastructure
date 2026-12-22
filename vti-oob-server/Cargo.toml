@@ -39,6 +39,8 @@ ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# `key_assurance::approver`, the role rule the test host's grant verifier applies.
+vta-sdk = { path = "../vta-sdk" }
 
 [lints]
 workspace = true

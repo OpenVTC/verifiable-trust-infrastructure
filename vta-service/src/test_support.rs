@@ -1340,6 +1340,26 @@ impl Drop for RemoveDirOnDrop {
 
 /// Backing builder for [`build_test_app`] / [`build_provisionable_test_app`].
 pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestAppContext) {
+    // Boxed: the builder's future is large, and a wrapper awaiting it inline
+    // would carry it on the caller's stack a second time.
+    Box::pin(build_test_app_sealed_with(opts, None)).await
+}
+
+/// [`build_test_app`] over a store sealed under `storage_key` before any
+/// keyspace is opened, as a hardened or TEE VTA's boot seals it: every
+/// keyspace but `bootstrap` is encrypted at rest.
+pub async fn build_sealed_test_app(storage_key: [u8; 32]) -> (axum::Router, TestAppContext) {
+    Box::pin(build_test_app_sealed_with(
+        TestAppOptions::default(),
+        Some(storage_key),
+    ))
+    .await
+}
+
+async fn build_test_app_sealed_with(
+    opts: TestAppOptions,
+    storage_key: Option<[u8; 32]>,
+) -> (axum::Router, TestAppContext) {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
     use tokio::sync::watch;
@@ -1371,6 +1391,11 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
             .with_layouts(crate::keyspaces::layouts::LAYOUTS)
     };
     let store = store.holding(RemoveDirOnDrop(dir.path().to_path_buf()));
+    if let Some(key) = storage_key {
+        store
+            .seal(key, crate::keyspaces::UNENCRYPTED)
+            .expect("seal the test store");
+    }
 
     let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
     let sessions_ks = store.keyspace(crate::keyspaces::SESSIONS).unwrap();

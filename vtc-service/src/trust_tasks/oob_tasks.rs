@@ -2,7 +2,9 @@
 //! `redeem/0.2` and `cancel/0.1`, and the wallet's tasks in two exchanges —
 //! the attested one, `claim/0.2`, `prove/0.3`, `respond/0.3` (carrying a
 //! `grant/0.3`), and the operational one, `claim/0.4`, `prove/0.6`,
-//! `respond/0.4` (carrying a `grant/0.4`) — on the signed-document spine.
+//! `respond/0.4` (carrying a `grant/0.4`) or `respond/0.5` (carrying a
+//! `grant/0.5` the approver signs for `authentication`, VTI-KEY-089) — on the
+//! signed-document spine.
 //!
 //! The handlers — the check order of base design §7.3–7.6
 //! (`design-docs/vtc-qr-login-design.md`), with the trigger link contract's
@@ -34,7 +36,13 @@
 //!     and it expires. It fails closed, never accepted; the wallet starts
 //!     sign-in again.
 //! - **Carried proofs.** This community's DID resolver, and its accepted-id
-//!   record for their replay (T7).
+//!   record for their replay (T7). A grant is verified as its version requires,
+//!   by the approval verifier: `assertionMethod` to 0.4, `authentication` from
+//!   0.5, and from an approver at key level 2 or 3 only under its
+//!   `operational` key (VTI-KEY-234); a grant signed by a key the community
+//!   records as acting for someone — a console signing key, a portal starter
+//!   key — is refused in every version (VTI-KEY-235,
+//!   [`super::helpers::acts_for_approver`]).
 //! - **Gates.** For the member portal, an active member
 //!   ([`crate::member_portal::active_member`]); for the operator console, an
 //!   administrator in the ACL ([`crate::acl::resolve_auth_role`]), told so
@@ -128,6 +136,7 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, oob::prove::v0_6::Payload => run);
     let routes = on!(routes, oob::respond::v0_3::Payload => run);
     let routes = on!(routes, oob::respond::v0_4::Payload => run);
+    let routes = on!(routes, oob::respond::v0_5::Payload => run);
     let routes = on!(routes, oob::redeem::v0_2::Payload => run);
     on!(routes, oob::cancel::v0_1::Payload => run)
 }
@@ -257,7 +266,10 @@ impl OobHost for VtcOobHost<'_> {
         super::helpers::verify_received_trust_task_proof(self.state, received).await
     }
 
-    async fn verify_assertion(
+    /// The approval verifier, which picks the relationship by the grant's
+    /// version and judges a key-role approver's method by role (VTI-KEY-089,
+    /// VTI-KEY-234).
+    async fn verify_grant(
         &self,
         received: &Value,
         type_uri: &str,
@@ -265,9 +277,15 @@ impl OobHost for VtcOobHost<'_> {
         super::helpers::verify_received_approval_proof(self.state, received, type_uri).await
     }
 
-    fn freshness_policy(&self) -> trust_tasks_rs::FreshnessPolicy {
-        super::freshness_policy()
+    async fn acts_for_approver(&self, signer: &str) -> Result<bool, crate::error::AppError> {
+        super::helpers::acts_for_approver(self.state, signer).await
     }
+
+    // `freshness_policy` and `prove_refusal_floor` are the crate's defaults:
+    // a carried identify or grant is accepted for five minutes, a stated
+    // `expiresAt` only shortening it, so its `id` is remembered for minutes,
+    // not the thirty days the spine's window honours for an outer document;
+    // and every refused `prove` is held to two seconds (T15, VTI-OPS-035).
 
     fn accepted_ids(&self) -> &dyn AcceptedIdStore {
         &self.accepted_ids

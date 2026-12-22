@@ -154,6 +154,15 @@ pub(crate) const REQUEST_TYPE: &str = <request::Payload as trust_tasks_rs::Paylo
 /// longer served; every 0.1 payload is a valid 0.2 payload.
 pub(crate) const DECISION_TYPE: &str = <decision::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `task-consent/decision/0.3` — 0.2 with the decision's proof made for
+/// `authentication`, the version an approver at key level 2 or 3 signs with
+/// its `operational` key (VTI-KEY-089), served beside 0.2 (VTI-KEY-234). Its
+/// `pin` evidence kind is accepted only by an executor holding a PIN verifier
+/// for the signer, which this community does not, so it is refused
+/// (`evidenceInvalid`).
+pub(crate) const DECISION_V0_3_TYPE: &str =
+    <vti_specs::task_consent::decision::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// The approver set a request to take authority-conferring capabilities away
 /// from another subject names (VTI-APV-019): their holders other than the
 /// requester **and the subject**.

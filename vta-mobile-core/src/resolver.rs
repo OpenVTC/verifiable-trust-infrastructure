@@ -25,7 +25,12 @@ static CLIENT: OnceCell<DIDCacheClient> = OnceCell::const_new();
 pub(crate) async fn client() -> Result<&'static DIDCacheClient, FfiError> {
     CLIENT
         .get_or_try_init(|| async {
-            DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            // The workspace's bound, not the SDK's 1,000 bytes: a peer may be a
+            // post-quantum did:peer holding a key for DIDComm and one for TSP.
+            let config = DIDCacheConfigBuilder::default()
+                .with_max_did_size_in_bytes(vta_sdk::resolver::MAX_RESOLVABLE_DID_BYTES)
+                .build();
+            DIDCacheClient::new(config)
                 .await
                 .map_err(|e| FfiError::InvalidInput {
                     reason: format!("DID resolver init failed: {e}"),

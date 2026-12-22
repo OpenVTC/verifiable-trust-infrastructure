@@ -219,6 +219,32 @@ pub async fn load_own_live_keys(
         }
         secrets.push(secret);
     }
+    // The post-quantum TSP keys the document lists (ML-DSA-65,
+    // `mlkem768x25519`), by the same rule: optional, and one retired by a
+    // failed switch is not loaded again before a restart.
+    let pq_tsp = crate::self_keys::pq_tsp_keys(vta_did, stores.webvh_ks, stores.webs_ks).await;
+    for secret in crate::server::load_own_pq_tsp_secrets(
+        vta_did,
+        &pq_tsp,
+        stores.contexts_ks,
+        stores.keys_ks,
+        stores.engine,
+        stores.audit,
+        channel,
+    )
+    .await
+    {
+        if own_identity::own_secret_retired_for_good(&secret) {
+            tracing::warn!(
+                security_alert = true,
+                key_id = %secret.id,
+                "a post-quantum TSP key this VTA's own document lists was retired; it is not \
+                 loaded again before a restart"
+            );
+            continue;
+        }
+        secrets.push(secret);
+    }
     let ids = OwnKeyIds::new(
         Some(self_keys.authentication.vm_id.clone()),
         Some(ka_key.vm_id.clone()),

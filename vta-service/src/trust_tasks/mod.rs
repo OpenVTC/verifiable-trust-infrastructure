@@ -850,6 +850,21 @@ async fn validate_payload(
             // (`rooms/keys/label/0.1` recipient item 10); the caller, who wrote it, still
             // gets the full reason.
             // Nor may an HCP access token (hcp.md §3, "Retained copies").
+            // Nor a PIN proof, which may not even go back to its sender
+            // (decision/0.3 consumer item 7): the reason is withheld too.
+            if carries_pin_proof(type_uri) {
+                tracing::info!(type_uri, "payload failed schema validation");
+                return Some(helpers::reject_with(
+                    doc,
+                    RejectReason::MalformedRequest {
+                        reason: format!(
+                            "payload does not conform to {type_uri} (the validator's detail is \
+                             withheld: this payload can carry a PIN proof, which is never \
+                             logged or returned)"
+                        ),
+                    },
+                ));
+            }
             if carries_personal_state(type_uri) || carries_token(type_uri) {
                 tracing::info!(type_uri, "payload failed schema validation");
             } else {
@@ -863,6 +878,16 @@ async fn validate_payload(
             ))
         }
     }
+}
+
+/// Whether a task's request can carry a PIN proof: `vault/sign-trust-task/0.4`,
+/// whose `userVerification` may be a `task-consent/decision/0.3` with `pin`
+/// evidence. A PIN can be guessed offline from its proof, so the executor never
+/// returns, logs or audits one (decision/0.3 consumer item 7): a schema error,
+/// which quotes the offending instance, is neither logged nor returned for it.
+fn carries_pin_proof(type_uri: &str) -> bool {
+    let bare = type_uri.split('#').next().unwrap_or(type_uri);
+    bare == vta_sdk::trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_4
 }
 
 /// Whether a task's request or response can carry a member's personal label — text a
@@ -3082,6 +3107,13 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7
         => step_up::handle_approve_response
         [ Mutating None false ],
+    // 0.7 with the approver's proof made for `authentication` (VTI-KEY-089):
+    // served beside 0.7 so an approver at key level 2 or 3 can answer
+    // (VTI-KEY-234). Same handler; the verifier picks the relationship by
+    // version.
+    vta_sdk::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8
+        => step_up::handle_approve_response
+        [ Mutating None false ],
     // ─── Policy slice (runtime PDP management) ────────────────────
     // Deliberately NOT exempt from the gate: an operator who wants two-person
     // control over changes to the gate itself writes a consent rule for
@@ -3113,6 +3145,9 @@ dispatch_table! {
     // signatures; the gate exempts it from re-gating (see policy_gate) so
     // approving a task can't itself require consent.
     vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2 => task_consent::handle_decision
+        [ Mutating None false ],
+    // 0.2 signed for `authentication` (VTI-KEY-089, VTI-KEY-234).
+    vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_3 => task_consent::handle_decision
         [ Mutating None false ],
     // ─── ACL slice ────────────────────────────────────────────────
     vta_sdk::trust_tasks::TASK_ACL_LIST_0_4 => acl::handle_list
@@ -3466,6 +3501,8 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_VAULT_PROXY_LOGIN_0_2 => vault::handle_proxy_login
         [ Mutating Secret true ],
     vta_sdk::trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_2 => vault::handle_sign_trust_task
+        [ Mutating None true ],
+    vta_sdk::trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_4 => vault::handle_sign_trust_task_v0_4
         [ Mutating None true ],
     // Vault archival lifecycle (openvtc extension). `delete` above is now soft.
     vta_sdk::trust_tasks::TASK_VAULT_ARCHIVE_0_1 => vault::handle_archive

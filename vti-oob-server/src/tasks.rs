@@ -76,6 +76,8 @@ use vti_trust_task_server::reject::{
     extended_code, parse_payload, reject_with, reject_with_code, success_response,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::audience::Audience;
 use crate::host::{Approved, Completion, Eligibility, Gate, OobHost, SignInEvent};
 use crate::http::HttpContext;
@@ -86,12 +88,14 @@ use crate::record::{
 };
 use crate::types::{
     CANCEL_TYPE, CLAIM_TYPE, CLAIM_V0_4_TYPE, CancelPayload, CancelResponse, ClaimPayload,
-    ClaimPayloadV0_4, GRANT_TYPE, GRANT_V0_4_TYPE, GrantDecision, GrantDecisionV0_4, GrantPayload,
-    GrantPayloadV0_4, GrantPurposeV0_4, IDENTIFY_TYPE, IDENTIFY_V0_2_TYPE, IdentifyPayload,
+    ClaimPayloadV0_4, GRANT_TYPE, GRANT_V0_4_TYPE, GRANT_V0_5_TYPE, GrantDecision,
+    GrantDecisionV0_4, GrantDecisionV0_5, GrantPayload, GrantPayloadV0_4, GrantPayloadV0_5,
+    GrantPurposeV0_4, GrantPurposeV0_5, IDENTIFY_TYPE, IDENTIFY_V0_2_TYPE, IdentifyPayload,
     IdentifyPayloadV0_2, PROVE_TYPE, PROVE_V0_6_TYPE, ProvePayload, ProvePayloadV0_6, REDEEM_TYPE,
-    REQUEST_TYPE, RESPOND_TYPE, RESPOND_V0_4_TYPE, RedeemPayload, RedeemResponse, RequestPayload,
-    RequestResponse, RespondPayload, RespondPayloadV0_4, RespondResponse, RespondResponseV0_4,
-    Step1, Step1V0_4, Step2, Step2V0_6, StepProof,
+    REQUEST_TYPE, RESPOND_TYPE, RESPOND_V0_4_TYPE, RESPOND_V0_5_TYPE, RedeemPayload,
+    RedeemResponse, RequestPayload, RequestResponse, RespondPayload, RespondPayloadV0_4,
+    RespondPayloadV0_5, RespondResponse, RespondResponseV0_4, RespondResponseV0_5, Step1,
+    Step1V0_4, Step2, Step2V0_6, StepProof,
 };
 use crate::util;
 
@@ -106,6 +110,7 @@ pub const URIS: &[&str] = &[
     PROVE_V0_6_TYPE,
     RESPOND_TYPE,
     RESPOND_V0_4_TYPE,
+    RESPOND_V0_5_TYPE,
     REDEEM_TYPE,
     CANCEL_TYPE,
 ];
@@ -118,14 +123,17 @@ enum Exchange {
     /// (carrying `grant/0.3`): steps signed for `assertionMethod`.
     Attested,
     /// `claim/0.4`, `prove/0.6` (carrying `identify/0.2`), `respond/0.4`
-    /// (carrying `grant/0.4`): steps signed for `authentication`.
+    /// (carrying `grant/0.4`) or `respond/0.5` (carrying `grant/0.5`, signed
+    /// for `authentication` — VTI-KEY-089): steps signed for `authentication`.
     Operational,
 }
 
 impl Exchange {
     fn of(type_uri: &str) -> Self {
         match type_uri {
-            CLAIM_V0_4_TYPE | PROVE_V0_6_TYPE | RESPOND_V0_4_TYPE => Exchange::Operational,
+            CLAIM_V0_4_TYPE | PROVE_V0_6_TYPE | RESPOND_V0_4_TYPE | RESPOND_V0_5_TYPE => {
+                Exchange::Operational
+            }
             _ => Exchange::Attested,
         }
     }
@@ -146,12 +154,57 @@ impl Exchange {
         }
     }
 
-    /// The `grant` this exchange's step 2 is offered towards, and its
-    /// `respond` carries.
+    /// The `grant` this exchange's step 2 is offered towards, recorded on the
+    /// request ([`OobRequest::grant_type`]). The operational exchange's step 2
+    /// is answered by `grant/0.4` or `grant/0.5` ([`GrantVersion::answers`]).
     fn grant_type(self) -> &'static str {
         match self {
             Exchange::Attested => GRANT_TYPE,
             Exchange::Operational => GRANT_V0_4_TYPE,
+        }
+    }
+}
+
+/// The version of the `grant` a `respond` carries, fixed by the `respond`'s
+/// own version: `respond/0.3` carries `grant/0.3`, `respond/0.4` `grant/0.4`,
+/// `respond/0.5` `grant/0.5`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantVersion {
+    V0_3,
+    V0_4,
+    V0_5,
+}
+
+impl GrantVersion {
+    fn of_respond(respond_type: &str) -> Self {
+        match respond_type {
+            RESPOND_V0_4_TYPE => GrantVersion::V0_4,
+            RESPOND_V0_5_TYPE => GrantVersion::V0_5,
+            _ => GrantVersion::V0_3,
+        }
+    }
+
+    fn type_uri(self) -> &'static str {
+        match self {
+            GrantVersion::V0_3 => GRANT_TYPE,
+            GrantVersion::V0_4 => GRANT_V0_4_TYPE,
+            GrantVersion::V0_5 => GRANT_V0_5_TYPE,
+        }
+    }
+
+    /// Whether this grant answers a request whose step 2 was offered towards
+    /// `expected` ([`OobRequest::expected_grant_type`]). Prove, grant and
+    /// respond are versioned together (CONVENTIONS 0.2 §5 rules 3a, 3b):
+    /// `grant/0.3` follows `prove/0.3`, and `prove/0.6`'s step 2 — recorded as
+    /// offered towards `grant/0.4` — is answered by `grant/0.4` or by
+    /// `grant/0.5`, whose payload is 0.4's and which only changes the
+    /// relationship the approver signs it under (`respond/0.5`, Changes from
+    /// 0.4). Serving both lets an approver at key level 1 still answer with
+    /// 0.4, and one at level 2 or 3 answer at all (VTI-KEY-234).
+    fn answers(self, expected: &str) -> bool {
+        match self {
+            GrantVersion::V0_5 => expected == GRANT_V0_4_TYPE,
+            other => other.type_uri() == expected,
         }
     }
 }
@@ -186,7 +239,7 @@ fn task_of(type_uri: &str) -> &'static str {
         REQUEST_TYPE => "request",
         CLAIM_TYPE | CLAIM_V0_4_TYPE => "claim",
         PROVE_TYPE | PROVE_V0_6_TYPE => "prove",
-        RESPOND_TYPE | RESPOND_V0_4_TYPE => "respond",
+        RESPOND_TYPE | RESPOND_V0_4_TYPE | RESPOND_V0_5_TYPE => "respond",
         REDEEM_TYPE => "redeem",
         _ => "cancel",
     }
@@ -231,8 +284,15 @@ pub async fn dispatch<H: OobHost>(
         PROVE_TYPE | PROVE_V0_6_TYPE => {
             handle_prove(host, doc, signer, Exchange::of(type_uri)).await
         }
-        RESPOND_TYPE | RESPOND_V0_4_TYPE => {
-            handle_respond(host, doc, signer, Exchange::of(type_uri)).await
+        RESPOND_TYPE | RESPOND_V0_4_TYPE | RESPOND_V0_5_TYPE => {
+            handle_respond(
+                host,
+                doc,
+                signer,
+                Exchange::of(type_uri),
+                GrantVersion::of_respond(type_uri),
+            )
+            .await
         }
         REDEEM_TYPE => handle_redeem(host, doc, signer).await,
         CANCEL_TYPE => handle_cancel(host, doc, signer).await,
@@ -360,7 +420,8 @@ fn unsupported_version(doc: &TrustTask<Value>) -> TrustTaskOutcome {
         TrustTaskCode::Standard(StandardCode::UnsupportedVersion),
         format!(
             "this service signs its sign-in responses for authentication and answers only \
-             {CLAIM_V0_4_TYPE}, {PROVE_V0_6_TYPE} and {RESPOND_V0_4_TYPE}; the version sent \
+             {CLAIM_V0_4_TYPE}, {PROVE_V0_6_TYPE}, {RESPOND_V0_4_TYPE} and {RESPOND_V0_5_TYPE}; \
+             the version sent \
              belongs to the exchange whose responses are signed for assertionMethod (VTI-KEY-087)"
         ),
         None,
@@ -378,7 +439,8 @@ fn unsupported_for_request(doc: &TrustTask<Value>) -> TrustTaskOutcome {
         TrustTaskCode::Standard(StandardCode::UnsupportedVersion),
         format!(
             "this sign-in request was identified with {PROVE_V0_6_TYPE}, so it is answered only \
-             by {RESPOND_V0_4_TYPE} carrying {GRANT_V0_4_TYPE}; {RESPOND_TYPE} carries \
+             by {RESPOND_V0_4_TYPE} carrying {GRANT_V0_4_TYPE} or {RESPOND_V0_5_TYPE} carrying \
+             {GRANT_V0_5_TYPE}; {RESPOND_TYPE} carries \
              {GRANT_TYPE}, which follows {PROVE_TYPE}"
         ),
         None,
@@ -468,6 +530,12 @@ async fn decline<H: OobHost>(
 /// (`details.reason`). Only for a reason the identity that signed has
 /// already proved it holds, never one that would tell a bystander anything
 /// about someone else's DID (T15).
+///
+/// A request whose window lapsed while the step ran is settled as expired,
+/// not declined, keeping `starter_reason` on the record (`redeem` answers
+/// only `requestExpired`, which declares no `details`). Every refusal is
+/// audited (`proofFailed`) and logged, whatever became of the row: its
+/// reason is marked when the request had already expired or ended.
 async fn decline_telling<H: OobHost>(
     host: &H,
     rec: &OobRequest<H::Audience>,
@@ -479,39 +547,120 @@ async fn decline_telling<H: OobHost>(
     let now = now_epoch();
     let lock = rec.approver_key.clone();
     let res = record::transition::<H::Audience, _, _>(host.records(), &rec.request_id, |r| {
-        if r.state != from || r.approver_key != lock {
+        if r.approver_key != lock {
+            return Err(());
+        }
+        // The effective state, not the stored one: a request whose window
+        // lapsed while this step ran is expired, never turned into a declined
+        // one. It is settled as expired here (unless a reader or the sweep
+        // already did), keeping the reason the starter is told on the record.
+        if r.effective_state(now) == OobState::Expired
+            && (r.state == from || r.state == OobState::Expired)
+        {
+            let settled = r.state == from;
+            if settled {
+                r.end(OobState::Expired, now);
+            }
+            if r.decline_reason.is_none() {
+                r.decline_reason = starter_reason.map(str::to_string);
+            }
+            return Ok(Some(settled));
+        }
+        if r.effective_state(now) != from {
             return Err(());
         }
         r.decline_reason = starter_reason.map(str::to_string);
         r.end(OobState::Declined, now);
-        Ok(())
+        Ok(None)
     })
     .await;
-    if let Ok((_, ended)) = res {
-        // The operator's half of the story: the wire answer stays the
-        // deliberately vague `notAuthorized` (T15), and until this line the
-        // reason reached only the audit log, so a refused sign-in could not be
-        // diagnosed from the service log at all. The request id and the stage
-        // are enough to find the audit row; no DID is logged here, as no other
-        // line in this module logs one.
-        tracing::info!(
-            request_id = %rec.request_id,
-            stage = from.as_str(),
-            audience = ?rec.audience,
-            reason,
-            "wallet sign-in declined"
-        );
-        let actor = lock.as_deref().unwrap_or("unknown");
-        audit(
-            host,
-            actor,
-            "proofFailed",
-            &ended,
-            member,
-            Some(reason),
-            None,
-        )
-        .await;
+    let actor = lock.as_deref().unwrap_or("unknown");
+    // Every refusal is audited, whatever became of the row: one timed to land
+    // just past the deadline included, or a forged `prove` naming someone's
+    // DID would go unrecorded.
+    match res {
+        Ok((None, ended)) => {
+            // The operator's half of the story: the wire answer stays the
+            // deliberately vague `notAuthorized` (T15), and until this line
+            // the reason reached only the audit log, so a refused sign-in
+            // could not be diagnosed from the service log at all. The request
+            // id and the stage are enough to find the audit row; no DID is
+            // logged here, as no other line in this module logs one.
+            tracing::info!(
+                request_id = %rec.request_id,
+                stage = from.as_str(),
+                audience = ?rec.audience,
+                reason,
+                "wallet sign-in declined"
+            );
+            audit(
+                host,
+                actor,
+                "proofFailed",
+                &ended,
+                member,
+                Some(reason),
+                None,
+            )
+            .await;
+        }
+        Ok((Some(settled), ended)) => {
+            tracing::info!(
+                request_id = %rec.request_id,
+                stage = from.as_str(),
+                audience = ?rec.audience,
+                reason,
+                "wallet sign-in refused after its request expired"
+            );
+            let reason = match starter_reason {
+                Some(told) => format!(
+                    "{reason} (the request had already expired; the starter is told {told})"
+                ),
+                None => format!("{reason} (the request had already expired)"),
+            };
+            audit(
+                host,
+                actor,
+                "proofFailed",
+                &ended,
+                member,
+                Some(&reason),
+                None,
+            )
+            .await;
+            if settled {
+                audit(host, actor, "expired", &ended, None, None, None).await;
+            }
+        }
+        // Another caller ended the request first (the starter cancelled it
+        // while this step resolved, or a concurrent step's refusal ended it).
+        // This refusal is still this caller's to record: otherwise a forged
+        // prove naming someone's DID could be hidden by cancelling the request
+        // while it resolves. Each step declines once (a handled refusal marks
+        // itself so the catch-all in `handle_prove` does not decline again),
+        // so this writes one row per refusal.
+        Err(TransitionError::Refused(())) => {
+            tracing::info!(
+                request_id = %rec.request_id,
+                stage = from.as_str(),
+                audience = ?rec.audience,
+                reason,
+                "wallet sign-in refused after its request ended"
+            );
+            let reason = format!("{reason} (the request had already ended)");
+            audit(host, actor, "proofFailed", rec, member, Some(&reason), None).await;
+        }
+        Err(e) => {
+            if let TransitionError::Store(e) = &e {
+                tracing::warn!(
+                    request_id = %rec.request_id,
+                    stage = from.as_str(),
+                    error = %e,
+                    "wallet sign-in could not be declined"
+                );
+            }
+            audit(host, actor, "proofFailed", rec, member, Some(reason), None).await;
+        }
     }
 }
 
@@ -526,8 +675,20 @@ async fn verify_carried<H: OobHost>(
     received: &Value,
     expected_type: &str,
     issuer: &str,
-    purpose: vti_common::auth::ProofPurpose,
+    carried: Carried,
 ) -> Result<TrustTask<Value>, &'static str> {
+    // The relationship the proof must name: `authentication` for `identify`;
+    // for a grant, the one its version names — `assertionMethod` to 0.4,
+    // `authentication` from 0.5 (VTI-KEY-089) — and none for a version whose
+    // purpose is not known (refused, never guessed).
+    let purpose = match carried {
+        Carried::Identify => vti_common::auth::ProofPurpose::Authentication,
+        Carried::Grant => expected_type
+            .parse::<trust_tasks_rs::TypeUri>()
+            .ok()
+            .and_then(|t| vti_common::auth::required_proof_purpose(&t).ok())
+            .ok_or("carried grant of a version whose proof purpose is not known")?,
+    };
     let inner: TrustTask<Value> =
         serde_json::from_value(received.clone()).map_err(|_| "not a Trust Task document")?;
     if inner.type_uri.to_string() != expected_type {
@@ -547,20 +708,47 @@ async fn verify_carried<H: OobHost>(
     inner
         .validate_freshness(now, &policy)
         .map_err(|_| "carried document is stale")?;
+    // `validate_freshness` bounds the window and leaves a stated `expiresAt`
+    // itself to `validate_basic` (SPEC §7.2 item 4): an `expiresAt` only ever
+    // shortens what the policy accepts.
+    inner
+        .validate_basic(now, &service_did)
+        .map_err(|_| "carried document is expired or malformed")?;
     // Every member of a proof set declares the purpose (framework SPEC §4.7.4).
     let proof = inner.proof.as_ref().ok_or("carried document is unsigned")?;
     if proof.iter().any(|p| p.proof_purpose != purpose.as_str()) {
         return Err("carried document signed for the wrong purpose");
     }
-    let signer = match purpose {
-        vti_common::auth::ProofPurpose::AssertionMethod => {
-            host.verify_assertion(received, expected_type).await
-        }
-        _ => host.verify_authentication(received).await,
-    }
-    .map_err(|_| "carried document proof does not verify")?;
+    let signer = match carried {
+        Carried::Grant => host
+            .verify_grant(received, expected_type)
+            .await
+            .map_err(|_| "carried document proof does not verify")?,
+        // Bounded only as a resource (`OobHost::carried_proof_timeout`), well
+        // past the floor: a cold approver DID that takes longer than the floor
+        // to resolve still signs in. The cost, accepted, is that a resolution
+        // slower than the floor shows through it (T15; see
+        // `OobHost::prove_refusal_floor`).
+        Carried::Identify => tokio::time::timeout(
+            host.carried_proof_timeout(),
+            host.verify_authentication(received),
+        )
+        .await
+        .map_err(|_| "approver DID did not resolve in time")?
+        .map_err(|_| "carried document proof does not verify")?,
+    };
     if signer != issuer {
         return Err("carried document signed by another DID");
+    }
+    // VTI-KEY-235: a key the service records as acting for an approver never
+    // signs an approver's decision, in any version of the grant and whatever
+    // relationship its proof names.
+    if carried == Carried::Grant {
+        match host.acts_for_approver(&signer).await {
+            Ok(false) => {}
+            Ok(true) => return Err("grant signed by a key that acts for an approver"),
+            Err(_) => return Err("could not read whether the signer acts for an approver"),
+        }
     }
     // Replay of the carried document's own `id` (T7), in the same record the
     // spine keeps for outer documents.
@@ -579,6 +767,16 @@ async fn verify_carried<H: OobHost>(
         }
         _ => Err("carried document replayed"),
     }
+}
+
+/// Which carried document [`verify_carried`] is checking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carried {
+    /// The `identify` inside `prove`: signed for `authentication`.
+    Identify,
+    /// The `grant` inside `respond`: the approver's decision, verified by
+    /// [`OobHost::verify_grant`] under the relationship its version names.
+    Grant,
 }
 
 // ── request ─────────────────────────────────────────────────────────────────
@@ -915,10 +1113,69 @@ async fn handle_prove<H: OobHost>(
         _ => return not_authorized(&doc, "prove"),
     }
 
-    // From here every failure declines the request (base design §7.4).
+    // From here every refusal is held to the floor (T15, VTI-OPS-035): the
+    // checks below read the carried identify, and a DID the service does not
+    // know is refused at the cost of one local lookup, while one it knows is
+    // resolved first. The refusal is the same `notAuthorized` either way, and
+    // the floor makes it take the same time. A success is not held.
+    let started = tokio::time::Instant::now();
+    let declined = AtomicBool::new(false);
+    let outcome = prove_claimed(
+        host,
+        &doc,
+        rec.clone(),
+        approver,
+        exchange,
+        identify,
+        &declined,
+    )
+    .await;
+    if !outcome.status.is_success() {
+        // Every refusal from here declines the request, so a held answer is
+        // one per request: a lock holder cannot resend the prove and be held
+        // again. The handled refusals have declined it already; this covers
+        // the rest (a gate or store error, an internal one, a request that
+        // lapsed mid-step), and leaves a request another caller has moved on
+        // alone. Only once: a second decline would audit the refusal twice.
+        if !declined.load(Ordering::Relaxed) {
+            decline(host, &rec, OobState::Claimed, None, "prove refused").await;
+        }
+        // Give back any shared slot the transport handed this handler (its
+        // inbound pool's permit) before waiting: the wait holds the reply,
+        // never a slot every other frame needs (`vti_common::inbound_slot`).
+        // Over HTTPS only the caller's own connection waits.
+        if !vti_common::inbound_slot::release() && HttpContext::current().is_none() {
+            // Off HTTPS a transport with a shared pool should have handed this
+            // handler its slot (`inbound_slot::hold`). None here means it
+            // installs none — or it links another copy of `vti-common`, whose
+            // slot this one cannot see — and the wait keeps its permit.
+            tracing::debug!("auth/oob/prove: no inbound slot to release before the refusal floor");
+        }
+        // Held to max(floor, elapsed): a refusal already slower than the
+        // floor is answered at once.
+        tokio::time::sleep_until(started + host.prove_refusal_floor()).await;
+    }
+    outcome
+}
+
+/// `prove` from step 1a on, for the lock holder of a claimed request. Every
+/// failure declines the request.
+async fn prove_claimed<H: OobHost>(
+    host: &H,
+    doc: &TrustTask<Value>,
+    rec: OobRequest<H::Audience>,
+    approver: String,
+    exchange: Exchange,
+    identify: Value,
+    declined: &AtomicBool,
+) -> TrustTaskOutcome {
+    let ks = host.records();
+    // From here every failure declines the request (base design §7.4), and
+    // says so in `declined`, so the caller's catch-all does not again.
     let fail = |member: Option<String>, reason: String| {
         let rec = rec.clone();
         async move {
+            declined.store(true, Ordering::Relaxed);
             decline(host, &rec, OobState::Claimed, member.as_deref(), &reason).await;
         }
     };
@@ -938,7 +1195,7 @@ async fn handle_prove<H: OobHost>(
             ),
         )
         .await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     }
 
     // 2. The carried identify names this request and this lock.
@@ -952,7 +1209,7 @@ async fn handle_prove<H: OobHost>(
         .and_then(|p| IdentifyView::read(exchange, p));
     let (Some(member), Some(identify_payload)) = (identify_issuer, identify_payload) else {
         fail(None, "identify is malformed".into()).await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     };
     if identify_payload.request_id != rec.request_id || identify_payload.approver_key != approver {
         fail(
@@ -960,7 +1217,7 @@ async fn handle_prove<H: OobHost>(
             "identify names another request or lock".into(),
         )
         .await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     }
 
     // 3. The issuer string is someone this service knows for the audience —
@@ -970,9 +1227,9 @@ async fn handle_prove<H: OobHost>(
         Ok(Eligibility::Eligible) => {}
         Ok(Eligibility::Refused { reason } | Eligibility::RefusedTelling { reason, .. }) => {
             fail(Some(member), reason).await;
-            return not_authorized(&doc, "prove");
+            return not_authorized(doc, "prove");
         }
-        Err(e) => return host.reject_app_error(&doc, &e),
+        Err(e) => return host.reject_app_error(doc, &e),
     }
 
     // 4. The proof verifies against the approver's `authentication` key
@@ -982,20 +1239,20 @@ async fn handle_prove<H: OobHost>(
         &identify,
         exchange.identify_type(),
         &member,
-        vti_common::auth::ProofPurpose::Authentication,
+        Carried::Identify,
     )
     .await
     {
         tracing::info!(reason, "auth/oob/prove: identify refused");
         fail(Some(member), reason.into()).await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     }
 
     // 5. The number the approver typed.
     if Some(identify_payload.entered_number.as_str()) != rec.match_number.as_deref() {
         fail(Some(member), "wrong number".into()).await;
         return reject_with_code(
-            &doc,
+            doc,
             code("prove", "numberMismatch"),
             "that is not the number on the screen; refresh the code on the website and scan again",
             None,
@@ -1009,13 +1266,14 @@ async fn handle_prove<H: OobHost>(
         Ok(Eligibility::Eligible) => {}
         Ok(Eligibility::Refused { reason }) => {
             fail(Some(member), reason).await;
-            return not_authorized(&doc, "prove");
+            return not_authorized(doc, "prove");
         }
         Ok(Eligibility::RefusedTelling {
             reason,
             told,
             message,
         }) => {
+            declined.store(true, Ordering::Relaxed);
             decline_telling(
                 host,
                 &rec,
@@ -1025,15 +1283,15 @@ async fn handle_prove<H: OobHost>(
                 Some(&told),
             )
             .await;
-            return refused_telling(&doc, "prove", &told, &message);
+            return refused_telling(doc, "prove", &told, &message);
         }
-        Err(e) => return host.reject_app_error(&doc, &e),
+        Err(e) => return host.reject_app_error(doc, &e),
     }
 
     // 6. Step 2: step 1 repeated, plus the starter.
     let Some(step1) = rec.step1.clone() else {
         return reject_with(
-            &doc,
+            doc,
             RejectReason::InternalError {
                 reason: "claimed request has no step 1".into(),
             },
@@ -1044,7 +1302,7 @@ async fn handle_prove<H: OobHost>(
     // grant's `contextDigest` covers.
     let Value::Object(mut step2_json) = step1 else {
         return reject_with(
-            &doc,
+            doc,
             RejectReason::InternalError {
                 reason: "stored step 1 is not an object".into(),
             },
@@ -1069,13 +1327,13 @@ async fn handle_prove<H: OobHost>(
     }
     let step_proof = exchange.step_proof();
     let signed_step2 = match exchange {
-        Exchange::Attested => match wire::<Step2>(&doc, "step 2", Value::Object(step2_json)) {
-            Ok(s) => signed(host, &doc, &s, step_proof).await,
+        Exchange::Attested => match wire::<Step2>(doc, "step 2", Value::Object(step2_json)) {
+            Ok(s) => signed(host, doc, &s, step_proof).await,
             Err(e) => return e,
         },
         Exchange::Operational => {
-            match wire::<Step2V0_6>(&doc, "step 2", Value::Object(step2_json)) {
-                Ok(s) => signed(host, &doc, &s, step_proof).await,
+            match wire::<Step2V0_6>(doc, "step 2", Value::Object(step2_json)) {
+                Ok(s) => signed(host, doc, &s, step_proof).await,
                 Err(e) => return e,
             }
         }
@@ -1086,7 +1344,7 @@ async fn handle_prove<H: OobHost>(
     };
     let digest = match util::context_digest(&signed_step2) {
         Ok(d) => d,
-        Err(e) => return host.reject_app_error(&doc, &e),
+        Err(e) => return host.reject_app_error(doc, &e),
     };
     let res = record::transition::<H::Audience, _, _>(ks, &rec.request_id, |r| {
         if r.effective_state(now_epoch()) != OobState::Claimed
@@ -1117,8 +1375,8 @@ async fn handle_prove<H: OobHost>(
             .await;
             outcome
         }
-        Err(TransitionError::Store(e)) => host.reject_app_error(&doc, &e),
-        Err(_) => expired(&doc, "prove"),
+        Err(TransitionError::Store(e)) => host.reject_app_error(doc, &e),
+        Err(_) => expired(doc, "prove"),
     }
 }
 
@@ -1129,6 +1387,7 @@ async fn handle_respond<H: OobHost>(
     doc: TrustTask<Value>,
     approver: String,
     exchange: Exchange,
+    version: GrantVersion,
 ) -> TrustTaskOutcome {
     // respond/0.3 belongs to the attested exchange: refused, like claim/0.2
     // and prove/0.3, where that exchange is not served — including on a
@@ -1137,15 +1396,16 @@ async fn handle_respond<H: OobHost>(
     if let Some(refused) = refuse_unserved(host, &doc, exchange).await {
         return refused;
     }
-    let grant_doc = match exchange {
-        Exchange::Attested => parse_payload::<RespondPayload>(&doc).map(|p| p.grant),
-        Exchange::Operational => parse_payload::<RespondPayloadV0_4>(&doc).map(|p| p.grant),
+    let grant_doc = match version {
+        GrantVersion::V0_3 => parse_payload::<RespondPayload>(&doc).map(|p| p.grant),
+        GrantVersion::V0_4 => parse_payload::<RespondPayloadV0_4>(&doc).map(|p| p.grant),
+        GrantVersion::V0_5 => parse_payload::<RespondPayloadV0_5>(&doc).map(|p| p.grant),
     };
     let grant_doc = match grant_doc {
         Ok(p) => Value::Object(p),
         Err(e) => return e,
     };
-    let grant_type = exchange.grant_type();
+    let grant_type = version.type_uri();
     let Some(request_id) = request_id_hint(&doc, &grant_doc) else {
         return not_found(&doc, "respond");
     };
@@ -1194,16 +1454,19 @@ async fn handle_respond<H: OobHost>(
         }
     };
 
-    // 2. The grant is the identified DID's, signed for `assertionMethod`,
-    //    fresh, and new.
+    // 2. The grant is the identified DID's, signed as its version requires
+    //    (`assertionMethod` to 0.4, `authentication` from 0.5; an `operational`
+    //    method from an approver at key level 2 or 3 — VTI-KEY-234), by no key
+    //    that acts for an approver (VTI-KEY-235), addressed to this service,
+    //    fresh, and new (VTI-KEY-107, notwithstanding its last sentence).
     if grant_doc.get("issuer").and_then(Value::as_str) != Some(member.as_str()) {
         fail("grant from another identity".into()).await;
         return not_authorized(&doc, "respond");
     }
     // Prove, grant and respond are versioned together (CONVENTIONS 0.2 §5
-    // rules 3a, 3b): the grant this respond carries must be the version step 2
-    // was offered towards — grant/0.3 after prove/0.3, grant/0.4 after
-    // prove/0.6.
+    // rules 3a, 3b): the grant this respond carries must answer the version
+    // step 2 was offered towards — grant/0.3 after prove/0.3, grant/0.4 or
+    // grant/0.5 after prove/0.6 ([`GrantVersion::answers`]).
     // A respond/0.3 on a request whose step 2 came from prove/0.6 is a version
     // of the other exchange: refused as such, the request left as it was.
     // (Reached only where respond/0.3 is served; elsewhere it was refused
@@ -1211,7 +1474,7 @@ async fn handle_respond<H: OobHost>(
     if exchange == Exchange::Attested && rec.expected_grant_type() == GRANT_V0_4_TYPE {
         return unsupported_for_request(&doc);
     }
-    if grant_type != rec.expected_grant_type() {
+    if !version.answers(rec.expected_grant_type()) {
         fail(format!(
             "respond carries {grant_type}, but step 2 was offered towards {}",
             rec.expected_grant_type()
@@ -1219,20 +1482,13 @@ async fn handle_respond<H: OobHost>(
         .await;
         return not_authorized(&doc, "respond");
     }
-    if let Err(reason) = verify_carried(
-        host,
-        &grant_doc,
-        grant_type,
-        &member,
-        vti_common::auth::ProofPurpose::AssertionMethod,
-    )
-    .await
+    if let Err(reason) = verify_carried(host, &grant_doc, grant_type, &member, Carried::Grant).await
     {
         tracing::info!(reason, "auth/oob/respond: grant refused");
         fail(reason.into()).await;
         return not_authorized(&doc, "respond");
     }
-    let Some(grant) = GrantView::read(exchange, &grant_doc) else {
+    let Some(grant) = GrantView::read(version, &grant_doc) else {
         fail("grant payload is malformed".into()).await;
         return not_authorized(&doc, "respond");
     };
@@ -1343,15 +1599,21 @@ async fn handle_respond<H: OobHost>(
                 }
             };
             let body = serde_json::json!({ "status": stage });
-            let answered = match exchange {
-                Exchange::Attested => {
+            let answered = match version {
+                GrantVersion::V0_3 => {
                     match wire::<RespondResponse>(&doc, "the respond response", body) {
                         Ok(r) => signed(host, &doc, &r, proof).await,
                         Err(e) => return e,
                     }
                 }
-                Exchange::Operational => {
+                GrantVersion::V0_4 => {
                     match wire::<RespondResponseV0_4>(&doc, "the respond response", body) {
+                        Ok(r) => signed(host, &doc, &r, proof).await,
+                        Err(e) => return e,
+                    }
+                }
+                GrantVersion::V0_5 => {
+                    match wire::<RespondResponseV0_5>(&doc, "the respond response", body) {
                         Ok(r) => signed(host, &doc, &r, proof).await,
                         Err(e) => return e,
                     }
@@ -1405,9 +1667,11 @@ impl IdentifyView {
 }
 
 /// What a grant says, read from its generated payload: `auth/oob/grant/0.3`
-/// in the attested exchange, `grant/0.4` in the operational one.
+/// in the attested exchange, `grant/0.4` or `grant/0.5` in the operational
+/// one.
 struct GrantView {
-    /// `grant/0.4`'s `purpose`; `None` for a `grant/0.3`, which has none.
+    /// `grant/0.4`'s and `0.5`'s `purpose`; `None` for a `grant/0.3`, which
+    /// has none.
     purpose: Option<String>,
     request_id: String,
     approver_key: String,
@@ -1431,10 +1695,10 @@ fn epoch_secs(t: &affinidi_time::Rfc3339Timestamp) -> u64 {
 
 impl GrantView {
     /// `None` for a payload the schema does not admit, or an unknown decision.
-    fn read(exchange: Exchange, grant_doc: &Value) -> Option<Self> {
+    fn read(version: GrantVersion, grant_doc: &Value) -> Option<Self> {
         let payload = grant_doc.get("payload")?.clone();
-        match exchange {
-            Exchange::Attested => {
+        match version {
+            GrantVersion::V0_3 => {
                 let g: GrantPayload = serde_json::from_value(payload).ok()?;
                 let approve = match g.decision {
                     GrantDecision::Approve => true,
@@ -1456,7 +1720,7 @@ impl GrantView {
                         .map(|s| s.iter().map(|f| f.to_string()).collect()),
                 })
             }
-            Exchange::Operational => {
+            GrantVersion::V0_4 => {
                 let g: GrantPayloadV0_4 = serde_json::from_value(payload).ok()?;
                 let approve = match g.decision {
                     GrantDecisionV0_4::Approve => true,
@@ -1468,6 +1732,35 @@ impl GrantView {
                 // (grant/0.4: "the schema says so"); read it as the schema
                 // does, whatever the generated type let through.
                 if g.purpose == GrantPurposeV0_4::Login
+                    && (g.session_ends_at.is_none() || g.acl_scope.is_some())
+                {
+                    return None;
+                }
+                Some(Self {
+                    purpose: Some(g.purpose.to_string()),
+                    request_id: g.request_id.to_string(),
+                    approver_key: g.approver_key.to_string(),
+                    session_key: g.session_key.to_string(),
+                    origin: g.origin.to_string(),
+                    context_digest: g.context_digest.to_string(),
+                    approve,
+                    not_after: g.session_ends_at.as_ref().map_or(0, epoch_secs),
+                    signing_scope: g
+                        .signing_scope
+                        .map(|s| s.iter().map(|f| f.to_string()).collect()),
+                })
+            }
+            // The payload is 0.4's (respond/0.5, Changes from 0.4): only the
+            // relationship its proof is checked against differs.
+            GrantVersion::V0_5 => {
+                let g: GrantPayloadV0_5 = serde_json::from_value(payload).ok()?;
+                let approve = match g.decision {
+                    GrantDecisionV0_5::Approve => true,
+                    GrantDecisionV0_5::Decline => false,
+                    #[allow(unreachable_patterns)]
+                    _ => return None,
+                };
+                if g.purpose == GrantPurposeV0_5::Login
                     && (g.session_ends_at.is_none() || g.acl_scope.is_some())
                 {
                     return None;
@@ -1692,6 +1985,11 @@ async fn handle_redeem<H: OobHost>(
                 {
                     audit(host, &starter, "expired", &current, None, None, None).await;
                 }
+                // A told refusal that landed past the deadline keeps its
+                // reason on the record and in the audit only: redeem 0.2
+                // declares no `details` for `requestExpired`, and a code
+                // carries `details` only where its specification says so
+                // (framework §8.5).
                 return expired(&doc, "redeem");
             }
             s @ (OobState::Pending | OobState::Claimed | OobState::Identified) => {

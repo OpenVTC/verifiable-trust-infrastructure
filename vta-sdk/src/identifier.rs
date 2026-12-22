@@ -75,9 +75,9 @@ pub fn validate_identifier(label: &str, value: &str) -> Result<(), ValidationErr
 /// schema states its own.
 ///
 /// A post-quantum `did:peer:2` is what sets it: it carries every key and
-/// service inline, and one with Ed25519, X25519, ML-DSA-65 and ML-KEM-1024
-/// keys and a `didcomm/v2;env=pq-hybrid` DIDComm service is about 5,100
-/// characters (the `pnm` client identity,
+/// service inline, and one with Ed25519, X25519, ML-DSA-65, ML-KEM-1024 and
+/// `MLKEM768-X25519` keys and a `didcomm/v2;env=pq-hybrid` DIDComm service is
+/// about 6,800 characters (the `pnm` client identity,
 /// [`crate::did_peer::mint_pq_client_peer`]); the largest the registry
 /// considered (ML-DSA-87, ML-KEM-1024 and X-Wing keys with DIDComm and TSP
 /// services) about 7,740. Every `did:key` fits too: an ML-DSA-87 one is 3,552

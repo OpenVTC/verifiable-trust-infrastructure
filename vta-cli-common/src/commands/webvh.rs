@@ -819,7 +819,10 @@ pub async fn cmd_did_posture(
         println!("{did} is already {posture}: nothing to change, nothing published.");
         return Ok(());
     }
-    println!("Posture of {did}: {} → {posture}", answer.posture);
+    // `posture` in a preview is the posture the identity would declare once
+    // the plan applies (`vta/dids/posture/set` Response), never the one it
+    // declares now: show it as the destination.
+    println!("Moving {did} to posture {}:", answer.posture);
     for c in &changes {
         let op = c["op"].as_str().unwrap_or("?");
         let role = c["role"].as_str().unwrap_or("");

@@ -1740,6 +1740,24 @@ pub async fn run_with(
             }
         }
 
+        // PIN enrolments made before the salt registry claim their salts
+        // before anything is served (decision/0.3 consumer item 7): a salt
+        // left for its first use could be enrolled first by another device
+        // that read it from `device/list`, locking its owner's PIN out. An
+        // unclaimed salt is refused at use, so a failure fails closed and is
+        // retried next boot.
+        match crate::operations::uv_pin::claim_enrolled_salts(&app_state.acl_ks).await {
+            Ok(m) if m.claimed == 0 && m.collisions == 0 => {}
+            Ok(m) => info!(
+                claimed = m.claimed,
+                collisions = m.collisions,
+                "uv-pin: claimed the salts of PIN enrolments made before the salt registry"
+            ),
+            Err(e) => {
+                warn!(error = %e, "uv-pin: could not claim enrolled PIN salts; those PINs are refused until a later boot claims them")
+            }
+        }
+
         // Key records written before owner namespaces get an owner before
         // anything is served (VTI-B084): the creator the audit log names, the
         // VTA otherwise. Idempotent and marked done; a failure is logged and
@@ -2737,6 +2755,20 @@ fn run_storage_thread(
                             Ok(n) if n > 0 => debug!("task-consent sweeper pruned {n} rows"),
                             Ok(_) => {}
                             Err(e) => warn!("task-consent sweeper error: {e}"),
+                        }
+                        // Spent user-verification decisions
+                        // (`vault/sign-trust-task/0.4` item 7a), once each
+                        // decision's acceptance window has passed and it
+                        // would be refused as stale anyway.
+                        match crate::operations::vault::user_verification::sweep_spent(
+                            &task_consent_ks,
+                            crate::clock::now(),
+                        )
+                        .await
+                        {
+                            Ok(n) if n > 0 => debug!("spent user-verification sweeper pruned {n} rows"),
+                            Ok(_) => {}
+                            Err(e) => warn!("spent user-verification sweeper error: {e}"),
                         }
                         // Expire & retention-prune in-flight backup
                         // bundles (descriptor-pattern slice). TTL
@@ -3746,8 +3778,8 @@ async fn init_auth(
 
         let Some(ka_key) = self_keys.key_agreement.clone() else {
             warn!(
-                "this VTA's DID document lists no key-agreement key — auth endpoints will not \
-                 work"
+                "this VTA's DID document lists no key-agreement key (a key-role identity: no \
+                 `messaging` key) — auth endpoints will not work"
             );
             return AuthInit {
                 did_resolver: Some(did_resolver),
@@ -3850,6 +3882,23 @@ async fn init_auth(
         for secret in load_own_ml_kem_secrets(
             &vta_did,
             &crate::self_keys::ml_kem_keys(&vta_did, webvh_ks, webs_ks).await,
+            contexts_ks,
+            keys_ks,
+            engine,
+            audit_sink,
+            "boot",
+        )
+        .await
+        {
+            held_ids.push(secret.id.clone());
+            secrets_resolver.insert(secret).await;
+        }
+        // The post-quantum TSP keys (ML-DSA-65, `mlkem768x25519`) of a hybrid
+        // or pq own identity: optional in the same way, and read by the
+        // messaging SDK only where the document lists them.
+        for secret in load_own_pq_tsp_secrets(
+            &vta_did,
+            &crate::self_keys::pq_tsp_keys(&vta_did, webvh_ks, webs_ks).await,
             contexts_ks,
             keys_ks,
             engine,
@@ -4217,7 +4266,12 @@ pub(crate) async fn find_vta_key_records(
             .key_agreement
             .as_ref()
             .map(|k| k.record_id.clone())
-            .ok_or_else(|| AppError::NotFound("VTA key-agreement key not listed".into()))?;
+            .ok_or_else(|| {
+                AppError::NotFound(
+                    "VTA key-agreement key not listed (a key-role identity: no `messaging` key)"
+                        .into(),
+                )
+            })?;
         let ka: KeyRecord = keys_ks
             .get(crate::keys::store_key(&ka_key_id))
             .await?
@@ -4456,6 +4510,102 @@ pub(crate) async fn load_own_ml_kem_secrets(
             out.push(s);
         }
         info!(key_id = %key.vm_id, "ML-KEM-1024 key-agreement key loaded");
+    }
+    out
+}
+
+/// The secrets of this VTA's own post-quantum TSP keys (`keys`, from
+/// `self_keys::pq_tsp_keys`): ML-DSA-65 (`authentication`, signs TSP) and
+/// `mlkem768x25519` (`keyAgreement`, opens hybrid TSP), each derived through
+/// key custody's record door, checked against the public key its record
+/// publishes, and held under the ids its other own secrets take
+/// (`own_identity::self_secret_ids`). The private half is built the way a
+/// released bundle entry is (`vta_sdk::did_key::secret_from_entry`), so the
+/// TSP seed is read by its key type, never by a prefix (§10.4). A key that is
+/// missing, inactive, of another type or refused is left out with a warning:
+/// the messaging SDK then signs and opens TSP classically, as before.
+///
+/// Loaded wherever the ML-KEM-1024 keys are: at boot, into the messaging
+/// session, at a switch to the stored document, and when a posture change of
+/// the own identity applies. `channel` names the caller in the custody audit
+/// row.
+pub(crate) async fn load_own_pq_tsp_secrets(
+    vta_did: &str,
+    keys: &[crate::self_keys::SelfKey],
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Vec<affinidi_tdk::secrets_resolver::secrets::Secret> {
+    use vta_sdk::keys::KeyType;
+    let mut out = Vec::new();
+    for key in keys {
+        let record: Option<KeyRecord> = keys_ks
+            .get(crate::keys::store_key(&key.record_id))
+            .await
+            .ok()
+            .flatten();
+        let Some(record) = record else {
+            warn!(key_id = %key.record_id, "VTA post-quantum TSP key record not found; not loaded");
+            continue;
+        };
+        if !matches!(record.key_type, KeyType::MlDsa65 | KeyType::MlKem768X25519) {
+            warn!(key_id = %key.record_id, "VTA post-quantum TSP record is of another key type; not loaded");
+            continue;
+        }
+        if let Err(e) = require_active(&record) {
+            warn!(key_id = %key.record_id, "{e}");
+            continue;
+        }
+        let built = crate::operations::key_custody::derive_record_key(
+            contexts_ks,
+            keys_ks,
+            engine,
+            audit_sink,
+            VTA_IDENTITY_ACTOR,
+            &record,
+            channel,
+        )
+        .await
+        .and_then(|k| k.multibase_pair())
+        .and_then(|(_, private)| {
+            let entry = vta_sdk::did_secrets::SecretEntry {
+                key_id: key.vm_id.clone(),
+                key_type: record.key_type.clone(),
+                private_key_multibase: private.to_string(),
+            };
+            vta_sdk::did_key::secret_from_entry(&entry)
+                .map_err(|e| AppError::Internal(format!("the secret cannot be built: {e}")))
+        });
+        let secret = match built {
+            Ok(secret) => secret,
+            Err(e) => {
+                error!(
+                    security_alert = matches!(e, AppError::Forbidden(_)),
+                    key_id = %key.record_id,
+                    "VTA post-quantum TSP key refused or underivable: {e}; not loaded"
+                );
+                continue;
+            }
+        };
+        match secret.get_public_keymultibase() {
+            Ok(runtime_pub) if runtime_pub == record.public_key => {}
+            _ => {
+                error!(
+                    key_id = %key.vm_id,
+                    "POST-QUANTUM TSP KEY MISMATCH: the runtime-derived key does not match the \
+                     one published; not loaded"
+                );
+                continue;
+            }
+        }
+        for id in crate::operations::own_identity::self_secret_ids(vta_did, key.fragment()) {
+            let mut s = secret.clone();
+            s.id = id;
+            out.push(s);
+        }
+        info!(key_id = %key.vm_id, key_type = %record.key_type, "post-quantum TSP key loaded");
     }
     out
 }
@@ -4910,11 +5060,24 @@ impl MessagingConnect {
         // The ML-KEM-1024 key-agreement keys that open a hybrid post-quantum
         // envelope, where held: optional, so a VTA without one connects as
         // before (post-quantum design note §6.4).
-        let ml_kem_ids: Vec<String> = crate::self_keys::ml_kem_keys_from_state(app_state, vta_did)
-            .await
-            .iter()
-            .flat_map(|k| crate::operations::own_identity::self_secret_ids(vta_did, k.fragment()))
-            .collect();
+        let mut ml_kem_ids: Vec<String> =
+            crate::self_keys::ml_kem_keys_from_state(app_state, vta_did)
+                .await
+                .iter()
+                .flat_map(|k| {
+                    crate::operations::own_identity::self_secret_ids(vta_did, k.fragment())
+                })
+                .collect();
+        // The post-quantum TSP keys, where held: the session's own TSP reads
+        // them from its resolver (ML-DSA-65 signs, `mlkem768x25519` opens).
+        ml_kem_ids.extend(
+            crate::self_keys::pq_tsp_keys_from_state(app_state, vta_did)
+                .await
+                .iter()
+                .flat_map(|k| {
+                    crate::operations::own_identity::self_secret_ids(vta_did, k.fragment())
+                }),
+        );
         secrets.extend(
             crate::operations::own_identity::held_session_secrets(&**sr, &ml_kem_ids).await?,
         );

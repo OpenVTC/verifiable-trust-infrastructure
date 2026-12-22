@@ -37,6 +37,19 @@ pub struct SelfKey {
 }
 
 impl SelfKey {
+    /// The key stored as `record_id` (an id the document of the DID the
+    /// records are minted for gives it), named under `vta_did` as a proof or
+    /// `kid` names it.
+    pub fn named(vta_did: &str, record_id: &str) -> Self {
+        Self {
+            vm_id: match node_keys::fragment(record_id) {
+                Some(fragment) => format!("{vta_did}#{fragment}"),
+                None => record_id.to_string(),
+            },
+            record_id: record_id.to_string(),
+        }
+    }
+
     /// The method's fragment, without `#`.
     pub fn fragment(&self) -> &str {
         node_keys::fragment(&self.vm_id).unwrap_or_default()
@@ -74,13 +87,7 @@ impl SelfKeys {
     /// The keys `ids` (from the document of `key_record_did`) give a VTA
     /// configured as `vta_did`.
     pub fn from_ids(vta_did: &str, key_record_did: &str, ids: &NodeKeyIds) -> Self {
-        let key = |record_id: &str| SelfKey {
-            vm_id: match node_keys::fragment(record_id) {
-                Some(fragment) => format!("{vta_did}#{fragment}"),
-                None => record_id.to_string(),
-            },
-            record_id: record_id.to_string(),
-        };
+        let key = |record_id: &str| SelfKey::named(vta_did, record_id);
         let _ = key_record_did;
         Self {
             signing: key(&ids.signing),
@@ -205,8 +212,21 @@ pub async fn self_keys(
             );
             return SelfKeys::unusable(vta_did, &key_record_did);
         }
-        Some(document) => match NodeKeyIds::from_document(&key_record_did, &document) {
-            Ok(ids) => ids,
+        // Read for signing and sending: a key-role identity without a
+        // `messaging` key still signs, and only receiving fails, for want of
+        // the key-agreement key, which no other key stands in for.
+        Some(document) => match NodeKeyIds::for_sending(&key_record_did, &document) {
+            Ok(ids) => {
+                if let Err(e) = NodeKeyIds::messaging_from_document(&key_record_did, &document) {
+                    tracing::error!(
+                        did = %key_record_did, error = %e, security_alert = true,
+                        "this VTA's own DID document binds no `messaging` key; it signs and \
+                         sends, but receives nothing (DIDComm, auth) until a `messaging` key \
+                         is added"
+                    );
+                }
+                ids
+            }
             // A key-role document names its keys by role and no convention
             // stands in for them: a `#key-0` record left from before a raise
             // is a key the document no longer lists. Serve no key at all
@@ -228,13 +248,29 @@ pub async fn self_keys(
                 );
                 return SelfKeys::unusable(vta_did, &key_record_did);
             }
-            Err(e) => {
+            // A level-1 document that lists no signing key at all: the
+            // did:webvh convention, as before. Never for a document that
+            // separates its keys by role (declared level 2 or 3 included, or
+            // one whose `keyRoles` / `keyAssurance` cannot be read): no
+            // position stands in for a role key (VTI-KEY-081, VTI-KEY-101).
+            Err(e @ vta_sdk::node_keys::NodeKeyError::NoSigningKey(_))
+                if vta_sdk::key_assurance::separates_keys_by_role(&document) == Ok(false) =>
+            {
                 tracing::warn!(
                     did = %key_record_did, error = %e,
                     "this VTA's own DID document lists no signing key; using the did:webvh \
                      convention (#key-0, #key-1, #sealed-transfer-0)"
                 );
                 NodeKeyIds::conventional(&key_record_did)
+            }
+            Err(e) => {
+                tracing::error!(
+                    did = %key_record_did, error = %e, security_alert = true,
+                    "this VTA's own DID document separates its keys by role, or cannot be read \
+                     as level 1, but gives no usable key for them; the VTA signs, decrypts and \
+                     asserts with no key until its document is corrected"
+                );
+                return SelfKeys::unusable(vta_did, &key_record_did);
             }
         },
         None if raised => {
@@ -379,6 +415,109 @@ pub fn ml_kem_keys_of(
             vm_id: format!("{vta_did}#{fragment}"),
         })
         .collect()
+}
+
+/// The post-quantum TSP keys of the VTA's own document (`keys/_shared/0.5`
+/// §10, `vta/dids/_shared/0.5` §21.3): every ML-DSA-65 key under
+/// `authentication`, which signs TSP, and every `mlkem768x25519` key under
+/// `keyAgreement`, which opens hybrid TSP. Named as [`ml_kem_keys`] names its
+/// keys. The messaging SDK uses the first of each it holds the secret of, and
+/// only those the document lists, so these are loaded wherever the
+/// ML-KEM-1024 keys are (`server::load_own_pq_tsp_secrets`). Empty for a
+/// `did:key` VTA and for one whose document is not held locally.
+pub async fn pq_tsp_keys(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> Vec<SelfKey> {
+    if vta_did.starts_with("did:key:") {
+        return Vec::new();
+    }
+    let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
+    let Some(document) = own_document(&key_record_did, webvh_ks, webs_ks).await else {
+        return Vec::new();
+    };
+    pq_tsp_keys_of(vta_did, &key_record_did, &document)
+}
+
+/// [`pq_tsp_keys`] over a document already read.
+pub fn pq_tsp_keys_of(
+    vta_did: &str,
+    key_record_did: &str,
+    document: &serde_json::Value,
+) -> Vec<SelfKey> {
+    use vta_sdk::keys::KeyType;
+    [
+        ("authentication", KeyType::MlDsa65),
+        ("keyAgreement", KeyType::MlKem768X25519),
+    ]
+    .into_iter()
+    .flat_map(|(relationship, key_type)| method_ids_of_type(document, relationship, key_type))
+    .filter_map(|id| node_keys::fragment(&id).map(str::to_string))
+    .filter(|fragment| !fragment.is_empty())
+    .map(|fragment| SelfKey {
+        record_id: format!("{key_record_did}#{fragment}"),
+        vm_id: format!("{vta_did}#{fragment}"),
+    })
+    .collect()
+}
+
+/// The ids of the methods `document` lists under `relationship` whose
+/// Multikey is a `key_type` key: a reference is read from
+/// `verificationMethod` (a relative one, `#x`, matches an id ending in it),
+/// an embedded method from the relationship itself.
+fn method_ids_of_type(
+    document: &serde_json::Value,
+    relationship: &str,
+    key_type: vta_sdk::keys::KeyType,
+) -> Vec<String> {
+    use serde_json::Value;
+    let methods = document
+        .get("verificationMethod")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let is_type = |method: &Value| {
+        method
+            .get("publicKeyMultibase")
+            .and_then(Value::as_str)
+            .and_then(vta_sdk::keys::KeyType::from_public_multibase)
+            .is_some_and(|t| t == key_type)
+    };
+    document
+        .get(relationship)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|entry| match entry {
+            Value::String(reference) => methods
+                .iter()
+                .find(|m| {
+                    m.get("id").and_then(Value::as_str).is_some_and(|id| {
+                        id == reference || (reference.starts_with('#') && id.ends_with(reference))
+                    })
+                })
+                .filter(|m| is_type(m))
+                .map(|_| reference.clone()),
+            Value::Object(_) if is_type(entry) => {
+                entry.get("id").and_then(Value::as_str).map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`pq_tsp_keys`] for the running service.
+pub async fn pq_tsp_keys_from_state(
+    state: &crate::server::AppState,
+    vta_did: &str,
+) -> Vec<SelfKey> {
+    #[cfg(feature = "webvh")]
+    let webvh_ks = Some(&state.webvh_ks);
+    #[cfg(not(feature = "webvh"))]
+    let webvh_ks = None;
+    pq_tsp_keys(vta_did, webvh_ks, Some(&state.webs_ks)).await
 }
 
 /// [`ml_kem_keys`] for the running service.

@@ -85,11 +85,22 @@ fn auth_for(did: &str) -> AuthClaims {
 /// A did-signed approve-response by `sk` as `issuer`, for a step-up with no
 /// session.
 fn answer_doc(sk: &SigningKey, issuer: &str, payload: Value) -> TrustTask<Value> {
+    answer_doc_as(sk, issuer, payload, APPROVE_RESPONSE, "assertionMethod")
+}
+
+/// [`answer_doc`] at `type_uri`, its proof made for `purpose`.
+fn answer_doc_as(
+    sk: &SigningKey,
+    issuer: &str,
+    payload: Value,
+    type_uri: &str,
+    purpose: &str,
+) -> TrustTask<Value> {
     let (_, mb) = did_key(sk);
     let vm = format!("{issuer}#{mb}");
     let mut doc: TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": APPROVE_RESPONSE,
+        "type": type_uri,
         "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": issuer,
         "recipient": "did:web:vta.example",
@@ -99,7 +110,7 @@ fn answer_doc(sk: &SigningKey, issuer: &str, payload: Value) -> TrustTask<Value>
     let mut di = DataIntegrityProof::new(
         CryptoSuite::EddsaJcs2022,
         vm,
-        "assertionMethod".to_string(),
+        purpose.to_string(),
         None,
         Some("2026-05-31T00:00:00Z".to_string()),
         None,
@@ -175,8 +186,15 @@ async fn create_1_2_a_plan_is_held_for_a_step_up_bound_to_it() {
     assert_eq!(b["type"], NEXT_STEP, "{b}");
     assert_eq!(b["payload"]["continuation"], "resubmit");
     let expects = b["payload"]["expects"].as_array().unwrap();
-    assert_eq!(expects.len(), 1);
+    // approve-response/0.8 item 6a, VTI-KEY-234: 0.8 beside 0.7, with the same
+    // hint, so an approver at key level 2 or 3 can answer the hold.
+    assert_eq!(expects.len(), 2, "{b}");
     assert_eq!(expects[0]["typeUri"], APPROVE_RESPONSE);
+    assert_eq!(
+        expects[1]["typeUri"],
+        "https://trusttasks.org/spec/auth/step-up/approve-response/0.8"
+    );
+    assert_eq!(expects[1]["hint"], expects[0]["hint"]);
 
     let hint = &expects[0]["hint"];
     vta_sdk::schema_cache::check_payload::<approve_request::Payload>(hint).unwrap();
@@ -465,4 +483,66 @@ fn the_base_version_survives_the_first_elision() {
     });
     assert!(words.chars().count() <= REASON_MAX_CHARS, "{words}");
     assert!(words.contains("7-QmBaseVersion"), "{words}");
+}
+
+/// VTI-KEY-089, VTI-KEY-234: approve-response 0.8 — what an approver at key
+/// level 2 or 3 signs, with its `operational` key for `authentication` —
+/// answers the same hold as 0.7. Signed for `assertionMethod`, 0.7's
+/// relationship, it is refused and the plan stays unapproved.
+#[tokio::test]
+async fn vti_key_234_approve_response_0_8_signed_for_authentication_answers_the_hold() {
+    const APPROVE_RESPONSE_0_8: &str =
+        "https://trusttasks.org/spec/auth/step-up/approve-response/0.8";
+    let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+    let sk = SigningKey::from_bytes(&[91u8; 32]);
+    let caller = did_key(&sk).0;
+    let plans = PlanStore::new(&state.dids_plans_ks);
+    let plan = plans
+        .preview(
+            draft(&caller, creation()),
+            affinidi_time::unix_seconds(crate::clock::now()),
+            DEFAULT_PLAN_TTL_SECS,
+        )
+        .await
+        .unwrap();
+    let hint = held(&state, &caller, &plan).await;
+    let challenge = hint["challenge"].as_str().unwrap().to_string();
+    let answer = json!({ "subject": caller, "challenge": challenge, "decision": "approved" });
+
+    let wrong = answer_doc_as(
+        &sk,
+        &caller,
+        answer.clone(),
+        APPROVE_RESPONSE_0_8,
+        "assertionMethod",
+    );
+    let out = handle_approve_response(&state, &auth_for(&caller), wrong).await;
+    assert_ne!(
+        body(&out)["payload"]["status"],
+        "recorded",
+        "{}",
+        body(&out)
+    );
+    assert!(
+        !plans
+            .get(&plan.preview_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_approved()
+    );
+
+    let doc = answer_doc_as(&sk, &caller, answer, APPROVE_RESPONSE_0_8, "authentication");
+    let out = handle_approve_response(&state, &auth_for(&caller), doc).await;
+    let b = body(&out);
+    assert_eq!(b["payload"]["status"], "recorded", "{b}");
+    assert_eq!(b["payload"]["boundTo"], hint["boundTo"]);
+    assert!(
+        plans
+            .get(&plan.preview_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_approved()
+    );
 }

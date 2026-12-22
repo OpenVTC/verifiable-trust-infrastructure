@@ -30,6 +30,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+pub mod approver;
 pub mod persona;
 mod policy;
 #[cfg(feature = "key-assurance-webvh")]
@@ -233,6 +234,53 @@ pub fn read_declaration(document: &Value) -> Result<Declaration, DeclarationErro
         level,
         recovery_commitment,
     })
+}
+
+/// The registered key roles (VTI-KEY-072) whose binding makes a document a
+/// key-role identity: every one but `authenticator`, which a persona DID binds
+/// alone (VTI-KEY-191).
+const SEPARATING_ROLES: &[&str] = &["attestation", "operational", "messaging", "update"];
+
+/// Why [`separates_keys_by_role`] could not judge a document.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RoleSeparationError {
+    /// The document's `keyRoles` is present but is not an object.
+    #[error("keyRoles is not an object")]
+    MalformedKeyRoles,
+    /// The document's `keyAssurance` cannot be read.
+    #[error(transparent)]
+    MalformedDeclaration(#[from] DeclarationError),
+}
+
+/// Whether `document` separates its keys by role: it binds a registered role
+/// other than `authenticator` in `keyRoles` (a role this verifier does not
+/// know is ignored, VTI-KEY-074), or declares level 2 or 3 (VTI-KEY-101).
+///
+/// Such a document is judged by role, never as level 1 because a member is
+/// missing: the declaration is not taken on trust as a raise, but neither is
+/// a missing `keyRoles` taken as a waiver. A persona DID binds `authenticator`
+/// alone (VTI-KEY-191), which separates nothing else, so its other methods
+/// are judged by their relationships (VTI-KEY-022).
+///
+/// This is the one predicate both a verifier of an approver's decision
+/// ([`approver::require_approver_method`]) and a node reading its own keys
+/// ([`crate::node_keys::NodeKeyIds::from_document`]) apply.
+///
+/// # Errors
+/// [`RoleSeparationError`] when `keyRoles` or `keyAssurance` is malformed:
+/// never read as absent.
+pub fn separates_keys_by_role(document: &Value) -> Result<bool, RoleSeparationError> {
+    let declared = read_declaration(document)?.level;
+    let binds_a_role = match document.get("keyRoles") {
+        None => false,
+        // Only a registered role other than `authenticator` separates keys;
+        // a role identifier this verifier does not know is ignored
+        // (VTI-KEY-074).
+        Some(Value::Object(roles)) => roles.keys().any(|k| SEPARATING_ROLES.contains(&k.as_str())),
+        Some(_) => return Err(RoleSeparationError::MalformedKeyRoles),
+    };
+    Ok(binds_a_role || declared > KeyAssuranceLevel::SingleKey)
 }
 
 /// Whether a version was witnessed, as its method shows it.

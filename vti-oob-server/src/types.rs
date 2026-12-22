@@ -17,6 +17,12 @@
 //!   service lists under `authentication`, for `authentication`, addressed to
 //!   the lock key (`auth/oob` CONVENTIONS 0.2 §5 rule 4), so every service
 //!   serves it. The `…V0_4` / `…V0_6` / `…V0_2` names are this exchange's.
+//!   Its decision may also arrive as `respond/0.5` carrying a `grant/0.5`
+//!   (trust-tasks-tf #1652), signed by the approver for `authentication`
+//!   rather than `assertionMethod`: the only grant an approver whose identity
+//!   separates its keys by role can sign (VTI-KEY-089), accepted from such an
+//!   approver only under an `operational` method (VTI-KEY-234). The `…V0_5`
+//!   names are that version's.
 //!
 //! `request/0.2`, `redeem/0.2` and `cancel/0.1` are the starter's, and serve
 //! both. The 0.2/0.3 revisions spell every instant an RFC 3339 `…At`
@@ -54,6 +60,12 @@ pub use spec::identify::v0_2::Payload as IdentifyPayloadV0_2;
 pub use spec::prove::v0_6::{Payload as ProvePayloadV0_6, Response as Step2V0_6};
 pub use spec::respond::v0_4::{Payload as RespondPayloadV0_4, Response as RespondResponseV0_4};
 
+pub use spec::grant::v0_5::{
+    OobPurpose as GrantPurposeV0_5, Payload as GrantPayloadV0_5,
+    PayloadDecision as GrantDecisionV0_5,
+};
+pub use spec::respond::v0_5::{Payload as RespondPayloadV0_5, Response as RespondResponseV0_5};
+
 pub const REQUEST_TYPE: &str = <RequestPayload as trust_tasks_rs::Payload>::TYPE_URI;
 pub const CLAIM_TYPE: &str = <ClaimPayload as trust_tasks_rs::Payload>::TYPE_URI;
 pub const PROVE_TYPE: &str = <ProvePayload as trust_tasks_rs::Payload>::TYPE_URI;
@@ -73,6 +85,13 @@ pub const IDENTIFY_V0_2_TYPE: &str = <IdentifyPayloadV0_2 as trust_tasks_rs::Pay
 pub const RESPOND_V0_4_TYPE: &str = <RespondPayloadV0_4 as trust_tasks_rs::Payload>::TYPE_URI;
 /// `auth/oob/grant/0.4`, offered towards by a `prove/0.6` step 2.
 pub const GRANT_V0_4_TYPE: &str = <GrantPayloadV0_4 as trust_tasks_rs::Payload>::TYPE_URI;
+/// `auth/oob/respond/0.5`, carrying a `grant/0.5` signed for
+/// `authentication` (VTI-KEY-089).
+pub const RESPOND_V0_5_TYPE: &str = <RespondPayloadV0_5 as trust_tasks_rs::Payload>::TYPE_URI;
+/// `auth/oob/grant/0.5`, the grant a `prove/0.6` step 2 may also be answered
+/// with: signed for `authentication`, by the approver's `operational` key at
+/// key level 2 or 3 (VTI-KEY-089, VTI-KEY-234).
+pub const GRANT_V0_5_TYPE: &str = <GrantPayloadV0_5 as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// How a response the service signs is proved.
 ///
