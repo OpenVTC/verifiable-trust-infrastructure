@@ -56,6 +56,8 @@ struct NetworkHost {
     audited: Mutex<Vec<String>>,
     /// The reasons of the audited events that carry one.
     reasons: Mutex<Vec<String>>,
+    /// `(stage, member)` of every audited event.
+    members: Mutex<Vec<(String, Option<String>)>>,
     /// Whether this host may sign for `assertionMethod` (key assurance level
     /// 1); `false` is a level-2 identity (VTI-KEY-087).
     attested: bool,
@@ -164,6 +166,10 @@ impl OobHost for NetworkHost {
     }
     async fn audit(&self, event: SignInEvent<'_, Only>) {
         self.audited.lock().unwrap().push(event.stage.to_string());
+        self.members
+            .lock()
+            .unwrap()
+            .push((event.stage.to_string(), event.member.map(str::to_string)));
         if let Some(reason) = event.reason {
             self.reasons.lock().unwrap().push(reason.to_string());
         }
@@ -331,6 +337,7 @@ async fn host_at(approvers: &[&str], attested: bool) -> (NetworkHost, tempfile::
             approvers: approvers.iter().map(|s| s.to_string()).collect(),
             audited: Mutex::new(Vec::new()),
             reasons: Mutex::new(Vec::new()),
+            members: Mutex::new(Vec::new()),
             attested,
             level_unreadable: false,
             approver_documents: HashMap::new(),
@@ -1930,9 +1937,10 @@ async fn a_refusal_landing_past_the_deadline_is_still_audited() {
 }
 
 /// A refusal the starter is told that lands past the deadline settles the
-/// request as expired and keeps the told reason, which `redeem` still gives.
+/// request as expired. The told reason stays in the record and the audit:
+/// redeem 0.2 declares no `details` for `requestExpired` (framework §8.5).
 #[tokio::test]
-async fn a_told_refusal_past_the_deadline_still_reaches_the_starter() {
+async fn a_told_refusal_past_the_deadline_is_audited_and_redeem_says_expired() {
     vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
@@ -1948,10 +1956,84 @@ async fn a_told_refusal_past_the_deadline_still_reaches_the_starter() {
         "{:?}",
         h.audited.lock().unwrap()
     );
+    assert!(
+        h.reasons
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("told notAnAdmin")),
+        "{:?}",
+        h.reasons.lock().unwrap()
+    );
+    let rec: vti_oob_server::OobRequest<Only> =
+        h.ks.get(vti_oob_server::record_key(&id))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(rec.decline_reason.as_deref(), Some("notAnAdmin"));
     let redeemed = redeem_of(&h, &id, 53).await;
     assert_eq!(code(&redeemed), "auth/oob:requestExpired", "{redeemed}");
+    assert!(redeemed["payload"].get("details").is_none(), "{redeemed}");
+}
+
+/// A forged prove whose request the starter cancels while the approver's DID
+/// resolves is still audited, naming the DID: cancelling cannot hide it.
+#[tokio::test]
+async fn a_forged_prove_cancelled_mid_resolution_is_still_audited() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.resolve_delay = std::time::Duration::from_millis(1500);
+    let (k_b, k_a) = (did_key(55), did_key(56));
+    let (id, _, _, number) = open_and_claim(&h, &k_b, &k_a, &t2("claim")).await;
+    let mut identify = typed(
+        alice,
+        &t2("identify"),
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    identify["proof"]["proofValue"] = json!(FORGED);
+    let prove = typed(
+        &k_a,
+        &t2("prove"),
+        json!({ "identify": identify }),
+        None,
+        "authentication",
+    );
+    let cancel = doc(
+        &k_b,
+        "cancel",
+        json!({ "requestId": id }),
+        None,
+        "authentication",
+    );
+    let ((proved, _), (cancelled, _)) = tokio::join!(send(&h, prove, "192.0.2.40", None), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        send(&h, cancel, "192.0.2.40", Some(ORIGIN)).await
+    });
+    assert_eq!(cancelled["payload"]["status"], "cancelled", "{cancelled}");
+    assert_eq!(code(&proved), "auth/oob:notAuthorized", "{proved}");
+    let members = h.members.lock().unwrap().clone();
+    assert!(
+        members
+            .iter()
+            .any(|(stage, member)| stage == "proofFailed" && member.as_deref() == Some(alice)),
+        "{members:?}"
+    );
     assert_eq!(
-        redeemed["payload"]["details"]["reason"], "notAnAdmin",
-        "{redeemed}"
+        members
+            .iter()
+            .filter(|(stage, _)| stage == "proofFailed")
+            .count(),
+        1,
+        "{members:?}"
+    );
+    let reasons = h.reasons.lock().unwrap().clone();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("does not verify") && r.contains("already ended")),
+        "{reasons:?}"
     );
 }

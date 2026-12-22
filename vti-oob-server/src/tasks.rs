@@ -484,21 +484,6 @@ fn expired(doc: &TrustTask<Value>, task: &str) -> TrustTaskOutcome {
     )
 }
 
-/// [`expired`] at `redeem`, for a request whose approver was refused with a
-/// reason the starter is told just as its window lapsed: `details.reason`, as
-/// [`declined`] gives it.
-fn expired_telling<H: OobHost>(host: &H, doc: &TrustTask<Value>, told: &str) -> TrustTaskOutcome {
-    let message = host.told_message(told).unwrap_or_else(|| {
-        "this sign-in request has expired; refresh the code on the website and scan again".into()
-    });
-    reject_with_code(
-        doc,
-        code("redeem", "requestExpired"),
-        message,
-        Some(json!({ "reason": told })),
-    )
-}
-
 /// The one refusal for an identity the service does not accept, a bad
 /// signature, a stale or replayed carried document, or a mismatched lock
 /// (T15): which of them failed is not the caller's to learn.
@@ -547,10 +532,10 @@ async fn decline<H: OobHost>(
 /// about someone else's DID (T15).
 ///
 /// A request whose window lapsed while the step ran is settled as expired,
-/// not declined, keeping `starter_reason` for `redeem`; the refusal is
-/// audited (`proofFailed`, its reason marked as past the deadline) and logged
-/// all the same. Every refusal is audited, unless another caller already
-/// ended the request.
+/// not declined, keeping `starter_reason` on the record (`redeem` answers
+/// only `requestExpired`, which declares no `details`). Every refusal is
+/// audited (`proofFailed`) and logged, whatever became of the row: its
+/// reason is marked when the request had already expired or ended.
 async fn decline_telling<H: OobHost>(
     host: &H,
     rec: &OobRequest<H::Audience>,
@@ -568,8 +553,7 @@ async fn decline_telling<H: OobHost>(
         // The effective state, not the stored one: a request whose window
         // lapsed while this step ran is expired, never turned into a declined
         // one. It is settled as expired here (unless a reader or the sweep
-        // already did), keeping the reason the starter is told, so `redeem`
-        // can still give it.
+        // already did), keeping the reason the starter is told on the record.
         if r.effective_state(now) == OobState::Expired
             && (r.state == from || r.state == OobState::Expired)
         {
@@ -628,7 +612,12 @@ async fn decline_telling<H: OobHost>(
                 reason,
                 "wallet sign-in refused after its request expired"
             );
-            let reason = format!("{reason} (the request had already expired)");
+            let reason = match starter_reason {
+                Some(told) => format!(
+                    "{reason} (the request had already expired; the starter is told {told})"
+                ),
+                None => format!("{reason} (the request had already expired)"),
+            };
             audit(
                 host,
                 actor,
@@ -643,10 +632,24 @@ async fn decline_telling<H: OobHost>(
                 audit(host, actor, "expired", &ended, None, None, None).await;
             }
         }
-        // Another caller already ended the request (cancelled it, or this
-        // step's own handled refusal declined it) and audited that, or the
-        // lock moved: nothing of this caller's to record.
-        Err(TransitionError::Refused(())) => {}
+        // Another caller ended the request first (the starter cancelled it
+        // while this step resolved, or a concurrent step's refusal ended it).
+        // This refusal is still this caller's to record: otherwise a forged
+        // prove naming someone's DID could be hidden by cancelling the request
+        // while it resolves. Each step declines once (a handled refusal marks
+        // itself so the catch-all in `handle_prove` does not decline again),
+        // so this writes one row per refusal.
+        Err(TransitionError::Refused(())) => {
+            tracing::info!(
+                request_id = %rec.request_id,
+                stage = from.as_str(),
+                audience = ?rec.audience,
+                reason,
+                "wallet sign-in refused after its request ended"
+            );
+            let reason = format!("{reason} (the request had already ended)");
+            audit(host, actor, "proofFailed", rec, member, Some(&reason), None).await;
+        }
         Err(e) => {
             if let TransitionError::Store(e) = &e {
                 tracing::warn!(
@@ -1982,12 +1985,12 @@ async fn handle_redeem<H: OobHost>(
                 {
                     audit(host, &starter, "expired", &current, None, None, None).await;
                 }
-                // A refusal the starter is told that landed past the
-                // deadline settled the request as expired: still say why.
-                return match current.decline_reason.as_deref() {
-                    Some(told) => expired_telling(host, &doc, told),
-                    None => expired(&doc, "redeem"),
-                };
+                // A told refusal that landed past the deadline keeps its
+                // reason on the record and in the audit only: redeem 0.2
+                // declares no `details` for `requestExpired`, and a code
+                // carries `details` only where its specification says so
+                // (framework §8.5).
+                return expired(&doc, "redeem");
             }
             s @ (OobState::Pending | OobState::Claimed | OobState::Identified) => {
                 let number_owed = s == OobState::Claimed && !current.match_number_delivered;
