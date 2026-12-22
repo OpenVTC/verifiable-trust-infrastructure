@@ -127,9 +127,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.6"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f29e103b19b4aaa141276e45bdf826b4d4de147d28f499a18c506bd0f03782a3"
+checksum = "23d5222be7fd317da805f4c08dfecaccd7ab4e87ed40e4e520fa317b4ca01e6a"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -805,9 +805,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.5"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cd1efa68587d18e5a63722b0787249e20923ea97f47bc9212bf15e23197559a"
+checksum = "40b3225f36afa1d5cbebcf5fe8993048d461c9695a98e0e4d89eb757698c02f0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -5157,6 +5157,9 @@ dependencies = [
  "hkdf 0.13.0",
  "hybrid-array",
  "ml-kem",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "p521 0.14.1",
  "rand_core 0.10.1",
  "sha2 0.11.3",
  "sha3 0.12.0",
