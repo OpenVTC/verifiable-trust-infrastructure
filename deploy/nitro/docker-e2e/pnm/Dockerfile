@@ -7,8 +7,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends libdbus-1-dev p
 WORKDIR /src
 COPY . .
 RUN git apply deploy/nitro/docker-e2e/pnm/nitro-test-root.patch
+# A test client: compile time over run time, so no optimisation, no LTO, parallel codegen.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=e2e-cargo-registry \
     --mount=type=cache,target=/src/target,id=e2e-pnm-target \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_LTO=off \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 \
     cargo build --locked --release --package pnm-cli --features config-session \
     && cp target/release/pnm /pnm-bin
 
