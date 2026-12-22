@@ -3396,3 +3396,28 @@ async fn back_from_a_signed_in_page_links_only_to_the_registered_application() {
         "plain wording: {text}"
     );
 }
+
+// ── polish: an expired sign-in ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_expired_sign_in_says_so_and_differs_from_one_not_started_here() {
+    let op = op();
+    let mut never = Browser::default();
+    let none = never.get(&op, "/authorize/resume").await;
+    assert!(
+        none.text().contains("not started in this browser"),
+        "{}",
+        none.text()
+    );
+    // A cookie that names a request the provider no longer holds.
+    let mut late = Browser::default();
+    late.jar.insert(
+        AUTHZ_COOKIE.into(),
+        vti_oidc_provider::cookie::new_authz_id(),
+    );
+    let expired = late.get(&op, "/authorize/resume").await;
+    assert_eq!(expired.status, StatusCode::BAD_REQUEST);
+    let text = expired.text();
+    assert!(text.contains("expired"), "{text}");
+    assert!(!text.contains("not started in this browser"), "{text}");
+}

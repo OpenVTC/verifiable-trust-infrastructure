@@ -396,7 +396,7 @@ struct Resume {
 /// confirmed one that is registered here (the origin of its registered
 /// redirect address, never a value from the request), so there is no open
 /// redirect and a stranger's browser gets no link.
-async fn gone_page(st: &OpState, headers: &HeaderMap, now: u64) -> Response {
+async fn gone_page(st: &OpState, headers: &HeaderMap, now: u64, expired: bool) -> Response {
     let app = match live_session(st, headers, now).await {
         Ok(Some(s)) => s
             .record
@@ -406,10 +406,16 @@ async fn gone_page(st: &OpState, headers: &HeaderMap, now: u64) -> Response {
             .and_then(|c| c.origin().map(|o| (c.client_id.clone(), o))),
         _ => None,
     };
+    let message = if expired {
+        "This sign-in has expired: it has to be finished within a few minutes. Go back to the \
+         application and start again."
+    } else {
+        "This sign-in was not started in this browser, or it was already completed. If you were \
+         signing in, go back to the application and start again."
+    };
     error_page_back(
         StatusCode::BAD_REQUEST,
-        "This sign-in was not started in this browser, or it has already been used or has \
-         expired. If you were signing in, go back to the application and start again.",
+        message,
         app.as_ref().map(|(n, o)| (n.as_str(), o.as_str())),
     )
 }
@@ -419,20 +425,22 @@ async fn gone_page(st: &OpState, headers: &HeaderMap, now: u64) -> Response {
 /// redirected `access_denied` (a sign-in that ended without approval, or that
 /// admission no longer allows) or `login_required` (a hint for another person).
 async fn load_resume(st: &OpState, headers: &HeaderMap, now: u64) -> Result<Resume, Box<Response>> {
-    let gone = || gone_page(st, headers, now);
+    let gone = |expired: bool| gone_page(st, headers, now, expired);
     let Some(id) = single_cookie(headers, AUTHZ_COOKIE) else {
-        return Err(Box::new(gone().await));
+        return Err(Box::new(gone(false).await));
     };
     let live = st
         .store()
         .live_authz(&id, now)
         .await
         .map_err(|e| Box::new(internal(e)))?;
+    // The browser holds a cookie for a request the provider no longer has: it
+    // lived out its window (or was used), which is not "never started here".
     let Some(request) = live else {
-        return Err(Box::new(gone().await));
+        return Err(Box::new(gone(true).await));
     };
     let Some(client) = st.client(&request.client_id).cloned() else {
-        return Err(Box::new(gone().await));
+        return Err(Box::new(gone(true).await));
     };
     let clear = [clear_cookie(AUTHZ_COOKIE)];
     let end = |error: &'static str, description: &'static str| {
