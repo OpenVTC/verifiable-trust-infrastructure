@@ -1,21 +1,32 @@
-//! Holders of record under `context-secrets-release` (VTI-CTX-035), kept in the
-//! ACL keyspace beside the entries they belong to.
+//! Holders of record under `context-secrets-release` (VTI-CTX-035), and the
+//! record of each removal of the capability (VTI-CTX-032), kept in the ACL
+//! keyspace beside the entries they belong to.
 //!
-//! A row `acl-secrets-holder:<entryId>\0<DID>` says that the entry with that
-//! `entryId` took delivery of the DID's private keys. VTI-CTX-032 removes it
-//! with the entry or with the entry's capability, so every write of an entry in
-//! this module removes the rows of an entry that stops holding
-//! [`Capability::ContextSecretsRelease`] **in the same batch** as the entry
-//! write ([`withdraw_in_batch`]). There is no window, and no crash point,
-//! between the two: the store applies a batch whole or not at all.
+//! - `acl-secrets-holder:<entryId>\0<DID>`: the entry with that `entryId` took
+//!   delivery of the DID's private keys.
+//! - `acl-holder-gen:<entryId>`: a value [`mark_secrets_holder`] changes with
+//!   every row it writes. An entry write that removes rows requires it as it
+//!   read it, so a mark landing between that write's scan and its commit
+//!   refuses the write, which reads again and takes the new row too.
+//! - `acl-csr-removal:<id>`: a removal of the capability, written by the entry
+//!   write that removes it, whatever the path (an update, a role change, a
+//!   delete, a revocation, the expiry sweep, a context's deletion, a
+//!   hand-off). The node moves each into its audit log and then deletes it
+//!   ([`list_capability_removals`], [`clear_capability_removal`]), so the
+//!   audit row cannot be skipped by a path and is not lost to a crash.
+//!
+//! Every write of an entry in this module adds, in **its own store batch**
+//! ([`withdraw_in_batch`]): the removal of the rows of an entry that stops
+//! holding [`Capability::ContextSecretsRelease`] (or of an entry newly given
+//! it, which starts with none), the generation check, and the removal record.
+//! The store applies a batch whole or not at all, so no crash leaves a row
+//! behind a removal or a removal unrecorded.
 //!
 //! A row is written only while the entry is exactly the bytes a release was
-//! authorized against ([`mark_secrets_holder`]), so an entry removed or
-//! narrowed between the authorization and the mark leaves no row behind. A row
-//! that somehow outlives its entry's capability still grants nothing: every
-//! release re-reads the entry and requires the capability live, and an entry
-//! given the capability again starts with no rows, since the grant clears
-//! them in its own batch.
+//! authorized against ([`mark_secrets_holder`]). That and the generation check
+//! close the race between a delivery and a removal from both sides. A row
+//! never authorizes a release on its own: every release re-reads the entry and
+//! requires the capability live.
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +36,10 @@ use crate::store::{Batch, KeyspaceHandle};
 
 /// The key head of a holder-of-record row.
 pub const SECRETS_HOLDER_PREFIX: &str = "acl-secrets-holder:";
+/// The key head of an entry's holder generation.
+pub const HOLDER_GENERATION_PREFIX: &str = "acl-holder-gen:";
+/// The key head of a capability removal not yet moved to the audit log.
+pub const CAPABILITY_REMOVAL_PREFIX: &str = "acl-csr-removal:";
 
 fn entry_prefix(entry: &str) -> String {
     format!("{SECRETS_HOLDER_PREFIX}{entry}\0")
@@ -34,7 +49,11 @@ fn holder_key(entry: &str, did: &str) -> String {
     format!("{}{did}", entry_prefix(entry))
 }
 
-/// One holder of record (VTI-KEY-227) of a DID's keys, recorded **by the
+fn generation_key(entry: &str) -> String {
+    format!("{HOLDER_GENERATION_PREFIX}{entry}")
+}
+
+/// One holder of record (VTI-KEY-227, spec `04b-key-custody`) of a DID's keys, recorded **by the
 /// access control entry** through which it took delivery under
 /// `context-secrets-release` (VTI-CTX-035): the entry's `entryId`, and its
 /// subject when it did. One row per (entry, DID), added beside any other
@@ -66,10 +85,34 @@ impl SecretsHolder {
     }
 }
 
+/// A removal of `context-secrets-release` from an entry (VTI-CTX-032), as the
+/// entry write that made it recorded it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CapabilityRemoval {
+    /// The entry's `entryId`.
+    pub entry: String,
+    /// The entry's subject.
+    pub subject: String,
+    /// The context the entry held the capability for.
+    pub context: Option<String>,
+    /// Who granted the entry (its `createdBy`).
+    pub granter: String,
+    /// How it went: `removed` (the capability dropped from a live entry) or
+    /// `entry-removed` (the entry itself went, or moved to another entry).
+    pub how: String,
+    /// The holder rows removed with it, by DID.
+    pub held: Vec<String>,
+    /// When, in epoch seconds.
+    pub at: u64,
+}
+
 /// Record `holder`, only while the row of its entry's subject is still exactly
 /// `entry_bytes`: the entry the release was authorized against. `Ok(false)`
 /// when the entry changed or went meanwhile; nothing is written, and the
-/// release is refused. Written before the keys leave (VTI-CTX-035).
+/// release is refused. Written before the keys leave (VTI-CTX-035). Changes
+/// the entry's holder generation in the same batch.
 pub async fn mark_secrets_holder(
     acl: &KeyspaceHandle,
     holder: &SecretsHolder,
@@ -78,6 +121,10 @@ pub async fn mark_secrets_holder(
     let mut batch = Batch::new();
     batch.require_unchanged(acl_key(&holder.subject), entry_bytes);
     batch.insert(holder_key(&holder.entry, &holder.did), holder)?;
+    batch.insert_raw(
+        generation_key(&holder.entry),
+        uuid::Uuid::new_v4().to_string().into_bytes(),
+    );
     if !acl.apply_batch(batch).await?.is_applied() {
         return Ok(false);
     }
@@ -133,59 +180,144 @@ pub async fn remove_secrets_holders_of_entry(
         batch.remove(key);
     }
     if !batch.is_empty() {
+        batch.remove(generation_key(entry));
         acl.apply_batch(batch).await?;
         crate::integrity::reseal_if_active().await?;
     }
     Ok(dids)
 }
 
+/// Every capability removal not yet moved to the audit log, with its key. An
+/// unreadable row is returned as `Err` beside its key, never skipped.
+pub async fn list_capability_removals(
+    acl: &KeyspaceHandle,
+) -> Result<Vec<(Vec<u8>, Result<CapabilityRemoval, String>)>, AppError> {
+    Ok(acl
+        .prefix_iter_raw(CAPABILITY_REMOVAL_PREFIX)
+        .await?
+        .into_iter()
+        .map(|(key, raw)| {
+            let read = serde_json::from_slice(&raw).map_err(|e| e.to_string());
+            (key, read)
+        })
+        .collect())
+}
+
+/// Delete a capability removal once its audit row is written.
+pub async fn clear_capability_removal(acl: &KeyspaceHandle, key: Vec<u8>) -> Result<(), AppError> {
+    let mut batch = Batch::new();
+    batch.remove(key);
+    acl.apply_batch(batch).await?;
+    crate::integrity::reseal_if_active().await
+}
+
 fn holds(entry: Option<&AclEntry>) -> bool {
     entry.is_some_and(|e| e.capabilities.contains(&Capability::ContextSecretsRelease))
 }
 
-/// Add to `batch` the removal of every holder row VTI-CTX-032 withdraws when
-/// the row of an entry goes from `previous` to `next` (`None`: absent), and
-/// return the rows removed, for [`alert_withdrawn`] once the batch applies.
+/// What [`withdraw_in_batch`] added to a batch.
+#[derive(Debug, Default)]
+pub(super) struct Withdrawal {
+    /// The holder rows removed, for [`alert_withdrawn`] once the batch applies.
+    pub removed: Vec<SecretsHolder>,
+    /// The indices of the generation checks it added: a batch refused on one
+    /// of these lost a race with a delivery, and is read and tried again.
+    pub checks: std::ops::Range<usize>,
+}
+
+impl Withdrawal {
+    /// Whether a batch refused on check `check` lost the race with a mark.
+    pub fn lost_race(&self, check: usize) -> bool {
+        self.checks.contains(&check)
+    }
+}
+
+/// Add to `batch` what VTI-CTX-032 requires when the row of an entry goes from
+/// `previous` to `next` (`None`: absent).
 ///
 /// Rows are kept only when both sides hold the capability under one
 /// `entryId` (a rotation, or a change that keeps the capability). Otherwise
-/// every row of either side's `entryId` goes: the capability or the entry
-/// removed, or the capability newly held, which must start with none.
-/// Nothing is read when neither side holds the capability, which is every
-/// write but a few.
+/// every row of either side's `entryId` goes, under that entry's holder
+/// generation as read: the capability or the entry removed, or the
+/// capability newly held, which must start with none. Where `previous` held
+/// the capability and `next` does not hold it under the same `entryId`, a
+/// [`CapabilityRemoval`] is written too — whether or not the entry ever
+/// released anything. Nothing is read when neither side holds the
+/// capability, which is every write but a few.
 pub(super) async fn withdraw_in_batch(
     acl: &KeyspaceHandle,
     batch: &mut Batch,
     previous: Option<&AclEntry>,
     next: Option<&AclEntry>,
-) -> Result<Vec<SecretsHolder>, AppError> {
-    let mut removed = Vec::new();
+) -> Result<Withdrawal, AppError> {
+    let first = batch.checks.len();
+    let mut out = Withdrawal {
+        removed: Vec::new(),
+        checks: first..first,
+    };
     if !holds(previous) && !holds(next) {
-        return Ok(removed);
+        return Ok(out);
     }
     let id = |e: Option<&AclEntry>| e.and_then(|e| e.entry_id.clone());
     let (p, n) = (id(previous), id(next));
     if holds(previous) && holds(next) && p.is_some() && p == n {
-        return Ok(removed);
+        return Ok(out);
     }
-    let mut ids: Vec<String> = p.into_iter().chain(n).collect();
+    let mut ids: Vec<String> = p.clone().into_iter().chain(n).collect();
     ids.dedup();
-    for entry in ids {
-        for (key, raw) in acl.prefix_iter_raw(entry_prefix(&entry)).await? {
-            removed.push(
+    for entry in &ids {
+        let generation = generation_key(entry);
+        match acl.get_raw(generation.clone()).await? {
+            Some(bytes) => batch.require_unchanged(generation.clone(), bytes),
+            None => batch.require_absent(generation.clone()),
+        };
+        let mut any = false;
+        for (key, raw) in acl.prefix_iter_raw(entry_prefix(entry)).await? {
+            out.removed.push(
                 serde_json::from_slice(&raw)
                     .unwrap_or_else(|_| SecretsHolder::new(entry.clone(), "", "")),
             );
             batch.remove(key);
+            any = true;
+        }
+        if any {
+            batch.remove(generation);
         }
     }
-    Ok(removed)
+    out.checks = first..batch.checks.len();
+    if let Some(previous) = previous.filter(|_| holds(previous)) {
+        let how = if next.is_some() && id(next) == p {
+            "removed"
+        } else {
+            "entry-removed"
+        };
+        let held: Vec<String> = out
+            .removed
+            .iter()
+            .filter(|h| Some(&h.entry) == p.as_ref())
+            .map(|h| h.did.clone())
+            .collect();
+        let removal = CapabilityRemoval {
+            entry: p.clone().unwrap_or_default(),
+            subject: previous.did.clone(),
+            context: previous.allowed_contexts.first().cloned(),
+            granter: previous.created_by.clone(),
+            how: how.to_string(),
+            held,
+            at: super::now_epoch(),
+        };
+        batch.insert(
+            format!("{CAPABILITY_REMOVAL_PREFIX}{}", uuid::Uuid::new_v4()),
+            &removal,
+        )?;
+    }
+    Ok(out)
 }
 
 /// Alert on rows an applied entry write removed: the keys released through
 /// them are still out, and should be rotated (VTI-CTX-032).
-pub(super) fn alert_withdrawn(removed: &[SecretsHolder]) {
-    for h in removed {
+pub(super) fn alert_withdrawn(w: &Withdrawal) {
+    for h in &w.removed {
         tracing::warn!(
             security_alert = true,
             entry = %h.entry,
@@ -194,5 +326,101 @@ pub(super) fn alert_withdrawn(removed: &[SecretsHolder]) {
              is gone or no longer holds the capability: its holder-of-record row is removed \
              with it; rotate the DID's keys (VTI-CTX-032)"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acl::Role;
+    use crate::store::{BatchOutcome, Store};
+
+    async fn acl() -> (Store, KeyspaceHandle, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&crate::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap();
+        let ks = store.keyspace("acl").unwrap();
+        (store, ks, dir)
+    }
+
+    fn holder_entry() -> AclEntry {
+        let mut e = AclEntry::new("did:key:zHolder", Role::Initiator, "did:key:zRoot")
+            .with_contexts(vec!["ctx".into()])
+            .with_capabilities(vec![Capability::ContextSecretsRelease]);
+        e.entry_id = Some("entry-1".into());
+        e
+    }
+
+    /// A delivery's mark landing between an entry write's scan and its commit
+    /// refuses that write (the generation check), so the write is read again
+    /// and takes the new row with it: no row outlives the removal.
+    #[tokio::test]
+    async fn a_mark_between_a_removals_scan_and_its_commit_refuses_the_removal() {
+        let (_s, ks, _d) = acl().await;
+        let entry = holder_entry();
+        crate::acl::store_acl_entry(&ks, &entry).await.unwrap();
+        let (_, bytes) = crate::acl::get_acl_entry_with_bytes(&ks, &entry.did)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The removal's batch, built (scan done) but not yet applied.
+        let mut batch = Batch::new();
+        batch.require_unchanged(acl_key(&entry.did), bytes.clone());
+        batch.remove(acl_key(&entry.did));
+        let w = withdraw_in_batch(&ks, &mut batch, Some(&entry), None)
+            .await
+            .unwrap();
+        assert!(w.removed.is_empty());
+
+        // The mark lands meanwhile: the entry is still exactly as read.
+        let holder = SecretsHolder::new("entry-1", &entry.did, "did:webvh:x:example.org");
+        assert!(mark_secrets_holder(&ks, &holder, bytes).await.unwrap());
+
+        match ks.apply_batch(batch).await.unwrap() {
+            BatchOutcome::Refused { check } => assert!(w.lost_race(check), "{check}"),
+            BatchOutcome::Applied => panic!("the removal must lose the race"),
+        }
+        // Read again, the removal takes the row with it.
+        crate::acl::delete_acl_entry(&ks, &entry.did).await.unwrap();
+        assert!(list_secrets_holders(&ks).await.unwrap().is_empty());
+        let removals = list_capability_removals(&ks).await.unwrap();
+        assert_eq!(removals.len(), 1);
+        let r = removals[0].1.as_ref().unwrap();
+        assert_eq!(r.entry, "entry-1");
+        assert_eq!(r.how, "entry-removed");
+        assert_eq!(r.held, vec!["did:webvh:x:example.org".to_string()]);
+    }
+
+    /// A removal is recorded even for an entry that never released anything,
+    /// and a rotation (same `entryId`, capability kept) records none.
+    #[tokio::test]
+    async fn every_removal_is_recorded_and_a_rotation_is_not_one() {
+        let (_s, ks, _d) = acl().await;
+        let entry = holder_entry();
+        crate::acl::store_acl_entry(&ks, &entry).await.unwrap();
+        let mut dropped = entry.clone();
+        dropped.capabilities.clear();
+        crate::acl::store_acl_entry(&ks, &dropped).await.unwrap();
+        let removals = list_capability_removals(&ks).await.unwrap();
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0].1.as_ref().unwrap().how, "removed");
+        clear_capability_removal(&ks, removals[0].0.clone())
+            .await
+            .unwrap();
+
+        crate::acl::store_acl_entry(&ks, &entry).await.unwrap();
+        let mut rotated = entry.clone();
+        rotated.did = "did:key:zRotated".into();
+        let (_, bytes) = crate::acl::get_acl_entry_with_bytes(&ks, &entry.did)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::acl::move_acl_entry_if_unchanged(&ks, &entry.did, bytes, &rotated)
+            .await
+            .unwrap();
+        assert!(list_capability_removals(&ks).await.unwrap().is_empty());
     }
 }

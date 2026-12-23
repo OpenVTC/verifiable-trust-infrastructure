@@ -885,6 +885,7 @@ pub async fn run_keys_bundle(
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,
         engine: &state.key_engine,
+        vta_did: None,
     };
     let bundle = build_did_secrets_bundle(
         &deps,
@@ -1427,6 +1428,7 @@ pub async fn run_context_reprovision(
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,
         engine: &state.key_engine,
+        vta_did: None,
     };
 
     // Earlier reprovisions' admin entries for this context: an admin acting

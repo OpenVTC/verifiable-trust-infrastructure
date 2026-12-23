@@ -64,9 +64,27 @@
 //! beside any other holder, in the ACL keyspace and only while the entry is
 //! exactly as authorized. Every write of an entry that removes the entry or
 //! its capability removes its rows in the same store batch (VTI-CTX-032), so
-//! no crash leaves a row behind a removal; [`prune_holders`] is the backstop.
-//! A row never authorizes a release on its own: each release re-reads the
-//! entry and requires the capability live.
+//! no crash leaves a row behind a removal. The write also requires the entry's
+//! holder generation as it read it, which every mark changes: a delivery
+//! marking a holder between that write's scan and its commit refuses the
+//! write, which reads again and takes the new row too. [`prune_holders`] is
+//! the backstop. A row never authorizes a release on its own: each release
+//! re-reads the entry and requires the capability live.
+//!
+//! # Removal audit
+//!
+//! The same batch records the removal of the capability
+//! (`vti_common::acl::CapabilityRemoval`: entry, subject, context, granter),
+//! whatever path made it and whether or not the entry released anything;
+//! [`audit_capability_removals`] moves each record into the audit log
+//! (VTI-CTX-032).
+//!
+//! # Step-up
+//!
+//! VTI-CTX-036's "applies the entry's `stepUp`" is decided in [`authorize`]
+//! alone: an entry whose `stepUp` names a mode is answered only on a session
+//! the step-up ceremony raised. An approval rule on the task's URI is the
+//! policy gate's, and adds to it.
 
 use crate::auth::AuthClaims;
 use crate::error::AppError;
@@ -82,8 +100,9 @@ use super::keys::ExportChannel;
 /// The authority a release under this module is recorded under (VTI-CTX-036).
 pub const AUTHORITY: &str = "context-secrets-release";
 
-/// The ACR a satisfied step-up reaches.
-const STEP_UP_TARGET_ACR: &str = "aal2";
+/// The ACR a satisfied step-up reaches: the one the step-up ceremony grants
+/// and the policy gate asks for.
+use crate::trust_tasks::step_up::STEP_UP_TARGET_ACR;
 
 /// The context whose DID is the VTA's own (`did_webvh::key_roles` and
 /// `did_webs::own_identity` name it alike).
@@ -122,6 +141,9 @@ pub enum Refused {
     FailedPrecondition,
     /// `vta/contexts/secrets:notReleasable`.
     NotReleasable,
+    /// The node failed after the decision (a store, the key engine, the audit
+    /// log): an internal error, never a refusal. Says nothing more.
+    Internal,
 }
 
 // TODO(2.0): a placeholder until `vta/contexts/secrets/2.0` is pinned
@@ -145,36 +167,74 @@ impl From<Refused> for AppError {
             Refused::NotReleasable => {
                 AppError::Conflict(format!("{PREFIX}: the DID holds a key no caller may take"))
             }
+            Refused::Internal => AppError::Internal(format!("{PREFIX}: the release failed")),
         }
     }
 }
 
 /// One key a release hands over.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PlannedKey {
+    kid: String,
+    record: vta_sdk::keys::KeyRecord,
+}
+
+impl PlannedKey {
     /// The id the bundle names it by (a method of the context's DID).
-    pub kid: String,
+    pub fn kid(&self) -> &str {
+        &self.kid
+    }
+
     /// Its record.
-    pub record: vta_sdk::keys::KeyRecord,
+    pub fn record(&self) -> &vta_sdk::keys::KeyRecord {
+        &self.record
+    }
 }
 
 /// What [`authorize`] decided: the DID and its keys, checked, none loaded.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
+///
+/// Its fields are private and it is not `Clone`: only [`authorize`] makes one
+/// and only [`deliver`] consumes one, so a delivery cannot be handed keys the
+/// decision did not check.
+#[derive(Debug)]
 pub struct ReleasePlan {
-    /// The context asked for.
-    pub context_id: String,
-    /// The context's DID.
-    pub did: String,
-    /// The entry the release is made under, by its `entryId`.
-    pub entry_id: String,
-    /// The binding, as audited.
-    pub binding: String,
-    /// The keys, in the order of the DID's key records.
-    pub keys: Vec<PlannedKey>,
+    context_id: String,
+    did: String,
+    entry_id: String,
+    binding: String,
+    keys: Vec<PlannedKey>,
     /// The entry's stored bytes as authorized: the holder of record is written
     /// only while the entry is still exactly these (VTI-CTX-032, VTI-CTX-035).
-    pub(crate) entry_bytes: Vec<u8>,
+    entry_bytes: Vec<u8>,
+    /// The one answer a refusal after the decision gets.
+    answer: String,
+}
+
+impl ReleasePlan {
+    /// The context asked for.
+    pub fn context_id(&self) -> &str {
+        &self.context_id
+    }
+
+    /// The context's DID.
+    pub fn did(&self) -> &str {
+        &self.did
+    }
+
+    /// The entry the release is made under, by its `entryId`.
+    pub fn entry_id(&self) -> &str {
+        &self.entry_id
+    }
+
+    /// The binding, as audited.
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    /// The keys, in the order of the DID's key records.
+    pub fn keys(&self) -> &[PlannedKey] {
+        &self.keys
+    }
 }
 
 /// What a refusal is audited and logged with.
@@ -343,6 +403,11 @@ pub async fn authorize(
         return Err(refusal.deny("binding-not-end-to-end", None).await);
     }
     // The entry's `stepUp` applies to the release (VTI-CTX-036).
+    // VTI-CTX-036 "applies the entry's stepUp", in this one place: an entry
+    // whose `stepUp` names any mode is answered only on a session the step-up
+    // ceremony raised (`STEP_UP_TARGET_ACR`, the ACR the policy gate asks for).
+    // An approval rule on the task URI is the policy gate's and adds to it;
+    // the retired `require` overrides decide nothing.
     if entry
         .step_up_require
         .is_some_and(|m| m != vti_common::auth::step_up::StepUpMode::None)
@@ -354,9 +419,11 @@ pub async fn authorize(
 
     #[cfg(feature = "webvh")]
     {
+        let answer = refusal.answer.clone();
         let mut plan =
             plan_held_log(deps, auth, &entry, &entry_id, context_id, binding, refusal).await?;
         plan.entry_bytes = entry_bytes;
+        plan.answer = answer;
         Ok(plan)
     }
     #[cfg(not(feature = "webvh"))]
@@ -364,6 +431,33 @@ pub async fn authorize(
         let _ = (entry, entry_id, entry_bytes);
         Err(refusal.deny("method-not-served", None).await)
     }
+}
+
+/// Every key record, failing closed: a row that cannot be read, or whose record
+/// names a key id other than its row's, is an error, never skipped (as
+/// `keys/list` skips it).
+#[cfg(feature = "webvh")]
+async fn strict_key_records(
+    ks: &KeyspaceHandle,
+) -> Result<Vec<vta_sdk::keys::KeyRecord>, AppError> {
+    let mut out = Vec::new();
+    for (key, raw) in ks.prefix_iter_raw("key:").await? {
+        let record: vta_sdk::keys::KeyRecord = serde_json::from_slice(&raw).map_err(|e| {
+            AppError::Internal(format!(
+                "key row {} cannot be read: {e}",
+                String::from_utf8_lossy(&key)
+            ))
+        })?;
+        if key.as_slice() != vta_keys::store_key(&record.key_id).as_bytes() {
+            return Err(AppError::Internal(format!(
+                "key row {} holds the record of {}",
+                String::from_utf8_lossy(&key),
+                record.key_id
+            )));
+        }
+        out.push(record);
+    }
+    Ok(out)
 }
 
 /// Every context row, failing closed: one row this build cannot read refuses,
@@ -385,57 +479,181 @@ pub async fn list_contexts_strict(ks: &KeyspaceHandle) -> Result<Vec<ContextReco
     Ok(out)
 }
 
-/// The `did:key` and `did:peer:0` identifiers a key is known by as an ACL
-/// subject (VTI-CTX-033 item 6): one of each in every multibase a `did:key`
-/// may write the key in. `None` when the public key cannot be read: the
-/// condition is then unestablished, which refuses. A key's `did:jwk` has no
-/// one form (a JWK may be written in any member order), so a `did:jwk` subject
-/// is decoded and compared with the key instead ([`jwk_names_key`]).
-pub fn key_identifiers(record: &vta_sdk::keys::KeyRecord) -> Option<Vec<String>> {
-    let mb = record.public_key.as_str();
-    let (_, bytes) = multibase::decode(mb).ok()?;
-    let mut forms: Vec<String> = Vec::new();
-    let mut mbs = vec![mb.to_string()];
-    for base in [multibase::Base::Base58Btc, multibase::Base::Base64Url] {
-        let other = multibase::encode(base, &bytes);
-        if !mbs.contains(&other) {
-            mbs.push(other);
-        }
-    }
-    for m in &mbs {
-        forms.push(format!("did:key:{m}"));
-        forms.push(format!("did:peer:0{m}"));
-    }
-    Some(forms)
-}
-
 /// The key's public key without its multicodec header (an unsigned varint),
-/// as a JWK carries it.
-fn raw_public_key(record: &vta_sdk::keys::KeyRecord) -> Option<Vec<u8>> {
-    let (_, bytes) = multibase::decode(record.public_key.as_str()).ok()?;
+/// as the other forms carry it.
+fn strip_multicodec(bytes: &[u8]) -> Option<&[u8]> {
     let header = bytes.iter().position(|b| b & 0x80 == 0)? + 1;
     if header > 3 || header >= bytes.len() {
         return None;
     }
-    Some(bytes[header..].to_vec())
+    Some(&bytes[header..])
 }
 
-/// Whether the `did:jwk` `subject` names `record`'s key (VTI-CTX-033 item 6),
-/// by key material, whatever the JWK's member order or `kty`: an OKP's `x`,
-/// an EC key's `x` and `y` (P-256, either point encoding), and an AKP's
-/// `pub` (ML-DSA, and any algorithm written in that key type, ML-KEM
-/// included). Fails closed: `None` — which refuses — when the key's public
-/// key cannot be read, or the subject is not a `did:jwk` whose JWK this node
-/// can read, since a subject that cannot be read cannot be ruled out.
-pub fn jwk_names_key(record: &vta_sdk::keys::KeyRecord, subject: &str) -> Option<bool> {
+/// The key material item 6 compares subjects with: the key's public key, and
+/// for an Ed25519 key the X25519 key derived from it, which is the same key
+/// in its key-agreement form.
+#[derive(Debug)]
+pub struct KeyMaterial {
+    forms: Vec<Vec<u8>>,
+}
+
+impl KeyMaterial {
+    /// `None` when the record's public key cannot be read: the condition is
+    /// then unestablished, which refuses.
+    pub fn of(record: &vta_sdk::keys::KeyRecord) -> Option<Self> {
+        let (_, bytes) = multibase::decode(record.public_key.as_str()).ok()?;
+        let raw = strip_multicodec(&bytes)?.to_vec();
+        let mut forms = vec![raw.clone()];
+        if record.key_type == vta_sdk::keys::KeyType::Ed25519 {
+            let pk: [u8; 32] = raw.as_slice().try_into().ok()?;
+            let x = affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&pk).ok()?;
+            forms.push(x.to_vec());
+        }
+        Some(Self { forms })
+    }
+
+    fn is(&self, raw: &[u8]) -> bool {
+        self.forms.iter().any(|f| f.as_slice() == raw)
+    }
+}
+
+/// The `did:key` identifiers of `record`'s key, looked up as ACL subjects
+/// (VTI-CTX-033 item 6): its public key as stored and in each multibase a
+/// `did:key` may write it in, and for an Ed25519 key the X25519 `did:key`
+/// (`z6LS…`) of the same key. `None` when the public key cannot be read.
+pub fn key_identifiers(record: &vta_sdk::keys::KeyRecord) -> Option<Vec<String>> {
+    let mb = record.public_key.as_str();
+    let (_, bytes) = multibase::decode(mb).ok()?;
+    let mut encodings: Vec<Vec<u8>> = vec![bytes];
+    let material = KeyMaterial::of(record)?;
+    if let Some(x) = material.forms.get(1) {
+        let mut b = vec![0xec, 0x01];
+        b.extend_from_slice(x);
+        encodings.push(b);
+    }
+    let mut forms = vec![format!("did:key:{mb}")];
+    for b in &encodings {
+        for base in [multibase::Base::Base58Btc, multibase::Base::Base64Url] {
+            let f = format!("did:key:{}", multibase::encode(base, b));
+            if !forms.contains(&f) {
+                forms.push(f);
+            }
+        }
+    }
+    Some(forms)
+}
+
+/// Whether the ACL subject `subject` may name the key `material` is
+/// (VTI-CTX-033 item 6), read by decoding: a `did:jwk`, `did:peer:0`,
+/// `did:peer:2` or `did:peer:4` is compared by key material, whatever its
+/// encoding; any other method is not decoded (it is found by lookup, or names
+/// no key). A subject that cannot be decoded counts as naming the key, which
+/// refuses: it cannot be ruled out.
+pub fn subject_names_key(subject: &str, material: &KeyMaterial) -> bool {
+    let decoded = if let Some(rest) = subject.strip_prefix("did:jwk:") {
+        jwk_names(rest, material)
+    } else if let Some(rest) = subject.strip_prefix("did:peer:0") {
+        multikey_is(rest, material)
+    } else if let Some(rest) = subject.strip_prefix("did:peer:2") {
+        peer2_names(rest, material)
+    } else if let Some(rest) = subject.strip_prefix("did:peer:4") {
+        peer4_names(rest, material)
+    } else {
+        return false;
+    };
+    decoded.unwrap_or(true)
+}
+
+fn bare(s: &str) -> &str {
+    s.split(['#', '?', '/']).next().unwrap_or(s)
+}
+
+/// A multibase multicodec key (`z6Mk…`): `Some(true)` when it is the key.
+fn multikey_is(encoded: &str, material: &KeyMaterial) -> Option<bool> {
+    let (_, bytes) = multibase::decode(bare(encoded)).ok()?;
+    Some(material.is(strip_multicodec(&bytes)?))
+}
+
+/// A `did:peer:2` body: `.`-separated elements, each a purpose letter and a
+/// multikey, or `S` and a service.
+fn peer2_names(body: &str, material: &KeyMaterial) -> Option<bool> {
+    let mut any = false;
+    for element in bare(body).split('.').filter(|e| !e.is_empty()) {
+        let mut chars = element.chars();
+        let purpose = chars.next()?;
+        if purpose == 'S' {
+            continue;
+        }
+        if !matches!(purpose, 'A' | 'E' | 'V' | 'I' | 'D') {
+            return None;
+        }
+        any |= multikey_is(chars.as_str(), material)?;
+    }
+    Some(any)
+}
+
+/// A `did:peer:4`: only the long form (`<hash>:<encoded document>`) carries
+/// keys; the short form is a hash, which cannot be decoded.
+fn peer4_names(body: &str, material: &KeyMaterial) -> Option<bool> {
+    let (_, document) = bare(body).split_once(':')?;
+    let (_, bytes) = multibase::decode(document).ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(strip_multicodec(&bytes)?).ok()?;
+    let mut keys = Vec::new();
+    collect_key_material(&doc, &mut keys);
+    let mut any = false;
+    for k in keys {
+        any |= match k {
+            KeyText::Multibase(mb) => multikey_is(&mb, material)?,
+            KeyText::Jwk(jwk) => jwk_value_names(&jwk, material)?,
+        };
+    }
+    Some(any)
+}
+
+enum KeyText {
+    Multibase(String),
+    Jwk(serde_json::Value),
+}
+
+fn collect_key_material(v: &serde_json::Value, out: &mut Vec<KeyText>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                match (k.as_str(), v) {
+                    ("publicKeyMultibase", serde_json::Value::String(s)) => {
+                        out.push(KeyText::Multibase(s.clone()))
+                    }
+                    ("publicKeyJwk", jwk @ serde_json::Value::Object(_)) => {
+                        out.push(KeyText::Jwk(jwk.clone()))
+                    }
+                    _ => collect_key_material(v, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for i in items {
+                collect_key_material(i, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A `did:jwk` body: base64url of the JWK.
+fn jwk_names(body: &str, material: &KeyMaterial) -> Option<bool> {
     use base64::Engine as _;
-    let raw = raw_public_key(record)?;
-    let encoded = subject.strip_prefix("did:jwk:")?;
-    let encoded = encoded.split(['#', '?', '/']).next()?;
     let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(encoded.trim_end_matches('='))
+        .decode(bare(body).trim_end_matches('='))
         .ok()?;
     let jwk: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    jwk_value_names(&jwk, material)
+}
+
+/// A JWK by its key material, whatever its member order or `kty`: an OKP's
+/// `x`, an EC key's `x` and `y` (either point encoding), an AKP's `pub` (an
+/// ML-DSA key, or any other algorithm written in that key type).
+fn jwk_value_names(jwk: &serde_json::Value, material: &KeyMaterial) -> Option<bool> {
+    use base64::Engine as _;
     let member = |name: &str| -> Option<Option<Vec<u8>>> {
         match jwk.get(name) {
             None => Some(None),
@@ -448,43 +666,40 @@ pub fn jwk_names_key(record: &vta_sdk::keys::KeyRecord, subject: &str) -> Option
     };
     let (x, y, public) = (member("x")?, member("y")?, member("pub")?);
     if x.is_none() && public.is_none() {
-        // No key material this node reads: unestablished.
         return None;
     }
-    if public.as_deref() == Some(raw.as_slice()) || x.as_deref() == Some(raw.as_slice()) {
+    if public.as_deref().is_some_and(|p| material.is(p))
+        || (y.is_none() && x.as_deref().is_some_and(|x| material.is(x)))
+    {
         return Some(true);
     }
     if let (Some(x), Some(y)) = (&x, &y) {
-        // An EC point: the key's SEC1 bytes, uncompressed or compressed.
         let mut uncompressed = vec![0x04];
         uncompressed.extend_from_slice(x);
         uncompressed.extend_from_slice(y);
-        if raw == uncompressed {
+        let mut compressed = vec![if y.last()? & 1 == 0 { 0x02 } else { 0x03 }];
+        compressed.extend_from_slice(x);
+        if material.is(&uncompressed) || material.is(&compressed) {
             return Some(true);
-        }
-        if let Some(last) = y.last() {
-            let mut compressed = vec![if last & 1 == 0 { 0x02 } else { 0x03 }];
-            compressed.extend_from_slice(x);
-            if raw == compressed {
-                return Some(true);
-            }
         }
     }
     Some(false)
 }
 
-/// Every ACL subject that is a `did:jwk`, read from the keys alone so an
-/// unreadable entry still counts.
+/// Every ACL subject, read from the keys alone so an unreadable entry still
+/// counts. Subjects are stored plain (`acl:<DID>`); one that is not a DID —
+/// stored hashed, say — cannot be decoded, so the caller refuses.
 #[cfg(feature = "webvh")]
-async fn jwk_subjects(acl_ks: &KeyspaceHandle) -> Result<Vec<String>, AppError> {
-    Ok(acl_ks
-        .prefix_keys("acl:")
-        .await?
-        .into_iter()
-        .filter_map(|k| String::from_utf8(k).ok())
-        .filter_map(|k| k.strip_prefix("acl:").map(str::to_string))
-        .filter(|s| s.starts_with("did:jwk:"))
-        .collect())
+async fn acl_subjects(acl_ks: &KeyspaceHandle) -> Result<Vec<String>, AppError> {
+    let mut out = Vec::new();
+    for k in acl_ks.prefix_keys("acl:").await? {
+        let k = String::from_utf8(k)
+            .map_err(|_| AppError::Internal("an ACL subject is not text".into()))?;
+        if let Some(subject) = k.strip_prefix("acl:") {
+            out.push(subject.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// The identifiers a DID is known by (VTI-CTX-033 item 6): the DID, its log
@@ -627,36 +842,18 @@ async fn plan_held_log(
         Err(_) => return Err(refusal.deny("contexts-unreadable", None).await),
     };
 
-    // Every record of the context, whatever its status.
-    let mut records = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let page = match super::keys::list_keys(
-            deps.keys_ks,
-            auth,
-            super::keys::ListKeysParams {
-                owner_handle: None,
-                cursor: cursor.take(),
-                limit: Some(100),
-                status: None,
-                context_id: Some(context_id.to_string()),
-            },
-            binding,
-        )
-        .await
-        {
-            Ok(page) => page,
-            Err(_) => return Err(refusal.deny("keys-unreadable", None).await),
-        };
-        if page.keys.is_empty() {
-            break;
-        }
-        records.extend(page.keys);
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
+    // Every key record, read strictly: one row that cannot be read, or whose
+    // record names another key id, refuses (VTI-CTX-033, VTI-CTX-034), since a
+    // listing short of a row could leave out the record that decides.
+    let all_records = match strict_key_records(deps.keys_ks).await {
+        Ok(r) => r,
+        Err(_) => return Err(refusal.deny("keys-unreadable", None).await),
+    };
+    let records: Vec<vta_sdk::keys::KeyRecord> = all_records
+        .iter()
+        .filter(|r| r.context_id.as_deref() == Some(context_id))
+        .cloned()
+        .collect();
 
     // The log this node holds for the DID, when it holds one. A DID of any
     // other kind is refused below (item 1), after the task's refusals.
@@ -716,6 +913,10 @@ async fn plan_held_log(
         if record.status != KeyStatus::Active {
             continue;
         }
+        // A retiring key is not withdrawn until its `holdUntil`, which this
+        // node does not record: it keeps the DID from `failedPrecondition`,
+        // and is withheld (conservatively) rather than released.
+        withdrawn_only = false;
         match crate::operations::dids::role_keys::retirement_pending(deps.keys_ks, &record.key_id)
             .await
         {
@@ -723,7 +924,6 @@ async fn plan_held_log(
             Ok(true) => continue,
             Err(_) => return Err(refusal.deny("marks-unreadable", Some(&record.key_id)).await),
         }
-        withdrawn_only = false;
         let role_binding =
             match crate::operations::dids::role_keys::binding(deps.keys_ks, &record.key_id).await {
                 Ok(b) => b,
@@ -789,6 +989,12 @@ async fn plan_held_log(
         // pre-rotation commits the next, the key whose hash it commits (a
         // level-1 did:webvh without pre-rotation signs its log with `#key-0`).
         if let Some(head) = &head {
+            // The key that can sign the log's next entry. Under pre-rotation
+            // that is only a key `nextKeyHashes` commits: the active
+            // `updateKeys` signed the head and can sign nothing after it, so
+            // they hold no update authority (and a level-1 DID's method key,
+            // which is one of them, is releasable). Without pre-rotation, the
+            // active `updateKeys` are the authority.
             let authority = if head.next_key_hashes.is_empty() {
                 head.active_update_keys.contains(&c.record.public_key)
             } else {
@@ -820,11 +1026,14 @@ async fn plan_held_log(
         .iter()
         .find(|c| c.id == OWN_IDENTITY_CONTEXT)
         .and_then(|c| c.did.clone());
+    let is_own = |o: &str| {
+        crate::operations::did_webvh::holder_guard::same_identity(o, &did)
+            || crate::operations::did_webvh::holder_guard::same_identity(o, &log_did)
+    };
+    // The `vta` context's DID, the configured VTA DID, and the raise marker.
     let own = context_id == OWN_IDENTITY_CONTEXT
-        || own_did.as_deref().is_some_and(|o| {
-            crate::operations::did_webvh::holder_guard::same_identity(o, &did)
-                || crate::operations::did_webvh::holder_guard::same_identity(o, &log_did)
-        });
+        || own_did.as_deref().is_some_and(is_own)
+        || deps.vta_did.is_some_and(is_own);
     match crate::webvh_store::own_raised(deps.webvh_ks, &log_did).await {
         Ok(false) if !own => {}
         Ok(_) => return Err(refusal.deny("node-own-did", None).await),
@@ -840,17 +1049,34 @@ async fn plan_held_log(
         }
     }
 
+    // Item 2: every published method of the DID is backed by this context's
+    // records alone; a method whose active record sits in another context
+    // refuses, rather than being left out.
+    for (kid, _) in &methods {
+        if all_records.iter().any(|r| {
+            r.status == KeyStatus::Active
+                && r.context_id.as_deref() != Some(context_id)
+                && select_secret_kid(&did, &r.key_id, None).as_deref() == Some(kid.as_str())
+        }) {
+            return Err(refusal.deny("record-of-another-context", None).await);
+        }
+    }
+
     // Item 7: the entry's key narrowing; `none` releases nothing.
     let scope = entry.key_scope();
     if matches!(&scope, KeyScope::Keys(k) if k.is_empty()) {
         return Err(refusal.deny("key-narrowing-none", None).await);
     }
 
-    // Item 6's `did:jwk` subjects, read once for every key.
-    let jwk_subjects = match jwk_subjects(deps.acl_ks).await {
+    // Item 6's subjects read by decoding, once for every key. A subject that
+    // is not a DID cannot be decoded, and refuses.
+    let subjects = match acl_subjects(deps.acl_ks).await {
         Ok(s) => s,
         Err(_) => return Err(refusal.deny("acl-unreadable", None).await),
     };
+    if subjects.iter().any(|s| !s.starts_with("did:")) {
+        return Err(refusal.deny("acl-subject-undecodable", None).await);
+    }
     let mut keys: Vec<PlannedKey> = Vec::with_capacity(candidates.len());
     for c in candidates {
         let key_id = c.record.key_id.as_str();
@@ -876,11 +1102,6 @@ async fn plan_held_log(
             };
         if !backs {
             return Err(refusal.deny("method-not-backed", Some(key_id)).await);
-        }
-        if c.record.context_id.as_deref() != Some(context_id) {
-            return Err(refusal
-                .deny("record-of-another-context", Some(key_id))
-                .await);
         }
         // Item 3: derived, strictly under a base whose owning context is this
         // one (VTI-CTX-037).
@@ -919,8 +1140,12 @@ async fn plan_held_log(
         if !scope.allows(key_id) {
             return Err(refusal.deny("key-outside-narrowing", Some(key_id)).await);
         }
-        // Item 6: no identifier of the key is an ACL subject.
-        let Some(forms) = key_identifiers(&c.record) else {
+        // Item 6: no identifier of the key is an ACL subject — by lookup,
+        // each `did:key` of it (its X25519 form included), and by decoding,
+        // every `did:jwk`, `did:peer:0`, `did:peer:2` and `did:peer:4`.
+        let (Some(forms), Some(material)) =
+            (key_identifiers(&c.record), KeyMaterial::of(&c.record))
+        else {
             return Err(refusal.deny("key-identifiers-unknown", Some(key_id)).await);
         };
         for form in forms {
@@ -932,18 +1157,8 @@ async fn plan_held_log(
                 Err(_) => return Err(refusal.deny("acl-unreadable", Some(key_id)).await),
             }
         }
-        for subject in &jwk_subjects {
-            match jwk_names_key(&c.record, subject) {
-                Some(false) => {}
-                Some(true) => {
-                    return Err(refusal.deny("key-is-acl-subject", Some(key_id)).await);
-                }
-                None => {
-                    return Err(refusal
-                        .deny("key-jwk-subject-unestablished", Some(key_id))
-                        .await);
-                }
-            }
+        if subjects.iter().any(|s| subject_names_key(s, &material)) {
+            return Err(refusal.deny("key-is-acl-subject", Some(key_id)).await);
         }
         keys.push(PlannedKey {
             kid: c.kid,
@@ -956,6 +1171,7 @@ async fn plan_held_log(
         did,
         entry_id: entry_id.to_string(),
         entry_bytes: Vec::new(),
+        answer: String::new(),
         binding: binding.to_string(),
         keys,
     })
@@ -983,9 +1199,8 @@ pub async fn deliver(
         entry: plan.entry_id.clone(),
         holds: true,
         did: Some(plan.did.clone()),
-        answer: String::new(),
+        answer: plan.answer.clone(),
     };
-    let deny = |m: &str| Refused::PermissionDenied(m.to_string());
 
     // The holder of record, by the entry, before any key is loaded
     // (VTI-CTX-035), beside any other.
@@ -999,17 +1214,11 @@ pub async fn deliver(
     match vti_common::acl::mark_secrets_holder(deps.acl_ks, &holder, plan.entry_bytes.clone()).await
     {
         Ok(true) => {}
-        Ok(false) => {
-            refusal.record("entry-changed", None).await;
-            return Err(deny(
-                "vta/contexts/secrets: the release could not be recorded",
-            ));
-        }
+        // Changed since the decision: the one answer, as any refusal.
+        Ok(false) => return Err(refusal.deny("entry-changed", None).await),
         Err(_) => {
             refusal.record("holder-of-record-unwritten", None).await;
-            return Err(deny(
-                "vta/contexts/secrets: the release could not be recorded",
-            ));
+            return Err(Refused::Internal);
         }
     }
 
@@ -1039,7 +1248,7 @@ pub async fn deliver(
                 refusal
                     .record("release-failed", Some(&key.record.key_id))
                     .await;
-                return Err(deny("vta/contexts/secrets: the release failed"));
+                return Err(Refused::Internal);
             }
         }
     }
@@ -1070,9 +1279,7 @@ pub async fn deliver(
     {
         zeroize_all(&mut secrets);
         refusal.record("audit-unwritten", None).await;
-        return Err(deny(
-            "vta/contexts/secrets: the release could not be audited",
-        ));
+        return Err(Refused::Internal);
     }
     tracing::info!(
         channel = %plan.binding,
@@ -1086,6 +1293,73 @@ pub async fn deliver(
         did: plan.did,
         secrets,
     })
+}
+
+/// Move every recorded removal of the capability into the audit log
+/// (VTI-CTX-032), naming the entry, the context and the granter, then delete
+/// the record. The entry write that removed the capability wrote the record in
+/// its own batch, whatever the path, so no path skips this; a record whose
+/// audit row cannot be written stays for the next pass. Run after a removal by
+/// `acl/update` and on every storage-thread pass.
+pub async fn audit_capability_removals(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+) -> Result<usize, AppError> {
+    let mut done = 0;
+    for (key, read) in vti_common::acl::list_capability_removals(acl_ks).await? {
+        let (resource, context, detail) = match &read {
+            Ok(r) => (
+                r.subject.clone(),
+                r.context.clone(),
+                format!(
+                    "authority={AUTHORITY}; entry={}; subject={}; context={}; granter={}; \
+                     how={}; held={}{}",
+                    r.entry,
+                    r.subject,
+                    r.context.as_deref().unwrap_or("-"),
+                    r.granter,
+                    r.how,
+                    if r.held.is_empty() {
+                        "-".to_string()
+                    } else {
+                        r.held.join(",")
+                    },
+                    if r.held.is_empty() {
+                        ""
+                    } else {
+                        "; recommend=rotate"
+                    },
+                ),
+            ),
+            Err(e) => (
+                "-".to_string(),
+                None,
+                format!("authority={AUTHORITY}; record unreadable: {e}"),
+            ),
+        };
+        if read.is_err() {
+            tracing::warn!(security_alert = true, %detail, "capability removal record unreadable");
+        }
+        if vta_audit::record_with_detail(
+            audit,
+            "acl.context_secrets_release.removed",
+            "system:acl",
+            Some(&resource),
+            "success",
+            None,
+            context.as_deref(),
+            Some(&detail),
+        )
+        .await
+        .is_err()
+        {
+            continue;
+        }
+        tracing::info!(%detail, "acl.context_secrets_release.removed (VTI-CTX-032)");
+        vti_common::acl::clear_capability_removal(acl_ks, key).await?;
+        done += 1;
+    }
+    Ok(done)
 }
 
 /// The backstop for VTI-CTX-032: remove every holder-of-record row whose
@@ -1110,8 +1384,15 @@ pub async fn prune_holders(
     // The entries that hold the capability now. An unreadable ACL row could be
     // one of them: keep every row rather than remove one whose entry stands.
     let mut live: BTreeSet<String> = BTreeSet::new();
-    for (_, raw) in acl_ks.prefix_iter_raw("acl:").await? {
+    for (_key, raw) in acl_ks.prefix_iter_raw("acl:").await? {
         let Ok(entry) = serde_json::from_slice::<AclEntry>(&raw) else {
+            tracing::warn!(
+                security_alert = true,
+                key = %String::from_utf8_lossy(&_key),
+                "an ACL row cannot be read: holder-of-record rows are kept until it can, \
+                 since it may be an entry that still holds context-secrets-release \
+                 (VTI-CTX-032)"
+            );
             return Ok(());
         };
         if entry

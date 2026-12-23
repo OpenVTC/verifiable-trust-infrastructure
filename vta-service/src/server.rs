@@ -2717,6 +2717,18 @@ fn run_storage_thread(
                         {
                             warn!("acl sweeper error: {e}");
                         }
+                        // Removals of `context-secrets-release` the sweep's
+                        // (or any) entry writes recorded, into the audit log
+                        // (VTI-CTX-032).
+                        if let Err(e) =
+                            crate::operations::context_secrets_release::audit_capability_removals(
+                                &acl_ks,
+                                &audit_sink,
+                            )
+                            .await
+                        {
+                            warn!("capability removal audit error: {e}");
+                        }
                         // The sweep's deletes removed their entries'
                         // holder-of-record rows in the same batch; this is
                         // the backstop for any row left behind (VTI-CTX-032).

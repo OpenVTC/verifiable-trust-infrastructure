@@ -240,6 +240,7 @@ pub(super) async fn handle_secrets(
             Ok(r) => r,
             Err(resp) => return resp,
         };
+    let vta_did = state.config.read().await.vta_did.clone();
     let deps = operations::export::ExportDeps {
         keys_ks: &state.keys_ks,
         contexts_ks: &state.contexts_ks,
@@ -250,6 +251,7 @@ pub(super) async fn handle_secrets(
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,
         engine: &state.key_engine,
+        vta_did: vta_did.as_deref(),
     };
     let channel = super::keys::export_channel();
     match operations::export::get_context_secrets(&deps, auth, &req.id, channel).await {

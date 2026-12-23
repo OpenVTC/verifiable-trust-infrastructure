@@ -474,8 +474,10 @@ pub enum Capability {
     ///   only on an entry whose act scope is a list of exactly one context —
     ///   every write of an entry is refused that would leave it held otherwise
     ///   ([`validate_context_secrets_release_scope`]); a rotation moves the
-    ///   entry and so the capability; a hand-off rollover never carries it
-    ///   ([`is_carried_by_handoff`]); and an entry removed takes it with it.
+    ///   entry and so the capability; no separately written entry holds it
+    ///   without its own grant — not a hand-off rollover's successor
+    ///   ([`is_carried_by_handoff`]), not an administrator's replacement
+    ///   (VTI-CTX-031 item 4); and an entry removed takes it with it.
     ///
     /// What it releases, and the refusals, are `vta-service`'s
     /// `operations::context_secrets_release`.
@@ -1582,8 +1584,9 @@ pub use revocation::{
     revoke_acl_entry_if_unchanged, subject_revoked, undo_revocation,
 };
 pub use secrets_holder::{
-    SECRETS_HOLDER_PREFIX, SecretsHolder, is_secrets_holder, list_secrets_holders,
-    mark_secrets_holder, remove_secrets_holders_of_entry, secrets_holders,
+    CAPABILITY_REMOVAL_PREFIX, CapabilityRemoval, HOLDER_GENERATION_PREFIX, SECRETS_HOLDER_PREFIX,
+    SecretsHolder, clear_capability_removal, is_secrets_holder, list_capability_removals,
+    list_secrets_holders, mark_secrets_holder, remove_secrets_holders_of_entry, secrets_holders,
 };
 
 /// Retrieve an ACL entry by DID.
@@ -1718,8 +1721,13 @@ pub async fn create_acl_entry_if_absent(
             crate::store::BatchOutcome::Refused { check: 0 } => {
                 return Ok(Err(CreateRefused::Exists));
             }
-            // The record changed meanwhile: judge it again.
-            crate::store::BatchOutcome::Refused { check } if check == record_check => continue,
+            // The record changed meanwhile, or a delivery marked a holder of
+            // a stale row this create clears (VTI-CTX-032): judge it again.
+            crate::store::BatchOutcome::Refused { check }
+                if check == record_check || withdrawn.lost_race(check) =>
+            {
+                continue;
+            }
             crate::store::BatchOutcome::Refused { .. } => {
                 return Ok(Err(CreateRefused::GranterChanged));
             }
@@ -1988,17 +1996,25 @@ pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(
     validate_context_secrets_release_scope(entry)?;
     // A batch rather than a plain insert, so it is ordered against
     // `update_acl_entry_versioned`'s conditional write: a plain insert could
-    // land between that write's check and its commit and be overwritten.
-    let mut batch = Batch::new();
-    batch.insert(acl_key(&entry.did), entry)?;
-    let previous = get_acl_entry(acl, &entry.did).await.ok().flatten();
-    let withdrawn =
-        secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), Some(entry)).await?;
-    acl.apply_batch(batch).await?;
-    secrets_holder::alert_withdrawn(&withdrawn);
-    // Re-seal the TEE integrity manifest so this ACL change is reflected in the
-    // sealed snapshot (P0.2a). No-op unless running in a TEE.
-    crate::integrity::reseal_if_active().await
+    // land between that write's check and its commit and be overwritten. The
+    // only condition is the holder generation (VTI-CTX-032): a delivery
+    // marking a holder meanwhile is read again, never left behind.
+    for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
+        let mut batch = Batch::new();
+        batch.insert(acl_key(&entry.did), entry)?;
+        let previous = get_acl_entry(acl, &entry.did).await.ok().flatten();
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), Some(entry))
+                .await?;
+        if !acl.apply_batch(batch).await?.is_applied() {
+            continue;
+        }
+        secrets_holder::alert_withdrawn(&withdrawn);
+        // Re-seal the TEE integrity manifest so this ACL change is reflected in the
+        // sealed snapshot (P0.2a). No-op unless running in a TEE.
+        return crate::integrity::reseal_if_active().await;
+    }
+    Err(AclWriteRetry::attempts().exhausted(&entry.did))
 }
 
 /// Optimistic-concurrency-checked write.
@@ -2251,16 +2267,21 @@ pub async fn bind_attestation_grant_writers(
 pub async fn delete_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
     // A batch, for the same ordering as `store_acl_entry`: a versioned update
     // racing this delete either lands first (and is deleted) or finds no row.
-    let mut batch = Batch::new();
-    batch.remove(acl_key(did));
-    let previous = get_acl_entry(acl, did).await.ok().flatten();
-    let withdrawn =
-        secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
-    acl.apply_batch(batch).await?;
-    secrets_holder::alert_withdrawn(&withdrawn);
-    // Re-seal so the deletion is reflected in the manifest (P0.2a). No-op
-    // outside a TEE.
-    crate::integrity::reseal_if_active().await
+    for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
+        let mut batch = Batch::new();
+        batch.remove(acl_key(did));
+        let previous = get_acl_entry(acl, did).await.ok().flatten();
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
+        if !acl.apply_batch(batch).await?.is_applied() {
+            continue;
+        }
+        secrets_holder::alert_withdrawn(&withdrawn);
+        // Re-seal so the deletion is reflected in the manifest (P0.2a). No-op
+        // outside a TEE.
+        return crate::integrity::reseal_if_active().await;
+    }
+    Err(AclWriteRetry::attempts().exhausted(did))
 }
 
 /// List all ACL entries.

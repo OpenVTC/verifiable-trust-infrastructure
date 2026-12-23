@@ -300,6 +300,22 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"acl-secrets-holder:",
             segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
         },
+        // `acl-holder-gen:<entryId>`: changed by every holder-of-record row a
+        // delivery writes, and required as read by an entry write removing
+        // the entry's rows, so the two cannot interleave (VTI-CTX-032).
+        Family {
+            name: "acl_holder_gen",
+            head: b"acl-holder-gen:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `acl-csr-removal:<uuid>`: a removal of `context-secrets-release`,
+        // written by the entry write that made it and deleted once the node
+        // has audited it (VTI-CTX-032). Scanned whole.
+        Family {
+            name: "acl_csr_removal",
+            head: b"acl-csr-removal:",
+            segments: &[Segment::hidden_rest()],
+        },
         Family {
             name: "sealed",
             head: b"vta:sealed",

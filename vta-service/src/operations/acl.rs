@@ -1349,7 +1349,7 @@ pub async fn create_acl(
         None,
     )
     .await;
-    audit_context_secrets_release_change(audit, auth, None, Some(&entry), channel).await;
+    audit_context_secrets_release_change(acl_ks, audit, auth, None, Some(&entry), channel).await;
     Ok(to_result_body(&entry))
 }
 
@@ -1802,15 +1802,22 @@ async fn update_acl_as(
         detail.as_deref(),
     )
     .await;
-    audit_context_secrets_release_change(audit, auth, Some(&landed_over), Some(&entry), channel)
-        .await;
+    audit_context_secrets_release_change(
+        acl_ks,
+        audit,
+        auth,
+        Some(&landed_over),
+        Some(&entry),
+        channel,
+    )
+    .await;
     Ok(to_result_body(&entry))
 }
 
 /// Refuse a change to an entry that holds `context-secrets-release` before and
 /// after it, unless made under unrestricted act authority, where the change
 /// alters the entry's act scope (another single context included), extends or
-/// removes its expiry, changes or removes its `stepUp`, widens its key
+/// removes its expiry, changes or removes its `stepUp` (mode or approver), widens its key
 /// narrowing or changes its role (VTI-CTX-031 item 2): the person who granted it decided over one
 /// context, one expiry and one step-up requirement. A change removing the
 /// capability in the same write is not refused here. Consent, where a rule
@@ -1833,7 +1840,11 @@ pub(crate) fn require_context_secrets_release_change_authority(
         (Some(a), Some(b)) if b > a => changed.push("expiry extended"),
         (None, Some(_)) | (None, None) | (Some(_), Some(_)) => {}
     }
-    if before.step_up_require != after.step_up_require {
+    // Any change to `stepUp` — its mode or its approver — may remove or weaken
+    // it, so every one is held to the grant's authority.
+    if before.step_up_require != after.step_up_require
+        || before.step_up_approver != after.step_up_approver
+    {
         changed.push("stepUp");
     }
     let widened = match (&before.allowed_keys, &after.allowed_keys) {
@@ -1866,6 +1877,7 @@ pub(crate) fn require_context_secrets_release_change_authority(
 /// (VTI-CTX-032). Nothing is written when neither side holds it, or both do.
 /// Best effort: the write it reports has already landed.
 pub(crate) async fn audit_context_secrets_release_change(
+    acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     granter: &AuthClaims,
     before: Option<&AclEntry>,
@@ -1877,7 +1889,16 @@ pub(crate) async fn audit_context_secrets_release_change(
     };
     let (action, entry) = match (holds(before), holds(after)) {
         (false, true) => ("acl.context_secrets_release.granted", after),
-        (true, false) => ("acl.context_secrets_release.removed", before),
+        // A removal is recorded by the entry write itself, whatever the path
+        // (`vti_common::acl::CapabilityRemoval`); audit it now rather than at
+        // the next sweep.
+        (true, false) => {
+            let _ = crate::operations::context_secrets_release::audit_capability_removals(
+                acl_ks, audit,
+            )
+            .await;
+            return;
+        }
         _ => return,
     };
     let Some(entry) = entry else { return };

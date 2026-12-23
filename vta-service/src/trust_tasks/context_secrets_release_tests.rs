@@ -27,6 +27,7 @@ fn deps(h: &H) -> ExportDeps<'_> {
         webvh_ks: &h.state.webvh_ks,
         webs_ks: &h.state.webs_ks,
         engine: &h.state.key_engine,
+        vta_did: None,
     }
 }
 
@@ -793,24 +794,41 @@ async fn vti_ctx_033_a_did_that_is_an_acl_subject_is_refused() {
 
 // ── the keys (VTI-CTX-033 items 2 – 7) ──────────────────────────────────────
 
-/// A `did:jwk` for `k` with its members in `order`, as any writer may.
-fn did_jwk_of(k: &vta_sdk::keys::KeyRecord, akp: bool, reversed: bool) -> String {
+/// The key's raw public key, and its X25519 form for an Ed25519 key.
+fn raw_forms(k: &vta_sdk::keys::KeyRecord) -> (Vec<u8>, Option<Vec<u8>>) {
+    let (_, bytes) = multibase::decode(&k.public_key).unwrap();
+    let raw = bytes[2..].to_vec();
+    let x = (k.key_type == vta_sdk::keys::KeyType::Ed25519).then(|| {
+        let pk: [u8; 32] = raw.as_slice().try_into().unwrap();
+        affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&pk)
+            .unwrap()
+            .to_vec()
+    });
+    (raw, x)
+}
+
+fn multikey(codec: [u8; 2], raw: &[u8]) -> String {
+    let mut b = codec.to_vec();
+    b.extend_from_slice(raw);
+    multibase::encode(multibase::Base::Base58Btc, b)
+}
+
+/// A `did:jwk` for raw key material, its members in either order, as any
+/// writer may write it.
+fn did_jwk_of(raw: &[u8], kind: &str, reversed: bool) -> String {
     use base64::Engine as _;
     let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
-    let (_, bytes) = multibase::decode(&k.public_key).unwrap();
-    let raw = &bytes[2..];
-    let mut members = if akp {
-        vec![
+    let mut members = match kind {
+        "akp" => vec![
             ("kty", "AKP".to_string()),
             ("alg", "ML-DSA-44".to_string()),
             ("pub", b64(raw)),
-        ]
-    } else {
-        vec![
-            ("crv", "Ed25519".to_string()),
+        ],
+        crv => vec![
+            ("crv", crv.to_string()),
             ("kty", "OKP".to_string()),
             ("x", b64(raw)),
-        ]
+        ],
     };
     if reversed {
         members.reverse();
@@ -825,80 +843,128 @@ fn did_jwk_of(k: &vta_sdk::keys::KeyRecord, akp: bool, reversed: bool) -> String
     )
 }
 
-/// Item 6: a key that is an ACL subject under any identifier of the set — its
-/// `did:key`, its `did:peer:0` or a `did:jwk` of it in any member order or key
-/// type (an AKP JWK, as ML-DSA keys are written, included) — refuses the whole
-/// request, with no row for a key before it.
+/// Item 6 as written (vti-spec #211): a key is refused when it is an ACL
+/// subject by lookup — each `did:key` of it, the X25519 `did:key` of an
+/// Ed25519 key included — or by decoding — a `did:jwk`, `did:peer:0`,
+/// `did:peer:2` or `did:peer:4` naming its material, in any form, the X25519
+/// one included. The whole request is refused, with no row for a key before
+/// it.
 #[tokio::test]
 async fn vti_ctx_033_a_key_that_is_an_acl_subject_is_refused() {
-    let h = H::new().await;
-    let did = level1(&h, 1).await;
-    let k = key(&h, &vm(&did, "key-0")).await;
-    let forms = crate::operations::context_secrets_release::key_identifiers(&k).unwrap();
-    for prefix in ["did:key:", "did:peer:0"] {
-        assert!(
-            forms.iter().any(|f| f.starts_with(prefix)),
-            "{prefix}: {forms:?}"
-        );
-    }
-    let cases = ["did:key:", "did:peer:0", "okp", "okp-reversed", "akp"];
+    let cases = [
+        "did:key",
+        "did:key-x25519",
+        "did:peer:0",
+        "did:peer:2",
+        "did:peer:2-x25519",
+        "did:peer:4",
+        "did:jwk",
+        "did:jwk-reversed",
+        "did:jwk-akp",
+        "did:jwk-x25519",
+    ];
     for case in cases {
         let h = H::new().await;
         let did = level1(&h, 1).await;
         let holder = holder_of(&h, &did).await;
-        let k = key(&h, &vm(&did, "key-1")).await;
+        let k = key(&h, &vm(&did, "key-0")).await;
+        let (raw, x) = raw_forms(&k);
+        let x = x.expect("key-0 is Ed25519");
+        let ed = multikey([0xed, 0x01], &raw);
+        let xk = multikey([0xec, 0x01], &x);
         let form = match case {
-            "okp" => did_jwk_of(&k, false, false),
-            "okp-reversed" => did_jwk_of(&k, false, true),
-            "akp" => did_jwk_of(&k, true, false),
-            prefix => crate::operations::context_secrets_release::key_identifiers(&k)
-                .unwrap()
-                .into_iter()
-                .find(|f| f.starts_with(prefix))
-                .unwrap(),
+            "did:key" => format!("did:key:{ed}"),
+            "did:key-x25519" => format!("did:key:{xk}"),
+            "did:peer:0" => format!("did:peer:0{ed}"),
+            "did:peer:2" => {
+                format!("did:peer:2.Vz6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH.E{ed}")
+            }
+            "did:peer:2-x25519" => format!("did:peer:2.E{xk}"),
+            "did:peer:4" => {
+                let doc = serde_json::json!({
+                    "verificationMethod": [{"type": "Multikey", "publicKeyMultibase": ed}]
+                });
+                let mut b = vec![0x80, 0x04]; // the JSON multicodec
+                b.extend_from_slice(doc.to_string().as_bytes());
+                format!(
+                    "did:peer:4zQmHash:{}",
+                    multibase::encode(multibase::Base::Base58Btc, b)
+                )
+            }
+            "did:jwk" => did_jwk_of(&raw, "Ed25519", false),
+            "did:jwk-reversed" => did_jwk_of(&raw, "Ed25519", true),
+            "did:jwk-akp" => did_jwk_of(&raw, "akp", false),
+            _ => did_jwk_of(&x, "X25519", false),
         };
         acl_subject(&h, &form).await;
-        assert_refused(&h, &holder, fetch(&h, &holder).await, "key-is-acl-subject").await;
+        let (out, rows) = fetch(&h, &holder).await;
+        assert!(out.is_err(), "{case}: {form}");
+        assert_refused(&h, &holder, (out, rows), "key-is-acl-subject").await;
     }
 }
 
-/// Item 6 fails closed: a `did:jwk` subject this node cannot read cannot be
-/// ruled out, and refuses; one naming another key does not.
+/// Item 6 fails closed: a subject that cannot be decoded — a `did:jwk` with
+/// no key in it, a short-form `did:peer:4`, a `did:peer:2` element that is not
+/// a key — counts as naming the key, and a subject that is not a DID at all
+/// (stored hashed) refuses every release. One naming another key does not.
 #[tokio::test]
-async fn vti_ctx_033_an_unreadable_did_jwk_subject_refuses() {
-    use crate::operations::context_secrets_release::jwk_names_key;
+async fn vti_ctx_033_an_undecodable_acl_subject_refuses() {
+    use crate::operations::context_secrets_release::{KeyMaterial, subject_names_key};
     let h = H::new().await;
     let did = level1(&h, 1).await;
     let k = key(&h, &vm(&did, "key-1")).await;
     let other = key(&h, &vm(&did, "key-0")).await;
-    assert_eq!(
-        jwk_names_key(&k, &did_jwk_of(&other, true, false)),
-        Some(false)
-    );
-    assert_eq!(jwk_names_key(&k, "did:jwk:!!"), None);
-    assert_eq!(jwk_names_key(&k, "did:jwk:e30"), None); // `{}`
+    let m = KeyMaterial::of(&k).unwrap();
+    let (other_raw, _) = raw_forms(&other);
+    assert!(!subject_names_key(
+        &did_jwk_of(&other_raw, "akp", false),
+        &m
+    ));
+    assert!(!subject_names_key("did:key:zSomethingElse", &m));
+    for undecodable in [
+        "did:jwk:e30",
+        "did:jwk:!!",
+        "did:peer:4zQmShortForm",
+        "did:peer:2.X123",
+    ] {
+        assert!(subject_names_key(undecodable, &m), "{undecodable}");
+    }
 
-    let holder = holder_of(&h, &did).await;
-    acl_subject(&h, "did:jwk:e30").await;
-    assert_refused(
-        &h,
-        &holder,
-        fetch(&h, &holder).await,
-        "key-jwk-subject-unestablished",
-    )
-    .await;
-}
-
-/// Item 3, the key-copy record (review M1): a record of the context naming a
-/// path under a sibling's base, a descendant's base, or no context's at all is
-/// never released, whatever else it states.
-#[tokio::test]
-async fn vti_ctx_033_a_record_naming_a_path_outside_the_contexts_own_base_is_refused() {
-    for case in ["sibling", "descendant", "unowned"] {
+    for (subject, condition) in [
+        ("did:jwk:e30", "key-is-acl-subject"),
+        ("hashed:9f86d081884c7d65", "acl-subject-undecodable"),
+    ] {
         let h = H::new().await;
         let did = level1(&h, 1).await;
         let holder = holder_of(&h, &did).await;
+        acl_subject(&h, subject).await;
+        assert_refused(&h, &holder, fetch(&h, &holder).await, condition).await;
+    }
+}
+
+/// Item 3, the key-copy record (review M1): a record of the context naming a
+/// path under a sibling's base, a descendant's base, no context's at all, the
+/// context's base itself, or its ancestor's path beside it is never released,
+/// whatever else it states.
+#[tokio::test]
+async fn vti_ctx_033_a_record_naming_a_path_outside_the_contexts_own_base_is_refused() {
+    for case in ["sibling", "descendant", "unowned", "at-base", "ancestor"] {
+        let h = H::new().await;
+        let did = level1(&h, 1).await;
+        let holder = holder_of(&h, &did).await;
+        let own = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+            .await
+            .unwrap()
+            .unwrap()
+            .base_path;
         let foreign = match case {
+            // The base itself is not strictly under it.
+            "at-base" => own.clone(),
+            // A path under the base's ancestor, beside the base.
+            "ancestor" => {
+                let (parent, _) = own.rsplit_once('/').unwrap();
+                format!("{parent}/4242'/0'")
+            }
             "sibling" => format!("{}/0'", add_context(&h, "sibling", false).await),
             "descendant" => format!(
                 "{}/0'",
@@ -1134,7 +1200,57 @@ async fn vti_ctx_032_every_removal_of_the_entry_removes_the_holder_in_the_same_w
         );
         assert!(held(&h, &did).await.is_empty(), "{way}");
         assert!(!guard_holds(&h, &did).await, "{way}");
+        assert_removal_audited(&h, "entry-removed", true, way).await;
     }
+}
+
+/// VTI-CTX-032: the removal is audited — entry, context, granter — on every
+/// path, from the record the entry write made, and only once.
+async fn assert_removal_audited(h: &H, how: &str, held: bool, why: &str) {
+    let rows = std::sync::Arc::new(Rows::default());
+    let sink: vta_audit::SharedAuditSink = rows.clone();
+    crate::operations::context_secrets_release::audit_capability_removals(&h.state.acl_ks, &sink)
+        .await
+        .unwrap();
+    let removed: Vec<String> = rows
+        .0
+        .lock()
+        .await
+        .iter()
+        .filter(|r| r.action == "acl.context_secrets_release.removed")
+        .map(|r| r.detail.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(removed.len(), 1, "{why}: {removed:?}");
+    let d = &removed[0];
+    assert!(d.contains(&format!("subject={HOLDER}")), "{why}: {d}");
+    assert!(d.contains(&format!("context={CONTEXT}")), "{why}: {d}");
+    assert!(d.contains("granter="), "{why}: {d}");
+    assert!(d.contains(&format!("how={how}")), "{why}: {d}");
+    assert_eq!(d.contains("recommend=rotate"), held, "{why}: {d}");
+    assert!(
+        vti_common::acl::list_capability_removals(&h.state.acl_ks)
+            .await
+            .unwrap()
+            .is_empty(),
+        "{why}: cleared once audited"
+    );
+}
+
+/// An entry that never released anything is audited too, when its capability
+/// is removed by a path that is not `acl/update` (here a store-level write, as
+/// a context's deletion or a hand-off makes).
+#[tokio::test]
+async fn vti_ctx_032_a_removal_from_an_entry_that_released_nothing_is_audited() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    holder_of(&h, &did).await;
+    vti_common::acl::modify_acl_entry(&h.state.acl_ks, HOLDER, |e| {
+        e.capabilities.clear();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_removal_audited(&h, "removed", false, "modify").await;
 }
 
 /// A row is written only while the entry is exactly as authorized: an entry
@@ -1230,6 +1346,7 @@ fn vti_ctx_031_a_change_to_the_holders_entry_is_held_to_the_grants_authority() {
         Box::new(|e| e.expires_at = None),
         Box::new(|e| e.step_up_require = Some(vti_common::auth::step_up::StepUpMode::SelfApprove)),
         Box::new(|e| e.role = Role::Application),
+        Box::new(|e| e.step_up_approver = Some("did:key:zOtherApprover".into())),
     ];
     for change in &changes {
         let mut after = before.clone();

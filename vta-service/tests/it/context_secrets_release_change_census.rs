@@ -20,9 +20,16 @@
 //! - **A listed `Check` function no longer calls it:** put the call back.
 //! - **A listed function no longer writes an entry:** remove its row.
 //!
-//! The holder-of-record rows are not this census's: every write below removes
-//! them in its own store batch (`vti_common::acl::secrets_holder`), whichever
-//! function makes it.
+//! The holder-of-record rows and the removal's audit are not this census's:
+//! every write below removes the rows and records the removal in its own store
+//! batch (`vti_common::acl::secrets_holder`), whichever function makes it, and
+//! the node audits each record (`audit_capability_removals`).
+//!
+//! A restore writes ACL rows raw (`vta-backup`'s `insert_raw`), past every
+//! writer here. It is held instead by `vta_backup::ops::check_restored_acl_row`,
+//! which refuses an entry outside `context-secrets-release`'s scope before
+//! staging and again at the write. A restored entry replaces the node's whole
+//! ACL; its grant was decided where the backup was taken.
 
 use super::source_scan::production_part;
 use std::collections::BTreeSet;
