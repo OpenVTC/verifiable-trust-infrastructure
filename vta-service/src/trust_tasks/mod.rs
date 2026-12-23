@@ -134,6 +134,7 @@ mod dids_update;
 #[cfg(feature = "webvh")]
 mod dids_upgrade;
 mod discovery;
+mod entry_step_up;
 #[cfg(test)]
 mod error_code_census;
 mod external;
@@ -229,6 +230,9 @@ pub(crate) use step_up::wake_devices_in_context;
 // The pre-dispatch gate's decision for a request the VTA makes itself on
 // another's authority (`key_roles_auto_retire`, #3275 review M1).
 // Used only by the auto-retire sweep, which is behind `webvh`.
+/// An entry's own step-up requirement, for the REST routes kept as declared
+/// exceptions (VTI-ACL-002, VTI-CTX-036).
+pub(crate) use entry_step_up::require_for_rest as require_entry_step_up_for_rest;
 #[cfg(feature = "webvh")]
 pub(crate) use policy_gate::{ScheduledRefusal, decide_scheduled};
 mod vault;
