@@ -1,0 +1,44 @@
+[
+  {
+    "name": "keys are sorted by UTF-16 code unit and the output is minified",
+    "input": { "b": 1, "a": 2, "A": 3 },
+    "canonical": "{\"A\":3,\"a\":2,\"b\":1}"
+  },
+  {
+    "name": "nested objects are sorted and array order is kept",
+    "input": { "z": [{ "b": 1, "a": 2 }, 3], "a": null },
+    "canonical": "{\"a\":null,\"z\":[{\"a\":2,\"b\":1},3]}"
+  },
+  {
+    "name": "only what JSON requires is escaped",
+    "input": "a\"b\\c\nd\te\u0001f",
+    "canonical": "\"a\\\"b\\\\c\\nd\\te\\u0001f\""
+  },
+  {
+    "name": "non-ASCII stays as itself",
+    "input": { "label": "Work laptop — Chrome é" },
+    "canonical": "{\"label\":\"Work laptop — Chrome é\"}"
+  },
+  {
+    "name": "keys outside the basic plane sort by UTF-16 code unit",
+    "input": { "￿": 1, "𐀀": 2, "a": 3 },
+    "canonical": "{\"a\":3,\"𐀀\":2,\"￿\":1}"
+  },
+  {
+    "name": "integers, booleans and empty containers",
+    "input": { "n": 0, "m": -12, "t": true, "f": false, "o": {}, "a": [] },
+    "canonical": "{\"a\":[],\"f\":false,\"m\":-12,\"n\":0,\"o\":{},\"t\":true}"
+  },
+  {
+    "name": "an auth/oob request document",
+    "input": {
+      "id": "urn:uuid:0d4b",
+      "type": "https://trusttasks.org/spec/auth/oob/request/0.2",
+      "issuer": "did:key:z6Mk",
+      "recipient": "did:webvh:scid:signin.example.org",
+      "issuedAt": "2026-12-19T10:15:00Z",
+      "payload": { "purpose": "login", "mode": "scan" }
+    },
+    "canonical": "{\"id\":\"urn:uuid:0d4b\",\"issuedAt\":\"2026-12-19T10:15:00Z\",\"issuer\":\"did:key:z6Mk\",\"payload\":{\"mode\":\"scan\",\"purpose\":\"login\"},\"recipient\":\"did:webvh:scid:signin.example.org\",\"type\":\"https://trusttasks.org/spec/auth/oob/request/0.2\"}"
+  }
+]

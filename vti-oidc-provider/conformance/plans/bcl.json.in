@@ -1,0 +1,49 @@
+{
+  "alias": "tessero-bcl",
+  "description": "vti-oidc-provider conformance harness: Back-Channel Logout OP, static client",
+  "server": {
+    "discoveryUrl": "https://@HOST@/.well-known/openid-configuration"
+  },
+  "client": {
+    "client_id": "bcl",
+    "client_secret": "@SECRET_BCL@"
+  },
+  "browser": [
+    {
+      "comment": "Both authorizations (the second is prompt=none and ends in an error redirect) only follow redirects to the suite's callback page.",
+      "match": "https://@HOST@/authorize*",
+      "tasks": [
+        {
+          "task": "Verify Complete",
+          "match": "*/test/*/callback*",
+          "commands": [
+            [
+              "wait",
+              "id",
+              "submission_complete",
+              10
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "comment": "The harness-only end_session_endpoint (conformance trigger, never the provider): it withdraws the generated DID, waits for the sweeper to deliver the logout token, then redirects to the post_logout_redirect_uri.",
+      "match": "https://@HOST@/harness/end-session*",
+      "tasks": [
+        {
+          "task": "Verify Complete",
+          "match": "*/test/*/post_logout_redirect*",
+          "commands": [
+            [
+              "wait",
+              "id",
+              "complete",
+              10
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

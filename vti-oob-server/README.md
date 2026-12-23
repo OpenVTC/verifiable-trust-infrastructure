@@ -56,6 +56,8 @@ Its associated type `Audience` is the host's set of audiences, read from `ext["o
 
 The entry points are `precheck` (in the spine's before-proof hook) and `dispatch` (for any type in `URIS`). The HTTPS door wraps the call in `HttpContext::scope`.
 
+The request's cookies reach the host too: the door builds the context with `HttpContext::with_cookies` (the `Cookie` header values) and a host reads one with `HttpContext::cookie(name)`. Two cookies of one name are refused with `DuplicateCookie`. `HttpContext::new` is unchanged and carries no cookies, and `Debug` prints cookie names, never values.
+
 `delegation` reads a key a grant armed as its approver: `covers` (scope match and the excluded families), `record`, and `armed`, which takes the host's row type (`DelegatedKey`) and liveness binding (`DelegationLiveness`, or `AlwaysLive`).
 
 This crate depends on no service. It reads the generated `auth/oob` types from `vti-specs-core`, and nothing else from the specification crates.

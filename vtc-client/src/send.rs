@@ -594,6 +594,96 @@ mod tests {
         );
     }
 
+    /// A one-request VTC that answers `status` with a refusal document.
+    async fn refusing_vtc(status: &str, code: &str, reason: Option<&str>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut payload = serde_json::json!({ "code": code, "message": "refused" });
+        if let Some(reason) = reason {
+            payload["details"] = serde_json::json!({ "reason": reason });
+        }
+        let refusal = serde_json::json!({
+            "id": "urn:uuid:4d2c3f4e-1b2a-4c3d-8e9f-0a1b2c3d4e51",
+            "type": "https://trusttasks.org/spec/trust-task-error/0.3",
+            "issuer": VTC_DID,
+            "issuedAt": "2026-11-06T00:00:00Z",
+            "payload": payload,
+        })
+        .to_string();
+        let status = status.to_string();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut sock).await;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
+                    refusal.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    const SHOW: &str = "https://trusttasks.org/spec/vtc/members/show/0.1";
+
+    #[tokio::test]
+    async fn show_member_returns_the_member_the_vtc_names() {
+        let (_, key) = holder();
+        let (base, served) = one_shot_vtc(
+            &response_uri(SHOW),
+            serde_json::json!({ "member": {
+                "did": "did:key:z6MkAlice", "role": "moderator",
+                "joinedAt": "2026-01-02T03:04:05Z", "statusListIndex": 7
+            } }),
+        )
+        .await;
+        let client = VtcClient::with_key(&base, VTC_DID, key);
+        let member = client
+            .show_member("did:key:z6MkAlice")
+            .await
+            .unwrap()
+            .expect("a member");
+        assert_eq!(member.did, "did:key:z6MkAlice");
+        assert_eq!(member.role, "moderator");
+        assert_eq!(member.status_list_index, Some(7));
+        let (_, document) = served.await.unwrap();
+        assert_eq!(document["type"], SHOW);
+        assert_eq!(
+            document["payload"],
+            serde_json::json!({ "did": "did:key:z6MkAlice" })
+        );
+    }
+
+    #[tokio::test]
+    async fn show_member_answers_none_for_the_declared_not_found() {
+        let (_, key) = holder();
+        let base = refusing_vtc(
+            "404 Not Found",
+            "vtc/members/show:notFound",
+            Some("notFound"),
+        )
+        .await;
+        let client = VtcClient::with_key(&base, VTC_DID, key);
+        assert_eq!(client.show_member("did:key:z6MkBob").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn show_member_never_reads_a_refusal_as_not_a_member() {
+        let (_, key) = holder();
+        // The provider's own entry was removed: that is not "Bob is not a member".
+        let base = refusing_vtc("403 Forbidden", "permissionDenied", None).await;
+        let client = VtcClient::with_key(&base, VTC_DID, key);
+        assert!(client.show_member("did:key:z6MkBob").await.is_err());
+        // A bare 404 (a proxy, a VTC without the route) is not the declared code either.
+        let (_, key) = holder();
+        let base = refusing_vtc("404 Not Found", "unsupportedType", None).await;
+        let client = VtcClient::with_key(&base, VTC_DID, key);
+        assert!(client.show_member("did:key:z6MkBob").await.is_err());
+    }
+
     #[tokio::test]
     async fn discovery_asks_0_4_and_flattens_the_answer() {
         let (_, key) = holder();
