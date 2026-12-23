@@ -230,6 +230,23 @@ pub(crate) fn acl_entry_can_confer(entry: &AclEntry, ctx: &str) -> bool {
     claims.role == Role::Admin && claims.has_context_access(ctx)
 }
 
+/// Whether this ACL entry holds approve authority covering `reach`
+/// (VTI-APV-006): for a reach of every context, approve scope `all`; otherwise
+/// authority over each context it names, as [`acl_entry_can_confer`] decides
+/// it.
+pub(crate) fn acl_entry_can_approve(
+    entry: &AclEntry,
+    reach: &vti_common::task_consent::ApprovalReach,
+) -> bool {
+    if reach.all || reach.contexts.is_empty() {
+        return entry.approve_scope == ApproveScope::All;
+    }
+    reach
+        .contexts
+        .iter()
+        .all(|c| acl_entry_can_confer(entry, c))
+}
+
 /// Build an [`ApproveScope`] from the two wire fields. `all` wins over an
 /// explicit context list; both absent ⇒ [`ApproveScope::None`] (confers
 /// nothing, the default).

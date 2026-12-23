@@ -1053,6 +1053,7 @@ async fn raise_consent(
         subject_context: None,
         requester_authorized: true,
         bound_approver: Some(approver.clone()),
+        approval_reach: None,
         created_at: now,
         expires_at,
     };

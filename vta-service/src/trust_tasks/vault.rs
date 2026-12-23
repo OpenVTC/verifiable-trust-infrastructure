@@ -3157,6 +3157,7 @@ mod remote_approval_tests {
             subject_context: None,
             requester_authorized: true,
             bound_approver: Some(PHONE.into()),
+            approval_reach: None,
             created_at: now,
             expires_at: now + 120,
         };

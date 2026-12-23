@@ -1837,6 +1837,7 @@ async fn remote_approval(
         subject_context: None,
         requester_authorized: true,
         bound_approver: Some(approver.to_string()),
+        approval_reach: None,
         created_at: now_s,
         expires_at,
     };

@@ -358,6 +358,48 @@ pub(super) async fn handle_decision(
             },
         );
     }
+    // VTI-APV-006: on a request a policy raised, the approver's approve
+    // authority must cover where the operation reaches — approve scope `all`
+    // where it reaches every context or none. A request bound to one approver
+    // was raised by the node for that approver, not by a consent rule.
+    if pending.bound_approver.is_none() {
+        let reach = pending
+            .approval_reach
+            .clone()
+            .unwrap_or_else(consent::ApprovalReach::everything);
+        if !super::policy_gate::holds_approve_authority(state, &approver, &reach, now_secs()).await
+        {
+            crate::audit::record_consent(
+                &state.audit_sink,
+                "consent.decision",
+                &approver,
+                &pending.type_uri,
+                "denied:approve_scope_insufficient",
+                Some(&format!(
+                    "reachAll={}; contexts={}",
+                    reach.all,
+                    reach.contexts.join(",")
+                )),
+            )
+            .await;
+            return reject_with(
+                &doc,
+                RejectReason::PermissionDenied {
+                    reason: if reach.all {
+                        "the operation reaches every context of the node, and only approve \
+                         scope `all` may approve it"
+                            .into()
+                    } else {
+                        format!(
+                            "the signer's approve authority does not cover every context the \
+                             operation reaches ({})",
+                            reach.contexts.join(", ")
+                        )
+                    },
+                },
+            );
+        }
+    }
     // A requester can't approve their own task when the policy excludes them.
     if pending.exclude_requester && approver == pending.requester_did {
         crate::audit::record_consent(
@@ -508,6 +550,7 @@ pub(super) async fn handle_decision(
             state_pin: updated.state_pin.clone(),
             guards: updated.guards.clone(),
             delegated_contexts,
+            approval_reach: updated.approval_reach.clone(),
             granted_at: now,
             expires_at: now + GRANT_TTL_SECS,
         };
@@ -617,12 +660,22 @@ mod tests {
     use crate::acl::Role;
     use crate::test_support::{build_signing_test_app_state, seed_acl_entry};
 
+    /// A least-privilege approver (VTI-ACL-041): no act authority, approve
+    /// scope as given.
+    async fn enrol_approver(state: &AppState, did: &str, scope: vta_sdk::acl::ApproveScope) {
+        let mut entry = crate::acl::AclEntry::new(did, Role::Monitor, "test");
+        entry.approve_scope = scope;
+        crate::acl::store_acl_entry(&state.acl_ks, &entry)
+            .await
+            .unwrap();
+    }
+
     /// The reported failure, end to end.
     ///
-    /// An approver enrolled in the VTA's `approver_set` but **not** in its ACL —
-    /// which is the whole point of a least-privilege approver: it may confer a
-    /// context and act in none, so it has no reason to hold an ACL entry — signs
-    /// a decision and submits it on an intrinsic-sender transport. Before the
+    /// A least-privilege approver enrolled in the VTA's `approver_set` — an ACL
+    /// entry with no act authority and an approve scope (VTI-ACL-041), which is
+    /// what lets its approval count (VTI-APV-006) — signs a decision and submits
+    /// it on an intrinsic-sender transport. Before the
     /// ceremony carve-out the transport gate refused it before dispatch, so the
     /// grant never appeared: the human approved, the wallet sent, the VTA
     /// discarded it, the requester re-submitted into a pending that could never
@@ -646,13 +699,8 @@ mod tests {
         let pub_mb = secret.get_public_keymultibase().expect("approver pubkey");
         let approver = format!("did:key:{pub_mb}");
         secret.id = format!("{approver}#{pub_mb}");
-        assert!(
-            crate::acl::get_acl_entry(&state.acl_ks, &approver)
-                .await
-                .unwrap()
-                .is_none(),
-            "the point of this test is that the approver holds no ACL entry"
-        );
+        // Approve authority and nothing else: no act scope, no context.
+        enrol_approver(&state, &approver, vta_sdk::acl::ApproveScope::All).await;
 
         // …but it IS a member of the set the policy names.
         //
@@ -704,6 +752,7 @@ mod tests {
                 subject_context: None,
                 requester_authorized: true,
                 bound_approver: None,
+                approval_reach: None,
                 created_at: now,
                 expires_at: now + 900,
             },
@@ -742,7 +791,7 @@ mod tests {
         // `Forbidden("DID not in ACL: …")` and the decision died here.
         let auth = crate::messaging::auth::auth_for_trust_task_envelope(&state, &approver, &body)
             .await
-            .expect("an unenrolled approver must get past the transport gate");
+            .expect("a least-privilege approver must get past the transport gate");
         assert_eq!(auth.role, Role::Monitor, "…on a claim that confers nothing");
 
         let outcome = crate::trust_tasks::dispatch_trust_task_core(
@@ -901,12 +950,14 @@ mod tests {
                 subject_context: None,
                 requester_authorized: true,
                 bound_approver: None,
+                approval_reach: None,
                 created_at: now,
                 expires_at: now + 900,
             },
         )
         .await
         .unwrap();
+        enrol_approver(&state, &approver, vta_sdk::acl::ApproveScope::All).await;
         let vta_did = state.config.read().await.vta_did.clone().unwrap();
         let claims = crate::test_support::super_admin_claims();
 
@@ -983,6 +1034,43 @@ mod tests {
         assert!(pending.approvals.is_empty(), "nothing was recorded");
     }
 
+    /// VTI-APV-006 at the decision: an approver whose approve scope does not
+    /// cover every context the operation reaches is refused, and approve scope
+    /// `all` is needed where it reaches every context.
+    #[tokio::test]
+    async fn vti_apv_006_an_approval_needs_approve_authority_over_the_reach() {
+        use vta_sdk::acl::ApproveScope;
+        let (state, _dir) = build_signing_test_app_state().await;
+        let now = now_secs();
+        let reach = |contexts: &[&str], all: bool| consent::ApprovalReach {
+            contexts: contexts.iter().map(|c| c.to_string()).collect(),
+            all,
+        };
+        enrol_approver(
+            &state,
+            "did:key:zAcme",
+            ApproveScope::Contexts(vec!["acme".into()]),
+        )
+        .await;
+        enrol_approver(&state, "did:key:zAll", ApproveScope::All).await;
+        seed_acl_entry(&state.acl_ks, "did:key:zSuper", Role::Admin, vec![]).await;
+        let holds = |did: &'static str, r: consent::ApprovalReach| {
+            let state = &state;
+            async move { super::super::policy_gate::holds_approve_authority(state, did, &r, now).await }
+        };
+        assert!(holds("did:key:zAcme", reach(&["acme", "acme/eng"], false)).await);
+        assert!(!holds("did:key:zAcme", reach(&["acme", "globex"], false)).await);
+        assert!(!holds("did:key:zAcme", reach(&["acme"], true)).await);
+        assert!(holds("did:key:zAll", reach(&["acme", "globex"], false)).await);
+        assert!(holds("did:key:zAll", reach(&[], true)).await);
+        // An administrator with unrestricted act scope but no approve scope
+        // does not hold approve scope `all`.
+        assert!(holds("did:key:zSuper", reach(&["acme"], false)).await);
+        assert!(!holds("did:key:zSuper", reach(&[], true)).await);
+        // No ACL entry, no authority.
+        assert!(!holds("did:key:zStranger", reach(&["acme"], false)).await);
+    }
+
     const OPENVTC: &str = "openvtc";
     const ADMIN_A: &str = "did:key:zAdminOpenvtc";
     const ADMIN_OTHER: &str = "did:key:zAdminElsewhere";
@@ -1007,6 +1095,7 @@ mod tests {
             subject_context: Some(OPENVTC.into()),
             requester_authorized: false,
             bound_approver: None,
+            approval_reach: None,
             created_at: 0,
             expires_at: u64::MAX,
         }

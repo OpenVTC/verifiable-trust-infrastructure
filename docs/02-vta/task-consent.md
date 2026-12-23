@@ -183,22 +183,37 @@ billion.
 
 ## Who may approve
 
-**Membership in the approver set the policy names is sufficient.** Since #907, an
-approver device does **not** additionally need an ACL entry to deliver its
-decision.
+**A member of the approver set the policy names, holding approve authority
+covering everywhere the task reaches (VTI-APV-006).** Membership alone is not
+enough: an approval counts only from a party whose ACL entry's approve scope
+covers every context the task reaches (or which administers each of them, the
+path delegation has always used), and only approve scope `all` covers a task
+that reaches every context of the node or none, or that creates or widens an
+unrestricted act or approve scope (VTI-APV-014).
 
-That is the intended model: an approver holds no authority to *act* — the point
-of the act-vs-confer axis in [ACL scope semantics](../05-design-notes/acl-scope-semantics.md)
-— so it has no reason to hold an ACL entry. When the ACL turns a sender away and
-the envelope names a ceremony task, the transport dispatches it over
-`Role::Monitor` with no contexts: authorized nowhere, no session row minted. It
-is a fallback, not an override — an enrolled sender keeps the claims its entry
-earns it, and every non-ceremony task from an unenrolled DID is refused as
-before.
+Where a task reaches is read from its payload — its `contextId`, a `contexts`
+list, the contexts an `act` or `approve` scope it sets names — and from the
+context its plan acts under (a webvh update: the DID's context). A task that
+names none reaches every context. The reach is recorded on the pending request
+and its grant, and checked three times against live ACL state: when the request
+is raised (too few able members refuses it as unsatisfiable, before anyone is
+asked), when each decision arrives (`denied:approve_scope_insufficient`), and
+when the grant is consumed (an approver who lost the authority since no longer
+counts).
 
-You still want a real ACL entry in one case: when the approver must **confer** a
-context the requester lacks. Approve-authority for delegation is resolved from
-live ACL state at the moment the grant is minted.
+The intended approver is a **least-privilege approver** (VTI-ACL-041): an ACL
+entry with act scope none and an approve scope. It holds no authority to *act*
+— the point of the act-vs-confer axis in
+[ACL scope semantics](../05-design-notes/acl-scope-semantics.md). Such an entry
+carries `Role::Monitor`-level standing at the transport; when the ACL turns a
+sender away and the envelope names a ceremony task, the transport still
+dispatches it over `Role::Monitor` with no contexts, but the decision handler
+then refuses it for want of approve authority.
+
+The same authority lets an approval **confer** a context the requester lacks
+(delegation), resolved from live ACL state at the moment the grant is minted.
+A request the node raises for one bound approver (below) is not a consent
+rule's, and is not held to approve scope.
 
 Ceremony tasks are also exempt from PDP re-gating (`trust_tasks/ceremony.rs:48`)
 — otherwise approving would require approving, forever.
