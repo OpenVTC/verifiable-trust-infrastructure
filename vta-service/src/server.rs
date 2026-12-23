@@ -2645,7 +2645,7 @@ fn run_storage_thread(
     witness_sessions_ks: KeyspaceHandle,
     dids_plans_ks: KeyspaceHandle,
     keys_ks: KeyspaceHandle,
-    #[cfg_attr(not(feature = "webvh"), allow(unused_variables))] sealed_nonces_ks: KeyspaceHandle,
+    sealed_nonces_ks: KeyspaceHandle,
     notifications_ks: KeyspaceHandle,
     notifications_retain_days: u32,
     room_groups_ks: KeyspaceHandle,
@@ -2936,6 +2936,19 @@ fn run_storage_thread(
                             }
                             Ok(_) => {}
                             Err(e) => warn!("provisioning answer sweeper error: {e}"),
+                        }
+                        // Drop `vta/contexts/secrets/2.0` sealing-key records, and
+                        // the nonce rows of the bundles sealed to them, once their
+                        // document can no longer be accepted.
+                        match crate::trust_tasks::sweep_sealing_keys(
+                            &sealed_nonces_ks,
+                            crate::clock::now_secs(),
+                        )
+                        .await
+                        {
+                            Ok(n) if n > 0 => debug!(removed = n, "sealing-key sweeper"),
+                            Ok(_) => {}
+                            Err(e) => warn!("sealing-key sweeper error: {e}"),
                         }
                         // Discard held notifications that lapsed or were withdrawn
                         // longer ago than `[notifications] retain_lapsed_days`

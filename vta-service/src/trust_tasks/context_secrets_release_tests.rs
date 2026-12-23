@@ -238,15 +238,20 @@ async fn fetch_as_node(
             node_did,
         )
         .await?;
-        deliver(&d, auth, plan).await
-    }
-    .await
-    .map_err(AppError::from)
-    .map(|released| {
+        let released = deliver(&d, auth, plan).await?;
         let mut ids = released.key_ids();
         ids.sort();
-        ids
-    });
+        let crate::operations::context_secrets_release::Released {
+            did,
+            digest,
+            commit,
+            ..
+        } = released;
+        crate::operations::context_secrets_release::commit(&d, auth, &did, &digest, commit).await?;
+        Ok::<_, crate::operations::context_secrets_release::Refused>(ids)
+    }
+    .await
+    .map_err(AppError::from);
     (out, rows)
 }
 
@@ -1637,7 +1642,7 @@ async fn serve_v2(h: &H, auth: &AuthClaims, doc: TrustTask<Value>, e2e: bool) ->
 fn open_v2(
     response: &Value,
     secret: &vta_sdk::sealed_transfer::MlKem1024Secret,
-) -> vta_sdk::sealed_transfer::ContextSecretsPayload {
+) -> vta_sdk::sealed_transfer::ContextSecretsSealed {
     use vta_sdk::sealed_transfer::{PinnedOnlyPolicy, SealedPayloadV1, armor, open_bundle_v3};
     let armored = response["payload"]["sealedSecrets"]
         .as_str()
@@ -1654,12 +1659,12 @@ fn open_v2(
     )
     .expect("v3, to the request's key");
     match opened.payload {
-        SealedPayloadV1::ContextSecrets(p) => p.0,
+        SealedPayloadV1::ContextSecrets(p) => *p,
         _ => panic!("not a context-secrets bundle"),
     }
 }
 
-fn v2_key_ids(p: &vta_sdk::sealed_transfer::ContextSecretsPayload) -> Vec<String> {
+fn v2_key_ids(p: &impl serde::Serialize) -> Vec<String> {
     let v = serde_json::to_value(p).unwrap();
     let mut ids: Vec<String> = v["secrets"]
         .as_array()
@@ -1868,4 +1873,522 @@ async fn vti_ctx_034_v2_answers_the_declared_codes() {
     )
     .await;
     assert_eq!(code(&b), "vta/contexts/secrets:notReleasable", "{b}");
+}
+
+// ── 2.0 under `key-export`, the state of each key, and the spine ──
+
+/// An `Admin` of exactly [`CONTEXT`] (which derives `key-export`), holding
+/// `extra` capabilities besides; [`CONTEXT`]'s DID set to `did`.
+async fn exporter_of(h: &H, did: &str, subject: &str, extra: Vec<Capability>) -> AuthClaims {
+    set_context_did(h, did).await;
+    vti_common::acl::store_acl_entry(
+        &h.state.acl_ks,
+        &crate::acl::AclEntry::new(subject, Role::Admin, "did:key:zRoot")
+            .with_contexts(vec![CONTEXT.to_string()])
+            .with_capabilities(extra),
+    )
+    .await
+    .unwrap();
+    auth_as(subject, Role::Admin, &[CONTEXT])
+}
+
+/// Route `h`'s audit rows into a fresh [`Rows`].
+fn capture_audit(h: &mut H) -> std::sync::Arc<Rows> {
+    let rows = std::sync::Arc::new(Rows::default());
+    h.state.audit_sink = rows.clone();
+    rows
+}
+
+/// What 2.0 answers an entry `key-export` entitles: an export under
+/// `key-export`, audited as one, with no holder of record by the entry.
+async fn assert_answered_under_key_export(extra: Vec<Capability>) {
+    const EXPORTER: &str = "did:key:zContextExporter";
+    let mut h = H::new().await;
+    let did = level1(&h, 1).await;
+    let auth = exporter_of(&h, &did, EXPORTER, extra).await;
+    let rows = capture_audit(&mut h);
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &auth,
+        v2_doc(EXPORTER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "", "{b}");
+    assert_eq!(b["payload"]["did"], json!(did));
+    assert_eq!(
+        v2_key_ids(&open_v2(&b, &secret)),
+        vec![vm(&did, "key-0"), vm(&did, "key-1")]
+    );
+    let exports = rows.exports().await;
+    assert!(!exports.is_empty());
+    for (resource, outcome, detail) in &exports {
+        assert_eq!(outcome, "success", "{resource}: {detail}");
+        assert!(
+            detail.contains("authority=key-export"),
+            "{resource}: {detail}"
+        );
+        assert!(
+            !detail.contains(&format!("authority={AUTHORITY}")),
+            "{detail}"
+        );
+    }
+    let summary = exports
+        .iter()
+        .find(|(_, _, d)| d.contains("digest=sha256:"))
+        .expect("a summary row");
+    assert!(summary.2.contains(&format!("did={did}")), "{}", summary.2);
+    // No holder of record by an entry: that is the capability's alone.
+    assert!(
+        vti_common::acl::secrets_holders(&h.state.acl_ks, &did)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Sealed, so a binding confidential hop by hop is not refused here.
+    let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &auth,
+        v2_doc(EXPORTER, CONTEXT, &pk.to_multibase()),
+        false,
+    )
+    .await;
+    assert_eq!(code(&b), "", "{b}");
+}
+
+/// VTI-CTX-030 item 3: an entry holding `key-export` for the context is
+/// answered under `key-export`, as a VTI-VTA-003 export over 2.0.
+#[tokio::test]
+async fn vti_ctx_030_v2_a_key_export_holder_is_answered_under_key_export() {
+    assert_answered_under_key_export(Vec::new()).await;
+}
+
+/// VTI-CTX-030 item 3: an entry holding both is answered under `key-export`.
+#[tokio::test]
+async fn vti_ctx_030_v2_an_entry_holding_both_is_answered_under_key_export() {
+    assert_answered_under_key_export(vec![Capability::ContextSecretsRelease]).await;
+}
+
+/// A copy of `did#key-1`'s record as `did#key-9`, bound to `did` as an
+/// `operational` role key and in no document: `staged`.
+async fn stage_key(h: &H, did: &str) -> String {
+    let staged = vm(did, "key-9");
+    let mut record = key(h, &vm(did, "key-1")).await;
+    record.key_id = staged.clone();
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&staged), &record)
+        .await
+        .unwrap();
+    h.state
+        .keys_ks
+        .insert_raw(
+            format!(
+                "{}{staged}",
+                crate::operations::dids::role_keys::BINDING_PREFIX
+            ),
+            serde_json::to_vec(&json!({
+                "keyId": staged,
+                "did": did,
+                "role": "operational",
+                "slot": "current",
+                "assuranceLevel": 2,
+                "export": { "neverExportable": false, "inBackups": true },
+                "previewId": "plan-staged",
+                "boundAt": 0,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    staged
+}
+
+/// The `state` of each key in an opened bundle, by key id.
+fn states(opened: &impl serde::Serialize) -> std::collections::BTreeMap<String, String> {
+    let v = serde_json::to_value(opened).unwrap();
+    v["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            assert!(s.get("holdUntil").is_none(), "holdUntil only when retiring");
+            (
+                s["keyId"].as_str().unwrap().to_string(),
+                s["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// 2.0 Conformance item 8, VTI-CTX-033 item 4: a staged key goes to the
+/// holder of record alone, as `state: staged`; the first release (before the
+/// entry is a holder) and an export under `key-export` carry `active` keys
+/// alone.
+#[tokio::test]
+async fn vti_ctx_034_v2_a_staged_key_goes_to_the_holder_of_record_only() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    let staged = stage_key(&h, &did).await;
+
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let first = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&first), "", "{first}");
+    let got = states(&open_v2(&first, &secret));
+    assert!(!got.contains_key(&staged), "not yet the holder: {got:?}");
+
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let second = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&second), "", "{second}");
+    let got = states(&open_v2(&second, &secret));
+    assert_eq!(
+        got.get(&staged).map(String::as_str),
+        Some("staged"),
+        "{got:?}"
+    );
+    assert_eq!(got[&vm(&did, "key-0")], "active");
+    // One state for the DID, whoever asks: the version did not move.
+    assert_eq!(
+        first["payload"]["bundleVersion"],
+        second["payload"]["bundleVersion"]
+    );
+
+    const EXPORTER: &str = "did:key:zContextExporter";
+    let auth = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &auth,
+        v2_doc(EXPORTER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "", "{b}");
+    let got = states(&open_v2(&b, &secret));
+    assert!(
+        !got.contains_key(&staged),
+        "key-export takes active keys: {got:?}"
+    );
+    assert!(got.values().all(|s| s == "active"), "{got:?}");
+}
+
+/// 2.0 Conformance item 7 through the handler, after entitlement: a DID whose
+/// keys cannot fit one response is `responseTooLarge`, nothing is loaded and
+/// `bundleVersion` is not raised.
+#[tokio::test]
+async fn vti_ctx_034_v2_response_too_large_through_the_handler() {
+    const EXPORTER: &str = "did:key:zContextExporter";
+    let mut h = H::new().await;
+    let did = level1(&h, 1).await;
+    let auth = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
+    let template = key(&h, &vm(&did, "key-1")).await;
+    for i in 0..40 {
+        let mut record = template.clone();
+        record.key_id = vm(&did, &format!("kem-{i}"));
+        record.key_type = vta_sdk::keys::KeyType::MlKem1024;
+        h.state
+            .keys_ks
+            .insert(crate::keys::store_key(&record.key_id), &record)
+            .await
+            .unwrap();
+    }
+    let rows = capture_audit(&mut h);
+    let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &auth,
+        v2_doc(EXPORTER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "vta/contexts/secrets:responseTooLarge", "{b}");
+    assert!(rows.released().await.is_empty(), "nothing loaded");
+    assert!(
+        h.state
+            .contexts_ks
+            .get_raw(format!("ctx-bundle:{did}"))
+            .await
+            .unwrap()
+            .is_none(),
+        "bundleVersion not raised by a refused release"
+    );
+}
+
+/// 2.0 Conformance item 1: a caller whose DID document lists ML-DSA
+/// authentication methods must sign with one — refused `permissionDenied`
+/// before the `sealingKey` is even decoded (L1 of #3476's review).
+#[tokio::test]
+async fn vti_ctx_035_v2_an_ml_dsa_caller_must_sign_with_ml_dsa() {
+    use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose};
+    use vta_signing::Signer as _;
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    set_context_did(&h, &did).await;
+    let key = PeerCreateKey::from_multibase(
+        PeerKeyPurpose::Verification,
+        vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa65, &[0x65; 32])
+            .unwrap()
+            .public_key()
+            .to_multibase(),
+    );
+    let (peer, _) = DID::generate_peer(&[key], None).unwrap();
+    let peer = peer.to_string();
+    entry(
+        &h,
+        &peer,
+        &[CONTEXT],
+        vec![Capability::ContextSecretsRelease],
+    )
+    .await
+    .unwrap();
+    let auth = auth_as(&peer, Role::Initiator, &[CONTEXT]);
+    // Unsigned, and with a sealingKey that would be refused: the signer
+    // decides first.
+    let bad = multibase::encode(Base::Base58Btc, vec![7u8; 10]);
+    let b = serve_v2(&h, &auth, v2_doc(&peer, CONTEXT, &bad), true).await;
+    assert_eq!(code(&b), "permissionDenied", "{b}");
+    assert!(b.to_string().contains("ML-DSA"), "{b}");
+}
+
+/// A 2.0 document from `sk`'s `did:key` for [`CONTEXT`], signed, as bytes.
+async fn signed_v2(h: &H, sk: &SigningKey, sealing_key: &str) -> Vec<u8> {
+    let (issuer, mb) = did_key(sk);
+    let vta_did = h
+        .state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .expect("vta_did");
+    let mut doc: TrustTask<Value> = serde_json::from_value(json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": SECRETS_2_0,
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+        "issuer": issuer,
+        "recipient": vta_did,
+        "payload": { "id": CONTEXT, "sealingKey": sealing_key },
+    }))
+    .unwrap();
+    let mut di = DataIntegrityProof::new(
+        CryptoSuite::EddsaJcs2022,
+        format!("{issuer}#{mb}"),
+        "authentication".to_string(),
+        None,
+        Some(vta_sdk::tt_time::now_rfc3339_secs()),
+        None,
+    );
+    let input = prepare_sign_input(&doc, &di, CryptoSuite::EddsaJcs2022).unwrap();
+    di.proof_value = Some(multibase::encode(
+        Base::Base58Btc,
+        sk.sign(&input).to_bytes(),
+    ));
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
+    serde_json::to_vec(&doc).unwrap()
+}
+
+/// [`CONTEXT`] given a level-1 DID and a `did:key` holder of the capability,
+/// for the spine tests.
+async fn spine_holder(h: &H, seed: u8) -> (String, SigningKey, AuthClaims) {
+    let did = level1(h, 1).await;
+    set_context_did(h, &did).await;
+    let sk = SigningKey::from_bytes(&[seed; 32]);
+    let subject = did_key(&sk).0;
+    entry(
+        h,
+        &subject,
+        &[CONTEXT],
+        vec![Capability::ContextSecretsRelease],
+    )
+    .await
+    .unwrap();
+    let auth = auth_as(&subject, Role::Initiator, &[CONTEXT]);
+    (did, sk, auth)
+}
+
+async fn through_spine(h: &H, auth: &AuthClaims, body: &[u8]) -> Value {
+    let out = crate::trust_tasks::dispatch_trust_task_core(
+        &h.state,
+        auth,
+        body,
+        crate::trust_tasks::transport::TransportConfidentiality::EndToEnd,
+    )
+    .await;
+    serde_json::from_slice::<Value>(&out.body).expect("a response document")
+}
+
+/// 2.0 *Retries* through the spine: a duplicate is dispatched again
+/// ([`reissued_on_redelivery`]) and answered from the DID's current keys, and
+/// no response — no sealed bundle — is kept in the accepted-document record.
+#[tokio::test]
+async fn vti_ctx_035_v2_through_the_spine_a_duplicate_is_evaluated_again() {
+    let h = H::new().await;
+    let (did, sk, auth) = spine_holder(&h, 0x75).await;
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let body = signed_v2(&h, &sk, &pk.to_multibase()).await;
+    let first = through_spine(&h, &auth, &body).await;
+    assert_eq!(code(&first), "", "{first}");
+    assert_eq!(first["payload"]["bundleVersion"], json!(1), "{first}");
+
+    edit_key(&h, &vm(&did, "key-1"), |k| {
+        k.status = vta_sdk::keys::KeyStatus::Revoked;
+    })
+    .await;
+    let dup = through_spine(&h, &auth, &body).await;
+    assert_eq!(code(&dup), "", "re-dispatched, not absorbed: {dup}");
+    assert_eq!(dup["payload"]["bundleVersion"], json!(2), "{dup}");
+    assert_eq!(v2_key_ids(&open_v2(&dup, &secret)), vec![vm(&did, "key-0")]);
+
+    for (key, raw) in h.state.accepted_ids_ks.prefix_iter_raw("").await.unwrap() {
+        assert!(
+            !String::from_utf8_lossy(&raw).contains("sealedSecrets")
+                && !String::from_utf8_lossy(&raw).contains("VTA SEALED BUNDLE"),
+            "a response kept under {}",
+            String::from_utf8_lossy(&key)
+        );
+    }
+}
+
+/// The policy gate applies to 2.0 dispatched through the spine: a rule that
+/// denies is answered before the handler, and nothing is released.
+#[tokio::test]
+async fn vti_ctx_036_v2_through_the_spine_the_policy_gate_applies() {
+    let h = H::new().await;
+    let (_, sk, auth) = spine_holder(&h, 0x76).await;
+    h.state.config.write().await.policy.enforcement = true;
+    crate::policy::storage::store_policy(
+        &h.state.policy_ks,
+        &crate::policy::types::PolicyModule {
+            id: "deny".into(),
+            name: "deny".into(),
+            description: None,
+            module: "package vta.policy\nimport rego.v1\ndecision := {\"decision\": \"deny\", \
+                     \"explanation\": \"blocked\"}"
+                .into(),
+            applies_to: vec![],
+            priority: 0,
+            enabled: true,
+            version: 1,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            ext: serde_json::Value::Null,
+        },
+    )
+    .await
+    .unwrap();
+    let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = through_spine(&h, &auth, &signed_v2(&h, &sk, &pk.to_multibase()).await).await;
+    assert_ne!(code(&b), "", "the gate refused: {b}");
+    assert!(b["payload"].get("sealedSecrets").is_none(), "{b}");
+}
+
+/// S1 of #3476's review: a `sealingKey` record, and the nonce rows of the
+/// bundles sealed to it, are kept while its document can be accepted, and
+/// swept once it cannot.
+#[tokio::test]
+async fn vti_ctx_035_v2_sealing_key_records_are_swept_after_acceptance() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let doc = v2_doc(HOLDER, CONTEXT, &pk.to_multibase());
+    assert_eq!(code(&serve_v2(&h, &holder, doc.clone(), true).await), "");
+    assert_eq!(code(&serve_v2(&h, &holder, doc, true).await), "");
+    let ks = &h.state.sealed_nonces_ks;
+    let count =
+        |prefix: &'static str| async move { ks.prefix_iter_raw(prefix).await.unwrap().len() };
+    assert_eq!(count("sealing-key:").await, 1);
+    let nonces = count("sealed-nonce:").await;
+    assert!(nonces >= 2, "one nonce row per seal: {nonces}");
+
+    let now = crate::clock::now_secs();
+    assert_eq!(
+        crate::trust_tasks::sweep_sealing_keys(ks, now)
+            .await
+            .unwrap(),
+        0,
+        "kept while the document can be accepted"
+    );
+    assert_eq!(
+        crate::trust_tasks::sweep_sealing_keys(ks, now + 31 * 24 * 3600)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(count("sealing-key:").await, 0);
+    assert_eq!(count("sealed-nonce:").await, nonces - 2);
+}
+
+/// L3, L4 of #3476's review: `bundleVersion` is raised only by `commit`, after
+/// the seal, and only for the key state the release was decided on — a state
+/// that changed meanwhile discards the release and raises nothing.
+#[tokio::test]
+async fn vti_ctx_035_v2_a_state_changed_before_commit_raises_nothing() {
+    use crate::operations::context_secrets_release::{Refused, Released, commit};
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    assert!(fetch(&h, &holder).await.0.is_ok());
+
+    let d = deps(&h);
+    let answer = answer(&h, &holder).await;
+    let plan = authorize(
+        &d,
+        &holder,
+        CONTEXT,
+        ExportChannel::EndToEnd("didcomm"),
+        RequestVersion::V2,
+        answer,
+        NODE_DID,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.bundle_version(), 1);
+    // The DID's key state changes after the decision (a key is staged), in a
+    // way that leaves the planned keys deliverable: the commit re-reads the
+    // state and refuses.
+    stage_key(&h, &did).await;
+    let Released {
+        did: released_did,
+        digest,
+        commit: c,
+        ..
+    } = deliver(&d, &holder, plan)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(matches!(
+        commit(&d, &holder, &released_did, &digest, c).await,
+        Err(Refused::Internal)
+    ));
+    // The next release is the first to raise it.
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(b["payload"]["bundleVersion"], json!(2), "{b}");
+    assert!(v2_key_ids(&open_v2(&b, &secret)).contains(&vm(&did, "key-9")));
 }

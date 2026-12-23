@@ -378,6 +378,14 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > carries keys in the clear, is always refused to it. A duplicate request is
 > evaluated again, against the DID's current keys; `bundleVersion` rises
 > whenever the released set changes.
+>
+> A `key-export` holder may use 2.0 too: an entry holding `key-export` for the
+> context is answered under `key-export` (whether or not it also holds this
+> capability), as an export audited under that authority, with the DID's
+> active keys alone. Sealed, so it is also served over HTTPS.
+>
+> Retiring keys are withheld: this VTA does not yet record the `holdUntil` a
+> retiring key would be released with.
 
 - Granting it needs an unrestricted administrator, and it is held only by an
   entry acting in exactly one context. A later change to that entry's act

@@ -94,8 +94,11 @@ pub const CODES: [&str; 5] = [
     "vta/webvh:wouldStrandTransport",
 ];
 
-/// The stores the guard reads.
+/// The stores the guard reads. Built by [`GuardStores::from_app_state`];
+/// `#[non_exhaustive]`, so a store the guard comes to read is not a breaking
+/// change again.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct GuardStores<'a> {
     pub webvh_ks: &'a KeyspaceHandle,
     pub collection_ks: &'a KeyspaceHandle,

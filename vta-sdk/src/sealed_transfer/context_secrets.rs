@@ -1,6 +1,7 @@
 //! The cleartext a `vta/contexts/secrets` 2.0 answer seals with sealed
 //! transfer v3 to the request's `sealingKey`: the generated
-//! `ContextSecretsPayload`, carried whole, kept out of `Debug`.
+//! `ContextSecretsPayload`, carried whole, kept out of `Debug`, zeroized on
+//! drop.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,24 @@ pub use crate::specs::vta::contexts::secrets::v2_0::ContextSecretsPayload;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ContextSecretsSealed(pub ContextSecretsPayload);
+
+/// Every private key is zeroized when the cleartext drops: the buffer the
+/// key was decoded or copied into is overwritten, not just released.
+impl Drop for ContextSecretsSealed {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for entry in &mut self.0.secrets {
+            // The generated type gives no `&mut String`; take the key out
+            // (moving its buffer, not copying it), leave a one-byte
+            // placeholder the type accepts, and zeroize the buffer taken.
+            if let Ok(blank) = "0".parse() {
+                let mut taken: String =
+                    std::mem::replace(&mut entry.private_key_multibase, blank).into();
+                taken.zeroize();
+            }
+        }
+    }
+}
 
 /// Written by hand so a private key never reaches a log.
 impl std::fmt::Debug for ContextSecretsSealed {
@@ -45,6 +64,18 @@ mod tests {
             }))
             .unwrap(),
         )
+    }
+
+    /// `Drop` zeroizes a key only if the generated type accepts its
+    /// placeholder; were it refused, keys would be released unzeroized.
+    #[test]
+    fn drop_takes_every_key_out_for_zeroizing() {
+        let placeholder: Result<
+            crate::specs::vta::contexts::secrets::v2_0::SecretEntryPrivateKeyMultibase,
+            _,
+        > = "0".parse();
+        assert!(placeholder.is_ok());
+        drop(sample());
     }
 
     #[test]

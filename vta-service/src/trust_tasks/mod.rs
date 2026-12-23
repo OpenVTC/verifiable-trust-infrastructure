@@ -244,6 +244,7 @@ mod witness;
 /// Re-exported so both transports (`routes`-mounted REST handler + DIDComm
 /// `messaging::handlers::handle_trust_task`) can name `crate::trust_tasks::
 /// TrustTaskOutcome`.
+pub(crate) use context_secrets_v2::sweep_sealing_keys;
 pub(crate) use helpers::TrustTaskOutcome;
 /// The one `trust-task-error` version this service emits — named by the
 /// transport tests that assert a refusal is one (Keyring VTI-27).

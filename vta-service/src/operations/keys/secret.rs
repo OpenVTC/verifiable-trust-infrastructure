@@ -308,6 +308,7 @@ pub async fn export_key_secret_in(
 /// authority (this capability, as distinct from `key-export`) and the entry in
 /// that row (VTI-CTX-036). Crate-private: no transport reaches it but
 /// `vta/contexts/secrets`, through that module.
+#[cfg(feature = "webvh")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn release_under_context_secrets_release(
     keys_ks: &KeyspaceHandle,
@@ -321,6 +322,45 @@ pub(crate) async fn release_under_context_secrets_release(
     detail: &str,
     contexts: &crate::operations::key_custody::CustodyContexts,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
+    release_key_secret(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        channel,
+        Some(detail),
+        Some(contexts),
+    )
+    .await
+}
+
+/// Release one key of a context's DID to a `vta/contexts/secrets/2.0` request
+/// answered under `key-export` (VTI-CTX-030 item 3, VTI-VTA-003): the export
+/// door as [`export_key_secret_in`] passes it — `key-export` checked again on
+/// the caller's entry, then everything [`release_key_secret`] holds — with
+/// `detail` naming the authority in the key's audit row. The bundle is sealed
+/// before it leaves, so the audit `channel` is recorded as given and a binding
+/// confidential hop by hop is not refused here (2.0 *Security*). Crate-private:
+/// reached only through `context_secrets_release`.
+#[cfg(feature = "webvh")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn release_under_key_export(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    channel: &str,
+    detail: &str,
+    contexts: &crate::operations::key_custody::CustodyContexts,
+) -> Result<GetKeySecretResultBody, KeyExportError> {
+    ensure_may_export(acl_ks, auth, "vta/contexts/secrets").await?;
     release_key_secret(
         keys_ks,
         imported_ks,

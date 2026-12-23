@@ -6,26 +6,30 @@
 //! The specification's recipient order (Conformance items 1 – 7), before
 //! anything is returned:
 //!
-//! 1. The key: `sealingKey` decodes to an ML-KEM-1024 encapsulation key that
-//!    passes the FIPS 203 §7.2 check, and has not been presented with another
-//!    document `id` (its SHA-256 is recorded against the first `id`,
-//!    `sealing-key:` in the sealed-nonce keyspace). A caller whose DID document
-//!    lists ML-DSA authentication methods signed with one. Else
-//!    `sealingKeyInvalid` (the signer: `permissionDenied`). Nothing about any
+//! 1. The signer, then the key: a caller whose DID document lists ML-DSA
+//!    authentication methods signed with one (else `permissionDenied`);
+//!    `sealingKey` decodes to an ML-KEM-1024 encapsulation key that passes the
+//!    FIPS 203 §7.2 check, and has not been presented with another document
+//!    `id` (its SHA-256 is recorded against the first `id`, `sealing-key:` in
+//!    the sealed-nonce keyspace). Else `sealingKeyInvalid`. Nothing about any
 //!    context is read before this.
-//! 2. – 6. [`decide_v2`]: entitlement and the binding (`permissionDenied`, the
-//!    caller's one answer), then `notFound`, `failedPrecondition`,
+//! 2. – 6. [`decide_v2`]: under `key-export` for an entry it entitles, else
+//!    under the capability — entitlement and the binding (`permissionDenied`,
+//!    the caller's one answer), then `notFound`, `failedPrecondition`,
 //!    `notReleasable`, then the capability's own conditions (the same
 //!    `permissionDenied`).
 //! 7. The response fits: an upper bound of the sealed bundle and of the signed
 //!    response document, computed from the planned keys' types before any key
 //!    is loaded, against `sealedSecrets`' 131072 characters and
 //!    `maxDocumentBytes` (196608). Else `responseTooLarge`, with nothing loaded
-//!    and nothing to discard.
+//!    and nothing to discard; keys that cannot be measured are an internal
+//!    error.
 //!
-//! Then [`deliver`] records the holder of record, loads each key through the
-//! export door and audits the release; the cleartext is sealed v3 to
-//! `sealingKey` under `PinnedOnly` and the spine signs the response.
+//! Then [`deliver`] loads each key through the export door (recording the
+//! holder of record first, under the capability); the cleartext moves into the
+//! seal, v3 to `sealingKey` under `PinnedOnly`, and is zeroized when it drops;
+//! [`commit`](crate::operations::context_secrets_release::commit) raises `bundleVersion` and writes the summary row; the spine
+//! signs the response.
 //!
 //! The task is dispatched through the policy gate like every consequential
 //! task, so an approval rule on its URI applies on top of the entry's
@@ -33,14 +37,23 @@
 //! duplicate document is evaluated anew ([`super::reissued_on_redelivery`]):
 //! entitlement again, the DID's current keys, sealed to the same key — never a
 //! stored copy, so a key withdrawn since is never re-delivered (*Retries*).
+//!
+//! A `sealingKey`'s record names the bundles sealed to it, and is kept, with
+//! their `sealed-nonce:` rows, until its document can no longer be accepted
+//! (its `expiresAt` or the freshness window, plus the skew);
+//! [`sweep_sealing_keys`] drops them on every storage-thread pass.
 
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vti_specs::vta::contexts::secrets::v2_0 as t;
 
-use super::helpers::{TrustTaskOutcome, reject_declared, reject_with, success_response};
+#[cfg(feature = "webvh")]
+use super::helpers::success_response;
+use super::helpers::{TrustTaskOutcome, reject_declared, reject_with};
 use crate::auth::AuthClaims;
-use crate::operations::context_secrets_release::{Refused, decide_v2, deliver};
+#[cfg(feature = "webvh")]
+use crate::operations::context_secrets_release::deliver;
+use crate::operations::context_secrets_release::{Refused, decide_v2};
 use crate::server::AppState;
 
 /// `sealedSecrets`' bound, in characters.
@@ -65,7 +78,10 @@ pub(super) async fn handle_secrets(
         Err(resp) => return resp,
     };
 
-    // 1. The key, then the signer, before anything about a context.
+    // 1. The signer, then the key, before anything about a context.
+    if let Err(why) = super::external::require_post_quantum_signer(state, &doc, &auth.did).await {
+        return reject_with(&doc, RejectReason::PermissionDenied { reason: why });
+    }
     let key = match vta_sdk::sealed_transfer::MlKem1024PublicKey::from_multibase(
         req.sealing_key.as_str(),
     ) {
@@ -78,12 +94,13 @@ pub(super) async fn handle_secrets(
             );
         }
     };
-    if let Err(why) = super::external::require_post_quantum_signer(state, &doc, &auth.did).await {
-        return reject_with(&doc, RejectReason::PermissionDenied { reason: why });
-    }
-    match claim_sealing_key(state, req.sealing_key.as_str(), &doc.id.to_string()).await {
-        Ok(true) => {}
-        Ok(false) => {
+    let until = super::retain_until(&doc, std::time::SystemTime::now()).map_or_else(
+        || crate::clock::now_secs() + vti_trust_task_server::FALLBACK_RETENTION_SECS as i64,
+        crate::clock::unix_secs,
+    );
+    let claim = match claim_sealing_key(state, &key, &doc.id.to_string(), until).await {
+        Ok(Some(claim)) => claim,
+        Ok(None) => {
             return reject_declared(
                 &doc,
                 t::error_codes::SEALING_KEY_INVALID,
@@ -100,7 +117,7 @@ pub(super) async fn handle_secrets(
                 },
             );
         }
-    }
+    };
 
     // 2. – 6.
     let node_did = state
@@ -123,9 +140,16 @@ pub(super) async fn handle_secrets(
         .keys()
         .iter()
         .map(|k| (k.kid(), &k.record().key_type, k.is_staged()));
-    if let Err(why) = fits(plan.did(), plan.bundle_version(), planned, &producer) {
-        tracing::info!(context = %plan.context_id(), did = %plan.did(), "{why}");
-        return reject_too_large(&doc);
+    match fits(plan.did(), plan.bundle_version(), planned, &producer) {
+        Ok(()) => {}
+        Err(Unfit::TooLarge(why)) => {
+            tracing::info!(context = %plan.context_id(), did = %plan.did(), "{why}");
+            return reject_too_large(&doc);
+        }
+        Err(Unfit::Internal(why)) => {
+            tracing::warn!(context = %plan.context_id(), did = %plan.did(), "{why}");
+            return reject_refused(&doc, Refused::Internal);
+        }
     }
 
     #[cfg(feature = "webvh")]
@@ -134,10 +158,18 @@ pub(super) async fn handle_secrets(
             Ok(r) => r,
             Err(refused) => return reject_refused(&doc, refused),
         };
-        let sealed = match seal(state, &key, producer, &released.payload).await {
+        let crate::operations::context_secrets_release::Released {
+            did,
+            bundle_version,
+            digest,
+            payload,
+            commit: finish,
+        } = released;
+        // The cleartext moves into the seal and is zeroized when it drops.
+        let sealed = match seal(state, &key, &claim, producer, payload).await {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(did = %released.did, "sealing the released keys failed: {e}");
+                tracing::warn!(%did, "sealing the released keys failed: {e}");
                 return reject_with(
                     &doc,
                     RejectReason::InternalError {
@@ -146,10 +178,18 @@ pub(super) async fn handle_secrets(
                 );
             }
         };
+        // `bundleVersion` is raised only now, after the size check and the
+        // seal, and only if the DID's keys are still as decided.
+        if let Err(refused) =
+            crate::operations::context_secrets_release::commit(&deps, auth, &did, &digest, finish)
+                .await
+        {
+            return reject_refused(&doc, refused);
+        }
         let response: Result<t::Response, _> = serde_json::from_value(serde_json::json!({
-            "did": released.did,
-            "bundleVersion": released.bundle_version,
-            "bundleDigest": released.digest,
+            "did": did,
+            "bundleVersion": bundle_version,
+            "bundleDigest": digest,
             "sealedSecrets": sealed,
         }));
         match response {
@@ -164,7 +204,7 @@ pub(super) async fn handle_secrets(
     }
     #[cfg(not(feature = "webvh"))]
     {
-        let _ = (key, plan);
+        let _ = (key, claim, plan, producer);
         reject_refused(&doc, Refused::Internal)
     }
 }
@@ -217,34 +257,127 @@ fn reject_refused(doc: &TrustTask<Value>, refused: Refused) -> TrustTaskOutcome 
     }
 }
 
-/// Record `sealing_key`'s SHA-256 against `doc_id`, the first document it was
-/// presented with: `Ok(true)` for that document (a duplicate of it included),
-/// `Ok(false)` for any other (Conformance items 1 and 9). A compare-and-set, so
-/// two documents racing with one key cannot both pass.
+/// The record of a `sealingKey`, `sealing-key:<SHA-256 of the key>` in the
+/// sealed-nonce keyspace: the document `id` it was first presented with, the
+/// end of that document's acceptance (its `expiresAt` or the freshness window,
+/// plus the skew), and the bundle ids sealed to it, whose `sealed-nonce:` rows
+/// go with it.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SealingKeyRecord {
+    id: String,
+    /// Unix seconds: kept until then, while the document can be accepted.
+    until: i64,
+    /// Lowercase hex of each bundle id sealed to the key.
+    #[serde(default)]
+    bundles: Vec<String>,
+}
+
+/// A claimed `sealingKey`: its row, as last read or written.
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
+pub(super) struct SealingKeyClaim {
+    row: String,
+    raw: Vec<u8>,
+}
+
+fn sealing_key_row(key: &vta_sdk::sealed_transfer::MlKem1024PublicKey) -> String {
+    format!("sealing-key:{}", hex::encode(key.digest()))
+}
+
+/// Record `key`'s SHA-256 against `doc_id`, the first document it was
+/// presented with, kept until `until`: the claim for that document (a
+/// duplicate of it included), `None` for any other (Conformance items 1 and
+/// 9). A compare-and-set, so two documents racing with one key cannot both
+/// pass. A row this build cannot read is never this document's.
 async fn claim_sealing_key(
     state: &AppState,
-    sealing_key: &str,
+    key: &vta_sdk::sealed_transfer::MlKem1024PublicKey,
     doc_id: &str,
-) -> Result<bool, crate::error::AppError> {
-    use sha2::{Digest, Sha256};
-    let raw = multibase::decode(sealing_key)
-        .map(|(_, b)| b)
-        .unwrap_or_else(|_| sealing_key.as_bytes().to_vec());
-    let key = format!("sealing-key:{}", hex::encode(Sha256::digest(&raw)));
+    until: i64,
+) -> Result<Option<SealingKeyClaim>, crate::error::AppError> {
+    let row = sealing_key_row(key);
     let ks = &state.sealed_nonces_ks;
-    if let Some(first) = ks.get_raw(key.clone()).await? {
-        return Ok(first == doc_id.as_bytes());
+    let ours =
+        |raw: &[u8]| serde_json::from_slice::<SealingKeyRecord>(raw).is_ok_and(|r| r.id == doc_id);
+    if let Some(raw) = ks.get_raw(row.clone()).await? {
+        return Ok(ours(&raw).then_some(SealingKeyClaim { row, raw }));
     }
+    let raw = serde_json::to_vec(&SealingKeyRecord {
+        id: doc_id.to_string(),
+        until,
+        bundles: Vec::new(),
+    })?;
     let mut batch = vti_common::store::Batch::new();
-    batch.require_absent(key.clone());
-    batch.insert_raw(key.clone(), doc_id.as_bytes().to_vec());
+    batch.require_absent(row.clone());
+    batch.insert_raw(row.clone(), raw.clone());
     if ks.apply_batch(batch).await?.is_applied() {
-        return Ok(true);
+        return Ok(Some(SealingKeyClaim { row, raw }));
     }
-    Ok(ks
-        .get_raw(key)
-        .await?
-        .is_some_and(|first| first == doc_id.as_bytes()))
+    Ok(match ks.get_raw(row.clone()).await? {
+        Some(raw) if ours(&raw) => Some(SealingKeyClaim { row, raw }),
+        _ => None,
+    })
+}
+
+/// Add `bundle_id` to the claimed key's record **before** its `sealed-nonce:`
+/// row is written, so no crash leaves a nonce row the sweep cannot find.
+#[cfg(feature = "webvh")]
+async fn record_bundle_id(
+    state: &AppState,
+    claim: &SealingKeyClaim,
+    bundle_id: &[u8; 16],
+) -> Result<(), crate::error::AppError> {
+    let ks = &state.sealed_nonces_ks;
+    let mut raw = claim.raw.clone();
+    for _ in 0..8 {
+        let mut record: SealingKeyRecord = serde_json::from_slice(&raw)?;
+        record.bundles.push(hex::encode(bundle_id));
+        let mut batch = vti_common::store::Batch::new();
+        batch.require_unchanged(claim.row.clone(), raw.clone());
+        batch.insert_raw(claim.row.clone(), serde_json::to_vec(&record)?);
+        if ks.apply_batch(batch).await?.is_applied() {
+            return Ok(());
+        }
+        // A duplicate sealed beside this one: read again and append.
+        match ks.get_raw(claim.row.clone()).await? {
+            Some(now) => raw = now,
+            None => break,
+        }
+    }
+    Err(crate::error::AppError::Internal(
+        "the sealingKey record changed under its compare-and-set".into(),
+    ))
+}
+
+/// Drop every `sealingKey` record whose document can no longer be accepted
+/// (`until` passed), with the `sealed-nonce:` rows of the bundles sealed to
+/// it; a record is kept for as long as its document could be accepted again,
+/// so a key is never accepted with a second document while the first is still
+/// acceptable (Conformance items 1 and 9). A record this build cannot read is
+/// kept. Run on every storage-thread pass. Returns how many went.
+pub(crate) async fn sweep_sealing_keys(
+    ks: &vti_common::store::KeyspaceHandle,
+    now: i64,
+) -> Result<usize, crate::error::AppError> {
+    let mut dropped = 0;
+    for (key, raw) in ks.prefix_iter_raw("sealing-key:").await? {
+        let Ok(record) = serde_json::from_slice::<SealingKeyRecord>(&raw) else {
+            continue;
+        };
+        if record.until > now {
+            continue;
+        }
+        let mut batch = vti_common::store::Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.remove(key);
+        for bundle in &record.bundles {
+            batch.remove(format!("sealed-nonce:{bundle}"));
+        }
+        if ks.apply_batch(batch).await?.is_applied() {
+            dropped += 1;
+        }
+    }
+    Ok(dropped)
 }
 
 /// The `PinnedOnly` assertion 2.0 requires: the response's proof is the anchor
@@ -275,6 +408,17 @@ fn private_key_len(key_type: &vta_sdk::keys::KeyType) -> usize {
     }
 }
 
+/// Why [`fits`] did not pass.
+#[derive(Debug)]
+enum Unfit {
+    /// Over a bound: `responseTooLarge`.
+    TooLarge(String),
+    /// The planned keys could not be measured (they do not form a bundle the
+    /// schema accepts, or the seal could not be bounded): an internal error,
+    /// never `responseTooLarge`.
+    Internal(String),
+}
+
 /// Conformance item 7, before any key is loaded: the widest the sealed bundle
 /// and the signed response can be for the planned keys. Every private key is
 /// stood in for by the longest string its type can render to (all-`0xff`
@@ -287,7 +431,7 @@ fn fits<'a>(
     bundle_version: u64,
     planned: impl Iterator<Item = (&'a str, &'a vta_sdk::keys::KeyType, bool)>,
     producer: &vta_sdk::sealed_transfer::ProducerAssertion,
-) -> Result<(), String> {
+) -> Result<(), Unfit> {
     use vta_sdk::sealed_transfer::{
         ContextSecretsSealed, SealedPayloadV1, VERSION_V3, sealed_armor_len_bound_for,
     };
@@ -313,54 +457,62 @@ fn fits<'a>(
             "bundleVersion": bundle_version.max(1),
             "secrets": entries,
         }))
-        .map_err(|e| format!("the planned keys do not form a 2.0 bundle: {e}"))?;
+        .map_err(|e| Unfit::Internal(format!("the planned keys do not form a 2.0 bundle: {e}")))?;
     let armor = sealed_armor_len_bound_for(
         VERSION_V3,
         &SealedPayloadV1::ContextSecrets(Box::new(ContextSecretsSealed(stand_in))),
         producer,
     )
-    .map_err(|e| format!("the sealed bundle's length could not be bounded: {e}"))?;
+    .map_err(|e| {
+        Unfit::Internal(format!(
+            "the sealed bundle's length could not be bounded: {e}"
+        ))
+    })?;
     if armor > MAX_SEALED_SECRETS {
-        return Err(format!(
+        return Err(Unfit::TooLarge(format!(
             "responseTooLarge: the sealed bundle could reach {armor} characters, over \
              sealedSecrets' {MAX_SEALED_SECRETS}"
-        ));
+        )));
     }
     // The payload's other members: the DID (JSON-escaped at its widest), a
     // 20-digit version, the 64-character digest, and the member names.
     let document = armor + did.len() * 6 + 20 + 64 + 128 + ENVELOPE_AND_PROOF_RESERVE;
     if document > MAX_RESPONSE_DOCUMENT {
-        return Err(format!(
+        return Err(Unfit::TooLarge(format!(
             "responseTooLarge: the signed response could reach {document} bytes, over \
              maxDocumentBytes' {MAX_RESPONSE_DOCUMENT}"
-        ));
+        )));
     }
     Ok(())
 }
 
 /// Seal the cleartext v3 to the request's `sealingKey` alone (Conformance item
-/// 9): no other key, no other version, whatever the producer's floor.
+/// 9): no other key, no other version, whatever the producer's floor. Takes
+/// the cleartext by value: it moves into the sealed payload, never copied, and
+/// is zeroized when that drops. The bundle id is recorded on the key's record
+/// before its nonce row is written, so the sweep removes both.
 #[cfg(feature = "webvh")]
 async fn seal(
     state: &AppState,
     key: &vta_sdk::sealed_transfer::MlKem1024PublicKey,
+    claim: &SealingKeyClaim,
     producer: vta_sdk::sealed_transfer::ProducerAssertion,
-    payload: &vta_sdk::sealed_transfer::ContextSecretsSealed,
-) -> Result<String, vta_sdk::sealed_transfer::SealedTransferError> {
+    payload: vta_sdk::sealed_transfer::ContextSecretsSealed,
+) -> Result<String, String> {
     use vta_sdk::sealed_transfer::{Recipient, SealedPayloadV1, armor, seal_payload_to};
     let mut bundle_id = [0u8; 16];
     rand::fill(&mut bundle_id);
+    record_bundle_id(state, claim, &bundle_id)
+        .await
+        .map_err(|e| e.to_string())?;
     let nonce_store =
         crate::sealed_nonce_store::PersistentNonceStore::new(state.sealed_nonces_ks.clone());
     let recipient = Recipient::MlKem1024(key.clone());
-    let bundle = seal_payload_to(
-        &recipient,
-        bundle_id,
-        producer,
-        &SealedPayloadV1::ContextSecrets(Box::new(payload.clone())),
-        &nonce_store,
-    )
-    .await?;
+    let cleartext = SealedPayloadV1::ContextSecrets(Box::new(payload));
+    let bundle = seal_payload_to(&recipient, bundle_id, producer, &cleartext, &nonce_store)
+        .await
+        .map_err(|e| e.to_string())?;
+    drop(cleartext);
     Ok(armor::encode(&bundle))
 }
 
@@ -392,15 +544,16 @@ mod tests {
             .is_ok()
         );
         let large = kids(40);
-        let why = fits(
+        let Err(Unfit::TooLarge(why)) = fits(
             DID,
             1,
             large
                 .iter()
                 .map(|k| (k.as_str(), &KeyType::MlKem1024, false)),
             &producer,
-        )
-        .unwrap_err();
+        ) else {
+            panic!("forty ML-KEM-1024 keys fit")
+        };
         assert!(why.starts_with("responseTooLarge"), "{why}");
 
         let doc: TrustTask<Value> = serde_json::from_value(serde_json::json!({
@@ -412,6 +565,18 @@ mod tests {
             "payload": { "id": "rooms/host-1", "sealingKey": "z" },
         }))
         .unwrap();
+        // L2 of #3476's review: keys that do not form a bundle the schema
+        // accepts are an internal error, never `responseTooLarge`.
+        assert!(matches!(
+            fits(
+                "",
+                1,
+                small.iter().map(|k| (k.as_str(), &KeyType::Ed25519, false)),
+                &producer
+            ),
+            Err(Unfit::Internal(_))
+        ));
+
         let out = reject_too_large(&doc);
         let body: Value = serde_json::from_slice(&out.body).unwrap();
         assert_eq!(

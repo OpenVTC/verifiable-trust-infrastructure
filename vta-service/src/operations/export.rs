@@ -303,25 +303,9 @@ pub async fn build_did_secrets_bundle(
 /// node key (VTI-KEY-150); a `did:webs` the VTA does not hold is left as it
 /// was.
 async fn restrict_to_webs_document(deps: &ExportDeps<'_>, bundle: &mut DidSecretsBundle) {
-    if !bundle.did.starts_with("did:webs:") {
-        return;
-    }
-    let Some(document) =
-        crate::self_keys::own_document(&bundle.did, None, Some(deps.webs_ks)).await
-    else {
+    let Some((document, listed)) = webs_document_methods(deps, &bundle.did).await else {
         return;
     };
-    let listed: std::collections::BTreeSet<String> = document
-        .get("verificationMethod")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|vm| vm.get("id").and_then(serde_json::Value::as_str))
-        .map(|id| match id.strip_prefix('#') {
-            Some(fragment) => format!("{}#{fragment}", bundle.did),
-            None => id.to_string(),
-        })
-        .collect();
     bundle.secrets.retain(|entry| {
         let kept = listed.contains(&entry.key_id);
         if !kept {
@@ -330,6 +314,41 @@ async fn restrict_to_webs_document(deps: &ExportDeps<'_>, bundle: &mut DidSecret
         kept
     });
     bundle.lead_with_trust_task_signing_key(&document);
+}
+
+/// The current document of a `did:webs` this VTA holds, and the absolute ids
+/// of the verification methods it lists; `None` for any other DID.
+async fn webs_document_methods(
+    deps: &ExportDeps<'_>,
+    did: &str,
+) -> Option<(serde_json::Value, std::collections::BTreeSet<String>)> {
+    if !did.starts_with("did:webs:") {
+        return None;
+    }
+    let document = crate::self_keys::own_document(did, None, Some(deps.webs_ks)).await?;
+    let listed = document
+        .get("verificationMethod")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|vm| vm.get("id").and_then(serde_json::Value::as_str))
+        .map(|id| match id.strip_prefix('#') {
+            Some(fragment) => format!("{did}#{fragment}"),
+            None => id.to_string(),
+        })
+        .collect();
+    Some((document, listed))
+}
+
+/// The verification methods a `did:webs` this VTA holds lists, by absolute
+/// id: what a bundle for it is restricted to (see
+/// [`restrict_to_webs_document`]). `None` for any other DID.
+#[cfg(feature = "webvh")]
+pub(crate) async fn webs_listed_methods(
+    deps: &ExportDeps<'_>,
+    did: &str,
+) -> Option<std::collections::BTreeSet<String>> {
+    webs_document_methods(deps, did).await.map(|(_, l)| l)
 }
 
 /// Derive an admin [`CredentialBundle`] from an existing key in the
