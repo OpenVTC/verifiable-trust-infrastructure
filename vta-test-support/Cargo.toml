@@ -33,7 +33,7 @@ vta-service = { path = "../vta-service", version = "0.111", default-features = f
 # issuer's document as it serves it, as the real control plane does.
 vta-sdk = { path = "../vta-sdk", version = "0.118", features = ["proof-verify"] }
 vti-common = { path = "../vti-common", version = "0.94" }
-vti-specs = { path = "../vti-specs", version = "0.36" }
+vti-specs = { path = "../vti-specs", version = "0.37" }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-core = { workspace = true }
 affinidi-messaging-sdk = { workspace = true, optional = true }
