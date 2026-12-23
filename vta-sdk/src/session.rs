@@ -425,7 +425,17 @@ pub trait SessionBackend: Send + Sync {
     fn save(&self, key: &str, value: &str) -> Result<(), Box<dyn std::error::Error>>;
     /// Remove a session by key.
     fn clear(&self, key: &str);
+
+    /// How this backend protects what it holds at rest. A backend that does
+    /// not say is taken to be plaintext, so a [`RecordStore`] over it asks for
+    /// a seal key before it writes a record.
+    fn protection(&self) -> BackendProtection {
+        BackendProtection::Plaintext
+    }
 }
+
+mod records;
+pub use records::{BackendProtection, RecordError, RecordStore, SealKey};
 
 // ── Built-in backends ───────────────────────────────────────────────
 //

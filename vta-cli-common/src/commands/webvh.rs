@@ -799,20 +799,38 @@ impl ApprovalHold {
 /// (`vta/dids/posture/set/1.0`, `dryRun`), show it, then apply the plan the
 /// apply's own preview holds, resubmitting the same request while the VTA
 /// holds it for its approval and the caller's step-up.
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_did_posture(
     client: &VtaClient,
     did: &str,
     posture: &str,
     attestation_key_type: Option<String>,
     reason: Option<String>,
+    acknowledge_holder_break: bool,
     no_confirm: bool,
     approve: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let bin = crate::render::bin_name();
+    let argv: Vec<String> = std::env::args().collect();
+    let fix = super::did_raise::rerun_acknowledged(&argv, bin, &["posture", "posture-did"])
+        .unwrap_or_else(|| {
+            super::did_raise::PostureArgs {
+                did,
+                posture,
+                attestation_key_type: attestation_key_type.as_deref(),
+                reason: reason.as_deref(),
+            }
+            .acknowledged(bin)
+        });
     let mut request = vta_sdk::client::PostureRequest::new(did, posture);
     request.attestation_key_type = attestation_key_type;
     request.reason = reason;
+    request.acknowledge_holder_break = acknowledge_holder_break;
     request.dry_run = true;
-    let answer = client.set_did_posture(&request).await?;
+    let answer = client
+        .set_did_posture(&request)
+        .await
+        .map_err(|e| suggest_holder_break(e, acknowledge_holder_break, &fix))?;
     let preview = serde_json::to_value(&answer.preview)?;
     let changes = preview["changes"].as_array().cloned().unwrap_or_default();
     if changes.is_empty() {
@@ -890,7 +908,7 @@ pub async fn cmd_did_posture(
                     return Ok(());
                 }
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(suggest_holder_break(e, acknowledge_holder_break, &fix).into()),
         }
     }
 }
@@ -899,21 +917,46 @@ pub async fn cmd_did_posture(
 /// assurance level (`vta/dids/upgrade/1.3`, `dryRun`), show it, then apply the
 /// plan the preview holds, resubmitting the same request while the VTA holds
 /// it for its approval and the caller's step-up — as `dids posture` does.
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_did_upgrade(
     client: &VtaClient,
     did: &str,
     to_level: u8,
     previous_keys: &str,
     compromised_since: Option<String>,
+    layout: Vec<vta_sdk::specs::vta::dids::upgrade::v1_5::RoleLayout>,
     reason: Option<String>,
+    acknowledge_holder_break: bool,
     no_confirm: bool,
     approve: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if !layout.is_empty() {
+        super::did_raise::check_raise_layout(&layout)?;
+    }
+    let bin = crate::render::bin_name();
+    let argv: Vec<String> = std::env::args().collect();
+    let fix = super::did_raise::rerun_acknowledged(&argv, bin, &["upgrade", "upgrade-did"])
+        .unwrap_or_else(|| {
+            super::did_raise::UpgradeArgs {
+                did,
+                to_level,
+                previous_keys,
+                compromised_since: compromised_since.as_deref(),
+                layout: Some(&layout),
+                reason: reason.as_deref(),
+            }
+            .acknowledged(bin)
+        });
     let mut request = vta_sdk::client::UpgradeRequest::new(did, to_level, previous_keys);
     request.compromised_since = compromised_since;
     request.reason = reason;
+    request.layout = (!layout.is_empty()).then_some(layout);
+    request.acknowledge_holder_break = acknowledge_holder_break;
     request.dry_run = true;
-    let answer = client.upgrade_did(&request).await?;
+    let answer = client
+        .upgrade_did(&request)
+        .await
+        .map_err(|e| suggest_holder_break(e, acknowledge_holder_break, &fix))?;
     print_upgrade_preview(did, to_level, previous_keys, &answer);
     if !no_confirm {
         let go = dialoguer::Confirm::new()
@@ -957,9 +1000,20 @@ pub async fn cmd_did_upgrade(
                     return Ok(());
                 }
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(suggest_holder_break(e, acknowledge_holder_break, &fix).into()),
         }
     }
+}
+
+/// When `e` is the refusal of a held DID, print what to do: the command again
+/// with `--acknowledge-holder-break` where that overrides it (VTI-KEY-233),
+/// or that nothing does and the safe sequence (VTI-KEY-230, VTI-KEY-231);
+/// then hand `e` back for the usual rendering.
+fn suggest_holder_break(e: VtaError, acknowledged: bool, command: &str) -> VtaError {
+    if let Some(fix) = super::did_raise::holder_break_fix(&e, acknowledged, command) {
+        eprintln!("{YELLOW}{fix}{RESET}");
+    }
+    e
 }
 
 /// The preview lines of `dids upgrade`, from a `vta/dids/upgrade/1.3` answer:

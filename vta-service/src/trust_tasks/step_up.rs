@@ -1523,12 +1523,33 @@ pub(super) async fn initiate_disclosure_step_up(
                 // strong sense: the same preview, once approved.
                 "previewRetained": true,
                 "approveRequest": approve_request,
+                "expects": disclosure_step_up_expects(),
             }))
         }
         Err(()) => Err(RejectReason::InternalError {
             reason: "failed to initiate step-up for disclosure".to_string(),
         }),
     }
+}
+
+/// The approve-response versions a disclosure step-up refusal says it accepts,
+/// as `trust-task-next-step` `expects` entries: 0.7, and 0.8 beside it.
+///
+/// approve-response/0.8 consumer item 6a, VTI-KEY-089: the entries are
+/// alternatives. Without 0.8 named, a wallet whose key signs only for
+/// `authentication` — a holder at key level 2 or 3 — falls back to 0.7, which
+/// it cannot sign, and is shut out of the disclosure. 0.7 stays so a wallet
+/// that speaks only 0.7 can still answer. The approve-request itself is
+/// `approveRequest`, beside this list, so no entry repeats it as a `hint`.
+fn disclosure_step_up_expects() -> Value {
+    let reason = "a step-up bound to this disclosure's preview is required";
+    json!([{
+        "typeUri": <approve_response::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+        "reason": reason,
+    }, {
+        "typeUri": <approve_response_v0_8::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+        "reason": reason,
+    }])
 }
 
 pub(super) async fn initiate_self_step_up(

@@ -24,6 +24,11 @@ use crate::{Algorithm, FormatRefusal, PublicKey, SignError, Signer, VerifyError}
 /// *Forbidden header members*).
 pub const FORBIDDEN_HEADER_MEMBERS: &[&str] = &["alg", "crit", "b64", "jwk", "jku", "x5u"];
 
+/// The `alg` RFC 9864 registers for Ed25519, fully specified: the name
+/// [`prepare_jws_ed25519_named`] writes. The default for an Ed25519 key stays
+/// `EdDSA` ([`Algorithm::jose_name`]).
+pub const ED25519_JOSE_NAME: &str = "Ed25519";
+
 /// A JWS payload as the request carried it.
 #[derive(Debug, Clone, Copy)]
 pub enum JwsPayload<'a> {
@@ -172,6 +177,22 @@ pub fn prepare_jws(
     })
 }
 
+/// As [`prepare_jws`] for an Ed25519 key, with the header `alg` RFC 9864 names
+/// `Ed25519` in place of the default `EdDSA`. The signature is the same Ed25519
+/// signature; only the signing input differs. The caller still cannot choose
+/// `alg` (it is a forbidden header member): this is a second, fixed name.
+pub fn prepare_jws_ed25519_named(
+    header: &Map<String, Value>,
+    payload: JwsPayload<'_>,
+    x5c_leaf_is_signer: impl FnOnce(&[u8]) -> Result<bool, String>,
+) -> Result<JwsSigningInput, FormatRefusal> {
+    check_jws_header(header, x5c_leaf_is_signer)?;
+    Ok(JwsSigningInput {
+        text: jws_signing_input(ED25519_JOSE_NAME, header, payload)?,
+        algorithm: Algorithm::EdDsa,
+    })
+}
+
 /// The compact JWS of `input` signed with `signature`.
 pub fn finish_jws(input: &JwsSigningInput, signature: &[u8]) -> String {
     format!("{}.{}", input.text, URL_SAFE_NO_PAD.encode(signature))
@@ -193,6 +214,26 @@ pub fn sign_jws(
     Ok(finish_jws(&input, &signature))
 }
 
+/// As [`sign_jws`], with the header `alg` `Ed25519` (RFC 9864). A signer whose
+/// key is not Ed25519 is refused with [`SignError::Algorithm`] before anything
+/// is signed.
+pub fn sign_jws_ed25519_named(
+    signer: &dyn Signer,
+    header: &Map<String, Value>,
+    payload: JwsPayload<'_>,
+    x5c_leaf_is_signer: impl FnOnce(&[u8]) -> Result<bool, String>,
+) -> Result<String, SignError> {
+    if signer.algorithm() != Algorithm::EdDsa {
+        return Err(SignError::Algorithm {
+            expected: Algorithm::EdDsa,
+            got: signer.algorithm(),
+        });
+    }
+    let input = prepare_jws_ed25519_named(header, payload, x5c_leaf_is_signer)?;
+    let signature = signer.sign(input.bytes())?;
+    Ok(finish_jws(&input, &signature))
+}
+
 /// A JWS that verified: its protected header and its payload bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedJws {
@@ -204,6 +245,28 @@ pub struct VerifiedJws {
 /// `alg` is the key's and that names no critical extension (`crit`, `b64`),
 /// and a signature over the first two.
 pub fn verify_jws(compact: &str, key: &PublicKey) -> Result<VerifiedJws, VerifyError> {
+    verify_compact(compact, key, |alg| {
+        Algorithm::from_jose_name(alg) == Some(key.algorithm())
+    })
+}
+
+/// As [`verify_jws`], for a token whose header `alg` is `Ed25519` (RFC 9864):
+/// it verifies only under an Ed25519 key, and a token naming `Ed25519` over any
+/// other key type, or naming `EdDSA`, is refused with [`VerifyError::Algorithm`].
+pub fn verify_jws_ed25519_named(
+    compact: &str,
+    key: &PublicKey,
+) -> Result<VerifiedJws, VerifyError> {
+    verify_compact(compact, key, |alg| {
+        alg == ED25519_JOSE_NAME && key.algorithm() == Algorithm::EdDsa
+    })
+}
+
+fn verify_compact(
+    compact: &str,
+    key: &PublicKey,
+    alg_is_accepted: impl FnOnce(&str) -> bool,
+) -> Result<VerifiedJws, VerifyError> {
     let malformed = |m: &str| VerifyError::Malformed(m.to_string());
     let mut parts = compact.split('.');
     let (Some(header_b64), Some(payload_b64), Some(signature_b64), None) =
@@ -237,7 +300,7 @@ pub fn verify_jws(compact: &str, key: &PublicKey) -> Result<VerifiedJws, VerifyE
             "the protected header carries `b64` (RFC 7797), which is not understood",
         ));
     }
-    if Algorithm::from_jose_name(alg) != Some(key.algorithm()) {
+    if !alg_is_accepted(alg) {
         return Err(VerifyError::Algorithm {
             expected: key.algorithm(),
             got: alg.to_string(),
@@ -569,5 +632,104 @@ mod tests {
                 "{header}"
             );
         }
+    }
+
+    /// RFC 9864: an Ed25519 key can sign a JWS whose header says `Ed25519`; it
+    /// verifies by that name only, and the phases and the one call agree.
+    #[test]
+    fn an_ed25519_named_jws_signs_and_verifies() {
+        let secret = SigningSecret::ed25519([3; 32]);
+        let header = object(json!({ "typ": "JWT" }));
+        let payload = object(json!({ "sub": "x" }));
+        let jws = sign_jws_ed25519_named(&secret, &header, JwsPayload::Json(&payload), refuse_x5c)
+            .unwrap();
+        let verified = verify_jws_ed25519_named(&jws, &secret.public_key()).unwrap();
+        assert_eq!(verified.header["alg"], "Ed25519");
+        assert_eq!(verified.payload, br#"{"sub":"x"}"#);
+        // The default verifier does not accept the new name, nor this one the old.
+        assert!(matches!(
+            verify_jws(&jws, &secret.public_key()),
+            Err(VerifyError::Algorithm { .. })
+        ));
+        let eddsa = sign_jws(&secret, &header, JwsPayload::Json(&payload), refuse_x5c).unwrap();
+        assert!(matches!(
+            verify_jws_ed25519_named(&eddsa, &secret.public_key()),
+            Err(VerifyError::Algorithm { .. })
+        ));
+        // Phases and one call give the same token.
+        let input =
+            prepare_jws_ed25519_named(&header, JwsPayload::Json(&payload), refuse_x5c).unwrap();
+        let signature = secret.sign_message(input.bytes());
+        assert_eq!(finish_jws(&input, &signature), jws);
+        // alg stays a forbidden header member.
+        assert_eq!(
+            sign_jws_ed25519_named(
+                &secret,
+                &object(json!({ "alg": "Ed25519" })),
+                JwsPayload::Base64Url("QQ"),
+                refuse_x5c
+            ),
+            Err(SignError::Format(FormatRefusal::HeaderMemberForbidden(
+                "alg".to_string()
+            )))
+        );
+    }
+
+    /// The default is unchanged: an Ed25519 key's JWS says `EdDSA`, and the
+    /// signing input is the same bytes as before the `Ed25519` name existed.
+    #[test]
+    fn eddsa_bytes_are_unchanged() {
+        let secret = SigningSecret::ed25519([3; 32]);
+        let header = object(json!({ "kid": "k" }));
+        let jws = sign_jws(&secret, &header, JwsPayload::Base64Url("QQ"), refuse_x5c).unwrap();
+        let input = jws_signing_input("EdDSA", &header, JwsPayload::Base64Url("QQ")).unwrap();
+        assert_eq!(
+            input,
+            format!(
+                "{}.QQ",
+                URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","kid":"k"}"#)
+            )
+        );
+        let signature = secret.sign_message(input.as_bytes());
+        assert_eq!(
+            jws,
+            format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+        );
+        assert_eq!(FORBIDDEN_HEADER_MEMBERS.len(), 6);
+        assert_eq!(Algorithm::EdDsa.jose_name(), "EdDSA");
+        assert!(verify_jws(&jws, &secret.public_key()).is_ok());
+    }
+
+    /// A header naming `Ed25519` is refused over any other key type, signed or
+    /// verified; nothing is signed by a key that is not Ed25519.
+    #[test]
+    fn a_header_naming_ed25519_over_another_key_type_is_refused() {
+        let ed = SigningSecret::ed25519([3; 32]);
+        let p256 = SigningSecret::p256_from_slice(&[5; 32]).unwrap();
+        let jws = sign_jws_ed25519_named(&ed, &Map::new(), JwsPayload::Base64Url("QQ"), refuse_x5c)
+            .unwrap();
+        assert!(matches!(
+            verify_jws_ed25519_named(&jws, &p256.public_key()),
+            Err(VerifyError::Algorithm { .. })
+        ));
+        // A token whose header names Ed25519, signed by the P-256 key itself.
+        let input = format!("{}.QQ", URL_SAFE_NO_PAD.encode(r#"{"alg":"Ed25519"}"#));
+        let token = format!(
+            "{input}.{}",
+            URL_SAFE_NO_PAD.encode(p256.sign_message(input.as_bytes()))
+        );
+        for verify in [verify_jws, verify_jws_ed25519_named] {
+            assert!(matches!(
+                verify(&token, &p256.public_key()),
+                Err(VerifyError::Algorithm { .. })
+            ));
+        }
+        assert_eq!(
+            sign_jws_ed25519_named(&p256, &Map::new(), JwsPayload::Base64Url("QQ"), refuse_x5c),
+            Err(SignError::Algorithm {
+                expected: Algorithm::EdDsa,
+                got: Algorithm::Es256
+            })
+        );
     }
 }

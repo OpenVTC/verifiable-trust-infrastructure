@@ -596,6 +596,43 @@ pub struct AppStateParts {
     pub metrics_handle: Option<crate::metrics::PrometheusHandle>,
 }
 
+/// Record the boot audit event the TEE first-boot enrolment queued before the
+/// audit sink existed, then drop it from the queue (VTI-AUD-001). A failure is
+/// logged and the event stays queued for the next boot.
+#[cfg(feature = "tee")]
+pub(crate) async fn record_pending_boot_audit(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+) {
+    use crate::tee::admin_bootstrap::{clear_pending_boot_audit, pending_boot_audit};
+    let event = match pending_boot_audit(keys_ks).await {
+        Ok(Some(event)) => event,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(error = %e, "could not read the queued boot audit event");
+            return;
+        }
+    };
+    if let Err(e) = vta_audit::record_with_detail(
+        audit_sink,
+        &event.action,
+        &event.actor,
+        Some(&event.resource),
+        &event.outcome,
+        Some("boot"),
+        None,
+        Some(&event.detail),
+    )
+    .await
+    {
+        warn!(error = %e, action = %event.action, "queued boot audit event not recorded; kept for the next boot");
+        return;
+    }
+    if let Err(e) = clear_pending_boot_audit(keys_ks).await {
+        warn!(error = %e, "recorded boot audit event could not be dequeued; it may be recorded again");
+    }
+}
+
 /// Build the shared application state from config, store, and TEE context.
 ///
 /// This is the **single** `AppState` constructor. The server path (`run()`)
@@ -846,6 +883,13 @@ pub async fn build_app_state(
     let audit_sink: vta_audit::SharedAuditSink = parts
         .audit_sink
         .unwrap_or_else(|| vta_audit::shared_chained_sink(audit_ks.clone(), audit_key_ks.clone()));
+
+    // The TEE first-boot enrolment of `[tee.kms] admin_did` (or its refusal)
+    // ran before this sink existed and queued its audit event (VTI-AUD-001,
+    // VTI-ACL-059 item 6). Record it now; drop it from the queue only once it
+    // is recorded, so a failure here leaves it for the next boot.
+    #[cfg(feature = "tee")]
+    record_pending_boot_audit(&keys_ks, &audit_sink).await;
 
     // The node's key engine: the one holder of the seed store past this point.
     let key_engine = Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone()));

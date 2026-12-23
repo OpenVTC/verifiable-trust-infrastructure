@@ -2,6 +2,32 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.71.0...vta-keys-v0.72.0) — 2026-12-23
+
+
+### Fixed
+
+- **vta-service**: Resume a part-finished room retirement on its own ([#3447](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3447))
+
+A `rooms/owner/retire/0.1` retirement interrupted after its durable record
+  (VTI-VTA-021) is now resumed by `room_list_delivery`'s sweep, the single retry
+  owner: the final revocation list is signed once, retained and delivered to every
+  host the record names, then the room's DID is deactivated, its watches stopped and
+  its keys retired, in that order. Each step runs only while the record lacks it,
+  so nothing is signed twice, and room keys are used only under a RetirementPass.
+
+  - A host's delivery is retained before deactivation; a retain failure no longer
+    stops the retirement silently. A host past the 64-host cap whose retain fails
+    is answered `unreachable` (not sent, nothing carries it on, repeat naming it),
+    and a repeat of a complete retirement answers from the record and is audited.
+  - An undecryptable seed generation is a key-derivation failure (vta-keys
+    `seeds::UndecryptableSeedGeneration`), so a deactivation that cannot be signed
+    is held back (Refused) with a security alert rather than retried as a store
+    failure. REST routes that derive keys now answer such a failure with 400
+    instead of 500; Trust Task callers still see `internalError`.
+
+
+
 ## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.70.0...vta-keys-v0.71.0) — 2026-12-20
 
 

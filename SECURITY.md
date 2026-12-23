@@ -34,9 +34,8 @@ Security fixes are backported to the named releases that are supported under
 
 | Release | Supported |
 |---|---|
-| Fig | yes, once released |
-| Eucalyptus | yes |
-| Dogwood and earlier | no |
+| Fig | yes |
+| Eucalyptus and earlier | no |
 
 `main` (and the crates release-plz publishes from it) always receives the fix
 first. The schedule table in [RELEASES.md](RELEASES.md#schedule) is the

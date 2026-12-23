@@ -277,8 +277,15 @@ pub(super) async fn handle_update(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let id = req.id.clone();
+    let did_requested = req.did.is_some();
+    let previous = if did_requested {
+        previous_primary_did(state, &id).await
+    } else {
+        None
+    };
     let config = state.config.read().await;
-    match operations::contexts::update_context_held(
+    let result = operations::contexts::update_context_held(
         operations::dids::DidStores::from_state(state),
         &config,
         auth,
@@ -291,8 +298,12 @@ pub(super) async fn handle_update(
         },
         TRANSPORT_TRUST_TASK,
     )
-    .await
-    {
+    .await;
+    drop(config);
+    if did_requested {
+        audit_primary_did_change(state, auth, &id, previous.as_deref(), &result).await;
+    }
+    match result {
         Ok(body) => success_response(&doc, body),
         // 1.0 declares only `notFound`, so these ride out as standard codes.
         Err(
@@ -323,8 +334,9 @@ pub(super) async fn handle_update_did(
         Err(resp) => return resp,
     };
     let (id, did) = (req.id.to_string(), req.did.map(String::from));
+    let previous = previous_primary_did(state, &id).await;
     let config = state.config.read().await;
-    match operations::contexts::update_context_did_held(
+    let result = operations::contexts::update_context_did_held(
         operations::dids::DidStores::from_state(state),
         &state.acl_ks,
         &config,
@@ -333,11 +345,80 @@ pub(super) async fn handle_update_did(
         did,
         TRANSPORT_TRUST_TASK,
     )
-    .await
-    {
+    .await;
+    drop(config);
+    audit_primary_did_change(state, auth, &id, previous.as_deref(), &result).await;
+    match result {
         Ok(body) => success_response(&doc, body),
         Err(e) => reject_context_error(&doc, e),
     }
+}
+
+/// The context's primary DID before a change, for the audit event. Read
+/// without an authority check: it is used only to label the event, never
+/// returned to the caller.
+async fn previous_primary_did(state: &AppState, id: &str) -> Option<String> {
+    crate::contexts::get_context(&state.contexts_ks, id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|c| c.did)
+}
+
+/// The audit action and detail for a change of a context's primary DID from
+/// `previous` to `new`, or `None` when it did not change (VTI-AUD-001).
+fn primary_did_change(previous: Option<&str>, new: Option<&str>) -> Option<(&'static str, String)> {
+    match (previous, new) {
+        (None, Some(d)) => Some(("context.primary_did.set", format!("primary DID set to {d}"))),
+        (Some(p), Some(d)) if p != d => Some((
+            "context.primary_did.replaced",
+            format!("primary DID {p} replaced by {d}"),
+        )),
+        (Some(p), None) => Some((
+            "context.primary_did.cleared",
+            format!("primary DID {p} cleared"),
+        )),
+        _ => None,
+    }
+}
+
+/// VTI-AUD-001 (and VTI-CTX-028): the setting, replacement and clearing of a
+/// context's primary DID are audit events, and so is a refused attempt
+/// (VTI-AUD-003). Before this they were only `info!` lines.
+async fn audit_primary_did_change(
+    state: &AppState,
+    auth: &AuthClaims,
+    id: &str,
+    previous: Option<&str>,
+    result: &Result<
+        vta_sdk::protocols::context_management::create::CreateContextResultBody,
+        operations::contexts::ContextError,
+    >,
+) {
+    let (action, outcome, detail) = match result {
+        Ok(body) => match primary_did_change(previous, body.did.as_deref()) {
+            Some((action, detail)) => (action, "success", detail),
+            None => return,
+        },
+        Err(e) => (
+            "context.primary_did.update",
+            "denied",
+            format!("primary DID change refused: {e}"),
+        ),
+    };
+    // The detail can carry a caller-supplied DID: escaped and bounded.
+    let detail = vta_sdk::untrusted_text::sanitize_display_bounded(&detail, 512).to_string();
+    crate::audit::record_with_detail_best_effort(
+        &state.audit_sink,
+        action,
+        &auth.did,
+        Some(id),
+        outcome,
+        Some(TRANSPORT_TRUST_TASK),
+        Some(id),
+        Some(&detail),
+    )
+    .await;
 }
 
 /// Handler for `spec/vta/contexts/preview-delete/1.0`. Super-admin only.
@@ -476,6 +557,87 @@ pub(super) async fn handle_delete(
     match outcome {
         Ok(body) => success_response(&doc, body),
         Err(e) => reject_context_error(&doc, e),
+    }
+}
+
+#[cfg(test)]
+mod primary_did_audit_tests {
+    use super::*;
+    use crate::test_support::{build_signing_test_app_state, super_admin_claims};
+    use serde_json::json;
+    use trust_tasks_rs::TypeUri;
+
+    #[test]
+    fn vti_aud_001_names_setting_replacement_and_clearing() {
+        assert_eq!(
+            primary_did_change(None, Some("did:key:zA")).map(|c| c.0),
+            Some("context.primary_did.set")
+        );
+        assert_eq!(
+            primary_did_change(Some("did:key:zA"), Some("did:key:zB")).map(|c| c.0),
+            Some("context.primary_did.replaced")
+        );
+        assert_eq!(
+            primary_did_change(Some("did:key:zA"), None).map(|c| c.0),
+            Some("context.primary_did.cleared")
+        );
+        assert_eq!(
+            primary_did_change(Some("did:key:zA"), Some("did:key:zA")),
+            None
+        );
+        assert_eq!(primary_did_change(None, None), None);
+    }
+
+    async fn audit_text(state: &AppState) -> String {
+        state
+            .audit_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+            .collect()
+    }
+
+    fn update_did(did: Value) -> TrustTask<Value> {
+        TrustTask::new(
+            format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            vta_sdk::trust_tasks::TASK_CONTEXTS_UPDATE_DID_1_2
+                .parse::<TypeUri>()
+                .unwrap(),
+            json!({ "id": "acme", "did": did }),
+        )
+    }
+
+    /// VTI-AUD-001: clearing a context's primary DID is audited, and so is a
+    /// refused change (VTI-AUD-003).
+    #[tokio::test]
+    async fn vti_aud_001_a_primary_did_change_and_its_refusal_are_audited() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let auth = super_admin_claims();
+        let mut ctx = crate::contexts::create_context(&state.contexts_ks, "acme", "Acme")
+            .await
+            .unwrap();
+        ctx.did = Some("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into());
+        crate::contexts::store_context(&state.contexts_ks, &ctx)
+            .await
+            .unwrap();
+
+        // Not held in the context: refused, and the refusal is audited.
+        let _ = handle_update_did(
+            &state,
+            &auth,
+            update_did(json!(
+                "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"
+            )),
+        )
+        .await;
+        let text = audit_text(&state).await;
+        assert!(text.contains("context.primary_did.update"), "{text}");
+
+        let _ = handle_update_did(&state, &auth, update_did(Value::Null)).await;
+        let text = audit_text(&state).await;
+        assert!(text.contains("context.primary_did.cleared"), "{text}");
     }
 }
 

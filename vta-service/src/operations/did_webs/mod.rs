@@ -508,6 +508,18 @@ pub async fn create_did_webs<H: WebsHost>(
 ) -> Result<CreateDidWebsResult, WebsError> {
     crate::operations::did_webvh::ensure_may_mint(deps.acl_ks, auth).await?;
     auth.require_context(&params.context_id)?;
+    // Setting the context's primary DID is an administrator's act
+    // (VTI-CTX-028), not something `key-mint` confers.
+    if params.set_primary {
+        crate::operations::dids::primary::require_primary_authority(
+            auth,
+            deps.audit,
+            &params.context_id,
+            "did:webs",
+            channel,
+        )
+        .await?;
+    }
     mint(deps, Minter::Caller(auth), params, host, channel).await
 }
 

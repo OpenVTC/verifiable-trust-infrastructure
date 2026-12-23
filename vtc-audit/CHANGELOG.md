@@ -2,6 +2,36 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.28.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.27.0...vtc-audit-v0.28.0) — 2026-12-23
+
+
+### Fixed
+
+- **vti-oob-server**: Tell a decline reason only after the approver approved ([#3477](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3477))
+
+A console sign-in told the browser that started it why an identity was
+  refused ("notAnAdmin") as soon as that identity proved its DID at prove,
+  before the person had seen the requester and sameNetwork signals or
+  approved anything. Relaying a console QR code to a chosen person showed
+  whether they were a member but not an administrator (VTI-OPS-035;
+  auth/oob CONVENTIONS §5 rule 7; redeem 0.7 service item 3b).
+
+  - vti-oob-server: a decline reason reaches the starter only for a decline
+    decided after the approver approved (an approving grant at respond, or
+    redeem's re-check). A told refusal at prove is a plain refusal, and
+    decline_telling drops any starter reason not made from the identified
+    state, for every host.
+  - The wallet's prove and respond notAuthorized are generic: no details and
+    no host message; the reason stays in the audit row and the log.
+  - vtc-service: prove checks membership only; the administrator check runs
+    at an approving respond and again at redeem, both audited. The told value
+    is notAdministrator, and the console says "This identity is not an
+    administrator of this community."
+  - redeem 0.2 still carries details.reason on declined, as dtgwg-vti-spec's
+    register records, until browsers move to redeem 0.7.
+
+
+
 ## [0.27.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.26.0...vtc-audit-v0.27.0) — 2026-12-20
 
 
