@@ -194,6 +194,10 @@ pub struct CreateAclResultBody {
     /// (VTI-ACL-054).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub handoff: bool,
+    /// The entry's bootstrap claim deadline (`claimBy`, VTI-CLT-014), Unix-epoch
+    /// seconds, while its subject has not yet rotated it with `acl/swap-key`.
+    #[serde(default, rename = "claimBy", skip_serializing_if = "Option::is_none")]
+    pub claim_by: Option<u64>,
 }
 
 #[cfg(test)]

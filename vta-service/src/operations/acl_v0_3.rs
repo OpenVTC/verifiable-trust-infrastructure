@@ -266,6 +266,8 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
     if e.handoff.is_some() {
         out.ext = vta_sdk::protocols::acl_management::entry::handoff_into_ext(None, true);
     }
+    out.ext =
+        vta_sdk::protocols::acl_management::entry::claim_by_into_ext(out.ext.take(), e.claim_by);
     out.ext = rooms_into_ext(out.ext.take(), stored_rooms(e).as_ref());
     out.ext = presentation_lifetime_into_ext(out.ext.take(), e.presentation_lifetime_secs);
     // A grant with no writing entry is never honoured (VTI-ACL-112); the pinned
@@ -742,6 +744,8 @@ pub async fn grant(
     let approve_scope = approve_scope(entry.approve.as_ref(), entry.approve_capabilities.as_ref())?;
     let handoff = vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
         .map_err(|r| V03Error::App(AppError::Validation(r)))?;
+    let claim_by = vta_sdk::protocols::acl_management::entry::claim_by_from_ext(entry.ext.as_ref())
+        .map_err(|r| V03Error::App(AppError::Validation(r)))?;
     let rooms =
         rooms_from_ext(entry.ext.as_ref()).map_err(|r| V03Error::App(AppError::Validation(r)))?;
     let presentation_lifetime = presentation_lifetime_from_ext(entry.ext.as_ref())
@@ -758,6 +762,15 @@ pub async fn grant(
             return Err(V03Error::App(AppError::Forbidden(format!(
                 "{} already holds role {}; role changes use acl/change-role/0.3",
                 entry.subject, existing.role
+            ))));
+        }
+        // `claimBy` is set once, by the writer, when the entry is created;
+        // only `acl/swap-key` clears it (acl/_shared/0.5 CONVENTIONS §14).
+        if claim_by.is_some() {
+            return Err(V03Error::App(AppError::Conflict(format!(
+                "{} already has an entry; a claim deadline (claimBy) is set only when an entry \
+                 is created (VTI-CLT-014)",
+                entry.subject
             ))));
         }
         if handoff {
@@ -825,6 +838,7 @@ pub async fn grant(
             presentation_lifetime_secs: presentation_lifetime.flatten(),
             capabilities,
             handoff,
+            claim_by,
             purposes,
         },
         channel,
@@ -1214,6 +1228,21 @@ impl UpdateBody {
     /// Read the amendment out of a payload the dispatcher has already held to
     /// the published schema.
     pub fn from_payload(p: &Value) -> Result<Self, V03Error> {
+        // `claimBy` is set once, by the writer, at creation; no update sets,
+        // moves or clears it — only `acl/swap-key` does (acl/_shared/0.5
+        // CONVENTIONS §14 item 1). Named, even to clear it, is refused rather
+        // than ignored, so the caller learns that it cannot.
+        if p.get("ext")
+            .and_then(|e| e.get(vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER))
+            .is_some()
+        {
+            return Err(V03Error::App(AppError::Validation(format!(
+                "`{}` is set only when an entry is created; an update cannot set, move or clear \
+                 it — the subject clears it by rotating with acl/swap-key (VTI-CLT-014, \
+                 VTI-CLT-029)",
+                vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER
+            ))));
+        }
         /// `expiresAt` as chrono's serde read it: an RFC 3339 string, or `null`.
         #[derive(serde::Deserialize)]
         #[serde(transparent)]

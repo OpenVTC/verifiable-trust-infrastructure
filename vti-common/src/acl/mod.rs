@@ -1079,6 +1079,26 @@ pub struct AclEntry {
     /// this default).
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// Bootstrap claim deadline (`claimBy`, VTI-ACL-002, VTI-CLT-014), in
+    /// Unix-epoch seconds: the instant by which the subject must rotate the
+    /// entry onto an identifier its client minted (`acl/swap-key`,
+    /// VTI-CLT-025). Distinct from [`Self::expires_at`], the grant's
+    /// steady-state life, which the rotation preserves; the rotation clears
+    /// this (VTI-CLT-029).
+    ///
+    /// While it is set the entry writes no entry for any other subject
+    /// (VTI-ACL-053), and past it, uncleared, the entry confers nothing
+    /// (VTI-ACL-004) — a lapse, not a revocation (VTI-ACL-083). Set only by the
+    /// writer at creation; no update moves or clears it. `None` on an entry
+    /// with no claim window: one already rotated, one written before this
+    /// field existed, or one its writer decided will not rotate.
+    #[serde(
+        default,
+        rename = "claimBy",
+        alias = "claim_by",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub claim_by: Option<u64>,
     /// Consumer kind: Companion (user-driven) vs Service (headless). New in
     /// M1 (vault-credential-manager design). `#[serde(default)]` ⇒ pre-M1
     /// rows deserialise as `Service { Daemon }`.
@@ -1288,6 +1308,7 @@ impl AclEntry {
             created_at: crate::auth::session::now_epoch(),
             created_by: created_by.into(),
             expires_at: None,
+            claim_by: None,
             kind: ConsumerKind::default(),
             capabilities: Vec::new(),
             device: None,
@@ -1380,6 +1401,28 @@ impl AclEntry {
         self
     }
 
+    /// Set the bootstrap claim deadline (`claimBy`, VTI-CLT-014), unix
+    /// seconds. `None` is an entry with no claim window.
+    pub fn with_claim_by(mut self, claim_by: Option<u64>) -> Self {
+        self.claim_by = claim_by;
+        self
+    }
+
+    /// Whether this entry is an unclaimed bootstrap entry: it still carries a
+    /// `claimBy` deadline its subject has not cleared by rotation
+    /// (VTI-CLT-014, VTI-CLT-025). Such an entry writes no entry for any
+    /// subject but its own (VTI-ACL-053).
+    pub fn is_unclaimed(&self) -> bool {
+        self.claim_by.is_some()
+    }
+
+    /// Whether this entry has lapsed at its `claimBy` deadline without being
+    /// rotated (VTI-ACL-004). A lapse is a removal, not a revocation
+    /// (VTI-ACL-083): it leaves no revocation record.
+    pub fn is_past_claim_by(&self, now_unix: u64) -> bool {
+        self.claim_by.is_some_and(|deadline| now_unix >= deadline)
+    }
+
     /// Set the consumer kind (Companion vs Service).
     pub fn with_kind(mut self, kind: ConsumerKind) -> Self {
         self.kind = kind;
@@ -1461,13 +1504,19 @@ impl AclEntry {
         self
     }
 
-    /// Returns true if this entry has passed its configured `expires_at`.
-    /// Permanent entries (no `expires_at`) never expire.
+    /// Returns true if this entry confers no authority at `now_unix` because
+    /// of its time bounds (VTI-ACL-004): it has passed its `expires_at`, or it
+    /// is an unrotated bootstrap entry past its `claimBy` deadline. Permanent
+    /// entries (no `expires_at`, no `claimBy`) never expire.
+    ///
+    /// Every authorization decision reads this, so the claim deadline is
+    /// evaluated at each decision and not only when a session is established.
     pub fn is_expired(&self, now_unix: u64) -> bool {
-        match self.expires_at {
+        let past_expiry = match self.expires_at {
             Some(deadline) => now_unix >= deadline,
             None => false,
-        }
+        };
+        past_expiry || self.is_past_claim_by(now_unix)
     }
 
     /// Strong validator string suitable for the `ETag` response
@@ -4825,6 +4874,70 @@ mod tests {
         let entry: AclEntry = serde_json::from_str(legacy).expect("legacy shape must deserialize");
         assert_eq!(entry.did, "did:key:zLegacy");
         assert!(entry.expires_at.is_none(), "default to permanent");
+    }
+
+    /// VTI-ACL-002: a row written before `claimBy` existed reads with none,
+    /// and the member round-trips under exactly the name `claimBy`.
+    #[test]
+    fn vti_acl_002_claim_by_defaults_to_none_and_round_trips_as_claim_by() {
+        let legacy = r#"{
+            "did": "did:key:zLegacy", "role": "admin", "allowed_contexts": [],
+            "created_at": 1700000000, "created_by": "did:key:zSetup"
+        }"#;
+        let entry: AclEntry = serde_json::from_str(legacy).unwrap();
+        assert!(entry.claim_by.is_none() && !entry.is_unclaimed());
+        let v = serde_json::to_value(&entry).unwrap();
+        assert!(v.get("claimBy").is_none(), "absent stays absent: {v}");
+
+        let entry = entry.with_claim_by(Some(1_800_000_000));
+        let v = serde_json::to_value(&entry).unwrap();
+        assert_eq!(v["claimBy"], 1_800_000_000);
+        assert!(v.get("claim_by").is_none(), "one spelling only: {v}");
+        let back: AclEntry = serde_json::from_value(v).unwrap();
+        assert_eq!(back.claim_by, Some(1_800_000_000));
+    }
+
+    /// VTI-ACL-004, VTI-CLT-014: an unrotated bootstrap entry past `claimBy`
+    /// confers nothing, though its `expiresAt` is later or absent; before the
+    /// deadline it is live, and an entry with no `claimBy` is unaffected.
+    #[test]
+    fn vti_acl_004_an_unrotated_entry_past_claim_by_has_lapsed() {
+        let entry = sample_entry("did:key:zBoot", Role::Admin)
+            .with_claim_by(Some(100))
+            .with_expires_at(Some(10_000));
+        assert!(!entry.is_expired(99), "live before the claim deadline");
+        assert!(entry.is_expired(100), "lapsed at the claim deadline");
+        assert!(entry.is_past_claim_by(100));
+
+        let permanent = sample_entry("did:key:zBoot", Role::Admin).with_claim_by(Some(100));
+        assert!(
+            permanent.is_expired(100),
+            "a permanent bootstrap entry lapses at claimBy too"
+        );
+
+        let rotated = sample_entry("did:key:zLong", Role::Admin).with_expires_at(Some(10_000));
+        assert!(!rotated.is_expired(100), "no claimBy, no lapse");
+        assert!(rotated.is_expired(10_000), "expiresAt still holds");
+    }
+
+    /// VTI-ACL-004: `check_acl` refuses an entry past its claim deadline at
+    /// every decision, not only when a session is established.
+    #[tokio::test]
+    async fn vti_acl_004_check_acl_refuses_an_entry_past_claim_by() {
+        let (store, _dir) = temp_store();
+        let acl = store.keyspace("acl").unwrap();
+        let lapsed = sample_entry("did:key:zLapsed", Role::Admin).with_claim_by(Some(1));
+        store_acl_entry(&acl, &lapsed).await.unwrap();
+        assert!(check_acl(&acl, "did:key:zLapsed").await.is_err());
+        assert!(check_acl_entry(&acl, "did:key:zLapsed").await.is_err());
+
+        let pending =
+            sample_entry("did:key:zPending", Role::Admin).with_claim_by(Some(now_epoch() + 3600));
+        store_acl_entry(&acl, &pending).await.unwrap();
+        assert_eq!(
+            check_acl(&acl, "did:key:zPending").await.unwrap(),
+            Role::Admin
+        );
     }
 
     #[test]

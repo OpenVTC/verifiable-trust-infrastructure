@@ -3372,6 +3372,7 @@ mod tests {
             presentation_room_until: Default::default(),
             presentation_lifetime_secs: None,
             handoff: None,
+            claim_by: None,
             purposes: Default::default(),
             attestation_grants: Vec::new(),
             entry_id: Some(vti_common::acl::new_entry_id()),

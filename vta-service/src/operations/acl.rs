@@ -432,6 +432,52 @@ fn not_covered(did: &str, verb: &str) -> AppError {
     ))
 }
 
+/// Refuse a create or modify of another subject's entry by a caller whose own
+/// stored entry still carries a bootstrap claim deadline (VTI-ACL-053): until
+/// the caller rotates with `acl/swap-key` (VTI-CLT-025), which clears it,
+/// authority it writes could outlive its claim window. Evaluated against the
+/// stored entry, never a credential summarising it. The offline CLI principal
+/// has no stored entry and no claim window.
+fn refuse_unclaimed_writer(
+    auth: &AuthClaims,
+    caller: &AclEntry,
+    subject: &str,
+) -> Result<(), AppError> {
+    if caller.is_unclaimed() && subject != auth.did {
+        return Err(AppError::Forbidden(format!(
+            "writerUnclaimed: your entry ({}) is a bootstrap entry not yet claimed — rotate it              onto a key you minted with acl/swap-key first; until then it writes no entry for              another subject (VTI-ACL-053, VTI-CLT-014)",
+            auth.did
+        )));
+    }
+    Ok(())
+}
+
+/// Check a bootstrap claim deadline before it is written (VTI-CLT-014): in the
+/// future, so the entry is not born lapsed, and earlier than the entry's
+/// expiry where it has one, so the claim window sits inside the grant's life.
+pub fn validate_claim_by(
+    claim_by: Option<u64>,
+    expires_at: Option<u64>,
+    now: u64,
+) -> Result<(), AppError> {
+    let Some(claim_by) = claim_by else {
+        return Ok(());
+    };
+    if claim_by <= now {
+        return Err(AppError::Validation(format!(
+            "claimBy ({claim_by}) is not in the future; an entry whose claim window has already              closed would confer nothing (VTI-CLT-014)"
+        )));
+    }
+    if let Some(expires_at) = expires_at
+        && claim_by >= expires_at
+    {
+        return Err(AppError::Validation(format!(
+            "claimBy ({claim_by}) must be earlier than expiresAt ({expires_at}): the claim              window is the start of the grant's life, not past its end (VTI-CLT-014)"
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse an entry that would hold authority its writer does not (VTI-ACL-053,
 /// the general form of VTI-ACL-042 and VTI-ACL-071).
 ///
@@ -1118,6 +1164,7 @@ fn to_result_body(e: &AclEntry) -> CreateAclResultBody {
         // kebab-case ones a caller sends back, rather than a second spelling
         // invented here.
         handoff: e.handoff.is_some(),
+        claim_by: e.claim_by,
         capabilities: e
             .capabilities
             .iter()
@@ -1196,6 +1243,12 @@ pub struct CreateAclParams {
     /// expiry, a subject other than the caller, and a caller whose own entry
     /// carries no marker.
     pub handoff: bool,
+    /// Bootstrap claim deadline (`claimBy`, VTI-CLT-014), Unix-epoch seconds:
+    /// a short window for the subject to rotate the entry onto a key its
+    /// client minted (`acl/swap-key`), beside [`Self::expires_at`], the
+    /// grant's steady-state life, which the rotation keeps. Must be in the
+    /// future and earlier than `expires_at` where both are set.
+    pub claim_by: Option<u64>,
     /// What the subject may use what it reads for (VTI-ACL-100), within the
     /// caller's own purposes (VTI-ACL-107).
     pub purposes: PurposeScope,
@@ -1230,9 +1283,11 @@ pub async fn create_acl(
         presentation_lifetime_secs,
         capabilities,
         handoff,
+        claim_by,
         purposes,
     } = params;
     let did = did.as_str();
+    validate_claim_by(claim_by, expires_at, now_epoch())?;
 
     auth.require_manage()?;
     validate_role_assignment(auth, &role)?;
@@ -1279,6 +1334,7 @@ pub async fn create_acl(
         .with_label(label)
         .with_contexts(allowed_contexts)
         .with_expires_at(expires_at)
+        .with_claim_by(claim_by)
         .with_step_up_approver(step_up_approver)
         .with_step_up_require(step_up_require)
         .with_approve_scope(approve_scope)
@@ -1298,6 +1354,7 @@ pub async fn create_acl(
     // bounds the rest from the caller's own row (VTI-ACL-053), and its
     // purposes from the caller's (VTI-ACL-107).
     let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+    refuse_unclaimed_writer(auth, &me, did)?;
     validate_within_caller(auth, &me, &entry)?;
     validate_purposes_within_caller(&me, &entry.purposes)?;
     let entry = if handoff {
@@ -1546,6 +1603,7 @@ async fn update_acl_as(
             return Err(not_covered(did, "update"));
         }
         let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+        refuse_unclaimed_writer(auth, &me, did)?;
         let before = entry.clone();
 
         if let Some(ref role) = params.role {
@@ -1929,6 +1987,7 @@ async fn change_role_as(
         // A promotion raises the entry's capability ceiling with its role, so the
         // result is bounded by the caller's own, as a grant is (VTI-ACL-053).
         let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+        refuse_unclaimed_writer(auth, &me, subject)?;
         validate_within_caller(auth, &me, &entry)?;
         // A change of the grantee's role is a write of its entry by another
         // party, held to every grant the entry keeps (VTI-ACL-112).
@@ -2236,6 +2295,12 @@ pub async fn swap_acl_to(
     // granter's decision about the subject it was made for, and moving it to a
     // new subject would re-set it (VTI-ACL-054). Dropping it only narrows.
     entry.handoff = None;
+    // The rotation is the claim: it clears the bootstrap claim deadline
+    // (VTI-CLT-029, VTI-CLT-014) and keeps `expires_at`, so the entry now
+    // stands for its full steady-state life on the key the client minted.
+    // Clearing it only lifts the bootstrap entry's write bar and lapse; it
+    // widens no axis of authority.
+    let claimed = entry.claim_by.take();
 
     // One compare-and-move: the new row appears and the old one goes together,
     // and only while the old row is still exactly the entry checked above and
@@ -2277,6 +2342,7 @@ pub async fn swap_acl_to(
         new = %new_did,
         role = %entry.role,
         expires_at = ?entry.expires_at,
+        claimed = claimed.is_some(),
         "ACL entry swapped; authority preserved exactly (VTI-CLT-029)"
     );
     audit!(
@@ -4780,6 +4846,7 @@ mod tests {
             .with_allowed_keys(Some(keys(&["k-bridge"])))
             .with_approve_scope(ApproveScope::Contexts(vec!["vgi-bridge".into()]))
             .with_expires_at(Some(expires))
+            .with_claim_by(Some(now_epoch() + 600))
             .with_handoff(Some(unrestricted_marker("did:key:zEnroller")));
         store_acl_entry(&acl_ks, &original).await.unwrap();
         let auth = ctx_admin(&old_did, &["vgi-bridge"]);
@@ -4827,6 +4894,177 @@ mod tests {
             moved.handoff.is_none(),
             "a rotation must not carry the hand-off marker (VTI-ACL-054)"
         );
+        assert_eq!(
+            moved.claim_by, None,
+            "the rotation clears the bootstrap claim deadline (VTI-CLT-029)"
+        );
+        assert_eq!(
+            moved.entry_id, original.entry_id,
+            "the writer identity moves"
+        );
+    }
+
+    /// VTI-CLT-014: a grant stores the claim deadline beside the expiry, and
+    /// refuses one already past or not before the expiry.
+    #[tokio::test]
+    async fn vti_clt_014_a_grant_stores_claim_by_beside_expires_at() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let keys_ks = keys_ks_of(&_store);
+        seed_contexts(&contexts_ks, &["ctx-a"]).await;
+        let granter = seeded(&acl_ks, super_admin("did:key:zGranterClaim")).await;
+        let now = now_epoch();
+        let grant = |did: &str, claim_by: u64, expires_at: Option<u64>| CreateAclParams {
+            did: did.into(),
+            role: Role::Admin,
+            allowed_contexts: vec!["ctx-a".into()],
+            claim_by: Some(claim_by),
+            expires_at,
+            ..Default::default()
+        };
+        let body = create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &granter,
+            grant("did:key:zBootOk", now + 600, Some(now + 86_400)),
+            "test",
+        )
+        .await
+        .expect("granted");
+        assert_eq!(body.claim_by, Some(now + 600));
+        let stored = get_acl_entry(&acl_ks, "did:key:zBootOk")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.claim_by, Some(now + 600));
+        assert_eq!(stored.expires_at, Some(now + 86_400));
+
+        for (did, claim_by, expires_at) in [
+            ("did:key:zBootPast", now.saturating_sub(1), None),
+            ("did:key:zBootLate", now + 600, Some(now + 600)),
+        ] {
+            let err = create_acl(
+                &acl_ks,
+                &audit,
+                &keys_ks,
+                &contexts_ks,
+                &granter,
+                grant(did, claim_by, expires_at),
+                "test",
+            )
+            .await
+            .expect_err("refused");
+            assert!(matches!(err, AppError::Validation(_)), "{did}: {err:?}");
+            assert!(get_acl_entry(&acl_ks, did).await.unwrap().is_none());
+        }
+    }
+
+    /// VTI-ACL-053: an administrator whose own entry still carries `claimBy`
+    /// writes no entry for another subject — not a grant, not an update, not
+    /// a role change — until it rotates.
+    #[tokio::test]
+    async fn vti_acl_053_an_unclaimed_writer_writes_for_nobody_else() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let keys_ks = keys_ks_of(&_store);
+        seed_contexts(&contexts_ks, &["ctx-a"]).await;
+        let writer = "did:key:zUnclaimedWriter";
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry::new(writer, Role::Admin, "did:key:zEnroller")
+                .with_claim_by(Some(now_epoch() + 600)),
+        )
+        .await
+        .unwrap();
+        let auth = super_admin(writer);
+        seed_target(&acl_ks, "did:key:zOther", &["ctx-a"]).await;
+
+        let err = create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &auth,
+            CreateAclParams {
+                did: "did:key:zNewcomer".into(),
+                role: Role::Reader,
+                allowed_contexts: vec!["ctx-a".into()],
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .expect_err("an unclaimed writer cannot grant");
+        assert!(
+            matches!(&err, AppError::Forbidden(m) if m.contains("writerUnclaimed")),
+            "{err:?}"
+        );
+        assert!(
+            get_acl_entry(&acl_ks, "did:key:zNewcomer")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let err = update_acl(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &auth,
+            "did:key:zOther",
+            UpdateAclParams {
+                label: Some("renamed".into()),
+                ..no_change()
+            },
+            "test",
+        )
+        .await
+        .expect_err("an unclaimed writer cannot update another entry");
+        assert!(
+            matches!(&err, AppError::Forbidden(m) if m.contains("writerUnclaimed")),
+            "{err:?}"
+        );
+
+        let err = change_role(
+            &acl_ks,
+            &audit,
+            &auth,
+            "did:key:zOther",
+            "admin",
+            "reader",
+            None,
+            "test",
+        )
+        .await
+        .expect_err("an unclaimed writer cannot change another's role");
+        assert!(
+            matches!(&err, AppError::Forbidden(m) if m.contains("writerUnclaimed")),
+            "{err:?}"
+        );
+
+        // Once rotated (claimBy cleared), the same entry writes again.
+        vti_common::acl::modify_acl_entry(&acl_ks, writer, |e| {
+            e.claim_by = None;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &auth,
+            CreateAclParams {
+                did: "did:key:zNewcomer".into(),
+                role: Role::Reader,
+                allowed_contexts: vec!["ctx-a".into()],
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .expect("a claimed writer grants");
     }
 
     /// VTI-B173: concurrent creates of one DID. Each passed the absence check

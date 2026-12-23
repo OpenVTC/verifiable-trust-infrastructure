@@ -711,6 +711,15 @@ impl AclEntryResponse {
         )
     }
 
+    /// The entry's bootstrap claim deadline (`claimBy`, Unix-epoch seconds),
+    /// while its subject has not yet rotated it with `acl/swap-key`
+    /// (VTI-CLT-014). A value this build cannot read is reported as `None`.
+    pub fn claim_by(&self) -> Option<u64> {
+        crate::protocols::acl_management::entry::claim_by_from_ext(self.ext.as_ref())
+            .ok()
+            .flatten()
+    }
+
     /// Whether the entry carries an unexercised one-time hand-off marker
     /// (VTI-ACL-054).
     pub fn handoff(&self) -> bool {
@@ -874,6 +883,16 @@ pub struct CreateAclRequest {
     /// granter's own authority rather than by this entry's expiry. Requires an
     /// expiry. The provision-integration admin rollover needs it.
     pub handoff: bool,
+    /// Bootstrap claim deadline (`claimBy`, VTI-CLT-014), Unix-epoch seconds:
+    /// the instant by which the subject must rotate the entry onto a key its
+    /// client minted (`acl/swap-key`). Unrotated past it, the entry confers
+    /// nothing (VTI-ACL-004); until it is cleared, the entry writes no entry
+    /// for any other subject (VTI-ACL-053). Earlier than
+    /// [`expires_at`](Self::expires_at) where both are set; the rotation keeps
+    /// `expires_at` and clears this (VTI-CLT-029). `None` is an entry with no
+    /// claim window — one whose client will not rotate, which should then
+    /// carry a short `expires_at` instead.
+    pub claim_by: Option<u64>,
     /// What the subject may use the content it reads for (VTI-ACL-100):
     /// `any` by default. A grant to a software agent should list what its task
     /// needs instead (VTI-VTA-044); `any` never grants `modelTraining`.
@@ -930,7 +949,10 @@ impl CreateAclRequest {
                 require: self.step_up_require.clone(),
             });
         }
-        entry.ext = crate::protocols::acl_management::entry::handoff_into_ext(None, self.handoff);
+        entry.ext = crate::protocols::acl_management::entry::claim_by_into_ext(
+            crate::protocols::acl_management::entry::handoff_into_ext(None, self.handoff),
+            self.claim_by,
+        );
         entry
     }
 }
@@ -1047,9 +1069,17 @@ impl CreateAclRequest {
             allowed_keys: None,
             capabilities: Vec::new(),
             handoff: false,
+            claim_by: None,
             purposes: crate::acl::PurposeScope::Any,
             attestation_grants: Vec::new(),
         }
+    }
+
+    /// Give the entry a bootstrap claim deadline (`claimBy`, Unix-epoch
+    /// seconds). See [`CreateAclRequest::claim_by`].
+    pub fn claim_by(mut self, unix_secs: u64) -> Self {
+        self.claim_by = Some(unix_secs);
+        self
     }
 
     /// Grant the entry `sign-attestation` for each of these identities (DIDs),

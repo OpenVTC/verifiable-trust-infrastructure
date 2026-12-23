@@ -71,6 +71,52 @@ pub fn handoff_into_ext(ext: Option<Value>, handoff: bool) -> Option<Value> {
     Some(Value::Object(base))
 }
 
+/// The `ext` member that carries an entry's bootstrap claim deadline
+/// (`claimBy`, VTI-ACL-002, VTI-CLT-014) under the pinned `acl/*` versions,
+/// as an RFC 3339 instant.
+///
+/// AclEntry 0.5 (trust-tasks-tf #1663) makes `claimBy` a member of the entry
+/// itself; until that version is published and pinned, the pinned schemas are
+/// `additionalProperties: false`, so it rides the extension slot. It narrows
+/// authority — past it, unrotated, the entry confers nothing (VTI-ACL-004),
+/// and until it is cleared the entry writes for nobody else (VTI-ACL-053) — so
+/// carrying it in `ext` confers nothing (VTI-ACL-005).
+///
+/// Set only on a grant. The maintainer refuses it on an update; only
+/// `acl/swap-key` clears it.
+pub const CLAIM_BY_EXT_MEMBER: &str = "org.openvtc.claimBy";
+
+/// The claim deadline an `ext` object states, as Unix-epoch seconds.
+///
+/// Anything but an RFC 3339 string is an error rather than a guess: a deadline
+/// read as absent would leave a bootstrap entry with no claim window at all.
+pub fn claim_by_from_ext(ext: Option<&Value>) -> Result<Option<u64>, String> {
+    match ext.and_then(|e| e.get(CLAIM_BY_EXT_MEMBER)) {
+        None => Ok(None),
+        Some(Value::String(s)) => affinidi_time::parse_rfc3339(s)
+            .ok()
+            .map(|t| Some(to_epoch(t)))
+            .ok_or_else(|| format!("`{CLAIM_BY_EXT_MEMBER}` is not an RFC 3339 instant: {s}")),
+        Some(v) => Err(format!(
+            "`{CLAIM_BY_EXT_MEMBER}` must be an RFC 3339 string, found {v}"
+        )),
+    }
+}
+
+/// Put a claim deadline (Unix-epoch seconds) into an `ext` object, preserving
+/// anything else already there. `None` leaves `ext` as it is.
+pub fn claim_by_into_ext(ext: Option<Value>, claim_by: Option<u64>) -> Option<Value> {
+    let Some(rfc) = claim_by.and_then(to_rfc3339).map(until_text) else {
+        return ext;
+    };
+    let mut base = match ext {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    base.insert(CLAIM_BY_EXT_MEMBER.to_string(), Value::String(rfc));
+    Some(Value::Object(base))
+}
+
 /// Where an entry's room scope travels: the `ext` member `org.openvtc.rooms`,
 /// the rooms its subject may present or act in as the person.
 ///
@@ -576,7 +622,10 @@ impl AclEntry {
             // One extension member the VTA does author: the capability
             // narrowing. The framework has no vocabulary for it, and an
             // operator who cannot read a restriction back cannot verify it.
-            ext: handoff_into_ext(capabilities_into_ext(None, &r.capabilities), r.handoff),
+            ext: claim_by_into_ext(
+                handoff_into_ext(capabilities_into_ext(None, &r.capabilities), r.handoff),
+                r.claim_by,
+            ),
         }
     }
 
@@ -602,6 +651,29 @@ impl AclEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VTI-CLT-014: the claim deadline round-trips through `ext` as RFC 3339,
+    /// beside what `ext` already holds, and a malformed value is refused
+    /// rather than read as no deadline.
+    #[test]
+    fn vti_clt_014_claim_by_round_trips_through_ext() {
+        let ext = claim_by_into_ext(Some(serde_json::json!({"x.y": 1})), Some(1_800_000_000));
+        assert_eq!(
+            ext.as_ref().unwrap()[CLAIM_BY_EXT_MEMBER],
+            "2027-01-15T08:00:00Z"
+        );
+        assert_eq!(ext.as_ref().unwrap()["x.y"], 1);
+        assert_eq!(claim_by_from_ext(ext.as_ref()), Ok(Some(1_800_000_000)));
+        assert_eq!(claim_by_into_ext(None, None), None);
+        assert_eq!(claim_by_from_ext(None), Ok(None));
+        for bad in [
+            serde_json::json!(1_800_000_000),
+            serde_json::json!("tomorrow"),
+        ] {
+            let ext = serde_json::json!({ CLAIM_BY_EXT_MEMBER: bad });
+            assert!(claim_by_from_ext(Some(&ext)).is_err(), "{ext}");
+        }
+    }
 
     #[test]
     fn empty_approve_and_step_up_are_omitted_not_emitted() {
