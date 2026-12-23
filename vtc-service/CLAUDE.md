@@ -1588,7 +1588,12 @@ When adding a flow, add it here and a line to the root index.
   feedback_class`); `enrol` issues blind once per respondent (`fbiss:`), on an `anonymous` event
   through the anonymous door's `checked_attestation`; `anonymous/answer` verifies against the
   form's identity with `Binding { event_identity: form identity, event_id: formId, .. }` and
-  records the attestation carried before the answer changes. `show/0.2` (VTI-EVT-313) adds the
+  records the attestation carried before the answer changes. The floor is counted twice
+  (VTI-EVT-296): a form opens at the floor of **check-ins**, then takes no answer, and once
+  closed shows no results, while fewer **class credentials** than the floor are issued
+  (`feedback::below_issued_floor` over `issued_count`; the sweep freezes the count in
+  `Form::issued` before deleting `fbiss:`). The issued count is not yet shown with the form:
+  `FeedbackAnonymity` has no member for it. `show/0.2` (VTI-EVT-313) adds the
   community's class verification key and deployment to an anonymous form's `anonymity`, read
   from the same issuer `classes/show` answers from (`class_key` in the handler), via
   `Reader::class_key`; 0.1 is still answered without them, and `eventFeedback` opens with 0.2.
