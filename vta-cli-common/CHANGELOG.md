@@ -2,6 +2,47 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.91.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.90.0...vta-cli-common-v0.91.0) — 2026-12-23
+
+
+### Fixed
+
+- **vta-service**: A did:webvh's secrets bundle carries no update key ([#3469](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3469))
+- **vta-cli-common**: Show a posture preview's posture as the destination ([#3468](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3468))
+
+The preview's posture is the one the identity would declare once the plan
+  applies (vta/dids/posture/set Response), not its current one, so the
+  heading read 'hybrid → hybrid' for a classical DID moving to hybrid.
+
+- **vta-service**: Deliver the reply to a request that replaced the VTA's own keys ([#3451](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3451))
+
+A request that replaces this VTA's own keys (vta/dids/upgrade raising its
+  own identity, a posture change, a rotation or retirement of its own keys)
+  ends the mediator session it arrived on before its answer is sent: that
+  session was authenticated by a key now retired, and a retired key is used
+  for nothing, a session it opened included (VTI-KEY-125). The TSP and
+  DIDComm reply paths then refused to send on the ended session and dropped
+  the reply, so the caller (pnm did-mgmt dids upgrade) waited forever for the
+  outcome of a change already published.
+
+  Sending the reply on the old session first would itself be a use of the
+  retired key, so the reply is held instead: unsealed (the Trust Task
+  document, or the unpacked DIDComm message) in a bounded store on the
+  bridge (64 replies, ten-minute TTL), and the next session seals, signs and
+  sends it with the keys it holds, those of the version the caller resolves
+  (a verifier with the old document cached refreshes it on the failure,
+  VTI-KEY-134). Covers every own-identity key change, as all of them end the
+  session through the same path.
+
+  vta-sdk waits six minutes for a posture change or raise (was two), long
+  enough for the VTA to reconnect after the mediator's DID cache (300 s by
+  default) accepts its new key. pnm's dids upgrade and dids posture bound
+  each apply at 450 s and, when no answer comes, stop with a message that
+  the change may have been published and to check pnm health and the DID's
+  log, instead of hanging.
+
+
+
 ## [0.90.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.89.0...vta-cli-common-v0.90.0) — 2026-12-20
 
 
