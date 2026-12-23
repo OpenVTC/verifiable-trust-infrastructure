@@ -424,10 +424,23 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
             VtaError::UnsignedReply(msg) => {
                 eprintln!("{RED}\u{2717}{RESET} Unverified reply: {msg}");
             }
-            VtaError::Rejected { code, message, .. } => {
+            VtaError::Rejected {
+                code,
+                message,
+                details,
+            } => {
                 eprintln!("{RED}\u{2717}{RESET} Refused [{code}]: {message}");
-                if let Some(hint) = held_key_hint(code) {
+                // The code and the message: whether a `heldElsewhere` takes the
+                // acknowledgement is in the message (`held_key_hint`).
+                if let Some(hint) = held_key_hint(&format!("{code}: {message}")) {
                     eprintln!("  {hint}");
+                    if let Some(safe) = details
+                        .as_ref()
+                        .and_then(|d| d.get("safeSequence"))
+                        .and_then(|s| s.as_str())
+                    {
+                        eprintln!("  Safe sequence: {safe}");
+                    }
                 }
                 if let Some(fix) = vta_sdk::client::webs_refusal_fix(vta_err) {
                     eprintln!("  {DIM}{fix}{RESET}");
@@ -750,7 +763,18 @@ fn held_key_hint(body: &str) -> Option<&'static str> {
              (`vta contexts reprovision`) and restart both.",
         );
     }
-    if body.contains("vta/dids:lastKeyOfRole") {
+    // `heldElsewhere` for a change no acknowledgement overrides — a §22
+    // version that does not declare `lastKeyOfRole` (`upgrade/1.5` with
+    // `previousKeys: revoke`) answers it for the last key of a role — is told
+    // as that, never offered the override (VTI-KEY-230, §22.4).
+    let no_override = crate::commands::did_raise::NO_OVERRIDE_MARKERS
+        .iter()
+        .any(|m| body.contains(m));
+    if body.contains("vta/dids:lastKeyOfRole")
+        || (no_override
+            && (body.contains("vta/dids:heldElsewhere")
+                || body.contains("vta/webvh:heldElsewhere")))
+    {
         return Some(
             "Add a second key to the role first and let the holder load it, then revoke; \
              there is no online override for the last key.",
@@ -760,7 +784,8 @@ fn held_key_hint(body: &str) -> Option<&'static str> {
         return Some(
             "Re-deliver the keys to the holder right after the change (`vta contexts \
              reprovision`), or, if you accept the break, re-send with \
-             `acknowledgeHolderBreak: true` (the SDK's `acknowledge_holder_break`; \
+             `acknowledgeHolderBreak: true` (`--acknowledge-holder-break` on `dids \
+             upgrade` and `dids posture`; the SDK's `acknowledge_holder_break`; \
              ext[\"org.openvtc.holder-break\"] = {\"acknowledge\": true} on a VTA \
              before vta/dids/_shared/0.6).",
         );
@@ -1092,6 +1117,29 @@ mod tests {
             assert!(hint.contains("no online override"), "{code}");
         }
         assert!(held_key_hint("context already exists").is_none());
+    }
+
+    /// VTI-KEY-230, §22.4: `upgrade/1.5` answers `heldElsewhere` for a raise
+    /// with `previousKeys: revoke` on a held DID — the last key of every role
+    /// — and no acknowledgement overrides it, so the hint offers none.
+    #[test]
+    fn a_held_elsewhere_refusal_for_the_last_key_offers_no_override() {
+        let last_key = "vta/dids:heldElsewhere: did:webvh:x's keys are held outside this VTA \
+                        (provisioned), and the raise revokes ...: it would leave the holder no \
+                        key of that type in the role (VTI-KEY-230). Add a second key ... There \
+                        is no online path: stop the VTA ...";
+        let hint = held_key_hint(last_key).unwrap();
+        assert!(!hint.contains("acknowledgeHolderBreak"), "{hint}");
+        assert!(!hint.contains("holder-break"), "{hint}");
+        assert!(hint.contains("no online override"), "{hint}");
+        let planned = "vta/dids:heldElsewhere: did:webvh:x's keys are held outside this VTA \
+                       (provisioned), and the raise replaces ...; To proceed anyway, re-send \
+                       with `acknowledgeHolderBreak: true` (VTI-KEY-233)";
+        assert!(
+            held_key_hint(planned)
+                .unwrap()
+                .contains("acknowledgeHolderBreak")
+        );
     }
 
     /// The live case: a persona-signed room request from a VTA that can only
