@@ -177,6 +177,15 @@ pub struct UpgradeRequest {
     /// `vta/dids/_shared/0.6` §22.5): audited by the VTA, and never honoured
     /// for its own transport or with `previous_keys: revoke`.
     pub acknowledge_holder_break: bool,
+    /// From level 1: the roles and algorithms to mint (`layout`, CONVENTIONS
+    /// §4) — for example `operational` `[ed25519, mldsa65]` and `messaging`
+    /// `[x25519, mlkem768x25519, mlkem1024]` for a hybrid post-quantum
+    /// identity. It names `operational` and `messaging`, and never `update`
+    /// or `authenticator`. `None` takes the VTA's default: one `attestation`
+    /// and one `operational` key of the level-1 key's algorithm and one
+    /// `x25519` `messaging` key. Sent as given to 1.5; a VTA answering only
+    /// 1.3 refuses an algorithm 1.3 cannot name (`mlkem768x25519`).
+    pub layout: Option<Vec<dids::upgrade::v1_5::RoleLayout>>,
 }
 
 impl UpgradeRequest {
@@ -191,6 +200,7 @@ impl UpgradeRequest {
             preview_id: None,
             reason: None,
             acknowledge_holder_break: false,
+            layout: None,
         }
     }
 
@@ -203,6 +213,9 @@ impl UpgradeRequest {
         let o = p.as_object_mut().expect("an object");
         if let Some(t) = &self.compromised_since {
             o.insert("compromisedSince".into(), json!(t));
+        }
+        if let Some(layout) = &self.layout {
+            o.insert("layout".into(), json!(layout));
         }
         if let Some(v) = &self.expected_version_id {
             o.insert("expectedVersionId".into(), json!(v));
@@ -619,6 +632,7 @@ mod upgrade_tests {
             "reason",
             "expectedVersionId",
             "acknowledgeHolderBreak",
+            "layout",
         ] {
             assert!(payload.get(absent).is_none(), "{absent}: {payload}");
         }
@@ -645,6 +659,41 @@ mod upgrade_tests {
             let parsed = serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_5::Payload>(p);
             parsed.expect("the payload is a valid upgrade/1.5 payload");
         }
+    }
+
+    /// A raise with a layout and the acknowledgement — a held service DID
+    /// (the did-hosting service's) raised to hybrid post-quantum keys: the
+    /// layout goes out as 1.5's `layout`, role by role and in order, beside
+    /// `acknowledgeHolderBreak`, and reads as 1.5's payload.
+    #[tokio::test]
+    async fn an_upgrade_sends_its_layout_beside_the_acknowledgement() {
+        use vti_specs::vta::dids::upgrade::v1_5::RoleLayout;
+        let sink = Arc::new(RecordingSink::new());
+        let client = crate::client::VtaClient::loopback(sink.clone());
+
+        let layout: Vec<RoleLayout> = serde_json::from_value(serde_json::json!([
+            { "role": "operational", "algorithms": ["ed25519", "mldsa65"] },
+            { "role": "messaging", "algorithms": ["x25519", "mlkem768x25519", "mlkem1024"] },
+        ]))
+        .unwrap();
+        let mut request = UpgradeRequest::new("did:webvh:scid:h.example", 2, "keep");
+        request.layout = Some(layout);
+        request.acknowledge_holder_break = true;
+        request.dry_run = true;
+        let _ = client.upgrade_did(&request).await;
+        let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
+        assert_eq!(uri, crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5);
+        assert_eq!(payload["acknowledgeHolderBreak"], true);
+        assert_eq!(
+            payload["layout"],
+            serde_json::json!([
+                { "role": "operational", "algorithms": ["ed25519", "mldsa65"] },
+                { "role": "messaging", "algorithms": ["x25519", "mlkem768x25519", "mlkem1024"] },
+            ]),
+            "{payload}"
+        );
+        serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_5::Payload>(payload)
+            .expect("the payload is a valid upgrade/1.5 payload");
     }
 
     /// A sink standing in for a VTA from before `vta/dids/_shared/0.6` §22:

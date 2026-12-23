@@ -618,6 +618,137 @@ mod tests {
         }
     }
 
+    /// `dids upgrade --layout … --acknowledge-holder-break`: the raise of a
+    /// held service DID (did-hosting's) to hybrid post-quantum keys. The
+    /// layout is read role by role against `vta-key-roles`' registry; a role a
+    /// raise does not mint, or an algorithm its role cannot take, is refused
+    /// before anything is sent.
+    #[test]
+    fn dids_upgrade_takes_a_layout_and_the_holder_break_acknowledgement() {
+        use crate::cli::{DidMgmtCommands, DidMgmtDidCommands};
+        let cli = parse(&[
+            "pnm",
+            "did-mgmt",
+            "dids",
+            "upgrade",
+            "--did",
+            "did:webvh:x:h.example",
+            "--layout",
+            "operational=ed25519,mldsa65",
+            "messaging=x25519,mlkem768x25519,mlkem1024",
+            "--acknowledge-holder-break",
+            "--reason",
+            "hybrid",
+        ]);
+        let Commands::DidMgmt {
+            command:
+                DidMgmtCommands::Dids {
+                    command:
+                        DidMgmtDidCommands::Upgrade {
+                            layout,
+                            acknowledge_holder_break,
+                            reason,
+                            ..
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("not `did-mgmt dids upgrade`");
+        };
+        assert!(acknowledge_holder_break);
+        assert_eq!(reason.as_deref(), Some("hybrid"));
+        assert_eq!(
+            serde_json::to_value(&layout).unwrap(),
+            serde_json::json!([
+                { "role": "operational", "algorithms": ["ed25519", "mldsa65"] },
+                { "role": "messaging", "algorithms": ["x25519", "mlkem768x25519", "mlkem1024"] },
+            ])
+        );
+
+        let bare = parse(&[
+            "pnm",
+            "did-mgmt",
+            "dids",
+            "upgrade",
+            "--did",
+            "did:webvh:x:h.example",
+        ]);
+        let Commands::DidMgmt {
+            command:
+                DidMgmtCommands::Dids {
+                    command:
+                        DidMgmtDidCommands::Upgrade {
+                            layout,
+                            acknowledge_holder_break,
+                            ..
+                        },
+                },
+        } = bare.command
+        else {
+            panic!("not `did-mgmt dids upgrade`");
+        };
+        assert!(layout.is_empty(), "no layout: the VTA's default");
+        assert!(!acknowledge_holder_break, "never acknowledged by default");
+
+        for bad in [
+            "operational=x25519",
+            "messaging=ed25519",
+            "update=ed25519",
+            "authenticator=ed25519",
+            "operational",
+            "operational=rsa",
+        ] {
+            let argv = [
+                "pnm",
+                "did-mgmt",
+                "dids",
+                "upgrade",
+                "--did",
+                "did:webvh:x:h.example",
+                "--layout",
+                bad,
+            ];
+            assert!(
+                Cli::try_parse_from(argv).is_err(),
+                "--layout {bad} should not parse"
+            );
+        }
+    }
+
+    /// `dids posture --acknowledge-holder-break`, off unless given.
+    #[test]
+    fn dids_posture_takes_the_holder_break_acknowledgement() {
+        use crate::cli::{DidMgmtCommands, DidMgmtDidCommands};
+        for (extra, expected) in [(None, false), (Some("--acknowledge-holder-break"), true)] {
+            let mut argv = vec![
+                "pnm",
+                "did-mgmt",
+                "dids",
+                "posture",
+                "--did",
+                "did:webvh:x:h.example",
+                "hybrid",
+            ];
+            argv.extend(extra);
+            let Commands::DidMgmt {
+                command:
+                    DidMgmtCommands::Dids {
+                        command:
+                            DidMgmtDidCommands::Posture {
+                                posture,
+                                acknowledge_holder_break,
+                                ..
+                            },
+                    },
+            } = parse(&argv).command
+            else {
+                panic!("not `did-mgmt dids posture`");
+            };
+            assert_eq!(posture, "hybrid");
+            assert_eq!(acknowledge_holder_break, expected, "{argv:?}");
+        }
+    }
+
     /// Every `pnm hcp` governance command parses, `--json` included, and
     /// the context-sources flags hold together.
     #[test]

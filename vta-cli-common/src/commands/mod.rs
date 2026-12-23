@@ -16,6 +16,7 @@ pub mod contexts;
 pub mod cred_vault;
 pub mod credentials;
 pub mod device;
+pub mod did_raise;
 pub mod did_templates;
 pub mod dids;
 pub mod elections;

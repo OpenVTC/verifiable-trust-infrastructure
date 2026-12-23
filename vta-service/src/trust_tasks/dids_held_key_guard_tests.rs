@@ -444,6 +444,71 @@ async fn section_22_a_raise_of_a_held_did_is_refused_with_the_declared_code() {
     declared(&b, "vta/dids:wouldStrandTransport");
 }
 
+/// A service DID the VTA provisioned — the did-hosting service's — raised to
+/// level 2 with hybrid post-quantum keys: `vta/dids/upgrade/1.5` with a
+/// `layout` and the typed `acknowledgeHolderBreak`, as `pnm did-mgmt dids
+/// upgrade --layout … --acknowledge-holder-break` sends it. The VTA owns the
+/// DID (it holds the update and pre-rotation keys, VTI-KEY-226) and the
+/// service holds its operating keys (VTI-KEY-227), so the raise is refused
+/// without the acknowledgement (VTI-KEY-233) and applied with it, minting
+/// every algorithm the layout names in its role, and audited.
+#[tokio::test]
+async fn vti_key_233_a_held_service_did_is_raised_with_a_hybrid_layout_when_acknowledged() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    provisioned(&h, &did).await;
+    let raise = json!({
+        "did": did,
+        "toLevel": 2,
+        "previousKeys": "retire",
+        "layout": [
+            { "role": "attestation", "algorithms": ["ed25519", "mldsa65"] },
+            { "role": "operational", "algorithms": ["ed25519", "mldsa65"] },
+            { "role": "messaging", "algorithms": ["x25519", "mlkem768x25519", "mlkem1024"] },
+        ],
+    });
+
+    let b = call_as(&h, &sa, UPGRADE_1_5, dry(raise.clone())).await;
+    declared(&b, "vta/dids:heldElsewhere");
+    assert_eq!(holder_breaks(&h).await, 0);
+
+    let (preview, applied) = h
+        .through(&sa, typed(raise), |p| call_as(&h, &sa, UPGRADE_1_5, p))
+        .await;
+    assert_eq!(applied["outcome"], "applied", "{applied}");
+    assert_eq!(applied["assuranceLevel"], 2, "{applied}");
+    let minted: Vec<(String, String)> = preview["preview"]["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some((
+                c["role"].as_str()?.to_string(),
+                c["keyType"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    for (role, key_type) in [
+        ("attestation", "ed25519"),
+        ("attestation", "mldsa65"),
+        ("operational", "ed25519"),
+        ("operational", "mldsa65"),
+        ("messaging", "x25519"),
+        ("messaging", "mlkem768x25519"),
+        ("messaging", "mlkem1024"),
+    ] {
+        assert!(
+            minted.iter().any(|(r, k)| r == role && k == key_type),
+            "{role} {key_type} not in the plan: {preview}"
+        );
+    }
+    assert!(
+        holder_breaks(&h).await >= 1,
+        "every acknowledged use is audited"
+    );
+}
+
 /// §22.5 at `vta/dids/keys/retire/1.5`: the declared code, the typed
 /// acknowledgement, and `wouldStrandTransport` on the mediator's DID.
 #[tokio::test]

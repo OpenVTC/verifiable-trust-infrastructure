@@ -760,7 +760,8 @@ fn held_key_hint(body: &str) -> Option<&'static str> {
         return Some(
             "Re-deliver the keys to the holder right after the change (`vta contexts \
              reprovision`), or, if you accept the break, re-send with \
-             `acknowledgeHolderBreak: true` (the SDK's `acknowledge_holder_break`; \
+             `acknowledgeHolderBreak: true` (`--acknowledge-holder-break` on `dids \
+             upgrade` and `dids posture`; the SDK's `acknowledge_holder_break`; \
              ext[\"org.openvtc.holder-break\"] = {\"acknowledge\": true} on a VTA \
              before vta/dids/_shared/0.6).",
         );
