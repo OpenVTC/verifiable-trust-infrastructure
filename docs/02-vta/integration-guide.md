@@ -384,8 +384,11 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > capability), as an export audited under that authority, with the DID's
 > active keys alone. Sealed, so it is also served over HTTPS.
 >
-> Retiring keys are withheld: this VTA does not yet record the `holdUntil` a
-> retiring key would be released with.
+> Retiring keys (a rotation's predecessor after its switch, or a key a change
+> being published removes) are withheld: this VTA does not yet record the
+> `holdUntil` a retiring key would be released with. A planned rotation's
+> staged successor goes to the holder of record, as `state: staged`, so it
+> holds the key before the switch.
 
 - Granting it needs an unrestricted administrator, and it is held only by an
   entry acting in exactly one context. A later change to that entry's act

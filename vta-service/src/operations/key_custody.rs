@@ -104,7 +104,64 @@ pub async fn derive_record_key(
         Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
         None => None,
     };
-    derive_with_base(keys_ks, engine, audit_sink, actor, record, base, channel).await
+    derive_with_base(
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::Strict,
+    )
+    .await
+}
+
+/// [`derive_record_key`] for the one door that may take a planned rotation's
+/// `staged` successor: delivering it to the identity's holder of record under
+/// `vta/contexts/secrets/2.0` (CONVENTIONS §10.2, §22.3: the holder holds the
+/// successor before the switch, so a holder restarting before it fetches it
+/// again, as `state: staged`). Every other condition of [`derive_record_key`]
+/// holds, and a key in any other scheduled state — `retiring`, `retired` — is
+/// refused as there. Crate-private: reached only through
+/// `keys::release_under_context_secrets_release`, after the release decision
+/// established that the requester is the holder of record.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn derive_staged_record_key_for_holder(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    record: &KeyRecord,
+    channel: &str,
+) -> Result<RecordKey, AppError> {
+    let base = match record.context_id.as_deref() {
+        Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
+        None => None,
+    };
+    derive_with_base(
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::StagedSuccessorToHolder,
+    )
+    .await
+}
+
+/// Which keys a derivation takes as in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InForce {
+    /// Every rule of [`require_key_in_force`].
+    Strict,
+    /// As `Strict`, except that a planned rotation's successor before its
+    /// switch (`staged`) is admitted: only for delivery to the identity's
+    /// holder of record (see [`derive_staged_record_key_for_holder`]).
+    StagedSuccessorToHolder,
 }
 
 /// One key's context as key custody reads it for a signature: the effective
@@ -184,7 +241,17 @@ pub async fn derive_record_key_in(
         .await;
     };
     let base = context.base_path.clone();
-    derive_with_base(keys_ks, engine, audit_sink, actor, record, base, channel).await
+    derive_with_base(
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::Strict,
+    )
+    .await
 }
 
 /// [`derive_record_key`] for an offline command: the daemon stopped and the
@@ -229,6 +296,7 @@ pub async fn derive_record_key_offline(
 }
 
 /// Rule 6 against a base path key custody itself read.
+#[allow(clippy::too_many_arguments)]
 async fn derive_with_base(
     keys_ks: &KeyspaceHandle,
     engine: &KeyEngine,
@@ -237,6 +305,7 @@ async fn derive_with_base(
     record: &KeyRecord,
     base: Option<String>,
     channel: &str,
+    in_force: InForce,
 ) -> Result<RecordKey, AppError> {
     let authorized = match custody::authorize_record_derivation(record, base.as_deref()) {
         Ok(a) => a,
@@ -264,7 +333,15 @@ async fn derive_with_base(
             record.key_id
         )));
     }
-    require_key_in_force(keys_ks, audit_sink, actor, &record.key_id, channel).await?;
+    require_key_in_force_as(
+        keys_ks,
+        audit_sink,
+        actor,
+        &record.key_id,
+        channel,
+        in_force,
+    )
+    .await?;
     authorized.load(keys_ks, engine).await
 }
 
@@ -1425,7 +1502,19 @@ pub async fn require_key_in_force(
     key_id: &str,
     channel: &str,
 ) -> Result<(), AppError> {
-    let reason = match key_out_of_force(keys_ks, key_id).await {
+    require_key_in_force_as(keys_ks, audit_sink, actor, key_id, channel, InForce::Strict).await
+}
+
+/// [`require_key_in_force`] under `in_force` (see [`InForce`]).
+pub(crate) async fn require_key_in_force_as(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+    in_force: InForce,
+) -> Result<(), AppError> {
+    let reason = match key_out_of_force_as(keys_ks, key_id, in_force).await {
         Some(reason) => reason,
         None => match own_refused_material(keys_ks, key_id).await {
             None => return Ok(()),
@@ -2128,6 +2217,15 @@ pub async fn refuse_retired_path(
 
 /// Why `key_id` is out of force, if it is (see [`require_key_in_force`]).
 pub async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
+    key_out_of_force_as(keys_ks, key_id, InForce::Strict).await
+}
+
+/// [`key_out_of_force`] under `in_force` (see [`InForce`]).
+async fn key_out_of_force_as(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+    in_force: InForce,
+) -> Option<String> {
     match keys_ks
         .get::<KeyRecord>(crate::keys::store_key(key_id))
         .await
@@ -2169,6 +2267,13 @@ pub async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<
     }
     match crate::operations::dids::role_keys::schedule(keys_ks, key_id).await {
         Ok(None) => None,
+        Ok(Some(schedule))
+            if in_force == InForce::StagedSuccessorToHolder
+                && schedule.state_at(crate::clock::now_secs())
+                    == vta_key_roles::rotate::ScheduledState::Staged =>
+        {
+            None
+        }
         Ok(Some(schedule)) => vta_key_roles::rotate::check_schedule(
             &schedule,
             vta_key_roles::key_use::KeyUse::GeneralSigning,

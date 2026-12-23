@@ -4,6 +4,7 @@
 //! [`InternalAuthority`]: crate::operations::internal_authority::InternalAuthority
 
 use super::*;
+use crate::operations::key_custody::InForce;
 
 /// How the channel a released private key travels over protects it — stated
 /// by the caller of [`get_key_secret`], because only the transport knows.
@@ -292,6 +293,7 @@ pub async fn export_key_secret_in(
         channel.audit_channel(),
         None,
         contexts,
+        InForce::Strict,
     )
     .await
 }
@@ -321,6 +323,7 @@ pub(crate) async fn release_under_context_secrets_release(
     channel: &str,
     detail: &str,
     contexts: &crate::operations::key_custody::CustodyContexts,
+    staged: bool,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
     release_key_secret(
         keys_ks,
@@ -333,6 +336,14 @@ pub(crate) async fn release_under_context_secrets_release(
         channel,
         Some(detail),
         Some(contexts),
+        // A planned rotation's `staged` successor goes to the holder of
+        // record alone, which the release decision established (CONVENTIONS
+        // §10.2, §22.3); every other door refuses it.
+        if staged {
+            InForce::StagedSuccessorToHolder
+        } else {
+            InForce::Strict
+        },
     )
     .await
 }
@@ -372,6 +383,7 @@ pub(crate) async fn release_under_key_export(
         channel,
         Some(detail),
         Some(contexts),
+        InForce::Strict,
     )
     .await
 }
@@ -415,6 +427,7 @@ pub(crate) async fn release_key_secret(
     channel: &str,
     detail: Option<&str>,
     contexts: Option<&crate::operations::key_custody::CustodyContexts>,
+    in_force: InForce,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
     // From here on, the key as stored: a name the caller gave may have resolved
@@ -431,8 +444,8 @@ pub(crate) async fn release_key_secret(
         ))));
     }
     // Nor one a planned rotation holds out of use (VTI-KEY-122, VTI-KEY-125).
-    crate::operations::key_custody::require_key_in_force(
-        keys_ks, audit, &auth.did, key_id, channel,
+    crate::operations::key_custody::require_key_in_force_as(
+        keys_ks, audit, &auth.did, key_id, channel, in_force,
     )
     .await?;
 
@@ -538,16 +551,32 @@ pub(crate) async fn release_key_secret(
                 )
                 .await?;
             }
-            let key = crate::operations::key_custody::derive_record_key(
-                contexts_ks,
-                keys_ks,
-                engine,
-                audit,
-                &auth.did,
-                &record,
-                channel,
-            )
-            .await?;
+            let key = match in_force {
+                InForce::StagedSuccessorToHolder => {
+                    crate::operations::key_custody::derive_staged_record_key_for_holder(
+                        contexts_ks,
+                        keys_ks,
+                        engine,
+                        audit,
+                        &auth.did,
+                        &record,
+                        channel,
+                    )
+                    .await?
+                }
+                InForce::Strict => {
+                    crate::operations::key_custody::derive_record_key(
+                        contexts_ks,
+                        keys_ks,
+                        engine,
+                        audit,
+                        &auth.did,
+                        &record,
+                        channel,
+                    )
+                    .await?
+                }
+            };
             let (public, private) = key.multibase_pair()?;
             (public, (*private).clone())
         }

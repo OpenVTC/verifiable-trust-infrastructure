@@ -1045,9 +1045,10 @@ async fn read_did_document(deps: &ExportDeps<'_>, did: &str) -> Result<DidDocume
 
 /// The keys of `did` among `records` that the answer carries, and the DID's
 /// key state (what `bundleVersion` follows), for a requester that is
-/// (`holder`) or is not its holder of record. Revoked records, retiring keys
-/// (held out of force by a pending retirement, whose `holdUntil` this node
-/// does not record), staged role keys for a requester that is not a holder of
+/// (`holder`) or is not its holder of record. Revoked and retired records,
+/// retiring keys (a rotation's predecessor past its switch, or a key a pending
+/// retirement removes, whose `holdUntil` this node does not record), staged
+/// role keys for a requester that is not a holder of
 /// record, and `attestation` and `update` keys are left out without refusing
 /// (VTI-CTX-033 item 4, VTI-CTX-034). The state is the same whoever asks: every
 /// record of the DID's keys, its status, key, and whether it is retiring or
@@ -1081,10 +1082,32 @@ async fn scan_keys(
             fingerprint.push(format!("{kid}|{:?}", record.status));
             continue;
         }
+        // A key's place in a planned rotation (CONVENTIONS §8, §10.2): a
+        // predecessor past its `overlapUntil` is `retired`, withdrawn like a
+        // revoked one; one past its switch is `retiring`, and a successor
+        // before its switch is `staged`.
+        let scheduled = match crate::operations::dids::role_keys::schedule(
+            deps.keys_ks,
+            &record.key_id,
+        )
+        .await
+        {
+            Ok(s) => s.map(|s| s.state_at(crate::clock::now_secs())),
+            Err(_) => return Err(("schedule-unreadable", record.key_id.clone())),
+        };
+        use vta_key_roles::rotate::ScheduledState;
+        if scheduled == Some(ScheduledState::Retired) {
+            fingerprint.push(format!("{kid}|retired"));
+            continue;
+        }
         // A retiring key is not withdrawn until its `holdUntil`, which this
         // node does not record: it keeps the DID from `failedPrecondition`,
         // and is withheld (conservatively) rather than released.
         withdrawn_only = false;
+        if scheduled == Some(ScheduledState::Retiring) {
+            fingerprint.push(format!("{kid}|retiring|{}", record.public_key));
+            continue;
+        }
         match crate::operations::dids::role_keys::retirement_pending(deps.keys_ks, &record.key_id)
             .await
         {
@@ -1117,10 +1140,11 @@ async fn scan_keys(
             .map(|(_, pk)| pk.clone().unwrap_or_default());
         // A role key of the identity not yet in its document is staged: only
         // a holder of record takes it.
-        let staged = published.is_none()
-            && role_binding
-                .as_ref()
-                .is_some_and(|b| doc.log_did.as_deref() == Some(b.did.as_str()));
+        let staged = scheduled == Some(ScheduledState::Staged)
+            || (published.is_none()
+                && role_binding
+                    .as_ref()
+                    .is_some_and(|b| doc.log_did.as_deref() == Some(b.did.as_str())));
         fingerprint.push(format!(
             "{kid}|{}|{}",
             if staged { "staged" } else { "active" },
@@ -1492,13 +1516,20 @@ async fn plan_held_log(
                 .await);
         }
         // Item 4: in force — not held by a rotation, a retirement or a
-        // room's end.
-        if crate::operations::key_custody::require_key_in_force(
+        // room's end. A planned rotation's `staged` successor is in force for
+        // its holder of record alone (CONVENTIONS §10.2, §22.3), which is the
+        // only requester a staged candidate reaches.
+        if crate::operations::key_custody::require_key_in_force_as(
             deps.keys_ks,
             deps.audit,
             &auth.did,
             key_id,
             binding,
+            if c.staged {
+                crate::operations::key_custody::InForce::StagedSuccessorToHolder
+            } else {
+                crate::operations::key_custody::InForce::Strict
+            },
         )
         .await
         .is_err()
@@ -1578,9 +1609,13 @@ async fn plan_held_log(
 /// `failedPrecondition`, `notReleasable`, in its order) and its key set:
 /// the DID's `active` keys alone, never a staged or retiring one, since the
 /// caller is not the DID's holder of record by an entry. Sealed, so not
-/// refused over a binding confidential hop by hop (2.0 *Security*: the seal,
-/// not the channel, protects the keys); each key is audited under that binding
-/// as a sealed export.
+/// refused over a binding confidential hop by hop: `vta/contexts/secrets/2.0`
+/// *Security* says the channel "is no longer what protects the keys, so a
+/// recipient **MAY** serve this version over a binding that is confidential
+/// only hop by hop" (a recipient SHOULD prefer one confidential end to end).
+/// VTI-CTX-035's end-to-end requirement is the capability's alone, and 1.x's
+/// refusal of HTTPS (`keys::export_key_secret_in`) exists because 1.x carries
+/// keys in the clear. Each key is audited under the binding it arrived on.
 pub async fn authorize_key_export(
     deps: &ExportDeps<'_>,
     auth: &AuthClaims,
@@ -1737,6 +1772,7 @@ pub async fn deliver(
                     &plan.binding,
                     &detail,
                     &plan.contexts,
+                    key.staged,
                 )
                 .await
             }

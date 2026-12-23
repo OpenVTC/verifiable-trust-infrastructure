@@ -2392,3 +2392,178 @@ async fn vti_ctx_035_v2_a_state_changed_before_commit_raises_nothing() {
     assert_eq!(b["payload"]["bundleVersion"], json!(2), "{b}");
     assert!(v2_key_ids(&open_v2(&b, &secret)).contains(&vm(&did, "key-9")));
 }
+
+/// Write `key_id`'s place in a planned rotation of `did`.
+async fn schedule(h: &H, did: &str, key_id: &str, side: &str, switch_at: i64, overlap_until: i64) {
+    h.state
+        .keys_ks
+        .insert_raw(
+            format!(
+                "{}{key_id}",
+                crate::operations::dids::role_keys::SCHEDULE_PREFIX
+            ),
+            serde_json::to_vec(&json!({
+                "keyId": key_id,
+                "did": did,
+                "role": "operational",
+                "rotationId": "rotation-1",
+                "side": side,
+                "counterpart": vm(did, "key-0"),
+                "startedInVersionId": "1-Qm",
+                "cacheHorizonAt": switch_at,
+                "switchAt": switch_at,
+                "overlapUntil": overlap_until,
+                "autoRetire": false,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+/// A planned rotation in progress refuses nothing (CONVENTIONS §10.2, §22.3):
+/// its `staged` successor goes to the holder of record as `state: staged`, its
+/// `retiring` predecessor is withheld (no `holdUntil` is recorded yet), and an
+/// export under `key-export` takes the `active` keys alone, never an internal
+/// error.
+#[tokio::test]
+async fn vti_ctx_034_v2_a_planned_rotation_in_progress_refuses_nothing() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    let staged = stage_key(&h, &did).await;
+    let now = crate::clock::now_secs();
+    schedule(
+        &h,
+        &did,
+        &staged,
+        "successor",
+        now + 86_400,
+        now + 2 * 86_400,
+    )
+    .await;
+    schedule(
+        &h,
+        &did,
+        &vm(&did, "key-1"),
+        "predecessor",
+        now - 60,
+        now + 86_400,
+    )
+    .await;
+
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let first = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&first), "", "{first}");
+    let got = states(&open_v2(&first, &secret));
+    assert_eq!(
+        got.keys().cloned().collect::<Vec<_>>(),
+        vec![vm(&did, "key-0")]
+    );
+
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let second = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&second), "", "{second}");
+    let got = states(&open_v2(&second, &secret));
+    assert_eq!(
+        got.get(&staged).map(String::as_str),
+        Some("staged"),
+        "{got:?}"
+    );
+    assert!(
+        !got.contains_key(&vm(&did, "key-1")),
+        "retiring withheld: {got:?}"
+    );
+
+    const EXPORTER: &str = "did:key:zContextExporter";
+    let auth = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &auth,
+        v2_doc(EXPORTER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "", "{b}");
+    assert_eq!(v2_key_ids(&open_v2(&b, &secret)), vec![vm(&did, "key-0")]);
+
+    // Past the predecessor's `overlapUntil` it is `retired`: withdrawn.
+    schedule(
+        &h,
+        &did,
+        &vm(&did, "key-1"),
+        "predecessor",
+        now - 120,
+        now - 60,
+    )
+    .await;
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "", "{b}");
+    assert!(!states(&open_v2(&b, &secret)).contains_key(&vm(&did, "key-1")));
+}
+
+/// A key a change being published removes (a `retire_pending:` mark) is
+/// "about to be removed" — `retiring` under 2.0 — and withheld, not refused:
+/// to the holder of record and under `key-export` alike.
+#[tokio::test]
+async fn vti_ctx_034_v2_a_key_being_removed_is_withheld_not_refused() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    h.state
+        .keys_ks
+        .insert_raw(
+            format!(
+                "{}{}",
+                crate::operations::dids::role_keys::RETIRE_PENDING_PREFIX,
+                vm(&did, "key-1")
+            ),
+            b"{}".to_vec(),
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+        let b = serve_v2(
+            &h,
+            &holder,
+            v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+            true,
+        )
+        .await;
+        assert_eq!(code(&b), "", "{b}");
+        assert_eq!(v2_key_ids(&open_v2(&b, &secret)), vec![vm(&did, "key-0")]);
+    }
+    const EXPORTER: &str = "did:key:zContextExporter";
+    let auth = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &auth,
+        v2_doc(EXPORTER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "", "{b}");
+    assert_eq!(v2_key_ids(&open_v2(&b, &secret)), vec![vm(&did, "key-0")]);
+}
