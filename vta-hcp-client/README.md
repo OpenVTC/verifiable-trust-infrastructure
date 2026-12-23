@@ -51,6 +51,59 @@ show_qr(&offer.code.link()?);
 let status = client.wait_for_pushed_grant(&offer.handle, Duration::from_secs(600)).await?;
 ```
 
+- **The connect scan** (`connect_scan`; links flows `vta-ask` and `hcp-connect`,
+  answer task `hcp/grants/vta-answer/0.1`): a site that knows **no VTA** shows
+  a code, the person's VTA answers with a signed task, and the site then sends
+  `hcp/grants/request` to the VTA that answered. The first answer that proves
+  itself wins and every other changes nothing; an answer with no proof or a
+  proof that does not verify is ignored; a VTA DID, mediator or endpoint that
+  breaks the host rules (VTI-LNK-060, `host_rules`) is never resolved or
+  contacted. The match number (`match_number`) is a wallet convention the
+  client never requires. The answer task is a local draft, not yet pinned;
+  the mediator inbox is not proven live.
+
+```rust,ignore
+let scan = ConnectScan::new(&site_did, "Example Travel", SystemTime::now(), Duration::from_secs(600))?
+    .shown_on_site();
+show_qr(&scan.vta_ask_link()?);
+let inbox = MediatorInbox::connect(&site_secrets, &site_mediator_did).await?;
+let docs = ResolverDocuments(None);
+if let Some(vta) = wait_for_answer(&scan, &inbox, &resolver, &docs, Duration::from_secs(600)).await {
+    let (client, status) = scan.request_access(scan.config_for(&vta), request).await?;
+    // the visitor confirms what arrives before the site uses it
+}
+```
+
+- **One scan with no VTA known** (`open_scan`; R4): a site with a mediator of
+  its own makes the code first (`OpenOffer::connect`), takes the first fetch
+  whose sender proves itself as the VTA it names (TSP or DIDComm), and holds
+  the push to that VTA. VTI-LNK-060 applies before the site contacts the VTA.
+  What arrives is shown (`arrived`) and not used until the visitor confirms
+  (`confirm`, then `confirmed`). A code relayed to another page stays a stated
+  risk. The host passes an observer, a notice log and a grant-store builder
+  (`OpenHost`); with a store the grant survives a restart: the host keeps the
+  site's identity (`mint_site` holds it in memory only) and the VTA's DID
+  (`bound_vta`), rebuilds an `HcpClient` over them and the store, and calls
+  `restore_grants`. Not run against a live mediator or VTA.
+
+```rust,ignore
+let site = ClientSecrets::mint_site(&site_mediator_did)?;
+let offer = OpenOffer::connect(site, &site_mediator_did,
+    OpenRequest::new("Example Travel", request, Duration::from_secs(600)), None,
+    // keep the grant across a restart: the store is built once the VTA is known
+    OpenHost::new().with_grant_store(|vta| GrantStore::new(records.clone(), vta))).await?;
+show_qr(&offer.code().link()?);
+if let OpenStatus::Bound { status: GrantStatus::Granted(_), .. } = offer.wait(Duration::from_secs(600)).await? {
+    show(offer.arrived().await);          // the visitor sees what arrived
+    offer.confirm().await?;               // and confirms it
+    let (client, handle) = offer.confirmed().await?;
+}
+```
+
+  **Without a code**: take the VTA's address from the visitor, build an
+  `HcpConfig` for it and call `request_access`. There is then no code and no
+  number; the person approves from the wallet's Requests screen.
+
 ## Origin
 
 This crate started from two HCP clients: the one behind `vta-mcp`'s `hcp_*`

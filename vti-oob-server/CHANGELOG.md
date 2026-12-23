@@ -2,6 +2,75 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.37.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-oob-server-v0.36.0...vti-oob-server-v0.37.0) — 2026-12-23
+
+
+### Added
+
+- Accept level-2 approvals signed for authentication (grant 0.5, approve-response 0.8, decision 0.3) ([#3464](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3464))
+
+At key assurance level 2 or 3 an identity's `assertionMethod` lists only
+  attestation keys, which may not sign Trust Task documents (VTI-KEY-081,
+  VTI-VTA-009), so a level-2 identity could not sign an approval. The new task
+  versions sign approvals with the operational key for `authentication`
+  (VTI-KEY-089); this change is the receiving side (VTI-KEY-234, VTI-KEY-235).
+
+  - Pins `auth/oob/grant/0.5`, `auth/oob/respond/0.5`,
+    `auth/step-up/approve-response/0.8`, `task-consent/decision/0.3` and
+    `vault/sign-trust-task/0.4` (pinned, not yet served).
+  - `vta_sdk::trust_task_proof::required_proof_purpose` chooses the purpose by
+    version: `assertionMethod` for the earlier versions, `authentication` for the
+    new ones; any other version of an approval task is refused by the verifier
+    and the signer.
+  - The approval verifier refuses a key the signer lists under
+    `keyRoles.authenticator`, and, for a signer that separates its keys by role,
+    any key not under `keyRoles.operational` (VTI-KEY-234).
+  - vti-oob-server serves respond 0.5 carrying grant 0.5 with the same recipient,
+    freshness, context and replay checks, and refuses a key acting for someone
+    else on every grant version (VTI-KEY-235).
+  - The VTC serves respond 0.5, approve-response 0.8 and decision 0.3 and refuses
+    a console or portal key on every approval; the VTA dispatches approve-response
+    0.8 and decision 0.3, and a step-up hold names both 0.7 and 0.8.
+  - `pin` decision evidence is refused for now: no executor outside the vault
+    holds a PIN verifier.
+  - The vault's `sign-trust-task` 0.1/0.2 path refuses an approval signed for
+    `authentication` for every principal until 0.4 with its per-document user
+    verification is served (VTI-KEY-089).
+
+
+
+### Fixed
+
+- **vti-oob-server**: Tell a decline reason only after the approver approved ([#3477](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3477))
+
+A console sign-in told the browser that started it why an identity was
+  refused ("notAnAdmin") as soon as that identity proved its DID at prove,
+  before the person had seen the requester and sameNetwork signals or
+  approved anything. Relaying a console QR code to a chosen person showed
+  whether they were a member but not an administrator (VTI-OPS-035;
+  auth/oob CONVENTIONS §5 rule 7; redeem 0.7 service item 3b).
+
+  - vti-oob-server: a decline reason reaches the starter only for a decline
+    decided after the approver approved (an approving grant at respond, or
+    redeem's re-check). A told refusal at prove is a plain refusal, and
+    decline_telling drops any starter reason not made from the identified
+    state, for every host.
+  - The wallet's prove and respond notAuthorized are generic: no details and
+    no host message; the reason stays in the audit row and the log.
+  - vtc-service: prove checks membership only; the administrator check runs
+    at an approving respond and again at redeem, both audited. The told value
+    is notAdministrator, and the console says "This identity is not an
+    administrator of this community."
+  - redeem 0.2 still carries details.reason on declined, as dtgwg-vti-spec's
+    register records, until browsers move to redeem 0.7.
+
+- **vti-oob-server**: Hold refused auth/oob proves to a floor and read a key-role node's keys by role only ([#3473](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3473))
+
+Two weaknesses every host of the shared crates inherited, found reviewing
+  did-hosting's move onto vti-oob-server.
+
+
+
 ## [0.36.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-oob-server-v0.35.0...vti-oob-server-v0.36.0) — 2026-12-20
 
 

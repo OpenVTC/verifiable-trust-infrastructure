@@ -13,10 +13,11 @@ use vta_sdk::trust_task_sign::HolderKey;
 
 use crate::config::HcpConfig;
 use crate::error::{EndReason, HcpError, Operation};
+use crate::grants::{GrantRecord, GrantStore};
 use crate::observe::HcpEvent;
 use crate::token::{Token, scrub, scrub_text};
 use crate::uris::{
-    ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
+    ENTRIES_CREATE, ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
     GRANTS_RELINQUISH, ISSUED, QUERY, RENEW, REQUEST, REVOKED, SHARES_REPORT,
 };
 use crate::wire::HcpWire;
@@ -104,6 +105,9 @@ pub struct GrantInfo {
     pub persistent: bool,
     /// When the current token runs out (RFC 3339).
     pub token_expires_at: String,
+    /// Whether the host has recorded that the visitor confirmed what arrived
+    /// ([`HcpClient::confirm_grant`]). Kept across a restart with the grant.
+    pub confirmed: bool,
 }
 
 impl GrantInfo {
@@ -225,6 +229,12 @@ enum Slot {
         /// The person elected persistence: the token is renewed, not lost,
         /// when it runs out.
         persistent: bool,
+        /// The host recorded the visitor's confirmation.
+        confirmed: bool,
+        /// The VTA has answered under this grant since it was taken in. False
+        /// for one restored from the store until it has: nothing is presented
+        /// under it before.
+        checked: bool,
     },
     /// Over. Its token is gone.
     Ended {
@@ -318,6 +328,28 @@ impl HcpClient {
             config,
             wire: OnceCell::new_with(Some(wire)),
             resolver: OnceCell::new_with(Some(TrustTaskVmResolver::did_key_only())),
+            state: Mutex::default(),
+            stopping: AtomicBool::new(false),
+            pushed: tokio::sync::Notify::new(),
+        }))
+    }
+
+    /// A client on a wire the open one-scan offer already opened and is
+    /// reading ([`crate::open_scan`]): the VTA is the one that fetched, the
+    /// listener is the offer's, and `resolver` is the one that checked the fetch.
+    pub(crate) fn with_open_wire(
+        config: HcpConfig,
+        wire: Arc<dyn HcpWire>,
+        resolver: TrustTaskVmResolver,
+    ) -> Result<Arc<Self>, HcpError> {
+        let key = config.client.holder_key()?;
+        Ok(Arc::new(Self {
+            did: config.client.did().to_string(),
+            vta_did: config.vta_did.clone(),
+            key,
+            config,
+            wire: OnceCell::new_with(Some(wire)),
+            resolver: OnceCell::new_with(Some(resolver)),
             state: Mutex::default(),
             stopping: AtomicBool::new(false),
             pushed: tokio::sync::Notify::new(),
@@ -443,7 +475,34 @@ impl HcpClient {
         thread: Option<&str>,
         token: Option<&str>,
     ) -> Result<Reply, HcpError> {
-        let doc = self.document(type_uri, payload, thread).await?;
+        self.send_keyed(type_uri, payload, thread, token, None)
+            .await
+    }
+
+    /// [`send`](Self::send), with `idempotency_key` as the document's
+    /// top-level `idempotencyKey` member, which the proof covers: the VTA
+    /// dedups the keyed task on it (a lost reply, asked again with the same
+    /// key, is answered, not done twice). Still sent once; the caller owns the
+    /// retry.
+    async fn send_keyed(
+        self: &Arc<Self>,
+        type_uri: &str,
+        payload: Value,
+        thread: Option<&str>,
+        token: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Reply, HcpError> {
+        // The VTA answers a repeated key with the recorded answer, which names
+        // the first attempt's thread. Every attempt under one key therefore
+        // rides one thread, named by the key, or a replayed answer would read
+        // as one that does not answer its request.
+        let keyed_thread = idempotency_key.map(keyed_thread);
+        let thread = thread.or(keyed_thread.as_deref());
+        let mut unsigned = self.unsigned(type_uri, payload, thread);
+        if let Some(key) = idempotency_key {
+            unsigned["idempotencyKey"] = json!(key);
+        }
+        let doc = self.sign(unsigned).await?;
         // SPEC §4.9: the answer names the thread it was sent on, or this
         // document's id when it starts one.
         let expected_thread = match thread {
@@ -557,6 +616,37 @@ impl HcpClient {
     pub async fn request_access(self: &Arc<Self>, payload: Value) -> Result<GrantStatus, HcpError> {
         let thread = format!("urn:uuid:{}", uuid::Uuid::new_v4());
         self.request_access_on(payload, thread).await
+    }
+
+    /// [`request_access`](Self::request_access) asking for a persistent
+    /// grant (`grantType: persistent`, design note §3.5, step 14).
+    ///
+    /// Asking is not getting: the person's VTA offers the choice only after
+    /// they approve, and the grant is persistent only if they elect it
+    /// (`hcp/grants/elect`). One not elected is a temporary grant, and the
+    /// answer says which it is ([`GrantInfo::persistent`]). A persistent grant
+    /// keeps no token in the store: this client's key renews it.
+    ///
+    /// # Errors
+    ///
+    /// [`HcpError::InvalidArguments`] when `payload` already names another
+    /// `grantType`.
+    pub async fn request_access_persistent(
+        self: &Arc<Self>,
+        payload: Value,
+    ) -> Result<GrantStatus, HcpError> {
+        self.request_access(asking_persistence(payload)?).await
+    }
+
+    /// [`request_access_persistent`](Self::request_access_persistent) on a
+    /// thread the host chose ([`request_access_on`](Self::request_access_on)).
+    pub async fn request_access_persistent_on(
+        self: &Arc<Self>,
+        payload: Value,
+        thread_id: impl Into<String>,
+    ) -> Result<GrantStatus, HcpError> {
+        self.request_access_on(asking_persistence(payload)?, thread_id)
+            .await
     }
 
     /// [`request_access`](Self::request_access) on a thread the host chose
@@ -677,6 +767,7 @@ impl HcpClient {
         payload: Value,
         reply: Reply,
     ) -> Result<GrantStatus, HcpError> {
+        let mut not_kept = None;
         let (status, event) = {
             let mut state = self.state.lock().await;
             // A concurrent call may have settled this handle already; never
@@ -761,7 +852,12 @@ impl HcpClient {
                             .unwrap_or_default()
                             .to_string(),
                         token,
+                        confirmed: false,
+                        checked: true,
                     };
+                    // Written before the grant is reported as granted. A grant
+                    // that cannot be kept still works until the client stops.
+                    not_kept = self.keep(handle, &slot);
                     let status = describe(handle, &slot);
                     state.slots.insert(handle.to_string(), slot);
                     let GrantStatus::Granted(info) = &status else {
@@ -798,7 +894,297 @@ impl HcpClient {
             }
         };
         self.emit(event);
+        if let Some(event) = not_kept {
+            self.emit(event);
+        }
         status
+    }
+
+    // ─── Keeping grants ───────────────────────────────────────────────────
+
+    /// Write the grant in `slot` to the store, when there is one. The event to
+    /// report when it could not be written.
+    fn keep(&self, handle: &str, slot: &Slot) -> Option<HcpEvent> {
+        let store: &GrantStore = self.config.grant_store.as_ref()?;
+        let Slot::Granted {
+            thread,
+            grant,
+            token,
+            token_expires_at,
+            persistent,
+            confirmed,
+            ..
+        } = slot
+        else {
+            return None;
+        };
+        let Some(grant_id) = grant.get("grantId").and_then(Value::as_str) else {
+            return Some(HcpEvent::NotKept {
+                handle: handle.to_string(),
+                reason: "the grant names no grantId".into(),
+            });
+        };
+        let record = GrantRecord {
+            handle: handle.to_string(),
+            vta_did: self.vta_did.clone(),
+            thread_id: thread.clone(),
+            grant_id: grant_id.to_string(),
+            grant: grant.clone(),
+            confirmed: *confirmed,
+            persistent: *persistent,
+            // A persistent grant's token is not kept: the key renews it.
+            token: (!*persistent).then(|| token.expose().to_string()),
+            token_expires_at: token_expires_at.clone(),
+        };
+        match store.put(&record) {
+            Ok(()) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "hcp client: a grant was not kept for a restart");
+                Some(HcpEvent::NotKept {
+                    handle: handle.to_string(),
+                    reason: e.to_string(),
+                })
+            }
+        }
+    }
+
+    /// Forget the kept record of a handle that has ended.
+    fn unkeep(&self, handle: &str) {
+        if let Some(store) = &self.config.grant_store {
+            store.remove(handle);
+        }
+    }
+
+    /// Take back the grants kept by an earlier client over the same store, and
+    /// check each at the VTA before it is served from.
+    ///
+    /// - A record that cannot be read, or that names another VTA, ends its
+    ///   handle ([`EndReason::Unreadable`]); so does a temporary grant past its
+    ///   end ([`EndReason::Expired`]).
+    /// - Each grant that remains is read at the VTA (`hcp/grants/read-own`; a
+    ///   persistent grant, which kept no token, is renewed with the client's
+    ///   key instead). A revocation made while the client was down ends the
+    ///   handle, as a notice would have.
+    ///
+    /// Answers every restored handle's status. A transport failure is returned
+    /// as an error after the others are tried: the handles that could not be
+    /// checked yet are not served from, and calling this again checks them.
+    /// Idempotent. With no store configured it does nothing.
+    pub async fn restore_grants(self: &Arc<Self>) -> Result<Vec<GrantStatus>, HcpError> {
+        let Some(store) = self.config.grant_store.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut events = Vec::new();
+        let mut handles = Vec::new();
+        {
+            let mut state = self.state.lock().await;
+            for (handle, record) in store.load_all() {
+                if state.slots.contains_key(&handle) {
+                    handles.push(handle);
+                    continue;
+                }
+                let ended = |grant_id: Option<String>, reason: EndReason| {
+                    (
+                        Slot::Ended {
+                            grant_id: grant_id.clone(),
+                            reason: reason.clone(),
+                        },
+                        HcpEvent::Ended {
+                            handle: handle.clone(),
+                            grant_id,
+                            reason,
+                        },
+                    )
+                };
+                let (slot, event) = match record {
+                    Err(e) => {
+                        tracing::warn!(%handle, error = %e, "hcp client: a kept grant is unreadable");
+                        store.remove(&handle);
+                        ended(None, EndReason::Unreadable)
+                    }
+                    Ok(r)
+                        if grant_expired(r.grant.get("expiresAt"), r.persistent)
+                            || (!r.persistent && instant_passed(&r.token_expires_at)) =>
+                    {
+                        store.remove(&handle);
+                        ended(Some(r.grant_id), EndReason::Expired)
+                    }
+                    Ok(r) if state.revoked.contains(&r.grant_id) => {
+                        store.remove(&handle);
+                        ended(Some(r.grant_id), EndReason::Revoked)
+                    }
+                    Ok(r) => {
+                        state.threads.insert(r.thread_id.clone());
+                        state.slots.insert(
+                            handle.clone(),
+                            Slot::Granted {
+                                thread: r.thread_id,
+                                grant: r.grant,
+                                token: Token::new(r.token.unwrap_or_default()),
+                                // A persistent grant kept no token: with no
+                                // end on record it is renewed before use.
+                                token_expires_at: if r.persistent {
+                                    String::new()
+                                } else {
+                                    r.token_expires_at
+                                },
+                                persistent: r.persistent,
+                                confirmed: r.confirmed,
+                                checked: false,
+                            },
+                        );
+                        handles.push(handle);
+                        continue;
+                    }
+                };
+                state.slots.insert(handle.clone(), slot);
+                events.push(event);
+                handles.push(handle);
+            }
+        }
+        for event in events {
+            self.emit(event);
+        }
+        let mut first_error = None;
+        for handle in &handles {
+            match self.check_restored(handle).await {
+                Ok(()) | Err(HcpError::GrantEnded { .. }) => {}
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        handles.sort();
+        let state = self.state.lock().await;
+        Ok(handles
+            .iter()
+            .filter_map(|h| state.slots.get(h).map(|slot| describe(h, slot)))
+            .collect())
+    }
+
+    /// Check a restored grant at the VTA before anything is presented under
+    /// it. Nothing to do for a handle that is not a restored, unchecked grant.
+    async fn check_restored(self: &Arc<Self>, handle: &str) -> Result<(), HcpError> {
+        match self.check_restored_inner(handle).await {
+            // A refusal that ended the handle is the handle's end, as it is on
+            // any later call.
+            Err(_)
+                if matches!(
+                    self.state.lock().await.slots.get(handle),
+                    Some(Slot::Ended { .. })
+                ) =>
+            {
+                match self.state.lock().await.slots.get(handle) {
+                    Some(Slot::Ended { reason, .. }) => Err(HcpError::GrantEnded {
+                        handle: handle.to_string(),
+                        reason: reason.clone(),
+                    }),
+                    _ => Ok(()),
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn check_restored_inner(self: &Arc<Self>, handle: &str) -> Result<(), HcpError> {
+        enum Plan {
+            Skip,
+            Renew(String),
+            NoGrantId,
+            ReadOwn(Presented),
+        }
+        let plan = {
+            let state = self.state.lock().await;
+            match state.slots.get(handle) {
+                Some(Slot::Granted {
+                    checked: false,
+                    grant,
+                    persistent,
+                    token_expires_at,
+                    token,
+                    ..
+                }) => {
+                    let grant_id = grant
+                        .get("grantId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    match grant_id {
+                        // A persistent grant kept no token: its key renews it.
+                        Some(id) if *persistent && runs_out_soon(token_expires_at) => {
+                            Plan::Renew(id)
+                        }
+                        None => Plan::NoGrantId,
+                        grant_id => Plan::ReadOwn(Presented {
+                            token: token.duplicate(),
+                            grant_id,
+                        }),
+                    }
+                }
+                _ => Plan::Skip,
+            }
+        };
+        match plan {
+            Plan::Skip => return Ok(()),
+            Plan::Renew(grant_id) => {
+                self.renew(handle, &grant_id).await?;
+            }
+            Plan::NoGrantId => {
+                self.forget(handle, EndReason::Unreadable).await;
+                return Err(HcpError::GrantEnded {
+                    handle: handle.to_string(),
+                    reason: EndReason::Unreadable,
+                });
+            }
+            Plan::ReadOwn(presented) => {
+                let token = presented.token.expose();
+                let payload = json!({ "accessToken": token });
+                let reply = self
+                    .send(GRANTS_READ_OWN, payload, None, Some(token))
+                    .await?;
+                self.answered(handle, &presented, Operation::ReadGrant, reply)
+                    .await?;
+            }
+        }
+        let mut state = self.state.lock().await;
+        if let Some(slot @ Slot::Granted { .. }) = state.slots.get_mut(handle) {
+            if let Slot::Granted { checked, .. } = slot {
+                *checked = true;
+            }
+            self.keep(handle, slot);
+        }
+        Ok(())
+    }
+
+    /// Record that the visitor confirmed what arrived under `handle` (design
+    /// note §3.2), and keep it with the grant across a restart. The host
+    /// decides what an unconfirmed connection may do; the client only holds the
+    /// fact.
+    pub async fn confirm_grant(&self, handle: &str) -> Result<(), HcpError> {
+        let mut state = self.state.lock().await;
+        match state.slots.get_mut(handle) {
+            Some(slot @ Slot::Granted { .. }) => {
+                if let Slot::Granted { confirmed, .. } = slot {
+                    *confirmed = true;
+                }
+                let event = self.keep(handle, slot);
+                drop(state);
+                if let Some(event) = event {
+                    self.emit(event);
+                }
+                Ok(())
+            }
+            Some(Slot::Ended { reason, .. }) => Err(HcpError::GrantEnded {
+                handle: handle.to_string(),
+                reason: reason.clone(),
+            }),
+            Some(_) => Err(HcpError::NotGranted {
+                handle: handle.to_string(),
+            }),
+            None => Err(unknown_handle(handle)),
+        }
     }
 
     // ─── Under a grant ────────────────────────────────────────────────────
@@ -807,6 +1193,9 @@ impl HcpClient {
     /// persistent grant's and about to run out. The lock is not held across
     /// the renewal's round trip (R1.3).
     async fn grant_token(self: &Arc<Self>, handle: &str) -> Result<Presented, HcpError> {
+        // A grant restored from the store is read at the VTA before it is
+        // served from.
+        self.check_restored(handle).await?;
         let (presented, renew) = {
             let mut state = self.state.lock().await;
             // A token past its end is never presented (HCP: a temporary
@@ -836,6 +1225,7 @@ impl HcpClient {
                     },
                 );
                 drop(state);
+                self.unkeep(handle);
                 self.emit(HcpEvent::Ended {
                     handle: handle.to_string(),
                     grant_id,
@@ -912,6 +1302,7 @@ impl HcpClient {
             );
             grant_id
         };
+        self.unkeep(handle);
         self.emit(HcpEvent::Ended {
             handle: handle.to_string(),
             grant_id,
@@ -998,6 +1389,7 @@ impl HcpClient {
         type_uri: &str,
         operation: Operation,
         request: Value,
+        idempotency_key: Option<&str>,
     ) -> Result<Answer, HcpError> {
         let Value::Object(mut payload) = request else {
             return Err(HcpError::InvalidArguments(format!(
@@ -1018,8 +1410,51 @@ impl HcpClient {
                 detail: scrub_text(&e.to_string(), Some(token)),
             });
         }
-        let reply = self.send(type_uri, payload, None, Some(token)).await?;
+        let reply = self
+            .send_keyed(type_uri, payload, None, Some(token), idempotency_key)
+            .await?;
         self.answered(handle, &presented, operation, reply).await
+    }
+
+    /// Write a new entry into the person's context under a grant that holds
+    /// the `write` action (`hcp/entries/create/0.2`).
+    ///
+    /// `idempotency_key` names this one logical write. A caller that got no
+    /// answer (`HcpError::NoAnswer`) asks again with **the same key and the
+    /// same request**: the VTA, which may have done the first, answers it from
+    /// its record and creates nothing twice. The client never resends on its
+    /// own (the retry owner is the caller). A key the VTA would ignore (empty
+    /// after trimming, or over 255 characters) is refused here, since an
+    /// ignored key would silently turn a retry into a second entry.
+    ///
+    /// Whether the grant allows the write is the VTA's to say, never this
+    /// client's: a grant without `write`, or for another purpose or category,
+    /// is refused by the VTA (`permissionDenied`, HCP's `scope-denied`) and the
+    /// refusal is returned as [`HcpError::Refused`].
+    pub async fn create_entry(
+        self: &Arc<Self>,
+        handle: &str,
+        request: Value,
+        idempotency_key: &str,
+    ) -> Result<Answer, HcpError> {
+        if idempotency_key.trim().is_empty() || idempotency_key.trim().len() > 255 {
+            return Err(HcpError::InvalidArguments(
+                "the idempotency key is 1 to 255 characters".to_string(),
+            ));
+        }
+        if request.get("idempotencyKey").is_some() {
+            return Err(HcpError::InvalidArguments(
+                "the idempotency key is an argument, not a member of the request".to_string(),
+            ));
+        }
+        self.under_grant::<vta_sdk::specs::hcp::entries::create::v0_2::Payload>(
+            handle,
+            ENTRIES_CREATE,
+            Operation::CreateEntry,
+            request,
+            Some(idempotency_key.trim()),
+        )
+        .await
     }
 
     /// Read one entry under a grant (`hcp/entries/get/0.3`), by `entryId` or
@@ -1034,6 +1469,7 @@ impl HcpClient {
             ENTRIES_GET,
             Operation::GetEntry,
             request,
+            None,
         )
         .await
     }
@@ -1050,6 +1486,7 @@ impl HcpClient {
             ENTRIES_REVISE,
             Operation::ReviseEntry,
             request,
+            None,
         )
         .await
     }
@@ -1065,6 +1502,7 @@ impl HcpClient {
             ENTRIES_WITHDRAW,
             Operation::WithdrawEntry,
             request,
+            None,
         )
         .await
     }
@@ -1081,6 +1519,7 @@ impl HcpClient {
             SHARES_REPORT,
             Operation::ReportShare,
             request,
+            None,
         )
         .await
     }
@@ -1093,6 +1532,7 @@ impl HcpClient {
             GRANTS_READ_OWN,
             Operation::ReadGrant,
             json!({}),
+            None,
         )
         .await
     }
@@ -1123,6 +1563,7 @@ impl HcpClient {
                 GRANTS_RELINQUISH,
                 Operation::Relinquish,
                 json!({ "grantId": grant_id }),
+                None,
             )
             .await?;
         // Dropping the slot's token zeroes it.
@@ -1133,6 +1574,7 @@ impl HcpClient {
                 reason: EndReason::Relinquished,
             },
         );
+        self.unkeep(handle);
         self.emit(HcpEvent::Ended {
             handle: handle.to_string(),
             grant_id: Some(grant_id),
@@ -1172,6 +1614,9 @@ impl HcpClient {
                         *held = token.duplicate();
                         *token_expires_at = expires.clone();
                     }
+                    if let Some(slot) = state.slots.get(handle) {
+                        self.keep(handle, slot);
+                    }
                     let event = HcpEvent::Renewed {
                         handle: handle.to_string(),
                         grant_id: grant_id.to_string(),
@@ -1188,6 +1633,7 @@ impl HcpClient {
                             reason: reason.clone(),
                         },
                     );
+                    self.unkeep(handle);
                     let event = HcpEvent::Ended {
                         handle: handle.to_string(),
                         grant_id: Some(grant_id.to_string()),
@@ -1270,7 +1716,7 @@ impl HcpClient {
         self.handle_inbound_at(doc, now).await;
     }
 
-    async fn handle_inbound_at(self: &Arc<Self>, doc: Value, now: SystemTime) {
+    pub(crate) async fn handle_inbound_at(self: &Arc<Self>, doc: Value, now: SystemTime) {
         self.prune_offers(now).await;
         match doc.get("type").and_then(Value::as_str) {
             Some(REVOKED) => self.on_revoked(doc).await,
@@ -1338,6 +1784,9 @@ impl HcpClient {
                         };
                         handles.push(handle.clone());
                     }
+                }
+                for handle in &handles {
+                    self.unkeep(handle);
                 }
                 log.record(notice_id, grant_id);
                 state.revoked.insert(grant_id.to_string());
@@ -1415,8 +1864,35 @@ fn spawn_notice_listener(client: Weak<HcpClient>, wire: Arc<dyn HcpWire>) {
     });
 }
 
+/// `payload` with `grantType: persistent`: what a host sends to ask for a
+/// persistent grant through [`HcpClient::request_access`] or a connect scan's
+/// request. A `grantType` already there must be `persistent`.
+///
+/// # Errors
+///
+/// [`HcpError::InvalidArguments`] when `payload` is not an object or names
+/// another `grantType`.
+pub fn asking_persistence(mut payload: Value) -> Result<Value, HcpError> {
+    let Some(object) = payload.as_object_mut() else {
+        return Err(HcpError::InvalidArguments(
+            "the request is a JSON object with at least `access`".into(),
+        ));
+    };
+    match object.get("grantType") {
+        None => {}
+        Some(Value::String(t)) if t == "persistent" => {}
+        Some(_) => {
+            return Err(HcpError::InvalidArguments(
+                "the request names a `grantType` other than `persistent`".into(),
+            ));
+        }
+    }
+    object.insert("grantType".into(), Value::String("persistent".into()));
+    Ok(payload)
+}
+
 /// A grant request's payload, as `hcp/grants/request/0.3` defines it.
-fn check_request(payload: &Value) -> Result<(), HcpError> {
+pub(crate) fn check_request(payload: &Value) -> Result<(), HcpError> {
     if !payload.is_object() {
         return Err(HcpError::InvalidArguments(
             "the request is a JSON object with at least `access`".into(),
@@ -1483,6 +1959,7 @@ fn describe(handle: &str, slot: &Slot) -> GrantStatus {
             grant,
             token_expires_at,
             persistent,
+            confirmed,
             ..
         } => GrantStatus::Granted(GrantInfo {
             handle: handle.to_string(),
@@ -1490,6 +1967,7 @@ fn describe(handle: &str, slot: &Slot) -> GrantStatus {
             grant: grant.clone(),
             persistent: *persistent,
             token_expires_at: token_expires_at.clone(),
+            confirmed: *confirmed,
         }),
         Slot::Ended { grant_id, reason } => GrantStatus::Ended {
             handle: handle.to_string(),
@@ -1511,6 +1989,16 @@ fn is_persistent(response: &Value, grant: &Value) -> bool {
 /// unknown) and `grantRevoked` for a revoked grant. Either ends the grant here.
 fn refuses_the_token(code: &str) -> bool {
     code.ends_with("invalidToken") || code.ends_with("grantRevoked")
+}
+
+/// The thread every attempt under idempotency `key` rides: the key, encoded so
+/// any key is a thread with no control character.
+fn keyed_thread(key: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "urn:hcp:idempotency:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
+    )
 }
 
 /// Whether an RFC 3339 instant is now or past. One that does not read
