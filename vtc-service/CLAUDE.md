@@ -1421,8 +1421,8 @@ When adding a flow, add it here and a line to the root index.
   signs with the console key only; the portal (`admin-ui/src/members/Events.tsx` over
   `members/events-api.ts`, styles `members/events.css`, home tile + `eventsStatus` /
   `eventsAttention`) signs with `K_b` through `send`. Time and the `.ics` file are
-  `lib/event-time.ts`, which resolves a skipped local time forward a quarter hour at a time to
-  match `community_events::resolve_local` — keep the two in step. Never show an access detail,
+  `lib/event-time.ts`, which reads a skipped local time with the offset before the gap
+  (RFC 5545 §3.3.5, VTI-EVT-005) to match `clock::resolve_local` — keep the two in step. Never show an access detail,
   answer or roster the API did not return. The Type URIs are spelled out in full in both API
   modules (the list-limit census matches the literal) and listed in
   `tests/it/trust_task_manifest.rs`; the console's wire types are the `Events*01` / `*02` / `*03` wrappers in
@@ -1517,8 +1517,10 @@ When adding a flow, add it here and a line to the root index.
   `anonymous` event's board; `Authors::for_viewer` takes the board and hides authors on a
   hidden roster (but to hosts and the author) and on an anonymous one (to all). A 0.1
   `create`/`update`/`show`/`list` never sees an event-audience board (`version_reads`); the
-  idea and note tasks are 0.1 only and serve it. An idea's roll on such a board is `listed`
-  (`attachments::going_dids`). `vtc-client` and the admin UI stay on boards 0.1 deliberately.
+  idea and note tasks are 0.1 only and serve it. An idea's roll on such a board is `listed` —
+  the registrants going and the hosts (`attachments::going_dids`, `host_dids`) — so on a
+  `hidden` or `anonymous` roster no idea is accepted (`boards::ops::open_election`, code
+  `rosterNotListable`), as no meeting motion is opened (VTI-EVT-250, 262). `vtc-client` and the admin UI stay on boards 0.1 deliberately.
   **Opt-in rooms** (VTI-EVT-244, 246; `attachments/{enter,leave}`): an `optInRoom` is read
   by the same reconciler as a binding of `event:<eventId>` whose members are its **entries**
   that still stand (`attachments::Entry`, records `eopt:<attachmentId>:<identifier>`), never the
@@ -1590,7 +1592,12 @@ When adding a flow, add it here and a line to the root index.
   feedback_class`); `enrol` issues blind once per respondent (`fbiss:`), on an `anonymous` event
   through the anonymous door's `checked_attestation`; `anonymous/answer` verifies against the
   form's identity with `Binding { event_identity: form identity, event_id: formId, .. }` and
-  records the attestation carried before the answer changes. `show/0.2` (VTI-EVT-313) adds the
+  records the attestation carried before the answer changes. The floor is counted twice
+  (VTI-EVT-296): a form opens at the floor of **check-ins**, then takes no answer, and once
+  closed shows no results, while fewer **class credentials** than the floor are issued
+  (`feedback::below_issued_floor` over `issued_count`; the sweep freezes the count in
+  `Form::issued` before deleting `fbiss:`). The issued count is not yet shown with the form:
+  `FeedbackAnonymity` has no member for it. `show/0.2` (VTI-EVT-313) adds the
   community's class verification key and deployment to an anonymous form's `anonymity`, read
   from the same issuer `classes/show` answers from (`class_key` in the handler), via
   `Reader::class_key`; 0.1 is still answered without them, and `eventFeedback` opens with 0.2.
@@ -1676,7 +1683,12 @@ When adding a flow, add it here and a line to the root index.
   appointed; series expanded) and the busy time **their** agent supplied
   (`booking::clear_for(state, page, host)`, `booking::clearings`). `team_judge` maps one start
   to `slotNotOffered` / `slotTaken` / `limitReached` and the hosts free for it; booking holds
-  `community_events::WRITE_LOCK` across judge and write.
+  `community_events::WRITE_LOCK` across judge and write. A pending booking holds its slot,
+  except a `guests` one against a `members` booker (VTI-BKG-051: `Taken::yields_to_members`,
+  `Offer::for_tier`): that booking declines it (`booking::decline_displaced`, note
+  `SLOT_NO_LONGER_AVAILABLE`, nothing more). Pending bookings are bounded per booker per page
+  (`MAX_PENDING_PER_BOOKER`) and in the `guests` tier per page (`MAX_GUEST_PENDING_PER_PAGE`),
+  refused `limitReached`. A reschedule does not displace (it judges without a tier).
 - **Team pages** (VTI-BKG-060 – 067, `pages/*` 0.2, `pages/hosts/accept|leave` 0.1):
   `Page::team` — a mode fixed at creation and up to seven other hosts, each `invited` until
   their own signed acceptance (never the portal's key). Only accepted hosts are bookable
@@ -1722,7 +1734,10 @@ When adding a flow, add it here and a line to the root index.
   `minimumLengthMinutes`–`maximumLengthMinutes`, starting on `slotStepMinutes` after local
   midnight, is the resource's own (`resources::Offer`). `[events] resources` (default on,
   wherever events are) turns it off: changes answer `resourcesOff`, reads `notFound` / an
-  empty list.
+  empty list; `bookings/book` answers `resourcesOff` only to a manager. **Refusals reveal no
+  resource** (VTI-RES-014): to a party no tier admits who manages none of it, a retired
+  resource, resources off, a tier not offered and a partner the resource does not name are all
+  `notFound` (`bookable`, `booker_tier`); `resourceRetired` / `tierNotOffered` go to managers.
 - **Authority**: `vtc.resources.manage` (`Capability::ResourcesManage`) unqualified creates
   and manages every resource, qualified `resource:<id>` (`ResourceQualifier::Resource`) manages
   that one (`Viewer::manages_resource`). Managers' acts (`create`, `update`, `retire`,
@@ -1732,8 +1747,9 @@ When adding a flow, add it here and a line to the root index.
   else.
 - **Two kinds of booking** (`resources::Booking`): **for an event** — by a host of it
   (`Viewer::hosts`), taking the event's span or, for a series, one occurrence's
-  (`resources::span_of`; a series without `occurrence` is `occurrenceUnknown`); in the members'
-  tier, under its rule's approval. **Standalone** — by a booker the tiers admit; a member's is
+  (`resources::span_of`; a series without `occurrence` is `occurrenceUnknown`); in the tier
+  the resource admits the host by, under that tier's windows, notice, approval and limit
+  (VTI-RES-020; `bookerLimit` counts a booker's bookings of both kinds). **Standalone** — by a booker the tiers admit; a member's is
   an event of its own: `EventRecord::booking` set to the booking id, `created_by` the booker,
   audience `parties`, roster `hidden`, unlisted, `countsAttendance: false`, with the booker's
   `going` host registration — so it is run and seen by the booker alone and reaches their

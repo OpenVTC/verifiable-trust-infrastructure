@@ -2280,11 +2280,13 @@ pub(crate) mod tests {
     /// A skipped local time moves forward; a repeated one takes the first (RFC 5545 §3.3.5).
     #[test]
     fn vti_evt_005_daylight_saving_gaps_and_folds() {
-        // Clocks go forward at 01:00 on 29 March 2026 in London: 01:30 does not exist.
+        // Clocks go forward at 01:00 on 29 March 2026 in London: 01:30 does not exist. It is
+        // read with the offset before the gap (GMT), so 01:30Z — 02:30 BST, moved forward by
+        // the gap's hour — never the gap's end (RFC 5545 §3.3.5).
         let (s, _) = when("2026-03-29T01:30:00", "Europe/London", "PT1H")
             .interval()
             .unwrap();
-        assert_eq!(stamp(s), "2026-03-29T01:00:00Z");
+        assert_eq!(stamp(s), "2026-03-29T01:30:00Z");
         // Clocks go back at 02:00 on 25 October 2026: 01:30 happens twice; the first is BST.
         let (s, _) = when("2026-10-25T01:30:00", "Europe/London", "PT1H")
             .interval()

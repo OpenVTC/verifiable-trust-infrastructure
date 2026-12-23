@@ -836,6 +836,25 @@ async fn handle_motion(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             "This meeting was cancelled.",
         );
     }
+    // A motion's roll is `listed`, and a listed roll is shown to every party it lists
+    // (VTI-VOT-015): on a `hidden` roster it would show who is present, and an `anonymous`
+    // registrant has no identifier to list (VTI-EVT-262, VTI-EVT-250). The task has no code of
+    // its own for this, so it is the registrar's refusal, named in `details`.
+    if ev.roster != Roster::Visible {
+        return declared_with(
+            &doc,
+            MOTION_ERR_ELECTION_REFUSED,
+            "A motion is not opened at a meeting whose roster is not visible: its roll would \
+             show those present.",
+            json!({
+                "code": ce::attachments::ROSTER_NOT_LISTABLE,
+                "message": format!(
+                    "the meeting's roster is {}; a listed roll would expose it (VTI-EVT-262)",
+                    ev.roster.as_str()
+                ),
+            }),
+        );
+    }
     let now = SystemTime::now();
     if ev.status != Lifecycle::Published || !mtg::running(&ev, now) {
         return declared(
