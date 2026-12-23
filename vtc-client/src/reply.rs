@@ -36,21 +36,26 @@
 //! 3. the reply's `threadId` is the `id` of the request that was sent, so a
 //!    genuine, signed answer to an earlier request cannot be replayed as the
 //!    answer to this one;
-//! 4. the proofs verify, and the proven signer is the community's DID.
+//! 4. the proofs verify, and the proven signer is the community's DID;
+//! 5. when the community's DID document separates its keys by role (it
+//!    declares key level 2 or 3, or binds `keyRoles`), every key that made the
+//!    proof is bound to `operational` (VTI-KEY-087, VTI-KEY-088). An
+//!    `attestation` key signs attestation artefacts and nothing else
+//!    (VTI-KEY-081), so a document that lists one under `authentication` does
+//!    not make its signature on a reply believable. A level-1 community is
+//!    judged by the relationship alone, as before.
 //!
 //! Anything else is [`VtcError::UnverifiedReply`](crate::VtcError::UnverifiedReply)
 //! and the reply is discarded: there is no "log and continue".
 //!
 //! # Not covered here
 //!
-//! - **The key's role.** A community that separates its keys by role (key level
-//!   2 or 3) signs replies with its `operational` key (VTI-KEY-087, VTI-KEY-088).
-//!   The SDK reads a signer's role bindings only on the approval path, so this
-//!   check accepts any key the community lists under `authentication`.
 //! - **A reply that is not a Trust Task document**, such as the portal's
 //!   `member/sign-in/config`: it has no proof to verify.
 
 use serde_json::Value;
+use vta_sdk::key_assurance::approver::{ApproverMethodError, require_approver_method};
+use vta_sdk::key_assurance::{RoleSeparationError, separates_keys_by_role};
 use vta_sdk::trust_task_proof::{DiProofError, TrustTaskVmResolver, verify_trust_task_proof_value};
 
 use crate::VtcClient;
@@ -104,6 +109,26 @@ pub enum ReplyRefusal {
     /// one that was stripped of an algorithm the signer publishes.
     #[error("its proof does not verify: {0}")]
     BadProof(String),
+    /// The community separates its keys by role (key level 2 or 3) and the
+    /// proof, or one member of the set, was made by a key that is not bound to
+    /// `operational`: an `attestation` key, a key of no role, or a key of an
+    /// unregistered one. A community's answers are operational material
+    /// (VTI-KEY-087, VTI-KEY-088), whatever relationship lists the key.
+    #[error(
+        "its proof is made by {method}, which is not bound to `operational`: a community that \
+         separates its keys by role answers with its operational key (VTI-KEY-088)"
+    )]
+    NotOperational {
+        /// The verification method the proof names.
+        method: String,
+    },
+    /// The community's DID document has a `keyRoles` or `keyAssurance` that
+    /// cannot be read, so the role of the signing key cannot be judged. A role
+    /// that cannot be judged is not waived.
+    #[error(
+        "the community's DID document has a malformed `{0}`, so the signing key's role cannot be judged"
+    )]
+    RolesUnreadable(&'static str),
     /// The community's key could not be retrieved, so the proof was never
     /// checked. Not a verdict on the proof: but not believed either, and the
     /// request may have taken effect, so look before sending it again.
@@ -198,6 +223,54 @@ pub(crate) async fn check_reply(
     // is the one that is believed.
     if base_did(&signer) != community {
         return Err(ReplyRefusal::WrongSigner { signer });
+    }
+    require_operational(received, community, resolver).await
+}
+
+/// The role check (VTI-KEY-087, VTI-KEY-088): when the community's DID
+/// document separates its keys by role (key level 2 or 3), every key that made
+/// the proof is bound to `operational`.
+///
+/// A level-1 community, and a `did:key`, which is one key with no document, are
+/// judged by the relationship alone, which the proof verification has already
+/// done. The document is read from the resolver that verified the proof.
+/// Anything this cannot read is refused: a role that cannot be judged is not
+/// waived.
+async fn require_operational(
+    received: &Value,
+    community: &str,
+    resolver: &TrustTaskVmResolver,
+) -> Result<(), ReplyRefusal> {
+    let document = resolver
+        .signer_document_value(community)
+        .await
+        .map_err(|e| ReplyRefusal::KeyUnavailable(e.to_string()))?;
+    let Some(document) = document else {
+        return Ok(());
+    };
+    let separates = separates_keys_by_role(&document).map_err(|e| match e {
+        RoleSeparationError::MalformedKeyRoles => ReplyRefusal::RolesUnreadable("keyRoles"),
+        _ => ReplyRefusal::RolesUnreadable("keyAssurance"),
+    })?;
+    if !separates {
+        return Ok(());
+    }
+    let proof = &received["proof"];
+    let members: Vec<&Value> = match proof {
+        Value::Array(members) => members.iter().collect(),
+        single => vec![single],
+    };
+    for member in members {
+        let method = member
+            .get("verificationMethod")
+            .and_then(Value::as_str)
+            .ok_or(ReplyRefusal::Malformed)?;
+        require_approver_method(&document, method).map_err(|e| match e {
+            ApproverMethodError::Malformed(member) => ReplyRefusal::RolesUnreadable(member),
+            _ => ReplyRefusal::NotOperational {
+                method: method.to_string(),
+            },
+        })?;
     }
     Ok(())
 }
@@ -299,7 +372,7 @@ impl VtcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::FakeVtc;
+    use crate::test_support::{FakeVtc, Level2Document};
     use serde_json::json;
 
     const TYPE: &str = "https://trusttasks.org/spec/vtc/members/list/0.2";
@@ -489,5 +562,69 @@ mod tests {
                 .unwrap_err(),
             ReplyRefusal::NotADocument
         );
+    }
+
+    /// A level-2 community's replies: signed by the `operational` key.
+    #[tokio::test]
+    async fn a_level_2_reply_by_the_operational_key_is_accepted() {
+        let vtc = FakeVtc::level_2().await;
+        check(&vtc, &vtc.did, &answer(&vtc).await).await.unwrap();
+    }
+
+    /// The natural attack: the attestation key signs a reply. In a document
+    /// that conforms it is listed under `assertionMethod` only, so the
+    /// relationship check already refuses it; either way nothing is believed.
+    #[tokio::test]
+    async fn a_level_2_reply_by_the_attestation_key_is_refused() {
+        let vtc = FakeVtc::level_2().await;
+        let forged = vtc
+            .sign_as_attestation(vtc.reply(TYPE, THREAD, json!({})), "authentication")
+            .await;
+        assert!(check(&vtc, &vtc.did, &forged).await.is_err());
+    }
+
+    /// A document that also lists the attestation key under `authentication`
+    /// (against VTI-KEY-091) makes the proof resolve; the role check is what
+    /// refuses it, with the typed error and the method named.
+    #[tokio::test]
+    async fn an_attestation_key_listed_under_authentication_is_refused_by_role() {
+        let vtc = FakeVtc::level_2_shaped(Level2Document::AttestationAuthenticates).await;
+        let forged = vtc
+            .sign_as_attestation(vtc.reply(TYPE, THREAD, json!({})), "authentication")
+            .await;
+        let err = check(&vtc, &vtc.did, &forged).await.unwrap_err();
+        assert_eq!(
+            err,
+            ReplyRefusal::NotOperational {
+                method: vtc.attestation_method().unwrap().to_string()
+            }
+        );
+        // The operational key of the same document still answers.
+        check(&vtc, &vtc.did, &answer(&vtc).await).await.unwrap();
+    }
+
+    /// A document that declares level 2 but binds no roles is judged by role
+    /// (VTI-KEY-101): no key is bound to `operational`, so none may answer.
+    #[tokio::test]
+    async fn a_level_2_document_without_roles_answers_to_nobody() {
+        let vtc = FakeVtc::level_2_shaped(Level2Document::NoRoles).await;
+        let err = check(&vtc, &vtc.did, &answer(&vtc).await)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ReplyRefusal::NotOperational { .. }), "{err}");
+    }
+
+    /// A level-1 community has no roles to judge: a key it lists under
+    /// `authentication` answers, whatever it is called.
+    #[tokio::test]
+    async fn a_level_1_reply_is_judged_by_relationship_alone() {
+        let published = FakeVtc::published("did:web:level-1.test").await;
+        check(&published, &published.did, &answer(&published).await)
+            .await
+            .unwrap();
+        let key_only = FakeVtc::classical().await;
+        check(&key_only, &key_only.did, &answer(&key_only).await)
+            .await
+            .unwrap();
     }
 }

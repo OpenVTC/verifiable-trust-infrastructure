@@ -50,8 +50,10 @@
 //! with `mldsa44-jcs-2024` as a set in which every member must verify). Anything
 //! else is [`VtcError::UnverifiedReply`], a refusal rather than a degraded read,
 //! and an error reply is held to the same rule so a forged refusal cannot steer a
-//! fallback. The DID is resolved through the SDK's resolver
-//! ([`VtcClient::with_reply_resolver`] supplies another). Before this check
+//! fallback. A community whose DID document separates its keys by role (key
+//! level 2 or 3) must have answered with its `operational` key (VTI-KEY-087,
+//! VTI-KEY-088), not an `attestation` key. The DID is resolved through the SDK's
+//! resolver ([`VtcClient::with_reply_resolver`] supplies another). Before this check
 //! existed, **HTTPS replies were not verified**; the session transports always
 //! were, by `VtaClient`.
 //!

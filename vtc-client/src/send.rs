@@ -277,7 +277,7 @@ mod tests {
     use super::*;
     use crate::HolderKey;
     use crate::ReplyRefusal;
-    use crate::test_support::FakeVtc;
+    use crate::test_support::{FakeVtc, Level2Document};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const VTC_DID: &str = "did:web:vtc.example.com";
@@ -702,6 +702,54 @@ mod tests {
                 std::mem::discriminant(&expected),
                 "{name}: {reason}"
             );
+        }
+    }
+
+    /// A level-2 community answers with its operational key; a reply made by a
+    /// key the document binds to another role is refused as typed, and its
+    /// payload is never returned.
+    #[tokio::test]
+    async fn a_level_2_reply_is_accepted_only_from_the_operational_key() {
+        let (_, key) = holder();
+        for (name, by_attestation, shape) in [
+            ("operational", false, Level2Document::Conformant),
+            (
+                "attestation",
+                true,
+                Level2Document::AttestationAuthenticates,
+            ),
+        ] {
+            let vtc = std::sync::Arc::new(FakeVtc::level_2_shaped(shape).await);
+            let signer = vtc.clone();
+            let (base, _) = serve_once(Box::new(move |request| {
+                Box::pin(async move {
+                    let reply = signer.reply(
+                        MEMBERS_LIST,
+                        request["id"].as_str().unwrap(),
+                        serde_json::json!({ "items": [] }),
+                    );
+                    let signed = if by_attestation {
+                        signer.sign_as_attestation(reply, "authentication").await
+                    } else {
+                        signer.sign(reply).await
+                    };
+                    (200, signed.to_string())
+                })
+            }))
+            .await;
+            let client = vtc.trusted_by(VtcClient::with_key(&base, &vtc.did, key.clone()));
+            let result = client.send_task(MEMBERS_LIST, serde_json::json!({})).await;
+            if by_attestation {
+                let Err(VtcError::UnverifiedReply { reason, .. }) = result else {
+                    panic!("{name}: {result:?}");
+                };
+                assert!(
+                    matches!(reason, ReplyRefusal::NotOperational { .. }),
+                    "{reason}"
+                );
+            } else {
+                result.expect(name);
+            }
         }
     }
 

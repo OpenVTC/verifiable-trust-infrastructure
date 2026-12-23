@@ -24,8 +24,12 @@ built with, answering the document it sent (`threadId` equals the request `id`).
 `mldsa44-jcs-2024`, every member verifying) are accepted; anything else is
 `VtcError::UnverifiedReply`, naming a `ReplyRefusal`. Error replies are held to
 the same rule. The signer's DID is resolved with the SDK's resolver; use
-`VtcClient::with_reply_resolver` to supply another. Not yet checked: the role
-the signing key holds (VTI-KEY-087/088), and replies that are not documents
+`VtcClient::with_reply_resolver` to supply another. When the community's DID
+document separates its keys by role (key level 2 or 3), the proof must also be
+made by a key bound to `operational` (VTI-KEY-087/088): an `attestation` key, or
+a key of no role, is refused as `ReplyRefusal::NotOperational` even if the
+document lists it under `authentication`. A level-1 community is judged by the
+relationship alone. Not checked: replies that are not documents
 (`member/sign-in/config`).
 
 **HTTPS replies were not verified before this change**, so until a client has
