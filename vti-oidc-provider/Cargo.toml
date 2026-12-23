@@ -93,6 +93,8 @@ ipnetwork = { workspace = true }
 qrcode = { workspace = true }
 
 [dev-dependencies]
+# `FakeVtc`: the provider's test VTC signs its replies, which the client now requires.
+vtc-client = { path = "../vtc-client", version = "0.73", features = ["tsp", "test-support"] }
 tempfile = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 http-body-util = { workspace = true }

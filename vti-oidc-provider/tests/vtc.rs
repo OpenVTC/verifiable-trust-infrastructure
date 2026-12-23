@@ -4,7 +4,9 @@
 //! The fake answers `vtc/members/list/0.2` (paged by cursor) and
 //! `vtc/members/show/0.1` (including the declared `notFound`, and
 //! `permissionDenied`) as Trust Task documents, with scriptable members and
-//! outages. It does not check proofs; it records who each document was from.
+//! outages. Every reply is signed as the community, because the client believes
+//! an HTTPS answer only when it is; the fake does not check the request's proof,
+//! it records who each document was from.
 
 use std::sync::{Arc, Mutex};
 
@@ -16,13 +18,15 @@ use axum::routing::post;
 use serde_json::{Value, json};
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vta_sdk::keys::KeyType;
+use vtc_client::test_support::{CLASSICAL_DID, FakeVtc};
 use vti_oidc_provider::admission::{Admission, Decision, Standing};
 use vti_oidc_provider::config::VtcConfig;
 use vti_oidc_provider::store::ProviderStore;
 use vti_oidc_provider::vtc::{ClientSource, ContinuityStore, VtcMembers, VtcSettings};
 
 const SERVICE_DID: &str = "did:webvh:QmSCID:signin.example.org";
-const VTC_DID: &str = "did:webvh:QmVtc:vtc.example.org";
+// The community `FakeVtc::classical` signs as: a `did:key`, which the client checks with no resolver.
+const VTC_DID: &str = CLASSICAL_DID;
 const ALICE: &str = "did:webvh:QmAlice:people.example.org:alice";
 const BOB: &str = "did:webvh:QmBob:people.example.org:bob";
 
@@ -44,29 +48,26 @@ struct Fake {
 
 type Shared = Arc<Mutex<Fake>>;
 
-fn reply(kind: &str, payload: Value) -> Value {
-    json!({
-        "id": "urn:uuid:4d2c3f4e-1b2a-4c3d-8e9f-0a1b2c3d4e5f",
-        "type": kind,
-        "issuer": VTC_DID,
-        "issuedAt": "2026-11-06T00:00:00Z",
-        "payload": payload,
-    })
+/// An unsigned reply document to the request `thread`; [`trust_tasks`] signs it.
+fn reply(vtc: &FakeVtc, kind: &str, thread: &str, payload: Value) -> Value {
+    vtc.reply(kind.trim_end_matches("#response"), thread, payload)
 }
 
-fn refusal(status: StatusCode, code: &str, reason: Option<&str>) -> axum::response::Response {
+fn refusal(
+    vtc: &FakeVtc,
+    thread: &str,
+    status: StatusCode,
+    code: &str,
+    reason: Option<&str>,
+) -> (StatusCode, Value) {
     let mut payload = json!({ "code": code, "message": "refused" });
     if let Some(reason) = reason {
         payload["details"] = json!({ "reason": reason });
     }
-    (
-        status,
-        axum::Json(reply(
-            "https://trusttasks.org/spec/trust-task-error/0.3",
-            payload,
-        )),
-    )
-        .into_response()
+    let error = "https://trusttasks.org/spec/trust-task-error/0.3";
+    let mut doc = reply(vtc, error, thread, payload);
+    doc["type"] = error.into();
+    (status, doc)
 }
 
 fn row(did: &str, role: &str, n: usize) -> Value {
@@ -76,19 +77,28 @@ fn row(did: &str, role: &str, n: usize) -> Value {
     })
 }
 
-async fn trust_tasks(State(fake): State<Shared>, body: String) -> axum::response::Response {
-    let doc: Value = serde_json::from_str(&body).expect("a JSON document");
-    let mut f = fake.lock().unwrap();
+/// The answer to `doc`: a status and an unsigned document, or `None` for a
+/// plain-text outage. Kept free of `.await` so the lock is never held across one.
+fn answer(f: &mut Fake, vtc: &FakeVtc, doc: &Value) -> Option<(StatusCode, Value)> {
     f.issuers
         .push(doc["issuer"].as_str().unwrap_or_default().to_string());
+    let thread = doc["id"].as_str().unwrap_or_default();
     match f.mode {
-        Mode::Down => return (StatusCode::SERVICE_UNAVAILABLE, "down").into_response(),
-        Mode::Denied => return refusal(StatusCode::FORBIDDEN, "permissionDenied", None),
+        Mode::Down => return None,
+        Mode::Denied => {
+            return Some(refusal(
+                vtc,
+                thread,
+                StatusCode::FORBIDDEN,
+                "permissionDenied",
+                None,
+            ));
+        }
         Mode::Normal => {}
     }
     let kind = doc["type"].as_str().unwrap_or_default();
     let payload = &doc["payload"];
-    if kind.contains("/members/list/") {
+    Some(if kind.contains("/members/list/") {
         f.list_calls += 1;
         let start: usize = payload["cursor"]
             .as_str()
@@ -101,20 +111,30 @@ async fn trust_tasks(State(fake): State<Shared>, body: String) -> axum::response
             .map(|(i, (d, r))| row(d, r, start + i))
             .collect();
         let next = (end < f.members.len()).then(|| end.to_string());
-        axum::Json(reply(
-            "https://trusttasks.org/spec/vtc/members/list/0.2#response",
-            json!({ "items": items, "nextCursor": next }),
-        ))
-        .into_response()
+        (
+            StatusCode::OK,
+            reply(
+                vtc,
+                "https://trusttasks.org/spec/vtc/members/list/0.2",
+                thread,
+                json!({ "items": items, "nextCursor": next }),
+            ),
+        )
     } else if kind.contains("/members/show/") {
         let asked = payload["did"].as_str().unwrap_or_default();
         match f.members.iter().position(|(d, _)| d == asked) {
-            Some(i) => axum::Json(reply(
-                "https://trusttasks.org/spec/vtc/members/show/0.1#response",
-                json!({ "member": row(asked, &f.members[i].1, i) }),
-            ))
-            .into_response(),
+            Some(i) => (
+                StatusCode::OK,
+                reply(
+                    vtc,
+                    "https://trusttasks.org/spec/vtc/members/show/0.1",
+                    thread,
+                    json!({ "member": row(asked, &f.members[i].1, i) }),
+                ),
+            ),
             None => refusal(
+                vtc,
+                thread,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "vtc/members/show:notFound",
                 Some(vta_sdk::protocols::trust_task_reject_reasons::NOT_FOUND),
@@ -123,16 +143,36 @@ async fn trust_tasks(State(fake): State<Shared>, body: String) -> axum::response
     } else if kind.contains("/audit/verify/") {
         // The provider's entry has no audit authority (note §3).
         if f.audit_allowed {
-            axum::Json(reply(
-                "https://trusttasks.org/spec/audit/verify/0.1#response",
-                json!({ "valid": true }),
-            ))
-            .into_response()
+            (
+                StatusCode::OK,
+                reply(
+                    vtc,
+                    "https://trusttasks.org/spec/audit/verify/0.1",
+                    thread,
+                    json!({ "valid": true }),
+                ),
+            )
         } else {
-            refusal(StatusCode::FORBIDDEN, "permissionDenied", None)
+            refusal(vtc, thread, StatusCode::FORBIDDEN, "permissionDenied", None)
         }
     } else {
-        refusal(StatusCode::BAD_REQUEST, "unsupportedType", None)
+        refusal(
+            vtc,
+            thread,
+            StatusCode::BAD_REQUEST,
+            "unsupportedType",
+            None,
+        )
+    })
+}
+
+async fn trust_tasks(State(fake): State<Shared>, body: String) -> axum::response::Response {
+    let doc: Value = serde_json::from_str(&body).expect("a JSON document");
+    let vtc = FakeVtc::classical().await;
+    let answered = answer(&mut fake.lock().unwrap(), &vtc, &doc);
+    match answered {
+        None => (StatusCode::SERVICE_UNAVAILABLE, "down").into_response(),
+        Some((status, unsigned)) => (status, axum::Json(vtc.sign(unsigned).await)).into_response(),
     }
 }
 
