@@ -378,8 +378,9 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 
 - Granting it needs an unrestricted administrator, and it is held only by an
   entry acting in exactly one context. A later change to that entry's act
-  scope, expiry, `stepUp` or key narrowing needs an unrestricted administrator
-  too, unless it drops the capability. It follows a rotation of the entry, is
+  scope, expiry, `stepUp`, key narrowing or role needs an unrestricted
+  administrator too, unless it drops the capability (`acl update`,
+  `acl change-role` and every `acl/*/0.3` writer alike). It follows a rotation of the entry, is
   never carried by a hand-off, and does not come back for a new entry of the
   same DID.
 - It serves only a context an administrator has given a durable DID: a
@@ -387,7 +388,9 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
   never the VTA's own DID. Released keys are derived under the context's own
   base (not a parent's, child's or sibling's), in force, exportable, not the
   log's update authority, within the entry's key narrowing, and no identifier
-  of the DID or a key is an ACL subject. `attestation` and `update` keys, and
+  of the DID or a key is an ACL subject — a key's `did:key`, `did:peer:0`, or
+  a `did:jwk` of it in any form (an ML-DSA key's AKP JWK included); a
+  `did:jwk` subject the VTA cannot read refuses. `attestation` and `update` keys, and
   revoked or retiring keys, are left out.
 - It is carried over TSP or DIDComm only, never HTTPS. The entry's `stepUp`
   applies, and an approval rule on the task can add consent.
@@ -396,8 +399,9 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
   `denied`, `condition=…`). Every release is audited as an export naming this
   authority, the entry, the key ids and the bundle's digest.
 - The entry is recorded as a holder of the DID's keys, so a later key change
-  waits for it. Removing the capability or the entry removes that record and
-  raises an alert recommending a rotation of the DID's keys.
+  waits for it. Removing the capability or the entry — an update, a delete, a
+  revocation or expiry — removes that record in the same write, and raises an
+  alert recommending a rotation of the DID's keys.
 
 ## Alternative: REST API (Any Language)
 

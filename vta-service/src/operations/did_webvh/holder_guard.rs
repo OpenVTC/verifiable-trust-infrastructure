@@ -103,6 +103,9 @@ pub struct GuardStores<'a> {
     pub audit: &'a vta_audit::SharedAuditSink,
     /// The DID of the mediator this VTA connects through, if any.
     pub mediator_did: Option<&'a str>,
+    /// The ACL keyspace, where holders of record under
+    /// `context-secrets-release` are kept beside their entries (VTI-CTX-035).
+    pub acl_ks: &'a KeyspaceHandle,
 }
 
 impl<'a> GuardStores<'a> {
@@ -118,6 +121,7 @@ impl<'a> GuardStores<'a> {
             audit_ks: &state.audit_ks,
             audit: &state.audit_sink,
             mediator_did,
+            acl_ks: &state.acl_ks,
         }
     }
 }
@@ -243,7 +247,7 @@ pub async fn holding(
         .any(|e| matches!(e, Evidence::SecretsExported(_)))
     {
         for f in &forms {
-            if let Some(h) = crate::webvh_store::secrets_holders(stores.webvh_ks, f)
+            if let Some(h) = vti_common::acl::secrets_holders(stores.acl_ks, f)
                 .await?
                 .into_iter()
                 .next()

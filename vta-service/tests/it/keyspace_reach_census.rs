@@ -44,6 +44,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/collection.rs",
             "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webs/mod.rs",
+            "vta-service/src/operations/did_webvh/holder_guard.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/mod.rs",

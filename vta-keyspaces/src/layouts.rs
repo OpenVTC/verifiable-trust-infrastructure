@@ -290,6 +290,16 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"acl-revoked:",
             segments: &[Segment::hidden_rest()],
         },
+        // `acl-secrets-holder:<entryId>\0<DID>`: a holder of record of the
+        // DID, by the entry that took delivery under `context-secrets-release`
+        // (VTI-CTX-035, VTI-KEY-227). Beside the entries so that every entry
+        // write removes an entry's rows in its own batch (VTI-CTX-032); scanned
+        // by entry, and whole for the guard and the backstop.
+        Family {
+            name: "acl_holder",
+            head: b"acl-secrets-holder:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
         Family {
             name: "sealed",
             head: b"vta:sealed",
@@ -643,15 +653,6 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             name: "secrets_exported",
             head: b"secrets_exported:",
             segments: &[Segment::hidden_rest()],
-        },
-        // `secrets_holder:<DID>\0<entryId>`: a holder of record of the DID,
-        // by the entry that took delivery under `context-secrets-release`
-        // (VTI-CTX-035, VTI-KEY-227); removed with the entry or its
-        // capability (VTI-CTX-032).
-        Family {
-            name: "secrets_holder",
-            head: b"secrets_holder:",
-            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
         },
     ],
 };

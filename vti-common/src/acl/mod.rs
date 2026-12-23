@@ -1575,10 +1575,15 @@ fn acl_key(did: &str) -> String {
 }
 
 mod revocation;
+mod secrets_holder;
 pub use revocation::{
     REVOCATION_PREFIX, Reach, RevocationEvent, RevocationRecord, get_revocation_record,
     get_revocation_record_with_bytes, lift_revocation_record_if_unchanged, list_revocation_records,
     revoke_acl_entry_if_unchanged, subject_revoked, undo_revocation,
+};
+pub use secrets_holder::{
+    SECRETS_HOLDER_PREFIX, SecretsHolder, is_secrets_holder, list_secrets_holders,
+    mark_secrets_holder, remove_secrets_holders_of_entry, secrets_holders,
 };
 
 /// Retrieve an ACL entry by DID.
@@ -1630,8 +1635,13 @@ pub async fn move_acl_entry_if_unchanged(
         revocation::require_record_as_read(&mut batch, &successor.did, read);
         batch.remove(acl_key(old_did));
         batch.insert(acl_key(&successor.did), successor)?;
+        let previous: AclEntry = serde_json::from_slice(&expected)?;
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&previous), Some(successor))
+                .await?;
         match acl.apply_batch(batch).await? {
             BatchOutcome::Applied => {
+                secrets_holder::alert_withdrawn(&withdrawn);
                 crate::integrity::reseal_if_active().await?;
                 return Ok(MoveOutcome::Moved);
             }
@@ -1697,8 +1707,11 @@ pub async fn create_acl_entry_if_absent(
         revocation::require_record_as_read(&mut batch, &entry.did, read);
         let record_check = 1 + usize::from(granter_check.is_some());
         batch.insert(acl_key(&entry.did), entry)?;
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, None, Some(entry)).await?;
         match acl.apply_batch(batch).await? {
             crate::store::BatchOutcome::Applied => {
+                secrets_holder::alert_withdrawn(&withdrawn);
                 crate::integrity::reseal_if_active().await?; // P0.2a
                 return Ok(Ok(()));
             }
@@ -1854,9 +1867,12 @@ pub async fn replace_acl_entry_if_unchanged(
     // re-reads and re-judges, as for any other lost race.
     revocation::require_record_as_read(&mut batch, &entry.did, read);
     batch.insert(key, entry)?;
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&previous), Some(entry)).await?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Ok(false);
     }
+    secrets_holder::alert_withdrawn(&withdrawn);
     crate::integrity::reseal_if_active().await?; // P0.2a
     Ok(true)
 }
@@ -1871,15 +1887,19 @@ pub async fn delete_acl_entry_if_unchanged(
     bound: BoundRow<'_>,
 ) -> Result<bool, AppError> {
     let key = acl_key(did);
+    let previous: Option<AclEntry> = serde_json::from_slice(&expected).ok();
     let mut batch = Batch::new();
     batch.require_unchanged(key.clone(), expected);
     if let Some((other, bytes)) = bound {
         batch.require_unchanged(acl_key(other), bytes);
     }
     batch.remove(key);
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Ok(false);
     }
+    secrets_holder::alert_withdrawn(&withdrawn);
     crate::integrity::reseal_if_active().await?; // P0.2a
     Ok(true)
 }
@@ -1971,7 +1991,11 @@ pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(
     // land between that write's check and its commit and be overwritten.
     let mut batch = Batch::new();
     batch.insert(acl_key(&entry.did), entry)?;
+    let previous = get_acl_entry(acl, &entry.did).await.ok().flatten();
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), Some(entry)).await?;
     acl.apply_batch(batch).await?;
+    secrets_holder::alert_withdrawn(&withdrawn);
     // Re-seal the TEE integrity manifest so this ACL change is reflected in the
     // sealed snapshot (P0.2a). No-op unless running in a TEE.
     crate::integrity::reseal_if_active().await
@@ -2034,9 +2058,13 @@ pub async fn update_acl_entry_versioned(
     let new_version = expected_version + 1;
     new_entry.version = new_version;
     batch.insert(key, &new_entry)?;
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, current.as_ref(), Some(&new_entry))
+            .await?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Err(conflict());
     }
+    secrets_holder::alert_withdrawn(&withdrawn);
     crate::integrity::reseal_if_active().await?; // P0.2a
     Ok(new_version)
 }
@@ -2225,7 +2253,11 @@ pub async fn delete_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<(), App
     // racing this delete either lands first (and is deleted) or finds no row.
     let mut batch = Batch::new();
     batch.remove(acl_key(did));
+    let previous = get_acl_entry(acl, did).await.ok().flatten();
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
     acl.apply_batch(batch).await?;
+    secrets_holder::alert_withdrawn(&withdrawn);
     // Re-seal so the deletion is reflected in the manifest (P0.2a). No-op
     // outside a TEE.
     crate::integrity::reseal_if_active().await

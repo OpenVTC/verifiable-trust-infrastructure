@@ -178,6 +178,7 @@ impl<'a> AppendDeps<'a> {
             audit_ks: self.audit_ks,
             audit: self.audit,
             mediator_did: super::holder_guard::mediator_did(self.config),
+            acl_ks: self.acl_ks,
         }
     }
 

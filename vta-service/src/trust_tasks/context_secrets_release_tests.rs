@@ -396,7 +396,7 @@ async fn vti_ctx_030_the_holder_gets_the_dids_keys_and_every_row_names_the_autho
         .unwrap()
         .entry_id
         .unwrap();
-    let recorded = crate::webvh_store::secrets_holders(&h.state.webvh_ks, &did)
+    let recorded = vti_common::acl::secrets_holders(&h.state.acl_ks, &did)
         .await
         .unwrap();
     assert_eq!(recorded.len(), 1, "{recorded:?}");
@@ -793,34 +793,100 @@ async fn vti_ctx_033_a_did_that_is_an_acl_subject_is_refused() {
 
 // ── the keys (VTI-CTX-033 items 2 – 7) ──────────────────────────────────────
 
+/// A `did:jwk` for `k` with its members in `order`, as any writer may.
+fn did_jwk_of(k: &vta_sdk::keys::KeyRecord, akp: bool, reversed: bool) -> String {
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let (_, bytes) = multibase::decode(&k.public_key).unwrap();
+    let raw = &bytes[2..];
+    let mut members = if akp {
+        vec![
+            ("kty", "AKP".to_string()),
+            ("alg", "ML-DSA-44".to_string()),
+            ("pub", b64(raw)),
+        ]
+    } else {
+        vec![
+            ("crv", "Ed25519".to_string()),
+            ("kty", "OKP".to_string()),
+            ("x", b64(raw)),
+        ]
+    };
+    if reversed {
+        members.reverse();
+    }
+    let body: Vec<String> = members
+        .iter()
+        .map(|(n, v)| format!(r#""{n}":"{v}""#))
+        .collect();
+    format!(
+        "did:jwk:{}",
+        b64(format!("{{{}}}", body.join(",")).as_bytes())
+    )
+}
+
 /// Item 6: a key that is an ACL subject under any identifier of the set — its
-/// `did:key`, its `did:peer:0` or its `did:jwk` — refuses the whole request,
-/// with no row for a key before it.
+/// `did:key`, its `did:peer:0` or a `did:jwk` of it in any member order or key
+/// type (an AKP JWK, as ML-DSA keys are written, included) — refuses the whole
+/// request, with no row for a key before it.
 #[tokio::test]
 async fn vti_ctx_033_a_key_that_is_an_acl_subject_is_refused() {
     let h = H::new().await;
     let did = level1(&h, 1).await;
     let k = key(&h, &vm(&did, "key-0")).await;
     let forms = crate::operations::context_secrets_release::key_identifiers(&k).unwrap();
-    for prefix in ["did:key:", "did:peer:0", "did:jwk:"] {
+    for prefix in ["did:key:", "did:peer:0"] {
         assert!(
             forms.iter().any(|f| f.starts_with(prefix)),
             "{prefix}: {forms:?}"
         );
     }
-    for prefix in ["did:key:", "did:peer:0", "did:jwk:"] {
+    let cases = ["did:key:", "did:peer:0", "okp", "okp-reversed", "akp"];
+    for case in cases {
         let h = H::new().await;
         let did = level1(&h, 1).await;
         let holder = holder_of(&h, &did).await;
         let k = key(&h, &vm(&did, "key-1")).await;
-        let form = crate::operations::context_secrets_release::key_identifiers(&k)
-            .unwrap()
-            .into_iter()
-            .find(|f| f.starts_with(prefix))
-            .unwrap();
+        let form = match case {
+            "okp" => did_jwk_of(&k, false, false),
+            "okp-reversed" => did_jwk_of(&k, false, true),
+            "akp" => did_jwk_of(&k, true, false),
+            prefix => crate::operations::context_secrets_release::key_identifiers(&k)
+                .unwrap()
+                .into_iter()
+                .find(|f| f.starts_with(prefix))
+                .unwrap(),
+        };
         acl_subject(&h, &form).await;
         assert_refused(&h, &holder, fetch(&h, &holder).await, "key-is-acl-subject").await;
     }
+}
+
+/// Item 6 fails closed: a `did:jwk` subject this node cannot read cannot be
+/// ruled out, and refuses; one naming another key does not.
+#[tokio::test]
+async fn vti_ctx_033_an_unreadable_did_jwk_subject_refuses() {
+    use crate::operations::context_secrets_release::jwk_names_key;
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let k = key(&h, &vm(&did, "key-1")).await;
+    let other = key(&h, &vm(&did, "key-0")).await;
+    assert_eq!(
+        jwk_names_key(&k, &did_jwk_of(&other, true, false)),
+        Some(false)
+    );
+    assert_eq!(jwk_names_key(&k, "did:jwk:!!"), None);
+    assert_eq!(jwk_names_key(&k, "did:jwk:e30"), None); // `{}`
+
+    let holder = holder_of(&h, &did).await;
+    acl_subject(&h, "did:jwk:e30").await;
+    assert_refused(
+        &h,
+        &holder,
+        fetch(&h, &holder).await,
+        "key-jwk-subject-unestablished",
+    )
+    .await;
 }
 
 /// Item 3, the key-copy record (review M1): a record of the context naming a
@@ -952,58 +1018,133 @@ async fn vti_ctx_033_the_entrys_key_narrowing_applies() {
 
 // ── the holder of record (VTI-CTX-035, VTI-CTX-032) ─────────────────────────
 
-/// The entry is recorded beside any other holder, and removed — alone — once
-/// the entry or the capability is gone.
+async fn held(h: &H, did: &str) -> Vec<vti_common::acl::SecretsHolder> {
+    vti_common::acl::secrets_holders(&h.state.acl_ks, did)
+        .await
+        .unwrap()
+}
+
+async fn guard_holds(h: &H, did: &str) -> bool {
+    let stores =
+        crate::operations::did_webvh::holder_guard::GuardStores::from_app_state(&h.state, None);
+    crate::operations::did_webvh::holder_guard::holding(stores, did, did)
+        .await
+        .unwrap()
+        .is_held()
+}
+
+/// A row for an entry other than the holder's: `subject`'s entry, recorded
+/// under `entry_id`, written as a delivery would (bound to the entry's bytes).
+async fn other_holder(h: &H, did: &str, subject: &str, entry_id: &str) {
+    let mut e = vti_common::acl::AclEntry::new(subject, Role::Initiator, "test");
+    e.allowed_contexts = vec![CONTEXT.into()];
+    e.entry_id = Some(entry_id.into());
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &e)
+        .await
+        .unwrap();
+    let (_, bytes) = vti_common::acl::get_acl_entry_with_bytes(&h.state.acl_ks, subject)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        vti_common::acl::mark_secrets_holder(
+            &h.state.acl_ks,
+            &vti_common::acl::SecretsHolder::new(entry_id, subject, did),
+            bytes,
+        )
+        .await
+        .unwrap()
+    );
+}
+
+/// The entry's rows go in the same write that removes its capability — no
+/// sweep in between — and only its own; the backstop then takes a row whose
+/// entry never held the capability.
 #[tokio::test]
-async fn vti_ctx_032_the_holder_of_record_goes_with_the_entry_or_the_capability() {
+async fn vti_ctx_032_the_capabilitys_removal_removes_the_holder_in_the_same_write() {
     let h = H::new().await;
     let did = level1(&h, 1).await;
     let holder = holder_of(&h, &did).await;
-    // Another holder, recorded by another entry's delivery.
-    crate::webvh_store::mark_secrets_holder(
-        &h.state.webvh_ks,
-        &did,
-        &crate::webvh_store::SecretsHolder::new("other-entry", "did:key:zOther"),
-    )
-    .await
-    .unwrap();
+    other_holder(&h, &did, "did:key:zOther", "other-entry").await;
     fetch(&h, &holder).await.0.unwrap();
-    let held = crate::webvh_store::secrets_holders(&h.state.webvh_ks, &did)
-        .await
-        .unwrap();
-    assert_eq!(held.len(), 2, "{held:?}");
+    assert_eq!(held(&h, &did).await.len(), 2);
 
-    // The capability removed: only this entry's record goes.
     vti_common::acl::modify_acl_entry(&h.state.acl_ks, HOLDER, |e| {
         e.capabilities.clear();
         Ok(())
     })
     .await
     .unwrap();
-    crate::operations::context_secrets_release::prune_holders(
-        &h.state.acl_ks,
-        &h.state.webvh_ks,
-        &h.state.audit_sink,
-    )
-    .await
-    .unwrap();
-    let held = crate::webvh_store::secrets_holders(&h.state.webvh_ks, &did)
+    let left = held(&h, &did).await;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].entry, "other-entry");
+
+    crate::operations::context_secrets_release::prune_holders(&h.state.acl_ks, &h.state.audit_sink)
         .await
         .unwrap();
-    // "other-entry" is no live holder of the capability either, so it goes too
-    // — it stands for a removed entry here; a record a `key-export` delivery
-    // made is another marker (`secrets_exported`) and is never touched.
-    assert!(held.is_empty(), "{held:?}");
+    assert!(held(&h, &did).await.is_empty());
 }
 
-/// A capability release is evidenced to the held-key guard by its holder of
-/// record alone: once that is removed, its audit rows do not hold the DID.
+/// Every way an entry goes takes its rows with it in the same batch: a delete,
+/// a revocation, the expiry sweep. The held-key guard stops waiting at once.
 #[tokio::test]
-async fn vti_ctx_032_a_removed_holder_no_longer_holds_the_did() {
+async fn vti_ctx_032_every_removal_of_the_entry_removes_the_holder_in_the_same_write() {
+    for way in ["delete", "revoke", "sweep"] {
+        let h = H::new().await;
+        let did = level1(&h, 1).await;
+        let holder = holder_of(&h, &did).await;
+        fetch(&h, &holder).await.0.unwrap();
+        assert_eq!(held(&h, &did).await.len(), 1, "{way}");
+        assert!(guard_holds(&h, &did).await, "{way}");
+        match way {
+            "delete" => vti_common::acl::delete_acl_entry(&h.state.acl_ks, HOLDER)
+                .await
+                .unwrap(),
+            "revoke" => {
+                let root = Caller::super_admin().auth;
+                seed_caller(&h, &root, Vec::new()).await;
+                crate::operations::acl::delete_acl(
+                    &h.state.acl_ks,
+                    &h.state.audit_sink,
+                    &root,
+                    HOLDER,
+                    "test",
+                )
+                .await
+                .unwrap()
+            }
+            _ => {
+                vti_common::acl::modify_acl_entry(&h.state.acl_ks, HOLDER, |e| {
+                    e.expires_at = Some(1);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                crate::acl_sweeper::sweep_expired(&h.state.acl_ks, &h.state.audit_sink)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(
+            vti_common::acl::get_acl_entry(&h.state.acl_ks, HOLDER)
+                .await
+                .unwrap()
+                .is_none(),
+            "{way}"
+        );
+        assert!(held(&h, &did).await.is_empty(), "{way}");
+        assert!(!guard_holds(&h, &did).await, "{way}");
+    }
+}
+
+/// A row is written only while the entry is exactly as authorized: an entry
+/// changed between the decision and the delivery takes nothing and leaves no
+/// row (VTI-CTX-035).
+#[tokio::test]
+async fn vti_ctx_035_an_entry_changed_before_delivery_takes_nothing() {
     let h = H::new().await;
     let did = level1(&h, 1).await;
     let holder = holder_of(&h, &did).await;
-    // Audit into the real sink, so the guard's fallback reads the rows.
     let d = deps(&h);
     let plan = authorize(
         &d,
@@ -1015,35 +1156,64 @@ async fn vti_ctx_032_a_removed_holder_no_longer_holds_the_did() {
     )
     .await
     .unwrap();
-    deliver(&d, &holder, plan).await.unwrap();
-    let stores =
-        crate::operations::did_webvh::holder_guard::GuardStores::from_app_state(&h.state, None);
-    assert!(
-        crate::operations::did_webvh::holder_guard::holding(stores, &did, &did)
-            .await
-            .unwrap()
-            .is_held()
-    );
-    vti_common::acl::delete_acl_entry(&h.state.acl_ks, HOLDER)
-        .await
-        .unwrap();
-    crate::operations::context_secrets_release::prune_holders(
-        &h.state.acl_ks,
-        &h.state.webvh_ks,
-        &h.state.audit_sink,
-    )
+    vti_common::acl::modify_acl_entry(&h.state.acl_ks, HOLDER, |e| {
+        e.capabilities.clear();
+        Ok(())
+    })
     .await
     .unwrap();
-    let stores =
-        crate::operations::did_webvh::holder_guard::GuardStores::from_app_state(&h.state, None);
-    let holding = crate::operations::did_webvh::holder_guard::holding(stores, &did, &did)
-        .await
-        .unwrap();
-    assert!(!holding.is_held(), "{holding:?}");
+    let out = deliver(&d, &holder, plan).await;
+    assert!(
+        matches!(
+            out,
+            Err(crate::operations::context_secrets_release::Refused::PermissionDenied(_))
+        ),
+        "{out:?}"
+    );
+    assert!(held(&h, &did).await.is_empty());
 }
 
-/// VTI-CTX-031 item 2: a change to the entry's act scope, expiry, `stepUp` or
-/// key narrowing needs unrestricted act authority unless it drops the
+/// An entry given the capability again starts with no rows: a row its entry
+/// kept from before (a write by a build without the in-batch removal) goes in
+/// the grant's own write, so a stale row never counts for a new grant.
+#[tokio::test]
+async fn vti_ctx_032_a_new_grant_starts_with_no_holder_rows() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let _ = holder_of(&h, &did).await;
+    // The capability gone, and a stale row for the entry written after.
+    vti_common::acl::modify_acl_entry(&h.state.acl_ks, HOLDER, |e| {
+        e.capabilities.clear();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let (entry, bytes) = vti_common::acl::get_acl_entry_with_bytes(&h.state.acl_ks, HOLDER)
+        .await
+        .unwrap()
+        .unwrap();
+    let id = entry.entry_id.clone().unwrap();
+    assert!(
+        vti_common::acl::mark_secrets_holder(
+            &h.state.acl_ks,
+            &vti_common::acl::SecretsHolder::new(id, HOLDER, did.clone()),
+            bytes,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(held(&h, &did).await.len(), 1);
+    vti_common::acl::modify_acl_entry(&h.state.acl_ks, HOLDER, |e| {
+        e.capabilities = vec![Capability::ContextSecretsRelease];
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(held(&h, &did).await.is_empty());
+}
+
+/// VTI-CTX-031 item 2: a change to the entry's act scope, expiry, `stepUp`,
+/// key narrowing or role needs unrestricted act authority unless it drops the
 /// capability.
 #[test]
 fn vti_ctx_031_a_change_to_the_holders_entry_is_held_to_the_grants_authority() {
@@ -1059,6 +1229,7 @@ fn vti_ctx_031_a_change_to_the_holders_entry_is_held_to_the_grants_authority() {
         Box::new(|e| e.expires_at = Some(200)),
         Box::new(|e| e.expires_at = None),
         Box::new(|e| e.step_up_require = Some(vti_common::auth::step_up::StepUpMode::SelfApprove)),
+        Box::new(|e| e.role = Role::Application),
     ];
     for change in &changes {
         let mut after = before.clone();
@@ -1073,6 +1244,63 @@ fn vti_ctx_031_a_change_to_the_holders_entry_is_held_to_the_grants_authority() {
     let mut after = before.clone();
     after.expires_at = Some(50);
     assert!(check(&admin, &before, &after).is_ok());
+}
+
+/// The caller's own entry, as `auth` describes it, so a write is bounded by it.
+async fn seed_caller(h: &H, auth: &AuthClaims, capabilities: Vec<Capability>) {
+    let mut e = crate::acl::AclEntry::new(&auth.did, Role::Admin, "did:key:zRoot")
+        .with_contexts(auth.allowed_contexts.clone());
+    if !capabilities.is_empty() {
+        e = e.with_capabilities(capabilities);
+    }
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &e)
+        .await
+        .unwrap();
+}
+
+/// VTI-CTX-031 item 2 on `acl/change-role` (and every `acl/*/0.3` writer
+/// routed through it): a context administrator who could grant the
+/// capability still may not change the holder's role; an unrestricted one
+/// may.
+#[tokio::test]
+async fn vti_ctx_031_a_role_change_of_the_holders_entry_needs_unrestricted_authority() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let _ = holder_of(&h, &did).await;
+    let admin = Caller::context_admin().auth;
+    seed_caller(&h, &admin, vec![Capability::ContextSecretsRelease]).await;
+    let refused = crate::operations::acl::change_role_by_subject(
+        &h.state.acl_ks,
+        &h.state.audit_sink,
+        &admin,
+        HOLDER,
+        "initiator",
+        "application",
+        None,
+        None,
+        "test",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.to_string().contains("VTI-CTX-031 item 2"),
+        "{refused}"
+    );
+    let root = Caller::super_admin().auth;
+    seed_caller(&h, &root, Vec::new()).await;
+    crate::operations::acl::change_role_by_subject(
+        &h.state.acl_ks,
+        &h.state.audit_sink,
+        &root,
+        HOLDER,
+        "initiator",
+        "application",
+        None,
+        None,
+        "test",
+    )
+    .await
+    .unwrap();
 }
 
 // ── the route ───────────────────────────────────────────────────────────────

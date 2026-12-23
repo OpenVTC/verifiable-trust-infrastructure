@@ -1810,8 +1810,8 @@ async fn update_acl_as(
 /// Refuse a change to an entry that holds `context-secrets-release` before and
 /// after it, unless made under unrestricted act authority, where the change
 /// alters the entry's act scope (another single context included), extends or
-/// removes its expiry, changes or removes its `stepUp`, or widens its key
-/// narrowing (VTI-CTX-031 item 2): the person who granted it decided over one
+/// removes its expiry, changes or removes its `stepUp`, widens its key
+/// narrowing or changes its role (VTI-CTX-031 item 2): the person who granted it decided over one
 /// context, one expiry and one step-up requirement. A change removing the
 /// capability in the same write is not refused here. Consent, where a rule
 /// requires it, is the policy gate's, as for the grant (VTI-CTX-032).
@@ -1844,6 +1844,9 @@ pub(crate) fn require_context_secrets_release_change_authority(
     if widened {
         changed.push("key narrowing widened");
     }
+    if before.role != after.role {
+        changed.push("role");
+    }
     if before.did != after.did {
         changed.push("subject");
     }
@@ -1851,7 +1854,9 @@ pub(crate) fn require_context_secrets_release_change_authority(
         return Ok(());
     }
     Err(AppError::Forbidden(format!(
-        "this entry holds context-secrets-release, and a change to its {} is a new grant of it,          which needs unrestricted act authority (VTI-CTX-031 item 2); remove the capability in          the same change, or have an unrestricted administrator make it",
+        "this entry holds context-secrets-release, and a change to its {} is a new grant of it, \
+         which needs unrestricted act authority (VTI-CTX-031 item 2); remove the capability in \
+         the same change, or have an unrestricted administrator make it",
         changed.join(", ")
     )))
 }
@@ -2018,6 +2023,9 @@ async fn change_role_as(
         // result is bounded by the caller's own, as a grant is (VTI-ACL-053).
         let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
         validate_within_caller(auth, &me, &entry)?;
+        // VTI-CTX-031 item 2: a role change of an entry holding
+        // `context-secrets-release` is a new grant of it.
+        require_context_secrets_release_change_authority(auth, &before, &entry)?;
         // A change of the grantee's role is a write of its entry by another
         // party, held to every grant the entry keeps (VTI-ACL-112).
         super::attestation_grants::require_rewriter_holds_every_grant(
