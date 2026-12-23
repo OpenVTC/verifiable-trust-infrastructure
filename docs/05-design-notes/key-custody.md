@@ -52,6 +52,20 @@ authorization had passed. #2–#4 were not blocked by anything.
    subtree.** Loading "internally" is safe only when the VTA fixed the key id
    (`{vta_did}#key-0`). An id that came from stored caller data is held to the
    resource's context.
+8. **The instance-secret subtree `m/26'/10'` is reserved** for the VTA's own
+   instance secrets: no key record there, and no delegated signature.
+9. **An existing key is recorded again only in the context that owns it.** A
+   key named for a new record (a new `did:webvh`'s `signingKeyId` /
+   `kaKeyId`) must have its record in the target context and a path that
+   context owns by rule 3. A caller reaching two contexts could otherwise copy
+   one's key into the other, under the other's holders. Rule 6 does not catch
+   a child's path recorded in its parent (it is inside the parent's base), so a
+   release applies this owner test to every derived record it exports.
+   Ownership is evaluated against the contexts that exist at the time of the
+   check, read whole (`key_custody::list_custody_contexts`, over
+   `contexts::list_contexts_strict`): an unreadable context row refuses the
+   check, audited, rather than being skipped, because a skipped child would
+   hand its paths to its parent. A release of many keys reads them once.
 
 Every refusal is audited (`key.custody_violation`,
 `authority.instance_required`, outcome `denied`, reason in `detail`;
@@ -63,10 +77,11 @@ signatures are audited with the path and a SHA-256 of what was signed
 
 | Door | Code | Rules |
 |---|---|---|
-| Pure checks + `RecordKey` (holds the root privately; derives only at the record's own path) | `vta-keys/src/custody.rs` | 3–7 |
-| Instance authority, per-record derivation, explicit paths, delegated identities, referenced keys, boot scan, all audited | `vta-service/src/operations/key_custody.rs` | 1, 3–7 |
+| Pure checks + `RecordKey` (holds the root privately; derives only at the record's own path) | `vta-keys/src/custody.rs` | 3–9 |
+| Instance authority, per-record derivation, explicit paths, delegated identities, referenced keys, a key's own context, boot scan, all audited | `vta-service/src/operations/key_custody.rs` | 1, 3–7, 9 |
 | Seed list/rotate gate (in the operation, shared by all three transports) | `operations/seeds.rs` | 1 |
 | Every network-reachable derivation of a stored record (`get_key_secret`, `get_key_secret_internal`, `sign_payload`, holder keys, `did:webvh` key load) | `key_custody::derive_record_key` | 6 |
+| A caller-named key for a new `did:webvh`, and every release (`keys/export-secret`, `vta/contexts/secrets`) | `key_custody::require_key_of_context` | 9 |
 | Vault signing loaders + `vault/upsert` | `operations/vault/mod.rs`, `trust_tasks/vault.rs` | 7 |
 | Boot-time scan (reports, never revokes) | `server.rs` → `key_custody::scan_key_custody` | 3 |
 | Raw-access census | `vta-service/tests/it/key_custody_census.rs` | all |

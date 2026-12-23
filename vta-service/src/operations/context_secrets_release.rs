@@ -88,7 +88,6 @@
 
 use crate::auth::AuthClaims;
 use crate::error::AppError;
-use vta_sdk::contexts::ContextRecord;
 #[cfg(feature = "webvh")]
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vti_common::acl::{AclEntry, ActScope, Capability};
@@ -208,6 +207,9 @@ pub struct ReleasePlan {
     entry_bytes: Vec<u8>,
     /// The one answer a refusal after the decision gets.
     answer: String,
+    /// The context set the decision's owner check read, which every key's
+    /// release checks again (read once per request).
+    contexts: crate::operations::key_custody::CustodyContexts,
 }
 
 impl ReleasePlan {
@@ -456,25 +458,6 @@ async fn strict_key_records(
             )));
         }
         out.push(record);
-    }
-    Ok(out)
-}
-
-/// Every context row, failing closed: one row this build cannot read refuses,
-/// because the owning-context check (VTI-CTX-037) over a listing short of a
-/// context could attribute that context's keys to another.
-pub async fn list_contexts_strict(ks: &KeyspaceHandle) -> Result<Vec<ContextRecord>, AppError> {
-    let mut out = Vec::new();
-    for (key, raw) in ks.prefix_iter_raw("ctx:").await? {
-        match serde_json::from_slice::<ContextRecord>(&raw) {
-            Ok(record) => out.push(record),
-            Err(e) => {
-                return Err(AppError::Internal(format!(
-                    "context row {} cannot be read: {e}",
-                    String::from_utf8_lossy(&key)
-                )));
-            }
-        }
     }
     Ok(out)
 }
@@ -837,7 +820,16 @@ async fn plan_held_log(
     refusal.did = Some(did.clone());
 
     // Every context's base, failing closed on a row that cannot be read.
-    let contexts = match list_contexts_strict(deps.contexts_ks).await {
+    // Read once for the request: the owner check below and every key's release
+    // use this one set.
+    let contexts = match crate::operations::key_custody::list_custody_contexts(
+        deps.contexts_ks,
+        deps.audit,
+        &auth.did,
+        binding,
+    )
+    .await
+    {
         Ok(cs) => cs,
         Err(_) => return Err(refusal.deny("contexts-unreadable", None).await),
     };
@@ -1022,10 +1014,10 @@ async fn plan_held_log(
     let (Some(log_did), Some(_), Some(document)) = (log_did, head.as_ref(), document) else {
         return Err(refusal.deny("method-not-node-owned-durable", None).await);
     };
-    let own_did = contexts
-        .iter()
-        .find(|c| c.id == OWN_IDENTITY_CONTEXT)
-        .and_then(|c| c.did.clone());
+    let own_did = match crate::contexts::get_context(deps.contexts_ks, OWN_IDENTITY_CONTEXT).await {
+        Ok(c) => c.and_then(|c| c.did),
+        Err(_) => return Err(refusal.deny("contexts-unreadable", None).await),
+    };
     let is_own = |o: &str| {
         crate::operations::did_webvh::holder_guard::same_identity(o, &did)
             || crate::operations::did_webvh::holder_guard::same_identity(o, &log_did)
@@ -1111,12 +1103,7 @@ async fn plan_held_log(
         let Ok(path) = vta_keys::custody::parse_path(&c.record.derivation_path) else {
             return Err(refusal.deny("path-unreadable", Some(key_id)).await);
         };
-        let owner = vta_keys::custody::owning_context(
-            &path,
-            contexts
-                .iter()
-                .map(|c| (c.id.as_str(), c.base_path.as_str())),
-        );
+        let owner = vta_keys::custody::owning_context(&path, contexts.pairs());
         if owner != Some(context_id) {
             return Err(refusal
                 .deny("path-outside-context-base", Some(key_id))
@@ -1174,6 +1161,7 @@ async fn plan_held_log(
         answer: String::new(),
         binding: binding.to_string(),
         keys,
+        contexts,
     })
 }
 
@@ -1235,6 +1223,7 @@ pub async fn deliver(
             &key.record.key_id,
             &plan.binding,
             &detail,
+            &plan.contexts,
         )
         .await
         {
