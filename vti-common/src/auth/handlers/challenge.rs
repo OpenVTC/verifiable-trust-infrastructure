@@ -5,20 +5,16 @@
 //! 2. Resolve whether the subject has an effective ACL entry —
 //!    which decides what this handler *does*, never what it
 //!    *says*.
-//! 3. Mint 32-byte challenge (OS RNG, hex-encoded).
-//! 4. Optional TEE attestation (backend hook, default
-//!    not-attested).
-//! 5. For every subject, take the per-DID cap lock. For an enrolled
-//!    subject, hold the per-DID cap — its outstanding
-//!    `ChallengeSent` sessions stay at the backend's cap by evicting
-//!    the oldest, never by refusing (see `make_room_for_challenge`) —
-//!    and persist a `ChallengeSent` session
-//!    with `tee_attested` set from the attestation outcome and
-//!    `amr`/`acr` empty — populated when the session transitions
-//!    to `Authenticated` by [`super::handle_authenticate`]. For
-//!    any other subject, make the same pending read and an empty
-//!    claim of the minted session id, and persist nothing.
-//! 6. Return the canonical `ChallengeResponse` either way.
+//! 3. For every subject, take the per-DID cap lock and read the
+//!    subject's pending challenges. An enrolled subject with room
+//!    under the cap gets a stored challenge: 32 random bytes (OS
+//!    RNG, hex-encoded) and a `ChallengeSent` session. Any other
+//!    subject — enrolled but at the cap, or with no effective
+//!    entry — gets a **stateless** challenge of the same form
+//!    ([`super::stateless`]): nothing refused, nothing evicted,
+//!    nothing stored (VTI-SES-005, VTI-SES-007).
+//! 4. Optional TEE attestation over the challenge (backend hook).
+//! 5. Return the canonical `ChallengeResponse` either way.
 //!
 //! # Why an unenrolled subject is answered, not refused
 //!
@@ -30,26 +26,33 @@
 //! *shape* of the answer, so no amount of care in the error
 //! message removes it.
 //!
-//! So both subjects get a challenge, and only an enrolled one
-//! gets a session to redeem it against. The challenge issued to
-//! an unenrolled subject is unusable — `/auth/authenticate` finds
-//! no session and refuses, in the same terms it refuses every
-//! other pre-authentication failure ([`crate::error::AppError`]'s
-//! `From<AuthError>` impl). Redeeming it requires the DID's
-//! private key in any case, which a party probing identifiers it
-//! does not control never has.
+//! So both subjects get a challenge of the same form. An
+//! unenrolled subject's is stateless: `/auth/authenticate`
+//! redeems it only for a response signed by the subject's key,
+//! and then only if an effective entry exists by then — refusing
+//! in the same terms it refuses every other pre-authentication
+//! failure ([`crate::error::AppError`]'s `From<AuthError>` impl).
 //!
-//! What this deliberately does not spend: an unenrolled subject
+//! What this deliberately does not spend: a stateless challenge
 //! writes nothing, so the endpoint cannot be used to fill the
-//! session store with identifiers nobody enrolled.
+//! session store — with identifiers nobody enrolled, or with
+//! challenges for one somebody did.
 //!
-//! What it does spend is the same work as an enrolled subject, so
-//! timing does not separate them either (VTI-B143): both take the
-//! per-DID cap lock and read the subject's pending challenges, and
-//! where the enrolled path stores its session the unenrolled one
+//! # Why the cap neither refuses nor evicts
+//!
+//! Anyone can ask for a challenge for any subject. Refusing at the
+//! cap told a prober the subject is enrolled; evicting the oldest
+//! challenge let a prober cancel a login in progress. Beyond the
+//! cap the subject is issued a stateless challenge instead, which
+//! its own client redeems like any other.
+//!
+//! The paths spend the same work, so timing does not separate them
+//! either (VTI-B143): all take the per-DID cap lock, read the
+//! subject's pending challenges, mint and attest under it, and
+//! where the stored path writes its session the stateless one
 //! claims the session id it just minted (`take_session`) — on the
 //! keyspace store a pass through the same write lock, finding
-//! nothing. Store failures surface the same way on both paths.
+//! nothing. Store failures surface the same way on every path.
 //!
 //! The per-request log line an unenrolled subject leaves is bounded
 //! by a process-wide windowed budget (VTI-B142); the request rate is
@@ -82,18 +85,58 @@ pub async fn handle_challenge<B: AuthBackend>(
     // module docs.
     let enrolled = backend.has_effective_entry(&input.did).await;
 
+    // Both subjects take the per-DID cap lock and read the subject's pending
+    // challenges; neither the lock wait nor the read depends on enrolment, so
+    // neither tells a prober which it was (VTI-B143). The lock makes counting
+    // and storing one step per subject, so two concurrent requests cannot both
+    // see room for one more (VTI-SES-005). Minting and attestation happen
+    // under it too, on every path, so no path is shorter than another.
+    let limit = backend.max_pending_challenges_per_did();
+    let cap = cap_lock(&input.did);
+    let _cap = tokio::time::timeout(CAP_LOCK_WAIT, cap.lock())
+        .await
+        .map_err(|_| {
+            AuthError::Internal(format!(
+                "the per-DID challenge cap stayed busy for {CAP_LOCK_WAIT:?}"
+            ))
+        })?;
+
+    // Stored only for an enrolled subject with room under its cap. Beyond the
+    // cap — and for a subject with no effective entry — the challenge is
+    // issued statelessly: nothing refused, nothing evicted, nothing stored
+    // until a response that verifies redeems it (VTI-SES-005, VTI-SES-007).
+    let stateful = if enrolled {
+        limit == 0 || has_room_for_challenge(backend, &input.did, limit).await?
+    } else {
+        if limit > 0 {
+            read_pending_challenges(backend, &input.did).await?;
+        }
+        false
+    };
+
     // ---- Mint challenge + optional TEE attestation ----
 
+    let created_at = now_epoch();
+    let (session_id, challenge) = if stateful {
+        let mut bytes = [0u8; 32];
+        rand::fill(&mut bytes);
+        (Uuid::new_v4().to_string(), hex::encode(bytes))
+    } else {
+        let issued = super::stateless::issue(
+            &input.did,
+            created_at,
+            input.session_pubkey_b58btc.as_deref(),
+        );
+        (issued.session_id, issued.challenge)
+    };
     let mut bytes = [0u8; 32];
-    rand::fill(&mut bytes);
-    let challenge = hex::encode(bytes);
-    let session_id = Uuid::new_v4().to_string();
+    hex::decode_to_slice(&challenge, &mut bytes)
+        .map_err(|e| AuthError::Internal(format!("challenge is not 32 hex bytes: {e}")))?;
 
     let attestation = backend.attest_challenge(&bytes).await?;
 
     // ---- Persist session ----
 
-    let created_at = now_epoch();
     let session = Session {
         session_id: session_id.clone(),
         did: input.did,
@@ -112,53 +155,39 @@ pub async fn handle_challenge<B: AuthBackend>(
         not_after: None,
     };
 
-    // Both subjects take the per-DID cap lock and read the subject's pending
-    // challenges; neither the lock wait nor the read depends on enrolment, so
-    // neither tells a prober which it was (VTI-B143). The lock makes listing,
-    // evicting and storing one step per subject, so two concurrent requests
-    // cannot both see room for one more (VTI-SES-005).
-    let limit = backend.max_pending_challenges_per_did();
-    let cap = cap_lock(&session.did);
-    let _cap = tokio::time::timeout(CAP_LOCK_WAIT, cap.lock())
-        .await
-        .map_err(|_| {
-            AuthError::Internal(format!(
-                "the per-DID challenge cap stayed busy for {CAP_LOCK_WAIT:?}"
-            ))
-        })?;
-
-    if enrolled {
-        // The cap counts persisted sessions, so it only bites where there
-        // are any: an unenrolled subject writes nothing to be limited.
-        if limit > 0 {
-            make_room_for_challenge(backend, &session.did, limit).await?;
-        }
+    if stateful {
         backend
             .sessions()
             .store_session(&session)
             .await
             .map_err(|e| AuthError::Internal(format!("store_session failed: {e:?}")))?;
-
-        backend.audit(AuthAuditEvent::ChallengeIssued {
-            did: &session.did,
-            session_id: &session_id,
-        });
     } else {
-        // Equivalent work, nothing persisted (VTI-B143). The same pending
-        // read the enrolled path's cap makes, then a claim of the session id
-        // just minted: on the keyspace store that is a pass through the same
-        // write lock `store_session` takes, and it finds nothing, because a
-        // fresh v4 UUID names no row. Store errors surface exactly as they do
-        // on the enrolled path, so an outage is not an oracle either.
-        if limit > 0 {
-            read_pending_challenges(backend, &session.did).await?;
-        }
+        // Equivalent work, nothing persisted (VTI-B143). A claim of the
+        // session id just minted: on the keyspace store that is a pass through
+        // the same write lock `store_session` takes, and it finds nothing,
+        // because no row is ever stored under a stateless id. Store errors
+        // surface exactly as they do on the stored path, so an outage is not
+        // an oracle either.
         backend
             .sessions()
             .take_session(&session_id)
             .await
             .map_err(|e| AuthError::Internal(format!("take_session failed: {e:?}")))?;
+    }
 
+    if enrolled {
+        if !stateful {
+            tracing::debug!(
+                did = %vta_sdk::untrusted_text::sanitize_display_bounded(&session.did, 128),
+                limit,
+                "per-DID challenge cap reached — issued a stateless challenge (VTI-SES-005)"
+            );
+        }
+        backend.audit(AuthAuditEvent::ChallengeIssued {
+            did: &session.did,
+            session_id: &session_id,
+        });
+    } else {
         warn_unenrolled(&session.did);
     }
 
@@ -171,7 +200,7 @@ pub async fn handle_challenge<B: AuthBackend>(
 }
 
 /// The enrolled path's pending-challenge read, with the result discarded: an
-/// unenrolled subject pays for the same read (VTI-B143) and evicts nothing.
+/// unenrolled subject pays for the same read (VTI-B143).
 async fn read_pending_challenges<B: AuthBackend>(backend: &B, did: &str) -> Result<(), B::Error> {
     let sessions = backend.sessions();
     let listed = sessions
@@ -279,7 +308,7 @@ fn warn_unenrolled(did: &str) {
         tracing::warn!(
             did = %vta_sdk::untrusted_text::sanitize_display_bounded(did, 128),
             "auth challenge requested for a subject with no effective ACL entry — \
-             answered with an unusable challenge, nothing persisted"
+             answered with a stateless challenge, nothing persisted"
         );
     }
 }
@@ -301,7 +330,7 @@ static CAP_LOCKS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 /// Longest a challenge request waits for the subject's cap lock. The lock is
-/// held across store calls (list, evict, store) — local, but in an enclave a
+/// held across store calls (list, attest, store) — local, but in an enclave a
 /// vsock round trip each — so a waiter gives up rather than queueing behind a
 /// wedged store indefinitely (R1.3).
 const CAP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -317,31 +346,17 @@ fn cap_lock(did: &str) -> Arc<tokio::sync::Mutex<()>> {
     lock
 }
 
-/// Hold the per-DID cap on outstanding challenges (VTI-SES-005) so that one
-/// more can be issued: discard the subject's expired challenges, which are no
-/// longer outstanding (VTI-SES-003), then evict the oldest live ones.
-///
-/// Evicting rather than refusing is deliberate. Only an enrolled subject has
-/// pending challenges, so refusing at the cap told anyone who asked for
-/// `limit + 1` challenges that the subject is enrolled (VTI-SES-007); and
-/// anyone — the subject retrying a login it could not finish, or a stranger
-/// naming its DID — could lock the DID out of logging in until the rows were
-/// swept.
-///
-/// Eviction has a cost of its own. A challenge request names its subject
-/// without proving anything, so a stranger who asks for `limit` challenges
-/// for someone else's DID evicts that subject's oldest outstanding one, and a
-/// login waiting to redeem it fails and has to start over. That is a cancelled
-/// login, not a lockout: the subject's next challenge is issued at once, and
-/// the stranger pays for every eviction from their own address's budget.
-///
-/// A store that cannot list a subject's challenges keeps the old behaviour:
-/// count them and refuse at the cap.
-async fn make_room_for_challenge<B: AuthBackend>(
+/// Whether `did` has room under the per-DID cap (VTI-SES-005) for one more
+/// stored challenge. Its expired challenges are no longer outstanding
+/// (VTI-SES-003): they do not count, and are discarded here. A live challenge
+/// is never evicted — a subject at the cap is issued a stateless challenge
+/// instead (see [`super::stateless`]), so a stranger naming the subject's DID
+/// cannot cancel a login in progress, and nothing about the cap is refused.
+async fn has_room_for_challenge<B: AuthBackend>(
     backend: &B,
     did: &str,
     limit: usize,
-) -> Result<(), B::Error> {
+) -> Result<bool, B::Error> {
     let sessions = backend.sessions();
     let Some(pending) = sessions
         .pending_challenges(did)
@@ -352,11 +367,7 @@ async fn make_room_for_challenge<B: AuthBackend>(
             .count_pending_challenges(did)
             .await
             .map_err(|e| AuthError::Internal(format!("count_pending_challenges failed: {e:?}")))?;
-        if pending >= limit {
-            tracing::warn!(did, pending, limit, "auth challenge rate limited per-DID");
-            return Err(AuthError::PendingChallengeLimitReached.into());
-        }
-        return Ok(());
+        return Ok(pending < limit);
     };
 
     let now = now_epoch();
@@ -364,24 +375,13 @@ async fn make_room_for_challenge<B: AuthBackend>(
     let (expired, live): (Vec<_>, Vec<_>) = pending
         .into_iter()
         .partition(|s| now.saturating_sub(s.created_at) > ttl);
-    // `pending` is oldest first, so `live` is too: the excess is its head.
-    let excess = (live.len() + 1).saturating_sub(limit);
-    if excess > 0 {
-        tracing::warn!(
-            did,
-            outstanding = live.len(),
-            limit,
-            evicted = excess,
-            "auth challenge cap reached per-DID — evicting the oldest outstanding challenges"
-        );
-    }
-    for s in expired.iter().chain(live.iter().take(excess)) {
+    for s in &expired {
         sessions
             .delete_session(&s.session_id)
             .await
             .map_err(|e| AuthError::Internal(format!("delete_session failed: {e:?}")))?;
     }
-    Ok(())
+    Ok(live.len() < limit)
 }
 
 #[cfg(test)]
@@ -723,11 +723,11 @@ mod tests {
             .collect()
     }
 
-    /// The livelock: a client that cannot finish a login and retries must
-    /// not lock its own DID out. At the cap the oldest challenge goes and
-    /// the new one is issued.
+    /// VTI-SES-005: at the cap a challenge is neither refused nor evicts one
+    /// already issued. It is issued statelessly — stored nowhere, redeemable
+    /// by its subject — and every stored challenge is still outstanding.
     #[tokio::test]
-    async fn at_the_cap_a_challenge_is_evicted_not_refused() {
+    async fn vti_ses_005_at_the_cap_a_challenge_is_stateless_not_refused_or_evicting() {
         let (b, _dir) = keyspace_backend(Acl::Present);
         let did = "did:key:zRetrying";
         let limit = b.max_pending_challenges_per_did();
@@ -736,33 +736,47 @@ mod tests {
             let resp = handle_challenge(&b, input(did))
                 .await
                 .expect("a challenge is never refused at the cap");
-            issued.push(resp.session_id);
+            issued.push(resp);
         }
 
-        // `created_at` has one-second resolution and these share a second,
-        // so which of them is "oldest" is a tie: assert what holds anyway.
-        let left = outstanding(&b, did).await;
-        assert_eq!(left.len(), limit, "the cap still holds (VTI-SES-005)");
+        let mut left = outstanding(&b, did).await;
+        left.sort();
+        let mut first: Vec<String> = issued[..limit]
+            .iter()
+            .map(|r| r.session_id.clone())
+            .collect();
+        first.sort();
+        assert_eq!(left, first, "nothing issued within the cap was evicted");
+
+        let beyond = &issued[limit];
         assert!(
-            left.contains(&issued[limit]),
-            "the new challenge is never the one evicted"
+            b.store
+                .get_session(&beyond.session_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the challenge beyond the cap is not stored"
         );
-        let evicted: Vec<_> = issued.iter().filter(|id| !left.contains(id)).collect();
-        assert_eq!(evicted.len(), 1, "exactly one was evicted");
+        assert_eq!(beyond.challenge.len(), 64, "same form as a stored one");
         assert!(
-            b.store.get_session(evicted[0]).await.unwrap().is_none(),
-            "an evicted challenge can no longer be redeemed"
+            Uuid::parse_str(&beyond.session_id).is_ok_and(|u| u.get_version_num() == 4),
+            "a version-4 UUID like a stored one"
+        );
+        assert!(
+            super::super::stateless::verify(&beyond.session_id, &beyond.challenge, did, None)
+                .is_some(),
+            "and redeemable by its subject"
         );
     }
 
+    /// VTI-SES-005: a full cap of older live challenges stays intact.
     #[tokio::test]
-    async fn eviction_takes_the_oldest_outstanding_challenge() {
+    async fn vti_ses_005_no_outstanding_challenge_is_evicted() {
         let (b, _dir) = keyspace_backend(Acl::Present);
         let did = "did:key:zOrdered";
         let now = now_epoch();
         let limit = b.max_pending_challenges_per_did();
         for i in 0..limit {
-            // Inside the TTL, oldest first: `c-0` was issued earliest.
             let at = now - (limit - i) as u64;
             b.store
                 .store_session(&challenge_row(&format!("c-{i}"), did, at))
@@ -773,8 +787,8 @@ mod tests {
         handle_challenge(&b, input(did)).await.unwrap();
 
         let left = outstanding(&b, did).await;
-        assert!(!left.contains(&"c-0".to_string()), "{left:?}");
-        assert!(left.contains(&"c-1".to_string()), "{left:?}");
+        assert_eq!(left.len(), limit, "{left:?}");
+        assert!(left.contains(&"c-0".to_string()), "{left:?}");
     }
 
     /// An expired challenge is not outstanding (VTI-SES-003), so it neither
@@ -838,22 +852,25 @@ mod tests {
         assert_eq!(outstanding(&b, did).await.len(), limit);
     }
 
-    /// A store that cannot list a subject's challenges keeps the old
-    /// count-and-refuse behaviour.
+    /// A store that cannot list a subject's challenges counts them, and at
+    /// the cap still answers — statelessly — rather than refusing
+    /// (VTI-SES-005).
     #[tokio::test]
-    async fn a_store_that_cannot_list_challenges_still_refuses_at_the_cap() {
+    async fn vti_ses_005_a_store_that_cannot_list_challenges_does_not_refuse_at_the_cap() {
         let b = backend(Acl::Present);
-        for _ in 0..b.max_pending_challenges_per_did() {
+        let limit = b.max_pending_challenges_per_did();
+        for _ in 0..limit {
             handle_challenge(&b, input("did:key:zLegacy"))
                 .await
                 .unwrap();
         }
-        let err = handle_challenge(&b, input("did:key:zLegacy"))
+        handle_challenge(&b, input("did:key:zLegacy"))
             .await
-            .expect_err("refused at the cap");
-        assert!(
-            matches!(&err, AppError::Validation(m) if m.contains("too many pending challenges")),
-            "{err:?}"
+            .expect("not refused at the cap");
+        assert_eq!(
+            b.store.stored.lock().unwrap().len(),
+            limit,
+            "the challenge beyond the cap is not stored"
         );
     }
 }
