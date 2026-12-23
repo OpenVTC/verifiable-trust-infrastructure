@@ -804,14 +804,22 @@ async fn load_key_as_secret(
     key_id: &str,
     expected_type: KeyType,
     auth: &AuthClaims,
+    acl_ks: Option<&KeyspaceHandle>,
     target_context: &str,
 ) -> Result<(Secret, String, KeyRecord), AppError> {
     // Scope first, through the keys surface's own door: it resolves a name the
     // caller gave a key in its own namespace (VTI-B084), so a key `keys/create`
-    // returned is reachable here by that name, and it answers a key out of the
-    // caller's reach as it answers a missing one. Then the key as stored.
-    let record =
-        crate::operations::keys::load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // returned is reachable here by that name; it answers a key out of the
+    // caller's reach as it answers a missing one; and it holds the key to the
+    // caller's own `allowed_keys` filter, live from the ACL row, as signing
+    // does — naming a key as a DID's verification method is controlling it.
+    // The offline CLI has no ACL keyspace and no row to narrow it.
+    let record = match acl_ks {
+        Some(acl_ks) => {
+            crate::operations::keys::require_key_nameable(keys_ks, acl_ks, auth, key_id).await?
+        }
+        None => crate::operations::keys::load_record_in_caller_scope(keys_ks, auth, key_id).await?,
+    };
     let key_id = record.key_id.as_str();
 
     // Validate key type
@@ -837,8 +845,15 @@ async fn load_key_as_secret(
     // hand out the other context's key (VTI-KEY-030, VTI-KEY-032; custody
     // rule 9). After the scope check, so a refusal says nothing about a key the
     // caller could not reach.
-    crate::operations::key_custody::require_key_of_context(
+    let custody_contexts = crate::operations::key_custody::list_custody_contexts(
         contexts_ks,
+        audit,
+        &auth.did,
+        "did-webvh",
+    )
+    .await?;
+    crate::operations::key_custody::require_key_of_context(
+        &custody_contexts,
         &record,
         target_context,
         audit,
@@ -1480,6 +1495,7 @@ pub async fn create_did_webvh(
             signing_key_id,
             KeyType::Ed25519,
             auth,
+            acl_ks,
             &params.context_id,
         )
         .await?;
@@ -1501,6 +1517,7 @@ pub async fn create_did_webvh(
                     ka_key_id,
                     KeyType::X25519,
                     auth,
+                    acl_ks,
                     &params.context_id,
                 )
                 .await?;

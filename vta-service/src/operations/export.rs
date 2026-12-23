@@ -135,6 +135,14 @@ pub async fn build_did_secrets_bundle(
     let did = ctx.did.clone().ok_or_else(|| {
         AppError::Validation(format!("context '{context_id}' has no DID assigned"))
     })?;
+    // Read once for every key's custody owner test below (rule 9), not per key.
+    let custody_contexts = crate::operations::key_custody::list_custody_contexts(
+        deps.contexts_ks,
+        deps.audit,
+        &auth.did,
+        channel,
+    )
+    .await?;
 
     // Page through active keys in the context. `list_keys` already
     // applies context-access gating based on `auth`; we only traverse
@@ -191,7 +199,7 @@ pub async fn build_did_secrets_bundle(
                 );
                 continue;
             }
-            let secret = super::keys::get_key_secret(
+            let secret = super::keys::get_key_secret_in(
                 deps.keys_ks,
                 deps.imported_ks,
                 deps.contexts_ks,
@@ -201,6 +209,7 @@ pub async fn build_did_secrets_bundle(
                 auth,
                 &key.key_id,
                 export_channel,
+                Some(&custody_contexts),
             )
             .await?;
             // The kid a mediator matches inbound JWE recipients against MUST be

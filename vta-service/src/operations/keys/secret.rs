@@ -71,7 +71,7 @@ pub async fn get_key_secret(
     key_id: &str,
     channel: ExportChannel<'_>,
 ) -> Result<GetKeySecretResultBody, AppError> {
-    export_key_secret(
+    get_key_secret_in(
         keys_ks,
         imported_ks,
         contexts_ks,
@@ -81,6 +81,39 @@ pub async fn get_key_secret(
         auth,
         key_id,
         channel,
+        None,
+    )
+    .await
+}
+
+/// [`get_key_secret`] with the custody context set already read — for a release
+/// of many keys in one request (`vta/contexts/secrets`), which reads it once
+/// ([`crate::operations::key_custody::list_custody_contexts`]) rather than per
+/// key. `None` reads it here, when a derived key needs it.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_key_secret_in(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    channel: ExportChannel<'_>,
+    contexts: Option<&crate::operations::key_custody::CustodyContexts>,
+) -> Result<GetKeySecretResultBody, AppError> {
+    export_key_secret_in(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        acl_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        channel,
+        contexts,
     )
     .await
     .map_err(AppError::from)
@@ -206,6 +239,36 @@ pub async fn export_key_secret(
     key_id: &str,
     channel: ExportChannel<'_>,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
+    export_key_secret_in(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        acl_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        channel,
+        None,
+    )
+    .await
+}
+
+/// [`export_key_secret`] with the custody context set optionally read already
+/// (see [`get_key_secret_in`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn export_key_secret_in(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    channel: ExportChannel<'_>,
+    contexts: Option<&crate::operations::key_custody::CustodyContexts>,
+) -> Result<GetKeySecretResultBody, KeyExportError> {
     ensure_may_export(acl_ks, auth, "keys/export-secret").await?;
     if let ExportChannel::HopByHop(_) = channel {
         return Err(AppError::Forbidden(
@@ -227,6 +290,7 @@ pub async fn export_key_secret(
         auth,
         key_id,
         channel.audit_channel(),
+        contexts,
     )
     .await
 }
@@ -250,8 +314,11 @@ pub async fn export_key_secret(
 /// row is written first and a failed write **refuses the export**. The row
 /// carries who (`actor`), which key (`resource`), its context, and the
 /// transport (`channel`) — never the material.
+///
+/// `contexts`: the custody context set, if the caller already read it for this
+/// request (a release of many keys); `None` reads it here for a derived key.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn release_key_secret(
+pub(crate) async fn release_key_secret(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
@@ -260,6 +327,7 @@ pub(super) async fn release_key_secret(
     auth: &AuthClaims,
     key_id: &str,
     channel: &str,
+    contexts: Option<&crate::operations::key_custody::CustodyContexts>,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
     // From here on, the key as stored: a name the caller gave may have resolved
@@ -364,13 +432,22 @@ pub(super) async fn release_key_secret(
             // parent. A release leaves the VTA for good, so it pays for the
             // owner test that derivation for use skips (custody rule 9).
             if let Some(ctx) = record.context_id.as_deref() {
+                let read;
+                let contexts = match contexts {
+                    Some(c) => c,
+                    None => {
+                        read = crate::operations::key_custody::list_custody_contexts(
+                            contexts_ks,
+                            audit,
+                            &auth.did,
+                            channel,
+                        )
+                        .await?;
+                        &read
+                    }
+                };
                 crate::operations::key_custody::require_key_of_context(
-                    contexts_ks,
-                    &record,
-                    ctx,
-                    audit,
-                    &auth.did,
-                    channel,
+                    contexts, &record, ctx, audit, &auth.did, channel,
                 )
                 .await?;
             }

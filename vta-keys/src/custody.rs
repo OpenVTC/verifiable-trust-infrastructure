@@ -64,6 +64,8 @@
 //!    verification method) must not move it into another context: the new
 //!    record would carry a path from the source context's hierarchy under the
 //!    target's holders. Export applies the same owner test to a stored record.
+//!    Ownership is evaluated against the contexts that exist at the time of the
+//!    check, read whole: an unreadable context row refuses, never skips.
 //!
 //! ## The doors
 //!
@@ -180,6 +182,10 @@ pub enum CustodyViolation {
         record_context: Option<String>,
         target_context: String,
     },
+    /// A stored record's derivation path is not owned (rule 3) by the context
+    /// the record names, though it may lie inside that context's base: a
+    /// descendant's key recorded under its ancestor. Rule 9, at use or release.
+    RecordPathNotOwned { key_id: String, context_id: String },
 }
 
 impl fmt::Display for CustodyViolation {
@@ -265,6 +271,11 @@ impl fmt::Display for CustodyViolation {
                  whose key hierarchy it was derived from (VTI-KEY-030, VTI-KEY-032). Mint a \
                  key in `{target_context}` instead",
                 describe_context(record_context.as_deref()),
+            ),
+            Self::RecordPathNotOwned { key_id, context_id } => write!(
+                f,
+                "key `{key_id}` is recorded under context `{context_id}`, but its derivation \
+                 path is not that context's own; refusing it (VTI-KEY-032)"
             ),
         }
     }
@@ -448,8 +459,11 @@ pub fn check_key_in_scope(record: &KeyRecord, scope_context: &str) -> Result<(),
 /// (`context_id` = the record's), so a record that rule 6 would pass but rule 3
 /// does not is never released.
 ///
-/// `contexts` yields every context's `(id, base_path)`. A non-derived record
-/// (imported) has no path to check; its record's context is the whole test.
+/// `contexts` yields every context's `(id, base_path)`, as they exist **now**:
+/// ownership is evaluated against the current set of contexts, so the caller
+/// must read it whole (a skipped, unreadable child would hand its paths to its
+/// parent) and in the same request. A non-derived record (imported) has no
+/// path to check; its record's context is the whole test.
 pub fn check_key_of_context<'a, I>(
     record: &KeyRecord,
     context_id: &str,
@@ -466,7 +480,15 @@ where
         });
     }
     if record.origin == KeyOrigin::Derived {
-        check_explicit_key_path(&record.derivation_path, Some(context_id), contexts)?;
+        let path = parse_path(&record.derivation_path)?;
+        // Neither reserved subtree is any context's base, so `owning_context`
+        // answers `None` there and the comparison below refuses it.
+        if owning_context(&path, contexts) != Some(context_id) {
+            return Err(CustodyViolation::RecordPathNotOwned {
+                key_id: record.key_id.clone(),
+                context_id: context_id.to_string(),
+            });
+        }
     }
     Ok(())
 }
@@ -1300,7 +1322,7 @@ mod tests {
                 "tenant-a",
                 it()
             ),
-            Err(CustodyViolation::ForeignPath { .. })
+            Err(CustodyViolation::RecordPathNotOwned { .. })
         ));
         // An imported key has no path: its record's context decides.
         let mut imported = record(Some("tenant-a"), "");

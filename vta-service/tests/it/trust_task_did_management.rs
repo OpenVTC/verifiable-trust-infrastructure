@@ -1097,6 +1097,44 @@ async fn context_did(app: &TestApp, ctx: &TestContext, caller: &Caller, id: &str
 }
 
 const SEED_INITIATOR: u8 = 0x25;
+const SEED_CREATOR: u8 = 0x27;
+const SEED_NARROWED: u8 = 0x28;
+
+/// Audit rows naming `action` with outcome `denied`. Read from the stored
+/// envelopes as text: the chained sink stores an envelope, not the entry type.
+#[cfg(feature = "webvh")]
+async fn denied(ctx: &TestContext, action: &str) -> usize {
+    ctx.inner
+        .state
+        .audit_ks
+        .prefix_iter_raw("log:")
+        .await
+        .expect("scan audit")
+        .iter()
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .filter(|row| row.contains(action) && row.contains("denied"))
+        .count()
+}
+
+/// Every row of the keys and webvh keyspaces: key records, derivation
+/// counters, DID records. Unchanged means nothing was minted or recorded.
+#[cfg(feature = "webvh")]
+async fn store_rows(ctx: &TestContext) -> (usize, usize) {
+    (
+        ctx.inner.keys_ks.prefix_iter_raw("").await.unwrap().len(),
+        ctx.inner.webvh_ks.prefix_iter_raw("").await.unwrap().len(),
+    )
+}
+
+#[cfg(feature = "webvh")]
+const PRIMARY_DENIED: &str = "context.primary_did_denied";
+
+/// A refusal of the create: the exact status and code, and nothing written.
+#[cfg(feature = "webvh")]
+fn assert_forbidden(status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "permissionDenied", "{body}");
+}
 
 /// VTI-CTX-028: minting is not naming. An initiator holds `key-mint` and so
 /// may create a DID in a context it reaches, but setting or replacing that
@@ -1122,31 +1160,38 @@ async fn vti_ctx_028_an_initiator_cannot_repoint_a_contexts_primary_did() {
     let initiator = ctx
         .login(SEED_INITIATOR, "initiator", vec!["named".into()])
         .await;
-    // Absent `setPrimary` (true) and an explicit true: both refused, and the
-    // primary DID is untouched.
-    for payload in [
+    // Absent `setPrimary` (true) and an explicit true: both refused, audited,
+    // nothing minted or recorded, and the primary DID is untouched.
+    for (i, payload) in [
         json!({ "contextId": "named", "url": "https://example.com/b/did.jsonl" }),
         json!({
             "contextId": "named",
             "url": "https://example.com/c/did.jsonl",
             "setPrimary": true,
         }),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = store_rows(&ctx).await;
         let (status, body) = webvh_create(&app, &ctx, &initiator, payload).await;
-        assert!(!status.is_success(), "must be refused: {status} {body}");
+        assert_forbidden(status, &body);
         assert!(
             body.to_string().contains("VTI-CTX-028"),
             "the refusal names the requirement: {body}"
         );
+        assert_eq!(denied(&ctx, PRIMARY_DENIED).await, i + 1, "audited");
+        assert_eq!(store_rows(&ctx).await, before, "nothing written");
         assert_eq!(context_did(&app, &ctx, &admin, "named").await, primary);
     }
 
     // A context with no primary DID yet is no different: the DID a create
-    // mints is never a `did:key`, so no creator may name it either.
+    // mints is never a `did:key`, so no non-administrator may name it either.
     setup_context(&app, &ctx, "blank").await;
     let initiator_blank = ctx
         .login(SEED_INITIATOR + 1, "initiator", vec!["blank".into()])
         .await;
+    let before = store_rows(&ctx).await;
     let (status, body) = webvh_create(
         &app,
         &ctx,
@@ -1154,7 +1199,9 @@ async fn vti_ctx_028_an_initiator_cannot_repoint_a_contexts_primary_did() {
         json!({ "contextId": "blank", "url": "https://example.com/d/did.jsonl" }),
     )
     .await;
-    assert!(!status.is_success(), "must be refused: {status} {body}");
+    assert_forbidden(status, &body);
+    assert_eq!(denied(&ctx, PRIMARY_DENIED).await, 3);
+    assert_eq!(store_rows(&ctx).await, before);
     assert!(context_did(&app, &ctx, &admin, "blank").await.is_null());
 
     // With `setPrimary: false` the initiator mints, and names nothing.
@@ -1171,6 +1218,243 @@ async fn vti_ctx_028_an_initiator_cannot_repoint_a_contexts_primary_did() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(context_did(&app, &ctx, &admin, "named").await, primary);
+}
+
+/// VTI-CTX-028: the authority is an administrator of the context — a
+/// context-scoped one, not only the super-admin. Outside its scope it reaches
+/// nothing, so the create is refused before the primary-DID gate is asked.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn vti_ctx_028_a_context_admin_sets_the_primary_did_of_its_own_context_only() {
+    let (app, ctx) = TestApp::new().await;
+    let sup = setup_context(&app, &ctx, "mine").await;
+    setup_context(&app, &ctx, "theirs").await;
+    let scoped = ctx
+        .login(SEED_CTX_ADMIN, "admin", vec!["mine".into()])
+        .await;
+
+    let (status, created) = webvh_create(
+        &app,
+        &ctx,
+        &scoped,
+        json!({ "contextId": "mine", "url": "https://example.com/m/did.jsonl" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(context_did(&app, &ctx, &sup, "mine").await, created["did"]);
+
+    let before = store_rows(&ctx).await;
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &scoped,
+        json!({ "contextId": "theirs", "url": "https://example.com/t/did.jsonl" }),
+    )
+    .await;
+    assert_forbidden(status, &body);
+    assert_eq!(store_rows(&ctx).await, before, "nothing written");
+    assert!(context_did(&app, &ctx, &sup, "theirs").await.is_null());
+    assert_eq!(
+        denied(&ctx, PRIMARY_DENIED).await,
+        0,
+        "refused by scope, before the primary-DID gate"
+    );
+}
+
+/// VTI-CTX-028: the creator of a context (under `context-create`, not an
+/// administrator) may set its primary DID only to a `did:key`, through
+/// `vta/contexts/update-did`. A webvh create's DID is not one, so the creator's
+/// `setPrimary` is refused, audited, and nothing is written.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn vti_ctx_028_a_contexts_creator_may_not_name_it_by_a_webvh_create() {
+    let (app, ctx) = TestApp::new().await;
+    setup_context(&app, &ctx, "parent").await;
+    let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
+    let creator_did = did_for_seed(SEED_CREATOR).0;
+    let entry = vti_common::acl::AclEntry::new(&creator_did, Role::Initiator, "test")
+        .with_contexts(vec!["parent".into()])
+        .with_capabilities(vec![
+            vti_common::acl::Capability::KeyMint,
+            vti_common::acl::Capability::ContextCreate,
+        ]);
+    vti_common::acl::store_acl_entry(ctx.acl_ks(), &entry)
+        .await
+        .expect("store the creator's entry");
+    let creator = ctx
+        .login(SEED_CREATOR, "initiator", vec!["parent".into()])
+        .await;
+    let (status, body) = app
+        .task(
+            &ctx,
+            &creator,
+            vta_sdk::trust_tasks::TASK_CONTEXTS_CREATE_1_0,
+            json!({ "id": "kid", "name": "kid", "parent": "parent" }),
+        )
+        .await;
+    assert!(
+        status.is_success(),
+        "the creator creates its context: {body}"
+    );
+
+    let before = store_rows(&ctx).await;
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &creator,
+        json!({ "contextId": "parent/kid", "url": "https://example.com/k/did.jsonl" }),
+    )
+    .await;
+    assert_forbidden(status, &body);
+    assert_eq!(denied(&ctx, PRIMARY_DENIED).await, 1, "audited");
+    assert_eq!(store_rows(&ctx).await, before, "nothing written");
+    assert!(context_did(&app, &ctx, &sup, "parent/kid").await.is_null());
+}
+
+/// Create a key in `context` as `caller`, returning its id.
+#[cfg(feature = "webvh")]
+async fn key_in(
+    app: &TestApp,
+    ctx: &TestContext,
+    caller: &Caller,
+    context: &str,
+    key_type: &str,
+) -> String {
+    let (status, body) = app
+        .task(
+            ctx,
+            caller,
+            vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_1,
+            json!({ "keyType": key_type, "contextId": context }),
+        )
+        .await;
+    assert!(status.is_success(), "create key: {body}");
+    body["key"]["keyId"].as_str().expect("key id").to_string()
+}
+
+/// Custody rule 9, a child's key into its parent: the copy would sit inside
+/// the parent's base, so rule 6 alone would have let it be derived and
+/// released under the parent. Refused, and nothing written.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn a_childs_key_cannot_sign_its_parents_new_did() {
+    let (app, ctx) = TestApp::new().await;
+    let sup = setup_context(&app, &ctx, "fam").await;
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_CONTEXTS_CREATE_1_0,
+            json!({ "id": "kid", "name": "kid", "parent": "fam" }),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let child_key = key_in(&app, &ctx, &sup, "fam/kid", "ed25519").await;
+
+    let before = store_rows(&ctx).await;
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &sup,
+        json!({
+            "contextId": "fam",
+            "url": "https://example.com/f/did.jsonl",
+            "setPrimary": false,
+            "signingKeyId": child_key,
+        }),
+    )
+    .await;
+    assert_forbidden(status, &body);
+    assert!(
+        body.to_string()
+            .contains("cannot be recorded under context `fam`"),
+        "refused by key custody: {body}"
+    );
+    assert_eq!(store_rows(&ctx).await, before, "nothing written");
+}
+
+/// Custody rule 9 holds for the key-agreement key too: a ctx-a DID whose
+/// signing key is ctx-a's own may not take ctx-b's X25519 key as `kaKeyId`.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn a_key_agreement_key_of_another_context_is_refused() {
+    let (app, ctx) = TestApp::new().await;
+    let sup = setup_context(&app, &ctx, "ctx-a").await;
+    setup_context(&app, &ctx, "ctx-b").await;
+    let signing = key_in(&app, &ctx, &sup, "ctx-a", "ed25519").await;
+    let ka_b = key_in(&app, &ctx, &sup, "ctx-b", "x25519").await;
+
+    let before = store_rows(&ctx).await;
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &sup,
+        json!({
+            "contextId": "ctx-a",
+            "url": "https://example.com/ka/did.jsonl",
+            "setPrimary": false,
+            "signingKeyId": signing,
+            "kaKeyId": ka_b,
+        }),
+    )
+    .await;
+    assert_forbidden(status, &body);
+    assert!(
+        body.to_string()
+            .contains("cannot be recorded under context `ctx-a`"),
+        "refused by key custody: {body}"
+    );
+    assert_eq!(store_rows(&ctx).await, before, "nothing written");
+}
+
+/// A caller whose entry narrows `allowed_keys` names no key outside the filter
+/// as a new DID's verification method, as it could sign with none: naming a
+/// key for a DID is controlling it (#818).
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn a_narrowed_caller_cannot_name_a_key_outside_its_allowed_keys() {
+    let (app, ctx) = TestApp::new().await;
+    setup_context(&app, &ctx, "narrow").await;
+    let did = did_for_seed(SEED_NARROWED).0;
+    let entry = vti_common::acl::AclEntry::new(&did, Role::Admin, "test")
+        .with_contexts(vec!["narrow".into()]);
+    vti_common::acl::store_acl_entry(ctx.acl_ks(), &entry)
+        .await
+        .expect("store the entry");
+    let narrowed = ctx
+        .login(SEED_NARROWED, "admin", vec!["narrow".into()])
+        .await;
+    // Its own key, by the name it was given — then the entry is narrowed to a
+    // filter that leaves that key out. Read live, so the next request binds.
+    let key = key_in(&app, &ctx, &narrowed, "narrow", "ed25519").await;
+    vti_common::acl::store_acl_entry(
+        ctx.acl_ks(),
+        &entry.with_allowed_keys(Some(
+            std::iter::once("some-other-key".to_string()).collect(),
+        )),
+    )
+    .await
+    .expect("narrow the entry");
+
+    let before = store_rows(&ctx).await;
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &narrowed,
+        json!({
+            "contextId": "narrow",
+            "url": "https://example.com/n/did.jsonl",
+            "setPrimary": false,
+            "signingKeyId": key,
+        }),
+    )
+    .await;
+    assert_forbidden(status, &body);
+    assert!(
+        body.to_string().contains("allowed keys"),
+        "refused by the caller's key filter: {body}"
+    );
+    assert_eq!(store_rows(&ctx).await, before, "nothing written");
 }
 
 /// VTI-KEY-030 / VTI-KEY-032 (custody rule 9): an existing key named for a
@@ -1206,10 +1490,7 @@ async fn a_key_of_another_context_cannot_sign_a_new_did() {
         }),
     )
     .await;
-    assert!(
-        !status.is_success(),
-        "a ctx-b key must not sign a ctx-a DID: {status} {body}"
-    );
+    assert_forbidden(status, &body);
     assert!(
         body.to_string()
             .contains("cannot be recorded under context `ctx-a`"),

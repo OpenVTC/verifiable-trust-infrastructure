@@ -61,6 +61,11 @@ authorization had passed. #2–#4 were not blocked by anything.
    one's key into the other, under the other's holders. Rule 6 does not catch
    a child's path recorded in its parent (it is inside the parent's base), so a
    release applies this owner test to every derived record it exports.
+   Ownership is evaluated against the contexts that exist at the time of the
+   check, read whole (`key_custody::list_custody_contexts`, over
+   `contexts::list_contexts_strict`): an unreadable context row refuses the
+   check, audited, rather than being skipped, because a skipped child would
+   hand its paths to its parent. A release of many keys reads them once.
 
 Every refusal is audited (`key.custody_violation`,
 `authority.instance_required`, outcome `denied`, reason in `detail`;

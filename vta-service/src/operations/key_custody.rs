@@ -436,8 +436,61 @@ pub async fn require_referenced_key_in_scope(
     Ok(())
 }
 
+/// Every context, read whole for a custody owner test (rules 3 and 9).
+///
+/// Only [`list_custody_contexts`] builds one, through the strict listing that
+/// refuses when any context row is unreadable: skipping an unreadable child
+/// would hand its paths to its parent, so the owner test would fail open. Read
+/// once per request and passed to every owner test in it — a release of many
+/// keys lists contexts once.
+#[derive(Debug)]
+pub struct CustodyContexts(Vec<crate::contexts::ContextRecord>);
+
+impl CustodyContexts {
+    fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|c| (c.id.as_str(), c.base_path.as_str()))
+    }
+}
+
+/// Read [`CustodyContexts`], refusing (audited, `security_alert`) when any
+/// context row cannot be read. The refusal says how many rows, never which.
+pub async fn list_custody_contexts(
+    contexts_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    channel: &str,
+) -> Result<CustodyContexts, AppError> {
+    match crate::contexts::list_contexts_strict(contexts_ks).await {
+        Ok(contexts) => Ok(CustodyContexts(contexts)),
+        Err(e) => {
+            let reason = e.to_string();
+            error!(
+                audit = true,
+                security_alert = true,
+                actor,
+                channel,
+                reason = %reason,
+                "key custody refused: the context set could not be read whole",
+            );
+            audit::record_with_detail_best_effort(
+                audit_sink,
+                CUSTODY_VIOLATION_ACTION,
+                actor,
+                None,
+                "denied",
+                Some(channel),
+                None,
+                Some(&reason),
+            )
+            .await;
+            Err(e)
+        }
+    }
+}
+
 /// Rule 9: require that `record` is `context_id`'s own key, by its record and
-/// by the owner of its derivation path. Audits a refusal.
+/// by the owner of its derivation path among `contexts` — the contexts that
+/// exist now, read whole ([`list_custody_contexts`]). Audits a refusal.
 ///
 /// Call this **after** the caller's scope check on the key, so a caller learns
 /// it only of a key it could already reach, and:
@@ -449,18 +502,14 @@ pub async fn require_referenced_key_in_scope(
 ///   so a record whose path another context owns is never exported even where
 ///   rule 6 (inside the record's base) passes it.
 pub async fn require_key_of_context(
-    contexts_ks: &KeyspaceHandle,
+    contexts: &CustodyContexts,
     record: &KeyRecord,
     context_id: &str,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     channel: &str,
 ) -> Result<(), AppError> {
-    let contexts = list_contexts(contexts_ks).await?;
-    let pairs = contexts
-        .iter()
-        .map(|c| (c.id.as_str(), c.base_path.as_str()));
-    if let Err(v) = custody::check_key_of_context(record, context_id, pairs) {
+    if let Err(v) = custody::check_key_of_context(record, context_id, contexts.pairs()) {
         report(
             audit_sink,
             actor,
@@ -2441,23 +2490,9 @@ mod tests {
     #[tokio::test]
     async fn a_record_carrying_a_descendants_path_is_never_released() {
         let h = harness().await;
-        store_context(
-            &h.contexts_ks,
-            &ContextRecord {
-                id: "tenant-a/child".into(),
-                name: "child".into(),
-                did: None,
-                description: None,
-                parent: Some("tenant-a".into()),
-                base_path: "m/26'/2'/1'/0'".into(),
-                index: 0,
-                created_at: crate::clock::now(),
-                updated_at: crate::clock::now(),
-                context_policy: None,
-            },
-        )
-        .await
-        .unwrap();
+        store_context(&h.contexts_ks, &child_of_tenant_a())
+            .await
+            .unwrap();
         let planted = record("copied", Some("tenant-a"), "m/26'/2'/1'/0'/2'");
         h.keys_ks
             .insert(crate::keys::store_key("copied"), &planted)
@@ -2514,21 +2549,34 @@ mod tests {
         assert!(export("own").await.is_ok(), "the context's own key exports");
     }
 
-    /// Rule 9 at reuse: a key of another context (or of a child, or the VTA's
-    /// own) is refused for a new record in tenant-a, and audited.
+    fn child_of_tenant_a() -> ContextRecord {
+        ContextRecord {
+            id: "tenant-a/child".into(),
+            name: "child".into(),
+            did: None,
+            description: None,
+            parent: Some("tenant-a".into()),
+            base_path: "m/26'/2'/1'/0'".into(),
+            index: 0,
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
+            context_policy: None,
+        }
+    }
+
+    /// Rule 9 at reuse: a key of another context, of a child, or the VTA's own
+    /// is refused for a new record in tenant-a, and each refusal is audited.
     #[tokio::test]
     async fn a_key_of_another_context_is_not_recorded_again_elsewhere() {
         let h = harness().await;
-        let check = async |r: &KeyRecord| {
-            require_key_of_context(
-                &h.contexts_ks,
-                r,
-                "tenant-a",
-                &h.audit,
-                "did:key:z6MkT",
-                "t",
-            )
+        store_context(&h.contexts_ks, &child_of_tenant_a())
             .await
+            .unwrap();
+        let contexts = list_custody_contexts(&h.contexts_ks, &h.audit, "did:key:z6MkT", "t")
+            .await
+            .unwrap();
+        let check = async |r: &KeyRecord| {
+            require_key_of_context(&contexts, r, "tenant-a", &h.audit, "did:key:z6MkT", "t").await
         };
         assert!(
             check(&record("own", Some("tenant-a"), "m/26'/2'/1'/3'"))
@@ -2537,11 +2585,60 @@ mod tests {
         );
         for r in [
             record("vta-ctx", Some("vta"), "m/26'/2'/0'/3'"),
+            record("child", Some("tenant-a/child"), "m/26'/2'/1'/0'/2'"),
             record(VTA_KEY, None, "m/26'/0'/0'/0'"),
         ] {
             let err = check(&r).await.unwrap_err();
             assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
         }
+        assert_eq!(denied_rows(&h, CUSTODY_VIOLATION_ACTION).await.len(), 3);
+    }
+
+    /// An unreadable context row: the owner test cannot know whether it was the
+    /// owner of a path, so the custody listing refuses, audited — and so does a
+    /// release that needs it.
+    #[tokio::test]
+    async fn an_unreadable_context_row_fails_custody_closed() {
+        let h = harness().await;
+        let own = record("own", Some("tenant-a"), "m/26'/2'/1'/3'");
+        h.keys_ks
+            .insert(crate::keys::store_key("own"), &own)
+            .await
+            .unwrap();
+        h.contexts_ks
+            .insert_raw("ctx:broken", b"not json".to_vec())
+            .await
+            .unwrap();
+        let err = list_custody_contexts(&h.contexts_ks, &h.audit, "did:key:z6MkT", "t")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Internal(_)), "{err:?}");
+        assert_eq!(denied_rows(&h, CUSTODY_VIOLATION_ACTION).await.len(), 1);
+
+        let acl_dir = tempfile::tempdir().unwrap();
+        let acl_ks = Store::open(&StoreConfig {
+            data_dir: acl_dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS)
+        .keyspace(crate::keyspaces::ACL)
+        .unwrap();
+        let released = crate::operations::keys::get_key_secret(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &acl_ks,
+            &h.engine,
+            &h.audit,
+            &claims(&["tenant-a"]),
+            "own",
+            crate::operations::keys::ExportChannel::Local("t"),
+        )
+        .await;
+        assert!(
+            released.is_err(),
+            "no release without the whole context set"
+        );
         assert_eq!(denied_rows(&h, CUSTODY_VIOLATION_ACTION).await.len(), 2);
     }
 
