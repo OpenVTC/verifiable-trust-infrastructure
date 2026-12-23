@@ -14,6 +14,7 @@ pub mod armor;
 pub mod bundle;
 pub mod calendar;
 pub mod chunk;
+pub mod context_secrets;
 pub mod error;
 pub mod external;
 pub mod hpke;
@@ -34,6 +35,7 @@ pub use calendar::{
     seal_calendar_ics_address,
 };
 pub use chunk::{ChunkPlaintext, MAX_PAYLOAD_FRAGMENT, VERSION, VERSION_V2, VERSION_V3};
+pub use context_secrets::{ContextSecretsPayload, ContextSecretsSealed};
 pub use error::SealedTransferError;
 pub use external::{ExternalCredentialPayload, ExternalSecretPayload, PresignedEntry};
 pub use hpke::{

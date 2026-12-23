@@ -370,6 +370,13 @@ pub const CONTEXTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"ctx_counter",
             segments: &[Segment::literal(b"", b':'), Segment::hidden_rest()],
         },
+        // `ctx-bundle:<DID>`: a context DID's `bundleVersion` and the key state
+        // it was raised for (`vta/contexts/secrets/2.0`).
+        Family {
+            name: "ctx_bundle",
+            head: b"ctx-bundle:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `quota:<context id>:<op class>:<UTC day>`, purged by `quota:<context id>:`.
         Family {
             name: "quota",
@@ -592,11 +599,21 @@ pub const SERVICE_STATE_LAYOUT: KeyspaceLayout = KeyspaceLayout {
 /// [`SEALED_NONCES`]. Visible: the literal head.
 pub const SEALED_NONCES_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: SEALED_NONCES,
-    families: &[Family {
-        name: "nonce",
-        head: b"sealed-nonce:",
-        segments: &[Segment::hidden_rest()],
-    }],
+    families: &[
+        Family {
+            name: "nonce",
+            head: b"sealed-nonce:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `sealing-key:<SHA-256 of the key>`: the document `id` a request's
+        // single-use `sealingKey` was first presented with
+        // (`vta/contexts/secrets/2.0` Conformance items 1 and 9).
+        Family {
+            name: "sealing_key",
+            head: b"sealing-key:",
+            segments: &[Segment::hidden_rest()],
+        },
+    ],
 };
 
 /// [`BACKUP_BUNDLES`]. Visible: the literal heads.

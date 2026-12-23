@@ -371,10 +371,13 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
   --capabilities context-secrets-release
 ```
 
-> **Not served yet.** A release under the capability is answered only by
-> `vta/contexts/secrets` 2.0, which seals the keys to a key the request names.
-> Until this VTA serves 2.0, every request under the capability is refused;
-> 1.x, which carries keys in the clear, is always refused to it.
+> **2.0 only.** A release under the capability is answered only by
+> `vta/contexts/secrets/2.0`, which seals the keys with sealed transfer v3 to
+> the fresh ML-KEM-1024 `sealingKey` the request names (one key per request: a
+> key presented with another request is `sealingKeyInvalid`). 1.x, which
+> carries keys in the clear, is always refused to it. A duplicate request is
+> evaluated again, against the DID's current keys; `bundleVersion` rises
+> whenever the released set changes.
 
 - Granting it needs an unrestricted administrator, and it is held only by an
   entry acting in exactly one context. A later change to that entry's act

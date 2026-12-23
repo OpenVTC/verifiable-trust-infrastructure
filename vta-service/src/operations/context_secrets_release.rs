@@ -14,10 +14,10 @@
 //! 2.0, which seals the keys with sealed transfer v3 to the request's
 //! `sealingKey` (VTI-CTX-030 item 2, VTI-CTX-035). 1.x carries keys in the
 //! clear, and is refused to an entry holding the capability without
-//! `key-export` ([`refuse_v1`]). Until 2.0 is pinned and served, every request
-//! under the capability is therefore refused: [`authorize`] and [`deliver`] are
-//! the authorization and delivery layers the 2.0 handler calls, with the seal
-//! added there.
+//! `key-export` ([`refuse_v1`]). [`decide_v2`] (over [`authorize`]) and
+//! [`deliver`] are the authorization and delivery layers the 2.0 handler
+//! (`trust_tasks::context_secrets_v2`) calls; the seal, the size check and the
+//! single use of `sealingKey` are its own.
 //!
 //! # What is checked, in the order VTI-CTX-034 gives
 //!
@@ -102,7 +102,7 @@
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 #[cfg(feature = "webvh")]
-use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+use vta_sdk::did_secrets::SecretEntry;
 use vti_common::acl::{AclEntry, ActScope, Capability};
 use vti_common::store::KeyspaceHandle;
 
@@ -158,12 +158,10 @@ pub enum Refused {
     Internal,
 }
 
-// TODO(2.0): a placeholder until `vta/contexts/secrets/2.0` is pinned
-// (trust-tasks-tf #1659): the 2.0 handler answers each `Refused` as its
-// declared code (`permissionDenied`, `stepUpRequired`,
-// `vta/contexts/secrets:{notFound,failedPrecondition,notReleasable}`) and
-// replaces this mapping. Until then nothing serves 2.0, and each answer is a
-// fixed text per code, so it says nothing about the condition behind it.
+// The operation-layer reading of a [`Refused`], for callers that speak
+// `AppError` (the 1.x refusal, tests). The 2.0 handler answers each as its
+// declared code instead (`context_secrets_v2::reject_refused`). Each answer is
+// a fixed text per code, so it says nothing about the condition behind it.
 impl From<Refused> for AppError {
     fn from(r: Refused) -> Self {
         const PREFIX: &str = "vta/contexts/secrets";
@@ -189,6 +187,7 @@ impl From<Refused> for AppError {
 pub struct PlannedKey {
     kid: String,
     record: vta_sdk::keys::KeyRecord,
+    staged: bool,
 }
 
 impl PlannedKey {
@@ -200,6 +199,12 @@ impl PlannedKey {
     /// Its record.
     pub fn record(&self) -> &vta_sdk::keys::KeyRecord {
         &self.record
+    }
+
+    /// Whether it is `staged` (a role key not yet in the DID's document,
+    /// released to the holder of record only); otherwise `active`.
+    pub fn is_staged(&self) -> bool {
+        self.staged
     }
 }
 
@@ -223,6 +228,11 @@ pub struct ReleasePlan {
     /// The context set the decision's owner check read, which every key's
     /// release checks again (read once per request).
     contexts: crate::operations::key_custody::CustodyContexts,
+    /// The DID's key state as the decision read it, which `bundleVersion`
+    /// follows (see [`bundle_version`]).
+    fingerprint: String,
+    /// The DID's `bundleVersion` for this state.
+    bundle_version: u64,
 }
 
 impl ReleasePlan {
@@ -249,6 +259,11 @@ impl ReleasePlan {
     /// The keys, in the order of the DID's key records.
     pub fn keys(&self) -> &[PlannedKey] {
         &self.keys
+    }
+
+    /// The DID's `bundleVersion` (`vta/contexts/secrets/2.0`).
+    pub fn bundle_version(&self) -> u64 {
+        self.bundle_version
     }
 }
 
@@ -359,6 +374,42 @@ pub async fn refuse_v1(
     }
 }
 
+/// The decision for a `vta/contexts/secrets/2.0` request: [`authorize`] with
+/// the one answer every `permissionDenied` carries.
+///
+/// That answer is the caller's own `key-export` refusal, as for 1.x, so it
+/// depends on the caller's entry alone (VTI-CTX-034). A caller `key-export`
+/// does entitle is answered under this capability too, or refused with a fixed
+/// text naming 1.0: serving 2.0 as an export under `key-export` (VTI-VTA-003,
+/// any context the caller acts in) is not part of this path.
+pub async fn decide_v2(
+    deps: &ExportDeps<'_>,
+    auth: &AuthClaims,
+    context_id: &str,
+    channel: ExportChannel<'_>,
+    node_did: &str,
+) -> Result<ReleasePlan, Refused> {
+    let answer =
+        match super::keys::ensure_may_export(deps.acl_ks, auth, "vta/contexts/secrets").await {
+            Err(AppError::Forbidden(answer)) => answer,
+            Ok(()) => "vta/contexts/secrets/2.0 is answered under context-secrets-release; \
+                       a key-export holder fetches a context's keys with \
+                       vta/contexts/secrets/1.0"
+                .to_string(),
+            Err(_) => return Err(Refused::Internal),
+        };
+    authorize(
+        deps,
+        auth,
+        context_id,
+        channel,
+        RequestVersion::V2,
+        answer,
+        node_did,
+    )
+    .await
+}
+
 /// Decide whether `auth` may take `context_id`'s DID's keys under
 /// `context-secrets-release`, and which: every check of the module
 /// documentation, in its order, before any key is loaded.
@@ -450,6 +501,15 @@ pub async fn authorize(
         .await?;
         plan.entry_bytes = entry_bytes;
         plan.answer = answer;
+        // Only a decided release raises `bundleVersion`; a refusal reads none.
+        plan.bundle_version =
+            match bundle_version(deps.contexts_ks, &plan.did, &plan.fingerprint).await {
+                Ok(v) => v,
+                Err(_) => {
+                    tracing::warn!(did = %plan.did, "bundleVersion could not be read or raised");
+                    return Err(Refused::Internal);
+                }
+            };
         Ok(plan)
     }
     #[cfg(not(feature = "webvh"))]
@@ -829,6 +889,7 @@ struct Candidate {
     /// The published key of the method it backs (empty when the document
     /// gives none), or `None` for a staged role key not yet in the document.
     published: Option<String>,
+    staged: bool,
 }
 
 /// Steps 3 and 4 of the module documentation.
@@ -953,11 +1014,16 @@ async fn plan_held_log(
     // and `update` keys.
     let mut withdrawn_only = true;
     let mut candidates: Vec<Candidate> = Vec::new();
+    // What `bundleVersion` follows: every record of the DID's keys, its status,
+    // key, and whether it is retiring or staged — the set a holder of record
+    // would be released, and the state of each (2.0 `bundleVersion`).
+    let mut fingerprint: Vec<String> = Vec::new();
     for record in &records {
         let Some(kid) = select_secret_kid(&did, &record.key_id, None) else {
             continue;
         };
         if record.status != KeyStatus::Active {
+            fingerprint.push(format!("{kid}|{:?}", record.status));
             continue;
         }
         // A retiring key is not withdrawn until its `holdUntil`, which this
@@ -968,7 +1034,10 @@ async fn plan_held_log(
             .await
         {
             Ok(false) => {}
-            Ok(true) => continue,
+            Ok(true) => {
+                fingerprint.push(format!("{kid}|retiring|{}", record.public_key));
+                continue;
+            }
             Err(_) => return Err(refusal.deny("marks-unreadable", Some(&record.key_id)).await),
         }
         let role_binding =
@@ -1000,6 +1069,11 @@ async fn plan_held_log(
             && role_binding
                 .as_ref()
                 .is_some_and(|b| log_did.as_deref() == Some(b.did.as_str()));
+        fingerprint.push(format!(
+            "{kid}|{}|{}",
+            if staged { "staged" } else { "active" },
+            record.public_key
+        ));
         if staged && !holder {
             continue;
         }
@@ -1007,6 +1081,7 @@ async fn plan_held_log(
             kid,
             record: record.clone(),
             published,
+            staged,
         });
     }
     if withdrawn_only {
@@ -1240,6 +1315,7 @@ async fn plan_held_log(
         keys.push(PlannedKey {
             kid: c.kid,
             record: c.record,
+            staged: c.staged,
         });
     }
 
@@ -1252,6 +1328,8 @@ async fn plan_held_log(
         binding: binding.to_string(),
         keys,
         contexts,
+        fingerprint: fingerprint.join("\n"),
+        bundle_version: 0,
     })
 }
 
@@ -1268,7 +1346,7 @@ pub async fn deliver(
     deps: &ExportDeps<'_>,
     auth: &AuthClaims,
     plan: ReleasePlan,
-) -> Result<DidSecretsBundle, Refused> {
+) -> Result<Released, Refused> {
     let refusal = Refusal {
         deps,
         auth,
@@ -1302,6 +1380,7 @@ pub async fn deliver(
 
     let detail = format!("authority={AUTHORITY}; entry={}", plan.entry_id);
     let mut secrets: Vec<SecretEntry> = Vec::with_capacity(plan.keys.len());
+    let mut states: Vec<&'static str> = Vec::with_capacity(plan.keys.len());
     for key in &plan.keys {
         match super::keys::release_under_context_secrets_release(
             deps.keys_ks,
@@ -1317,11 +1396,14 @@ pub async fn deliver(
         )
         .await
         {
-            Ok(secret) => secrets.push(SecretEntry {
-                key_id: key.kid.clone(),
-                key_type: secret.key_type,
-                private_key_multibase: secret.private_key_multibase,
-            }),
+            Ok(secret) => {
+                states.push(if key.staged { "staged" } else { "active" });
+                secrets.push(SecretEntry {
+                    key_id: key.kid.clone(),
+                    key_type: secret.key_type,
+                    private_key_multibase: secret.private_key_multibase,
+                })
+            }
             Err(_) => {
                 zeroize_all(&mut secrets);
                 refusal
@@ -1332,15 +1414,28 @@ pub async fn deliver(
         }
     }
 
+    // The cleartext 2.0 seals, and its `bundleDigest`.
+    let built = sealed_payload(&plan.did, plan.bundle_version, &secrets, &states);
+    let ids: Vec<String> = secrets.iter().map(|s| s.key_id.clone()).collect();
+    zeroize_all(&mut secrets);
+    let (payload, digest) = match built {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(did = %plan.did, "the released keys do not form a 2.0 bundle: {e}");
+            refusal.record("bundle-unbuildable", None).await;
+            return Err(Refused::Internal);
+        }
+    };
+
     // The summary row: the key ids released and the bundle's digest, never
     // the material (VTI-CTX-036). Durable, as an export's row is.
-    let digest = bundle_digest(&plan.did, &secrets);
-    let ids: Vec<&str> = secrets.iter().map(|s| s.key_id.as_str()).collect();
     let summary = format!(
-        "authority={AUTHORITY}; entry={}; did={}; binding={}; keys={}; digest=sha256:{digest}",
+        "authority={AUTHORITY}; entry={}; did={}; binding={}; bundleVersion={}; keys={}; \
+         digest=sha256:{digest}",
         plan.entry_id,
         plan.did,
         plan.binding,
+        plan.bundle_version,
         ids.join(",")
     );
     if vta_audit::record_with_detail(
@@ -1356,7 +1451,6 @@ pub async fn deliver(
     .await
     .is_err()
     {
-        zeroize_all(&mut secrets);
         refusal.record("audit-unwritten", None).await;
         return Err(Refused::Internal);
     }
@@ -1364,14 +1458,156 @@ pub async fn deliver(
         channel = %plan.binding,
         context = %plan.context_id,
         did = %plan.did,
-        keys = secrets.len(),
+        keys = ids.len(),
         authority = AUTHORITY,
         "context secrets released under context-secrets-release"
     );
-    Ok(DidSecretsBundle {
+    Ok(Released {
         did: plan.did,
-        secrets,
+        bundle_version: plan.bundle_version,
+        digest,
+        payload,
     })
+}
+
+/// What [`deliver`] hands the 2.0 handler: the cleartext to seal, never sent
+/// any other way, with the members the response states in the clear.
+pub struct Released {
+    /// The context's DID.
+    pub did: String,
+    /// Its `bundleVersion`.
+    pub bundle_version: u64,
+    /// `bundleDigest`: lowercase hex SHA-256 of the RFC 8785 form of the
+    /// sealed `secrets` array.
+    pub digest: String,
+    /// The cleartext, sealed v3 to the request's `sealingKey` and nowhere else.
+    pub payload: vta_sdk::sealed_transfer::ContextSecretsSealed,
+}
+
+/// Written by hand so a private key never reaches a log.
+impl std::fmt::Debug for Released {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Released")
+            .field("did", &self.did)
+            .field("bundle_version", &self.bundle_version)
+            .field("digest", &self.digest)
+            .field("payload", &self.payload)
+            .finish()
+    }
+}
+
+impl Released {
+    /// The key ids released, in order.
+    pub fn key_ids(&self) -> Vec<String> {
+        self.payload
+            .0
+            .secrets
+            .iter()
+            .map(|s| s.key_id.to_string())
+            .collect()
+    }
+}
+
+/// The 2.0 cleartext (`ContextSecretsPayload`) of `secrets`, with each key's
+/// state, and its `bundleDigest`: lowercase hex SHA-256 over the RFC 8785 form
+/// of the `secrets` array as sealed. Built through the specification's own
+/// type, so a key type or state it does not declare is an error here, never a
+/// bundle the producer cannot read.
+#[cfg(feature = "webvh")]
+fn sealed_payload(
+    did: &str,
+    bundle_version: u64,
+    secrets: &[SecretEntry],
+    states: &[&str],
+) -> Result<(vta_sdk::sealed_transfer::ContextSecretsSealed, String), String> {
+    use sha2::{Digest, Sha256};
+    let mut entries = Vec::with_capacity(secrets.len());
+    for (s, state) in secrets.iter().zip(states) {
+        entries.push(serde_json::json!({
+            "keyId": s.key_id,
+            "keyType": serde_json::to_value(&s.key_type).map_err(|e| e.to_string())?,
+            "privateKeyMultibase": s.private_key_multibase,
+            "state": state,
+        }));
+    }
+    let mut value = serde_json::json!({
+        "did": did,
+        "bundleVersion": bundle_version,
+        "secrets": entries,
+    });
+    let payload: vta_sdk::sealed_transfer::ContextSecretsPayload =
+        serde_json::from_value(value.clone()).map_err(|e| format!("{e}"))?;
+    let canonical =
+        serde_json_canonicalizer::to_vec(&value["secrets"]).map_err(|e| e.to_string())?;
+    let digest = hex::encode(Sha256::digest(&canonical));
+    zeroize_value(&mut value);
+    Ok((
+        vta_sdk::sealed_transfer::ContextSecretsSealed(payload),
+        digest,
+    ))
+}
+
+/// Overwrite every `privateKeyMultibase` in a built cleartext.
+#[cfg(feature = "webvh")]
+fn zeroize_value(value: &mut serde_json::Value) {
+    use zeroize::Zeroize;
+    if let Some(entries) = value["secrets"].as_array_mut() {
+        for e in entries {
+            if let Some(serde_json::Value::String(k)) = e.get_mut("privateKeyMultibase") {
+                k.zeroize();
+            }
+        }
+    }
+}
+
+/// The DID's `bundleVersion` for the key state `fingerprint` (2.0): a counter
+/// per DID, raised every time the state a release reads differs from the one
+/// it was last raised for, so it changes whenever the set of keys a holder of
+/// record would be released, or the state of any of them, changes. Raised
+/// when a release reads the change, which is the first time any producer can
+/// see it. A compare-and-set in the contexts keyspace (`ctx-bundle:<DID>`),
+/// so two releases reading one change raise it once.
+pub async fn bundle_version(
+    contexts_ks: &KeyspaceHandle,
+    did: &str,
+    fingerprint: &str,
+) -> Result<u64, AppError> {
+    use sha2::{Digest, Sha256};
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Row {
+        version: u64,
+        state: String,
+    }
+    let key = format!("ctx-bundle:{did}");
+    let state = hex::encode(Sha256::digest(fingerprint.as_bytes()));
+    for _ in 0..8 {
+        let current = contexts_ks.get_raw(key.clone()).await?;
+        let row: Option<Row> = match &current {
+            Some(bytes) => Some(serde_json::from_slice(bytes)?),
+            None => None,
+        };
+        if let Some(r) = &row
+            && r.state == state
+        {
+            return Ok(r.version);
+        }
+        let next = Row {
+            version: row.as_ref().map_or(1, |r| r.version.saturating_add(1)),
+            state: state.clone(),
+        };
+        let mut batch = vti_common::store::Batch::new();
+        match current {
+            Some(bytes) => batch.require_unchanged(key.clone(), bytes),
+            None => batch.require_absent(key.clone()),
+        };
+        batch.insert(key.clone(), &next)?;
+        if contexts_ks.apply_batch(batch).await?.is_applied() {
+            return Ok(next.version);
+        }
+    }
+    Err(AppError::Internal(format!(
+        "bundleVersion of {did} kept changing under its compare-and-set"
+    )))
 }
 
 /// Move every recorded removal of the capability into the audit log
@@ -1531,21 +1767,4 @@ fn zeroize_all(secrets: &mut [SecretEntry]) {
     for s in secrets {
         s.private_key_multibase.zeroize();
     }
-}
-
-/// SHA-256 of the bundle as released, hex: what the summary row names.
-#[cfg(feature = "webvh")]
-fn bundle_digest(did: &str, secrets: &[SecretEntry]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(did.as_bytes());
-    for s in secrets {
-        h.update([0u8]);
-        h.update(s.key_id.as_bytes());
-        h.update([0u8]);
-        h.update(s.key_type.to_string().as_bytes());
-        h.update([0u8]);
-        h.update(s.private_key_multibase.as_bytes());
-    }
-    hex::encode(h.finalize())
 }
