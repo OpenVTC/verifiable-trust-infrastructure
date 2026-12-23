@@ -1679,7 +1679,12 @@ When adding a flow, add it here and a line to the root index.
   appointed; series expanded) and the busy time **their** agent supplied
   (`booking::clear_for(state, page, host)`, `booking::clearings`). `team_judge` maps one start
   to `slotNotOffered` / `slotTaken` / `limitReached` and the hosts free for it; booking holds
-  `community_events::WRITE_LOCK` across judge and write.
+  `community_events::WRITE_LOCK` across judge and write. A pending booking holds its slot,
+  except a `guests` one against a `members` booker (VTI-BKG-051: `Taken::yields_to_members`,
+  `Offer::for_tier`): that booking declines it (`booking::decline_displaced`, note
+  `SLOT_NO_LONGER_AVAILABLE`, nothing more). Pending bookings are bounded per booker per page
+  (`MAX_PENDING_PER_BOOKER`) and in the `guests` tier per page (`MAX_GUEST_PENDING_PER_PAGE`),
+  refused `limitReached`. A reschedule does not displace (it judges without a tier).
 - **Team pages** (VTI-BKG-060 – 067, `pages/*` 0.2, `pages/hosts/accept|leave` 0.1):
   `Page::team` — a mode fixed at creation and up to seven other hosts, each `invited` until
   their own signed acceptance (never the portal's key). Only accepted hosts are bookable
