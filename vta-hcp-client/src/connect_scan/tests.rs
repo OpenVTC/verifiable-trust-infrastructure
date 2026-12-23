@@ -733,3 +733,45 @@ async fn waiting_on_the_inbox_takes_the_first_answer() {
         None
     );
 }
+
+/// VTI-LNK-145, VTI-LNK-020 step 9: an `hcp-connect` link carries no expiry,
+/// so one that names `_exp` is refused with `bad-exp`, not read past.
+#[test]
+fn vti_lnk_145_an_hcp_connect_link_with_exp_is_refused_bad_exp() {
+    let base = "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1";
+    assert!(read_hcp_connect(base).is_ok());
+    for exp in ["1800000000", "0", "01", "x"] {
+        let err = read_hcp_connect(&format!("{base}&_exp={exp}")).expect_err(exp);
+        assert_eq!(err.as_str(), "bad-exp", "_exp={exp}");
+    }
+}
+
+/// VTI-LNK-020: the flow is resolved (step 8) before the flow's own length
+/// bound (step 9), so an over-long link of another flow is `unknown-flow`,
+/// and the general checks (step 6: `_from`) come before the flow too.
+#[test]
+fn vti_lnk_020_flow_resolution_comes_before_the_hcp_connect_length_bound() {
+    let pad = "x".repeat(200);
+    let other_flow = format!(
+        "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/agent-connect/0.1&_label={pad}"
+    );
+    assert!(other_flow.len() > HCP_CONNECT_MAX_LINK_BYTES);
+    assert_eq!(
+        read_hcp_connect(&other_flow).unwrap_err().as_str(),
+        "unknown-flow"
+    );
+
+    let no_from_bad_flow = "https://link.trustoverip.org/t#_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/agent-connect/0.1";
+    assert_eq!(
+        read_hcp_connect(no_from_bad_flow).unwrap_err().as_str(),
+        "missing-from"
+    );
+
+    let long_ours = format!(
+        "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1&_label={pad}"
+    );
+    assert_eq!(
+        read_hcp_connect(&long_ours).unwrap_err().as_str(),
+        "too-long"
+    );
+}

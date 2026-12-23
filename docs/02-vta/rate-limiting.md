@@ -45,10 +45,13 @@ instead of one, so at the defaults its anonymous burst is 30 requests — 10
 challenges or public tasks, 10 authenticates, 10 refreshes — where it was 10
 across all of them. Lower `rate_limit_burst` if that is too generous.
 
-Separately from these per-IP limits, a subject has at most 10 outstanding
-challenges (VTI-SES-005). Asking for another evicts the oldest; an expired
-challenge does not count. A challenge request is never refused for this, so
-the answer does not reveal whether the subject is enrolled (VTI-SES-007).
+Separately from these per-IP limits, the VTA stores at most 10 outstanding
+challenges per subject (VTI-SES-005); an expired challenge does not count.
+Asking for another neither refuses nor evicts one already issued: it is issued
+statelessly — a keyed MAC over the subject, its id and its issue time, of the
+same form as a stored one — and nothing is stored until a response that
+verifies redeems it, once. So the answer does not reveal whether the subject is
+enrolled (VTI-SES-007), and a stranger cannot cancel a login in progress.
 
 The public log responses also carry `Cache-Control: public, max-age=60` and a
 strong `ETag`, and answer `If-None-Match` with `304 Not Modified`, so a resolver

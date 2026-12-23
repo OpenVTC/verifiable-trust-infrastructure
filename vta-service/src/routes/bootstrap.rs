@@ -257,6 +257,30 @@ async fn enrol_mode_b(
         return Err(carve_out_closed_error());
     }
 
+    // VTI-ACL-059 item 3: one claim only, and none once any administrator
+    // entry exists, whether the claim wrote it or not. The sentinel alone is
+    // not enough: a host that deletes it (or a torn write that loses it) must
+    // not reopen the claim while the node already has an administrator.
+    if vti_common::acl::any_administrator_entry(&state.acl_ks).await? {
+        tracing::warn!(
+            security_alert = true,
+            claim_did = %claim.client_did(),
+            "TEE first-boot claim refused: an administrator entry already exists \
+             (VTI-ACL-059 item 3)"
+        );
+        let _ = crate::audit::record(
+            &state.audit_sink,
+            "bootstrap.claim",
+            claim.client_did(),
+            None,
+            "denied",
+            Some("rest"),
+            None,
+        )
+        .await;
+        return Err(carve_out_closed_error());
+    }
+
     // Per-request ephemeral producer Ed25519 keypair. The did:key bytes are
     // bound into the attestation `user_data` alongside the client's did:key
     // bytes + nonce so the consumer can recompute against DID-visible data.
@@ -314,8 +338,9 @@ async fn enrol_mode_b(
     // (P0.8):
     //
     //   1. The ACL entry is written BEFORE the sentinel, so a torn fsync
-    //      recovers to {ACL, no sentinel} — a safe reopen (the next claim
-    //      overwrites the same entry for the same claim DID) — rather than
+    //      recovers to {ACL, no sentinel} — the claim stays closed (an
+    //      administrator entry exists, VTI-ACL-059 item 3) and the claim DID
+    //      still holds its bootstrap entry to roll over — rather than
     //      {sentinel, no ACL}, which would brick the VTA (carve-out closed, no
     //      admin).
     //   2. The sentinel is claimed with `insert_raw_if_absent`: even if a
@@ -752,6 +777,46 @@ mod tests {
             .await
             .expect_err("a stranger must not walk through a reopened window");
         assert!(matches!(err, AppError::Forbidden(_)), "got {err:?}");
+    }
+
+    /// VTI-ACL-059 item 3: with the sentinel deleted, even the configured
+    /// claim key cannot claim again — an administrator entry exists.
+    #[tokio::test]
+    async fn vti_acl_059_deleted_sentinel_does_not_reopen_the_claim() {
+        use crate::tee::admin_bootstrap::BOOTSTRAP_CARVEOUT_CLOSED_KEY;
+
+        let (seed, claim_pub) = generate_ed25519_keypair();
+        let state = claim_state(Some(&claim_pub)).await;
+        enrol_mode_b(&state, &claim(&seed, VTA, 1), now_epoch())
+            .await
+            .expect("first claim enrols");
+        state
+            .keys_ks
+            .remove(BOOTSTRAP_CARVEOUT_CLOSED_KEY)
+            .await
+            .unwrap();
+
+        let err = enrol_mode_b(&state, &claim(&seed, VTA, 2), now_epoch())
+            .await
+            .expect_err("a second claim must be refused once an administrator exists");
+        assert!(matches!(err, AppError::Gone(_)), "got {err:?}");
+    }
+
+    /// VTI-ACL-059 item 3: an administrator the claim did not write also
+    /// closes it, with no sentinel ever written.
+    #[tokio::test]
+    async fn vti_acl_059_existing_administrator_refuses_the_claim() {
+        let (seed, claim_pub) = generate_ed25519_keypair();
+        let state = claim_state(Some(&claim_pub)).await;
+        let other = AclEntry::new("did:key:z6MkOtherAdmin", Role::Admin, "offline");
+        store_acl_entry(&state.acl_ks, &other).await.unwrap();
+
+        let caller = claim(&seed, VTA, 1);
+        let err = enrol_mode_b(&state, &caller, now_epoch())
+            .await
+            .expect_err("no claim once an administrator exists");
+        assert!(matches!(err, AppError::Gone(_)), "got {err:?}");
+        assert_nothing_written(&state, caller.client_did()).await;
     }
 
     /// The right claim key, a valid signature — but over another VTA's DID.
