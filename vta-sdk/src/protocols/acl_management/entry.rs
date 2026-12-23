@@ -34,19 +34,18 @@ use serde_json::Value;
 /// device binding's local capability list.
 pub const CAPABILITIES_EXT_MEMBER: &str = "org.openvtc.capabilities";
 
-/// The `ext` member that marks a new entry as a one-time hand-off
-/// (VTI-ACL-054): `true` on a grant asks the maintainer to set the marker, and
-/// on a read says the entry carries one that has not been exercised.
-///
-/// Only a grant may carry it. The maintainer refuses it on an update, and a
-/// rotation never carries it across.
+/// The `ext` member that asked for the one-time hand-off marker (VTI-ACL-054).
+/// The hand-off is withdrawn (VTI-ACL-054 – 058); its replacement is the
+/// bootstrap claim deadline, [`CLAIM_BY_EXT_MEMBER`]. Kept only so the
+/// maintainer can recognise an old client's grant or update naming it and
+/// refuse it by name.
 pub const HANDOFF_EXT_MEMBER: &str = "org.openvtc.handoff";
 
-/// Whether an `ext` object asks for (or reports) the hand-off marker.
+/// Whether an `ext` object asks for the withdrawn hand-off marker, for the
+/// maintainer to refuse it.
 ///
-/// Anything but a boolean is an error rather than a guess: this member widens
-/// what the subject may later do, so a malformed value must not read as `true`,
-/// and silently reading it as `false` would hide an operator's mistake.
+/// Anything but a boolean is an error rather than a guess, so a malformed
+/// value is refused too.
 pub fn handoff_from_ext(ext: Option<&Value>) -> Result<bool, String> {
     match ext.and_then(|e| e.get(HANDOFF_EXT_MEMBER)) {
         None => Ok(false),
@@ -55,20 +54,6 @@ pub fn handoff_from_ext(ext: Option<&Value>) -> Result<bool, String> {
             "`{HANDOFF_EXT_MEMBER}` must be a boolean, found {v}"
         )),
     }
-}
-
-/// Put the hand-off marker into an `ext` object, preserving anything else
-/// already there. `false` leaves `ext` as it is.
-pub fn handoff_into_ext(ext: Option<Value>, handoff: bool) -> Option<Value> {
-    if !handoff {
-        return ext;
-    }
-    let mut base = match ext {
-        Some(Value::Object(map)) => map,
-        _ => serde_json::Map::new(),
-    };
-    base.insert(HANDOFF_EXT_MEMBER.to_string(), Value::Bool(true));
-    Some(Value::Object(base))
 }
 
 /// The `ext` member that carries an entry's bootstrap claim deadline
@@ -84,7 +69,7 @@ pub fn handoff_into_ext(ext: Option<Value>, handoff: bool) -> Option<Value> {
 ///
 /// Set only on a grant. The maintainer refuses it on an update; only
 /// `acl/swap-key` clears it.
-pub const CLAIM_BY_EXT_MEMBER: &str = "org.openvtc.claimBy";
+pub const CLAIM_BY_EXT_MEMBER: &str = "org.openvtc.claim-by";
 
 /// The claim deadline an `ext` object states, as Unix-epoch seconds.
 ///
@@ -622,10 +607,7 @@ impl AclEntry {
             // One extension member the VTA does author: the capability
             // narrowing. The framework has no vocabulary for it, and an
             // operator who cannot read a restriction back cannot verify it.
-            ext: claim_by_into_ext(
-                handoff_into_ext(capabilities_into_ext(None, &r.capabilities), r.handoff),
-                r.claim_by,
-            ),
+            ext: claim_by_into_ext(capabilities_into_ext(None, &r.capabilities), r.claim_by),
         }
     }
 

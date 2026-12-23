@@ -2576,7 +2576,7 @@ mod tests {
         assert_eq!(claimed, 1, "exactly one concurrent take_raw may claim");
     }
 
-    /// The hand-off's commit (VTI-ACL-056): N concurrent moves of one row to N
+    /// A rotation's commit (VTI-CLT-025): N concurrent moves of one row to N
     /// different keys — exactly one lands, and the row is gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn move_if_unchanged_under_concurrency_admits_exactly_one() {

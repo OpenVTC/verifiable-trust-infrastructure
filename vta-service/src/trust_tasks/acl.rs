@@ -327,58 +327,40 @@ pub(super) async fn handle_create(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    // A hand-off rollover rides `acl/grant` (VTI-CLT-017: the long-term entry
-    // "written by the bootstrap identifier itself"), asked for explicitly so a
-    // marked caller's ordinary grant is never turned into one (VTI-ACL-058).
-    let rollover = match vta_sdk::protocols::acl_management::create::handoff_rollover_from_ext(
+    // The hand-off rollover rode `acl/grant` (VTI-CLT-017, VTI-ACL-054 – 058,
+    // all withdrawn). A bootstrap entry is now claimed by rotating it with
+    // `acl/swap-key`, which clears its `claimBy` (VTI-CLT-029). A request still
+    // asking for the rollover is refused rather than run as an ordinary grant.
+    match vta_sdk::protocols::acl_management::create::handoff_rollover_from_ext(
         doc.payload.get("ext"),
     ) {
-        Ok(r) => r,
+        Ok(false) => {}
+        Ok(true) => {
+            return app_error_to_reject(
+                &doc,
+                AppError::Validation(
+                    "the hand-off rollover is withdrawn (VTI-ACL-054 – 058, VTI-CLT-017): rotate \
+                     the bootstrap entry onto the key you minted with acl/swap-key, which keeps \
+                     its expiry and clears its claimBy (VTI-CLT-025, VTI-CLT-029)"
+                        .into(),
+                ),
+            );
+        }
         Err(reason) => return app_error_to_reject(&doc, AppError::Validation(reason)),
-    };
-    let successor = entry.subject.clone();
-    let result = if rollover {
-        operations::acl_v0_3::rollover(
-            &state.acl_ks,
-            &state.audit_sink,
-            &state.keys_ks,
-            &state.contexts_ks,
-            auth,
-            entry,
-            purposes,
-            TRANSPORT_TRUST_TASK,
-        )
-        .await
-    } else {
-        let writer = operations::acl_v0_3::AttestationGrantWriter::from_state(state).await;
-        operations::acl_v0_3::grant(
-            &state.acl_ks,
-            &state.audit_sink,
-            &state.keys_ks,
-            &state.contexts_ks,
-            auth,
-            entry,
-            purposes,
-            Some(&writer),
-            TRANSPORT_TRUST_TASK,
-        )
-        .await
-    };
-    // A rollover carries the predecessor's collection claims to its successor
-    // (VTI-NTF-084).
-    if rollover
-        && result.is_ok()
-        && let Err(e) =
-            crate::operations::collection::carry_claims(&state.collection_ks, &auth.did, &successor)
-                .await
-    {
-        tracing::warn!(error = %e, "could not carry collection claims across a rollover");
     }
-    // And its key namespace (keys/_shared/0.2 CONVENTIONS §6.2 item 3).
-    if rollover && result.is_ok() {
-        operations::keys::owners::carry_owner_namespace(&state.keys_ks, &auth.did, &successor)
-            .await;
-    }
+    let writer = operations::acl_v0_3::AttestationGrantWriter::from_state(state).await;
+    let result = operations::acl_v0_3::grant(
+        &state.acl_ks,
+        &state.audit_sink,
+        &state.keys_ks,
+        &state.contexts_ks,
+        auth,
+        entry,
+        purposes,
+        Some(&writer),
+        TRANSPORT_TRUST_TASK,
+    )
+    .await;
     typed_response::<grant_spec::Response>(&doc, result, grant_codes())
 }
 

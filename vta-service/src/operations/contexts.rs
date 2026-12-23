@@ -3371,12 +3371,10 @@ mod tests {
             presentation_rooms: None,
             presentation_room_until: Default::default(),
             presentation_lifetime_secs: None,
-            handoff: None,
             claim_by: None,
             purposes: Default::default(),
             attestation_grants: Vec::new(),
             entry_id: Some(vti_common::acl::new_entry_id()),
-            handoff_bounds: Vec::new(),
         };
         vti_common::acl::store_acl_entry(acl_ks, &entry)
             .await

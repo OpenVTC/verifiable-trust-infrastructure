@@ -2,18 +2,19 @@
 //! (#3387 review, S1, L1).
 //!
 //! With an `adminTemplate`, the holder's ephemeral `did:key` gives way to the
-//! VTA-minted admin: by the granter's hand-off marker (VTI-ACL-054 – 056,
-//! [`exercise_handoff`]), which writes the successor and removes the holder's
-//! entry in one step, or, for a holder entry without one, by retiring the
-//! holder after the successor was granted. Either way the holder stops
+//! VTA-minted admin: by rotating the holder's bootstrap entry (one with
+//! `claimBy`, VTI-CLT-014) onto it and clearing `claimBy`
+//! ([`rotate_claim_onto`], VTI-CLT-029), which moves the entry in one step,
+//! or, for a holder entry without a claim window, by retiring the holder
+//! after the successor was granted. Either way the holder stops
 //! authenticating, so a key-role provisioning does it only **after** its
 //! sealed answer is recorded: until then a lost response, or a process dying
 //! between the grant and the seal, leaves the holder able to send the same
-//! request again and be answered (R2.1: the hand-off is the local half that
-//! follows the remote effect, the recorded bundle). The hand-off is checked
-//! in full before anything is minted or sealed ([`check_handoff`]), so the
-//! answer it follows names a successor the marker admits; the commit checks
-//! everything again, and the VTI-ACL-055 cap holds there.
+//! request again and be answered (R2.1: the rotation is the local half that
+//! follows the remote effect, the recorded bundle). The rotation is checked
+//! in full before anything is minted or sealed ([`check_claim_rotation`]), so
+//! the answer it follows names a successor the bootstrap entry admits; the
+//! commit checks everything again.
 //!
 //! What is owed is recorded in the same batch as the answer
 //! (`rollover:<holder>\0<request id>`, [`PendingRollover`]) and removed once
@@ -23,24 +24,30 @@
 //! has its answer, so nothing waits), and [`ROLLOVER_GRACE_SECS`] after the
 //! record when no attempt was made (a process that died before it, whose
 //! holder may still resubmit for the answer). Every step is idempotent: an
-//! entry already handed off or retired settles it.
+//! entry already rotated or retired settles it.
 //!
-//! **Terminal failures** (#3388 review, L2): a hand-off whose marked entry
-//! or whose granter's recorded authority has expired can never be exercised
-//! again (VTI-ACL-055), and neither can one whose entry no longer carries the
-//! marker the answer was checked against (L3: [`HandOffBinding`]) — a later
-//! re-grant of the same holder DID is another operator decision, never this
-//! answer's. Those are alerted and audited once, with the grant the operator
-//! must make by hand, and the row is dropped; every other failure is retried.
+//! **Terminal failures** (#3388 review, L2): a rotation whose bootstrap entry
+//! has lapsed can never be made (VTI-ACL-004), and neither can one whose entry
+//! is no longer the bootstrap entry the answer was checked against (L3:
+//! [`ClaimBinding`]) — a later re-grant of the same holder DID is another
+//! operator decision, never this answer's. Those are alerted and audited
+//! once, with the grant the operator must make by hand, and the row is
+//! dropped; every other failure is retried.
 //!
-//! **The limit**: once the hand-off or the retirement has happened the holder
+//! **The limit**: once the rotation or the retirement has happened the holder
 //! no longer authenticates, so a response lost **after** it cannot be fetched
 //! again by that holder, though the bundle is kept for the hour. Keeping the
-//! holder's entry past the hand-off would break the hand-off's single atomic
-//! step (VTI-ACL-056), and leave a standing admin key with nothing to retire it.
+//! holder's entry past the rotation would break its single atomic step
+//! (VTI-CLT-025), and leave a standing admin key with nothing to retire it.
 //!
-//! [`exercise_handoff`]: crate::operations::acl::exercise_handoff
-//! [`check_handoff`]: crate::operations::acl::check_handoff
+//! Rows recorded before the hand-off was withdrawn (VTI-ACL-054 – 058) keep
+//! their stored shape: `handoff` now names the claim rotation's successor,
+//! and `marker` the bootstrap entry it was checked against. The boot
+//! migration turned every marked entry into a bootstrap entry, so an owed row
+//! settles as a claim rotation.
+//!
+//! [`rotate_claim_onto`]: crate::operations::acl::rotate_claim_onto
+//! [`check_claim_rotation`]: crate::operations::acl::check_claim_rotation
 
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
@@ -50,15 +57,15 @@ use crate::acl::{AclEntry, Capability, Role, get_acl_entry};
 use crate::audit;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
-use crate::operations::acl::HandOffSuccessor;
+use crate::operations::acl::ClaimSuccessor;
 use crate::operations::did_webvh::key_roles::{ROLLOVER_PREFIX, rollover_key};
 use vti_common::store::Batch;
 
 /// How long after its answer is recorded a rollover nobody attempted waits
 /// for a resubmission before the reconciler performs it: long enough for a
 /// client to send the request again after a lost response, short against the
-/// hand-off entry's own expiry (an hour, as granted), after which the hand-off
-/// can no longer be exercised.
+/// bootstrap entry's claim window (an hour, as granted), after which it can no
+/// longer be claimed.
 pub(crate) const ROLLOVER_GRACE_SECS: i64 = 300;
 
 /// The audit channel of a rollover.
@@ -74,15 +81,16 @@ pub(crate) struct PendingRollover {
     pub admin_did: String,
     /// The context provisioned into.
     pub context: String,
-    /// The successor, when the holder hands off under the granter's marker;
+    /// The successor, when the holder's bootstrap entry is rotated onto it;
     /// `None` when its entry is retired after the successor was granted.
+    /// Stored as `handoff`, its name before the hand-off was withdrawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<HandOffSpec>,
-    /// The hand-off marker the successor was checked against before the
-    /// seal: only that marker is exercised (#3388 review, L3). `None` on a
-    /// retirement, and on a row recorded before this member existed.
+    pub handoff: Option<ClaimSpec>,
+    /// The bootstrap entry the successor was checked against before the seal:
+    /// only that entry is claimed (#3388 review, L3). `None` on a retirement,
+    /// and on a row recorded before this member existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub marker: Option<HandOffBinding>,
+    pub marker: Option<ClaimBinding>,
     /// Unix seconds the answer was recorded.
     pub recorded_at: i64,
     /// Unix seconds of the last attempt that failed.
@@ -90,33 +98,34 @@ pub(crate) struct PendingRollover {
     pub attempted_at: Option<i64>,
 }
 
-/// Which hand-off marker a rollover was checked against: its granter and
-/// when it was set, and when the marked entry was created. A re-grant of the
-/// same holder DID writes a new entry and a new marker, so a row still owed
-/// never exercises it (#3388 review, L3).
+/// Which bootstrap entry a rollover was checked against: its writer and when
+/// it was created (`granted_by` / `granted_at`, the hand-off marker's names
+/// for them before it was withdrawn), and its creation time. A re-grant of
+/// the same holder DID writes a new entry, so a row still owed never claims
+/// it (#3388 review, L3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct HandOffBinding {
+pub(crate) struct ClaimBinding {
     pub granted_by: String,
     pub granted_at: u64,
     pub entry_created_at: u64,
 }
 
-impl HandOffBinding {
-    /// The binding of `entry`'s marker; `None` when it carries none.
+impl ClaimBinding {
+    /// The binding of a bootstrap `entry`; `None` when it has no claim window.
     pub(crate) fn of(entry: &AclEntry) -> Option<Self> {
-        entry.handoff.as_ref().map(|m| Self {
-            granted_by: m.granted_by.clone(),
-            granted_at: m.granted_at,
+        entry.is_unclaimed().then(|| Self {
+            granted_by: entry.created_by.clone(),
+            granted_at: entry.created_at,
             entry_created_at: entry.created_at,
         })
     }
 }
 
-/// What a hand-off's successor holds, as checked before the seal.
+/// What a claim rotation's successor holds, as checked before the seal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct HandOffSpec {
+pub(crate) struct ClaimSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default)]
@@ -125,8 +134,8 @@ pub(crate) struct HandOffSpec {
     pub capabilities: Vec<Capability>,
 }
 
-impl HandOffSpec {
-    pub(crate) fn of(successor: &HandOffSuccessor) -> Self {
+impl ClaimSpec {
+    pub(crate) fn of(successor: &ClaimSuccessor) -> Self {
         Self {
             label: successor.label.clone(),
             allowed_contexts: successor.allowed_contexts.clone(),
@@ -134,8 +143,8 @@ impl HandOffSpec {
         }
     }
 
-    fn successor(&self, admin_did: &str) -> HandOffSuccessor {
-        HandOffSuccessor {
+    fn successor(&self, admin_did: &str) -> ClaimSuccessor {
+        ClaimSuccessor {
             did: admin_did.to_string(),
             role: Role::Admin,
             label: self.label.clone(),
@@ -233,7 +242,7 @@ async fn settle(
             let detail = format!("never completed: {reason}");
             audit::record_with_detail_best_effort(
                 &state.audit,
-                "acl.handoff",
+                "acl.swap",
                 holder,
                 Some(admin_did),
                 "failure",
@@ -262,11 +271,7 @@ async fn settle(
                  retried on every reconciler pass. Until then {holder} keeps its entry: \
                  remove it with `pnm acl delete {holder}` if it must stop now"
             );
-            let action = if rollover.handoff.is_some() {
-                "acl.handoff"
-            } else {
-                "acl.swap"
-            };
+            let action = "acl.swap";
             audit::record_best_effort(
                 &state.audit,
                 action,
@@ -317,30 +322,29 @@ enum Performed {
     Never(String),
 }
 
-/// Why the hand-off `binding` names can no longer be exercised from `entry`
-/// at `now`, if it cannot: the entry carries another marker than the one the
-/// answer was checked against, or the marked entry or the granter's recorded
-/// authority expired (VTI-ACL-055). `None` for an entry with no marker. Pure.
+/// Why the claim `binding` names can no longer be made from `entry` at `now`,
+/// if it cannot: the entry is not the bootstrap entry the answer was checked
+/// against, or it has lapsed (VTI-ACL-004). `None` for an entry with no claim
+/// window. Pure.
 pub(crate) fn never_exercisable(
     entry: &AclEntry,
-    binding: Option<&HandOffBinding>,
+    binding: Option<&ClaimBinding>,
     now: u64,
 ) -> Option<String> {
-    let marker = entry.handoff.as_ref()?;
+    if !entry.is_unclaimed() {
+        return None;
+    }
     if let Some(b) = binding
-        && HandOffBinding::of(entry).as_ref() != Some(b)
+        && b.entry_created_at != entry.created_at
     {
         return Some(format!(
-            "the holder's entry carries a hand-off granted by {} at {}, not the one this \
-             answer was checked against (granted by {} at {})",
-            marker.granted_by, marker.granted_at, b.granted_by, b.granted_at
+            "the holder's entry was created at {}, not the bootstrap entry this answer was \
+             checked against (created at {})",
+            entry.created_at, b.entry_created_at
         ));
     }
     if entry.is_expired(now) {
-        return Some("the holder's hand-off entry has expired".into());
-    }
-    if marker.bound.expires_at.is_some_and(|t| t <= now) {
-        return Some("the granter's authority the hand-off is bounded by has expired".into());
+        return Some("the holder's bootstrap entry has lapsed".into());
     }
     None
 }
@@ -368,28 +372,28 @@ async fn perform(
             .map(|()| Performed::Done);
     };
     let Some(entry) = get_acl_entry(&state.acl_ks, holder).await? else {
-        // Exercised already — by another settle — or the entry is gone.
+        // Claimed already — by another settle — or the entry is gone.
         if get_acl_entry(&state.acl_ks, admin_did).await?.is_none() {
             error!(
                 security_alert = true,
                 from = %holder,
                 to = %admin_did,
                 context = %context,
-                "the holder's hand-off entry is gone and its successor was never written: the \
+                "the holder's bootstrap entry is gone and its successor was never written: the \
                  bundle names an admin with no entry here. Grant it with `pnm acl create --did \
                  {admin_did} --role admin --contexts {context}`"
             );
         }
         return Ok(Performed::Done);
     };
-    if entry.handoff.is_none() {
+    if !entry.is_unclaimed() {
         error!(
             security_alert = true,
             from = %holder,
             to = %admin_did,
             context = %context,
-            "the holder's entry no longer carries the hand-off marker it was provisioned under, \
-             so its successor cannot be written from it; grant {admin_did} and remove {holder} \
+            "the holder's entry no longer carries the claim window it was provisioned under, \
+             so it cannot be rotated onto its successor; grant {admin_did} and remove {holder} \
              by hand"
         );
         return Ok(Performed::Done);
@@ -401,7 +405,7 @@ async fn perform(
         Some(a) => a.clone(),
         None => claims_of(&entry),
     };
-    match crate::operations::acl::exercise_handoff(
+    match crate::operations::acl::rotate_claim_onto(
         &state.acl_ks,
         &state.audit,
         &state.keys_ks,
@@ -423,7 +427,8 @@ async fn perform(
             )
             .await;
             info!(from = %holder, to = %admin_did, context = %context,
-                "provision-integration handed the holder off to its successor after the answer");
+                "provision-integration claimed the holder's bootstrap entry onto its successor \
+                 after the answer");
             Ok(Performed::Done)
         }
         // A concurrent settle won: done.

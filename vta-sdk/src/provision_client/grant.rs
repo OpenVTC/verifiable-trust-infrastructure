@@ -33,14 +33,14 @@ pub const SUPER_ADMIN_GRANT_WHY: &str = "this VTA's own identity is at key assur
 /// Why the grant is not narrowed with `--capabilities` to what provisioning
 /// itself checks (`key-export`, `sign-attestation`, and `persona-holder` for
 /// a holder): a capability narrowing does not bound a super-admin's
-/// role-and-scope powers, and the hand-off carries it to the successor
-/// (VTI-ACL-055, never wider than the marked entry), so the integration's
+/// role-and-scope powers, and the claim rotation carries it to the successor
+/// (VTI-CLT-029, the same entry on a new key), so the integration's
 /// long-term administrator would keep only that set and lose what it uses
-/// afterwards (a VTC's `keys/sign-jws`, for one). Without the hand-off the
-/// long-term grant is refused instead (VTI-ACL-053). So the grant stays whole,
+/// afterwards (a VTC's `keys/sign-jws`, for one). So the grant stays whole,
 /// and the operator is told plainly what it is.
-pub const SUPER_ADMIN_GRANT_RISK: &str = "Until it hands off or expires, this setup key \
-    is a super-admin of the whole VTA: run the setup promptly, on a trusted host.";
+pub const SUPER_ADMIN_GRANT_RISK: &str = "Until it is claimed or its claim deadline \
+    passes, this setup key is a super-admin of the whole VTA: run the setup promptly, on a \
+    trusted host.";
 
 /// The alternative to a super-admin grant, for the same operator.
 pub const LEVEL_ONE_ALTERNATIVE: &str = "Alternatively, provision against a VTA at key \
@@ -74,13 +74,13 @@ pub async fn vta_provisioning_needs_super_admin(vta_did: &str) -> Option<bool> {
 /// The super-admin grant for `setup_did`: `--role admin` with no
 /// `--contexts`, which is an unrestricted administrator.
 ///
-/// A flow that mints (`rolls_over`) gets the time-boxed one-time hand-off
-/// (VTI-ACL-053, VTI-ACL-054), as the scoped form does; a holder client
+/// A flow that mints (`rolls_over`) gets a bootstrap entry with a claim
+/// deadline (VTI-ACL-053, VTI-CLT-014), as the scoped form does; a holder client
 /// (`holder`) also needs `persona-holder`, which no role carries.
 #[must_use]
 pub fn super_admin_grant_command(setup_did: &str, rolls_over: bool, holder: bool) -> String {
     let mut hint = if rolls_over {
-        format!("pnm acl create --did {setup_did} --role admin --expires 1h --handoff")
+        format!("pnm acl create --did {setup_did} --role admin --claim-by 1h")
     } else {
         format!("pnm acl create --did {setup_did} --role admin")
     };
@@ -121,7 +121,7 @@ pub fn attestation_refusal_fix(setup_did: &str, rolls_over: bool, holder: bool) 
 /// The fix to append to a provisioning failure: a newline and
 /// [`attestation_refusal_fix`] when `err` is [`is_attestation_refusal`],
 /// else empty. Every provisioning flow rolls the setup DID over, so the
-/// grant is the hand-off form.
+/// grant is the bootstrap (`--claim-by`) form.
 pub(crate) fn refusal_fix_suffix(err: &VtaError, setup_did: &str, holder: bool) -> String {
     if is_attestation_refusal(err) {
         format!("\n{}", attestation_refusal_fix(setup_did, true, holder))
@@ -172,7 +172,7 @@ mod tests {
     fn the_super_admin_grant_has_no_contexts() {
         assert_eq!(
             super_admin_grant_command("did:key:zSetup", true, false),
-            "pnm acl create --did did:key:zSetup --role admin --expires 1h --handoff"
+            "pnm acl create --did did:key:zSetup --role admin --claim-by 1h"
         );
         assert_eq!(
             super_admin_grant_command("did:key:zSetup", false, true),
@@ -197,7 +197,7 @@ mod tests {
         assert!(
             fix.contains(
                 "\n  pnm acl delete did:key:zSetup\n  pnm acl create --did did:key:zSetup \
-                 --role admin --expires 1h --handoff\n"
+                 --role admin --claim-by 1h\n"
             ),
             "{fix}"
         );

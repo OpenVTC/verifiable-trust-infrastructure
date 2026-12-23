@@ -862,13 +862,14 @@ async fn fetch_claim_vta_did(
 ///    config attestation pins the tenant's KMS key ([`verify_attested_key_arn`],
 ///    VTI-B034) before anything is sent.
 /// 2. Sign a claim on the VTA's DID with it and POST it to
-///    `/bootstrap/request`. The VTA enrols the claim DID itself as an
-///    expiring, hand-off-marked bootstrap admin — it mints no key for us
-///    (VTI-CLT-002) — and answers with an attested acknowledgement, which is
-///    checked against the claim and the pinned enclave image.
+///    `/bootstrap/request`. The VTA enrols the claim DID itself as a bootstrap
+///    admin with a claim deadline (`claimBy`, VTI-CLT-014, VTI-ACL-059) — it
+///    mints no key for us (VTI-CLT-002) — and answers with an attested
+///    acknowledgement, which is checked against the claim and the pinned
+///    enclave image.
 /// 3. Mint the long-term did:key here, persist it, and — authenticated as the
-///    claim DID — exercise the hand-off onto it (VTI-CLT-017; see
-///    [`hand_over_claim`]).
+///    claim DID — rotate the entry onto it with `acl/swap-key` (VTI-CLT-025;
+///    see [`hand_over_claim`]).
 /// 4. Destroy the claim key (VTI-CLT-034).
 ///
 /// A 403 at step 2 is the substitution signal (VTI-CLT-016). A 410 means the
@@ -1129,7 +1130,7 @@ fn handover_keyring_key(claim_did: &str) -> String {
 /// the claim is the one; a session left under the slug by an older pnm is
 /// considered only when it is for this VTA and is not the claim key itself,
 /// and — like every reuse — is accepted only once the VTA shows the entry it
-/// holds was written by this claim's hand-off ([`check_handed_over`]).
+/// holds is this claim's rotated bootstrap entry ([`check_handed_over`]).
 fn reusable_successor(
     resume: Resume,
     bound: Option<vta_sdk::session::SessionInfo>,
@@ -1146,11 +1147,19 @@ fn reusable_successor(
     bound.filter(for_this).or_else(|| legacy.filter(for_this))
 }
 
+/// The writer the VTA records on the Mode B bootstrap entry, which a rotation
+/// keeps (VTI-CLT-029). The carve-out is single-use, so a VTA holds at most
+/// one entry ever written by it.
+const MODE_B_WRITER: &str = "tee:mode-b";
+
 /// The evidence a hand-over completed: the VTA's entry for the long-term DID
-/// exists, is an administrator's, and was written by this claim's hand-off.
-/// Authenticating as the long-term DID alone proves only that *some* entry
-/// exists for it — one left by an earlier enrolment would pass, and the claim
-/// key would be destroyed with the bootstrap entry never handed over.
+/// exists, is an administrator's, is the claim's bootstrap entry — written by
+/// the Mode B enrolment and kept by the rotation, or by this claim's hand-off
+/// rollover on a VTA from before it was withdrawn — and has been rotated
+/// (`claimBy` cleared, VTI-CLT-029). Authenticating as the long-term DID alone
+/// proves only that *some* entry exists for it — one left by an earlier
+/// enrolment would pass, and the claim key would be destroyed with the
+/// bootstrap entry never rotated.
 fn check_handed_over(
     entry: &vta_sdk::client::AclEntryResponse,
     claim_did: &str,
@@ -1162,10 +1171,10 @@ fn check_handed_over(
             entry.did
         ));
     }
-    if entry.created_by != claim_did {
+    if entry.created_by != MODE_B_WRITER && entry.created_by != claim_did {
         return Err(format!(
-            "the VTA's entry for {admin_did} was written by {}, not by this claim's hand-off \
-             ({claim_did}): it is not the entry this command hands over",
+            "the VTA's entry for {admin_did} was written by {}, not by this claim's enrolment \
+             ({MODE_B_WRITER}): it is not the entry this command hands over",
             if entry.created_by.is_empty() {
                 "an unnamed writer"
             } else {
@@ -1179,7 +1188,13 @@ fn check_handed_over(
             entry.role
         ));
     }
-    Ok(())
+    match entry.claim_by() {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(format!(
+            "the VTA's entry for {admin_did} still carries a claim deadline: it was not rotated"
+        )),
+        Err(e) => Err(format!("the VTA's entry for {admin_did}: {e}")),
+    }
 }
 
 /// Hand the claim DID's bootstrap entry over to a long-term did:key minted
@@ -1193,16 +1208,15 @@ fn check_handed_over(
 ///    DID a lost-response commit already enrolled. Persisting first closes the
 ///    window VTI-CLT-033 is about: at the commit the replacement key is
 ///    already durable.
-/// 2. **Commit**: authenticated as the claim DID, `acl/grant` with the
-///    hand-off rollover (VTI-ACL-054 – VTI-ACL-057). Not `acl/swap-key`: a
-///    rotation preserves expiry exactly (VTI-CLT-029), so rotating off the
-///    expiring bootstrap entry would leave the VTA's only administrator
-///    expiring with it. The rollover writes the successor bounded by the
-///    first-boot authority instead — a permanent unrestricted admin.
+/// 2. **Commit**: authenticated as the claim DID, `acl/swap-key` onto the
+///    long-term DID, with a link proof signed by its key (VTI-CLT-025 –
+///    VTI-CLT-028). The bootstrap entry carries `claimBy` and no expiry; the
+///    rotation clears `claimBy` and keeps everything else (VTI-CLT-029), so
+///    the long-term admin is a permanent unrestricted one.
 /// 3. **Confirm** by authenticating as the long-term DID and reading its
-///    entry back: it must be an admin entry written by the claim DID
-///    ([`check_handed_over`]). This, not the grant's answer, is the evidence:
-///    a retried grant after a lost response is refused (the claim DID no
+///    entry back: it must be the claim's admin entry, rotated
+///    ([`check_handed_over`]). This, not the swap's answer, is the evidence:
+///    a retried swap after a lost response is refused (the claim DID no
 ///    longer has an entry) although the commit happened.
 /// 4. **Install** the long-term key as this slug's session, and **destroy**
 ///    the claim key (VTI-CLT-034).
@@ -1258,21 +1272,14 @@ async fn hand_over_claim(
         )
         .await;
         client
-            .roll_over_handoff(
-                &admin_did,
-                "admin",
-                Vec::new(),
-                Some("TEE first-boot admin".to_string()),
-                // A first-boot admin entry predates any narrowing: `any`.
-                vta_sdk::acl::PurposeScope::Any,
-            )
+            .claim_bootstrap_entry(&claim.did, &admin_did, &admin_key, vta_did)
             .await?;
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
 
     // 3. Confirm as the long-term DID, whatever the commit reported, and read
-    //    back the entry the hand-off wrote.
+    //    back the entry the rotation moved.
     let confirmed = async {
         let client = auth::authenticated_client(base_url, &staging_key).await?;
         let entry = client.get_acl(&admin_did).await?;
@@ -1289,7 +1296,7 @@ async fn hand_over_claim(
             "the VTA enrolled the claim DID, but handing its entry over to the long-term \
              DID {admin_did} did not complete: {cause}\n\n\
              The claim key is kept. Re-run the same `pnm bootstrap connect` command before \
-             the bootstrap entry expires to resume the hand-over."
+             the bootstrap entry's claim deadline to resume the hand-over."
         )
         .into());
     }
@@ -1740,16 +1747,38 @@ mod tests {
         .expect("an AclEntry")
     }
 
-    /// The hand-over is complete only when the long-term DID's entry is an
-    /// admin entry the claim's hand-off wrote. An entry some earlier
-    /// enrolment left for the same key authenticates just as well, and would
-    /// otherwise be reported as success with the claim key destroyed.
+    /// The hand-over is complete only when the long-term DID's entry is the
+    /// claim's bootstrap entry, rotated. An entry some earlier enrolment left
+    /// for the same key authenticates just as well, and would otherwise be
+    /// reported as success with the claim key destroyed; so would the
+    /// bootstrap entry itself, unrotated (VTI-CLT-031).
     #[test]
     fn a_hand_over_is_confirmed_only_by_the_entry_this_claim_wrote() {
-        use super::check_handed_over;
+        use super::{MODE_B_WRITER, check_handed_over};
+        assert!(
+            check_handed_over(
+                &entry(ADMIN_DID, "admin", MODE_B_WRITER),
+                CLAIM_DID,
+                ADMIN_DID
+            )
+            .is_ok()
+        );
+        // A VTA from before the hand-off was withdrawn recorded the claim DID.
         assert!(
             check_handed_over(&entry(ADMIN_DID, "admin", CLAIM_DID), CLAIM_DID, ADMIN_DID).is_ok()
         );
+        let unrotated: vta_sdk::client::AclEntryResponse =
+            serde_json::from_value(serde_json::json!({
+                "subject": ADMIN_DID,
+                "role": "admin",
+                "scopes": [],
+                "createdAt": "2026-12-12T00:00:00Z",
+                "createdBy": MODE_B_WRITER,
+                "ext": { "org.openvtc.claim-by": "2027-01-15T08:00:00Z" },
+            }))
+            .expect("an AclEntry");
+        let pending = check_handed_over(&unrotated, CLAIM_DID, ADMIN_DID).unwrap_err();
+        assert!(pending.contains("not rotated"), "{pending}");
         let foreign = check_handed_over(
             &entry(ADMIN_DID, "admin", "did:key:z6MkSomeOtherAdmin"),
             CLAIM_DID,

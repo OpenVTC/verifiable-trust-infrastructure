@@ -713,18 +713,10 @@ impl AclEntryResponse {
 
     /// The entry's bootstrap claim deadline (`claimBy`, Unix-epoch seconds),
     /// while its subject has not yet rotated it with `acl/swap-key`
-    /// (VTI-CLT-014). A value this build cannot read is reported as `None`.
-    pub fn claim_by(&self) -> Option<u64> {
+    /// (VTI-CLT-014). A value this build cannot read is an error, never read as "no
+    /// deadline": an unreadable deadline must not pass for a rotated entry.
+    pub fn claim_by(&self) -> Result<Option<u64>, String> {
         crate::protocols::acl_management::entry::claim_by_from_ext(self.ext.as_ref())
-            .ok()
-            .flatten()
-    }
-
-    /// Whether the entry carries an unexercised one-time hand-off marker
-    /// (VTI-ACL-054).
-    pub fn handoff(&self) -> bool {
-        crate::protocols::acl_management::entry::handoff_from_ext(self.ext.as_ref())
-            .unwrap_or(false)
     }
 
     /// The entry's room scope (`ext["org.openvtc.rooms"]`): `Ok(None)` when it
@@ -878,11 +870,6 @@ pub struct CreateAclRequest {
     /// wider than intended — a window during which the subject may already be
     /// authenticating.
     pub capabilities: Vec<String>,
-    /// Mark the entry as a one-time hand-off (VTI-ACL-054): its subject may
-    /// roll over once, while the entry is live, to a successor bounded by the
-    /// granter's own authority rather than by this entry's expiry. Requires an
-    /// expiry. The provision-integration admin rollover needs it.
-    pub handoff: bool,
     /// Bootstrap claim deadline (`claimBy`, VTI-CLT-014), Unix-epoch seconds:
     /// the instant by which the subject must rotate the entry onto a key its
     /// client minted (`acl/swap-key`). Unrotated past it, the entry confers
@@ -949,10 +936,7 @@ impl CreateAclRequest {
                 require: self.step_up_require.clone(),
             });
         }
-        entry.ext = crate::protocols::acl_management::entry::claim_by_into_ext(
-            crate::protocols::acl_management::entry::handoff_into_ext(None, self.handoff),
-            self.claim_by,
-        );
+        entry.ext = crate::protocols::acl_management::entry::claim_by_into_ext(None, self.claim_by);
         entry
     }
 }
@@ -1042,11 +1026,8 @@ pub(crate) fn capability_scope_for(
 impl serde::Serialize for CreateAclRequest {
     /// The `acl/grant/0.3` payload: the AclEntry 0.2 members and `purposes`.
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let payload = crate::protocols::acl_management::v0_2::grant_payload(
-            &self.to_entry_v0_2(),
-            None,
-            false,
-        );
+        let payload =
+            crate::protocols::acl_management::v0_2::grant_payload(&self.to_entry_v0_2(), None);
         let mut payload = serde_json::to_value(payload).map_err(serde::ser::Error::custom)?;
         crate::protocols::acl_management::v0_2::state_purposes(&mut payload, &self.purposes)
             .map_err(serde::ser::Error::custom)?;
@@ -1068,7 +1049,6 @@ impl CreateAclRequest {
             approve_contexts: Vec::new(),
             allowed_keys: None,
             capabilities: Vec::new(),
-            handoff: false,
             claim_by: None,
             purposes: crate::acl::PurposeScope::Any,
             attestation_grants: Vec::new(),
@@ -1092,11 +1072,6 @@ impl CreateAclRequest {
     /// What the subject may use what it reads for (the `purposes` field).
     pub fn purposes(mut self, purposes: crate::acl::PurposeScope) -> Self {
         self.purposes = purposes;
-        self
-    }
-    /// Mark the entry as a one-time hand-off. See [`CreateAclRequest::handoff`].
-    pub fn handoff(mut self) -> Self {
-        self.handoff = true;
         self
     }
     pub fn label(mut self, label: impl Into<String>) -> Self {

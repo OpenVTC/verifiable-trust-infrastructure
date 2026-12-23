@@ -7706,64 +7706,73 @@ mod response_coverage {
         assert_eq!(answer["previousSubject"], claims.did.as_str(), "{answer}");
     }
 
-    /// `acl/grant` with `ext["org.openvtc"].handoffRollover` — a hand-off
-    /// marked caller writes its own long-term successor (VTI-CLT-017), which
-    /// outlives the caller's expiring entry and replaces it. This is the step
-    /// `pnm bootstrap connect` takes as the TEE claim DID (#2066).
+    /// `acl/grant` with `ext["org.openvtc.claim-by"]` writes a bootstrap entry
+    /// whose claim deadline reads back on the rendered entry (VTI-CLT-014); a
+    /// grant still asking for the withdrawn hand-off marker, or the withdrawn
+    /// rollover, is refused and writes nothing (VTI-ACL-054 – 058).
     #[tokio::test]
-    async fn acl_grant_handoff_rollover_replaces_the_marked_caller() {
+    async fn acl_grant_writes_claim_by_and_refuses_the_withdrawn_hand_off() {
         let (state, _dir) = build_signing_test_app_state().await;
-        let claims = crate::test_support::super_admin_claims();
-        let now = crate::auth::session::now_epoch();
-        let marked = crate::acl::AclEntry::new(&claims.did, crate::acl::Role::Admin, "test")
-            .with_expires_at(Some(now + 3600))
-            .with_handoff(Some(crate::acl::HandOff {
-                granted_by: "did:key:z6MkFirstBootAuthority".into(),
-                granted_at: now,
-                bound: crate::acl::HandOffBound {
-                    role: crate::acl::Role::Admin,
-                    allowed_contexts: Vec::new(),
-                    capabilities: Vec::new(),
-                    approve_scope: crate::acl::ApproveScope::None,
-                    allowed_keys: None,
-                    expires_at: None,
-                },
-            }));
-        crate::acl::store_acl_entry(&state.acl_ks, &marked)
-            .await
-            .unwrap();
-        let (successor, _vm) = crate::test_support::did_for_seed(0xD2);
+        let vta_did = state.config.read().await.vta_did.clone().expect("vta_did");
+        let claim_by = vta_sdk::tt_time::stamp_secs(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+        );
+        let entry = |subject: &str, ext: Value| {
+            json!({
+                "purposes": {"scope": "any"},
+                "subject": subject, "role": "admin",
+                "act": {"scope": "all"}, "keys": {"scope": "all"},
+                "capabilities": {"scope": "ceiling"},
+                "ext": ext,
+            })
+        };
 
-        ok(
+        let (boot, _vm) = crate::test_support::did_for_seed(0xD3);
+        let answer = ok(
             &state,
             t::TASK_ACL_GRANT_0_3,
-            json!({
-                "entry": {
-                    "purposes": {"scope": "any"},
-                    "subject": successor, "role": "admin",
-                    "act": {"scope": "all"}, "keys": {"scope": "all"},
-                    "capabilities": {"scope": "ceiling"},
-                },
-                "ext": { "org.openvtc": { "handoffRollover": true } },
-            }),
+            json!({ "entry": entry(&boot, json!({ "org.openvtc.claim-by": claim_by })) }),
         )
         .await;
-
-        let written = crate::acl::get_acl_entry(&state.acl_ks, &successor)
+        assert_eq!(
+            answer["entry"]["ext"]["org.openvtc.claim-by"], claim_by,
+            "{answer}"
+        );
+        let stored = crate::acl::get_acl_entry(&state.acl_ks, &boot)
             .await
             .unwrap()
-            .expect("successor written");
-        assert_eq!(
-            written.expires_at, None,
-            "bounded by the marker, not the caller"
-        );
-        assert!(
-            crate::acl::get_acl_entry(&state.acl_ks, &claims.did)
-                .await
-                .unwrap()
-                .is_none(),
-            "the marked entry is removed in the same step"
-        );
+            .expect("written");
+        assert!(stored.is_unclaimed());
+
+        let (marked, _vm) = crate::test_support::did_for_seed(0xD4);
+        for payload in [
+            json!({ "entry": entry(&marked, json!({ "org.openvtc.handoff": true })) }),
+            json!({
+                "entry": entry(&marked, json!({})),
+                "ext": { "org.openvtc": { "handoffRollover": true } },
+            }),
+        ] {
+            let body = signed_body(t::TASK_ACL_GRANT_0_3, &vta_did, payload);
+            let outcome = super::dispatch_trust_task_core(
+                &state,
+                &crate::test_support::super_admin_claims(),
+                &body,
+                transport::TransportConfidentiality::HopByHop,
+            )
+            .await;
+            let doc: Value = serde_json::from_slice(&outcome.body).unwrap();
+            assert_ne!(
+                doc["type"],
+                format!("{}#response", t::TASK_ACL_GRANT_0_3),
+                "refused: {doc}"
+            );
+            assert!(
+                crate::acl::get_acl_entry(&state.acl_ks, &marked)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     /// `services/drain/cancel` — call off a drain before its deadline.

@@ -1024,9 +1024,9 @@ pub fn verify_context_admin_grant(
 }
 
 /// Take a context admin grant up: sign in as the request key the producer
-/// enrolled, and roll its provisional, hand-off-marked entry over to a
-/// long-term key minted here (VTI-CLT-017, VTI-CLT-022, VTI-ACL-054 – 057),
-/// writing that key's credential to `out`. Returns the long-term DID.
+/// enrolled, and rotate its bootstrap entry (`claimBy`) onto a long-term key
+/// minted here with `acl/swap-key` (VTI-CLT-022, VTI-CLT-025 – 030), writing
+/// that key's credential to `out`. Returns the long-term DID.
 ///
 /// The same order as `pnm bootstrap connect`'s hand-over:
 ///
@@ -1036,12 +1036,12 @@ pub fn verify_context_admin_grant(
 ///    `out`. A key an earlier, unfinished take-up of *this* grant staged
 ///    there is reused: it may be the one a commit whose answer was lost
 ///    already enrolled. Nothing else is ever adopted: a credential found at
-///    `out` was not necessarily minted for this grant, and rolling the grant
-///    over to it could re-enrol a revoked key (#3248).
-/// 2. **Commit**, signed in as the request key: `acl/grant` exercising the
-///    hand-off. Not `acl/swap-key`, which keeps the provisional expiry
-///    exactly (VTI-CLT-029); the rollover bounds the successor by the
-///    granter instead. The label is kept, so a later reprovision finds it.
+///    `out` was not necessarily minted for this grant, and rotating the grant
+///    onto it could re-enrol a revoked key (#3248).
+/// 2. **Commit**, signed in as the request key: `acl/swap-key` onto the
+///    long-term key, with a link proof it signs. The rotation clears
+///    `claimBy` and keeps everything else (VTI-CLT-029) — the context, the
+///    label (so a later reprovision finds it), and the absent expiry.
 /// 3. **Confirm**, whatever the commit answered: sign in as the long-term key,
 ///    and as it check that it is an admin of the grant's context and that the
 ///    request key's provisional entry is gone (VTI-CLT-031).
@@ -1127,14 +1127,11 @@ pub async fn take_up_context_admin_grant(
         )
         .await;
         client
-            .roll_over_handoff(
+            .claim_bootstrap_entry(
+                &request.did,
                 &successor.did,
-                "admin",
-                vec![grant.context_id.clone()],
-                grant.label.clone(),
-                // What a reprovision's entry states (`CreateAclRequest`'s
-                // default); the VTA refuses a rollover stating other purposes.
-                vta_sdk::acl::PurposeScope::Any,
+                &successor.private_key_multibase,
+                &grant.vta_did,
             )
             .await?;
         Ok::<(), Box<dyn std::error::Error>>(())
@@ -1185,9 +1182,9 @@ pub async fn take_up_context_admin_grant(
 /// context, and the request key's provisional entry is gone (VTI-CLT-031).
 ///
 /// A fresh key that signs in can only have been enrolled by this grant's
-/// rollover (nobody else holds it), and a rollover removes the marked entry
-/// atomically (VTI-ACL-056); the entries are read back all the same, so a
-/// success is reported only on what the VTA shows.
+/// rotation (nobody else holds it), and a rotation moves the entry atomically
+/// (VTI-CLT-025); the entries are read back all the same, so a success is
+/// reported only on what the VTA shows.
 async fn confirm_take_up(
     verified: &VerifiedContextAdminGrant,
     base_url: &str,
@@ -1220,6 +1217,19 @@ async fn confirm_take_up(
             successor.did, own.role, own.allowed_contexts, grant.context_id
         )
         .into());
+    }
+    // Rotated, not merely signed in: the rotation clears the claim deadline
+    // (VTI-CLT-029), and an entry still carrying one lapses at it.
+    match own.claim_by() {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Err(format!(
+                "{}'s entry still carries a claim deadline: it was not rotated",
+                successor.did
+            )
+            .into());
+        }
+        Err(e) => return Err(format!("{}'s entry: {e}", successor.did).into()),
     }
     match client.get_acl(&verified.request_credential.did).await {
         Err(vta_sdk::error::VtaError::NotFound(_)) => Ok(()),
