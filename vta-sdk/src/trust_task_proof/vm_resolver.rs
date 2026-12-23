@@ -255,8 +255,12 @@ impl TrustTaskVmResolver {
     /// The signer's current DID document as JSON, members outside the core
     /// model (`keyRoles`, `keyAssurance`) included: `None` for a `did:key`.
     /// Read by the approval verifier to judge the approver's method by role
-    /// (VTI-KEY-101, VTI-KEY-234). Fails closed, as [`Self::declares_pq`].
-    pub(crate) async fn signer_document_value(
+    /// (VTI-KEY-101, VTI-KEY-234), and by a client that holds a service's
+    /// answers to the same rule (VTI-KEY-087, VTI-KEY-088) with
+    /// [`crate::key_assurance::approver::require_approver_method`]: both judge
+    /// the document this verifier resolved, not a second fetch. Fails closed,
+    /// as [`Self::declares_pq`].
+    pub async fn signer_document_value(
         &self,
         did: &str,
     ) -> Result<Option<serde_json::Value>, DataIntegrityError> {
@@ -1176,6 +1180,45 @@ mod tests {
             !super::TrustTaskVmResolver::did_key_only()
                 .refresh_document(&did)
                 .await
+        );
+    }
+
+    /// A caller outside the crate reads a signer's document, `keyRoles` and
+    /// `keyAssurance` included, from the same resolver that verified its proof;
+    /// a `did:key` has none, and a resolver without a network fails closed for
+    /// any other method.
+    #[tokio::test]
+    async fn the_signer_document_carries_the_members_outside_the_core_model() {
+        use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+
+        let key = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let mut doc = serde_json::to_value(cache.resolve(key).await.unwrap().doc).unwrap();
+        let did = format!("did:web:signer-document-{}.example", std::process::id());
+        doc["id"] = serde_json::json!(did);
+        doc["keyAssurance"] = serde_json::json!({ "level": 2 });
+        doc["keyRoles"] = serde_json::json!({ "operational": ["#key-1"] });
+        cache
+            .add_did_document(&did, serde_json::from_value(doc).unwrap())
+            .await;
+
+        let resolver = super::TrustTaskVmResolver::new(cache);
+        let read = resolver
+            .signer_document_value(&did)
+            .await
+            .unwrap()
+            .expect("a document");
+        assert_eq!(read["keyAssurance"]["level"], 2);
+        assert_eq!(read["keyRoles"]["operational"][0], "#key-1");
+        assert_eq!(resolver.signer_document_value(key).await.unwrap(), None);
+        assert!(
+            super::TrustTaskVmResolver::did_key_only()
+                .signer_document_value(&did)
+                .await
+                .is_err()
         );
     }
 }
