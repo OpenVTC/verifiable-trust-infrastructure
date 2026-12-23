@@ -4256,9 +4256,34 @@ pub(crate) enum WebvhCommands {
         /// first have been exposed, RFC 3339. Err early.
         #[arg(long, required_if_eq("previous_keys", "revoke"))]
         compromised_since: Option<String>,
+        /// The roles and algorithms to mint, one `role=alg[,alg]` per role
+        /// (e.g. `--layout attestation=ed25519,mldsa44
+        /// operational=ed25519,mldsa65
+        /// messaging=x25519,mlkem768x25519,mlkem1024` for hybrid post-quantum
+        /// keys). Names `operational` and `messaging`, and `attestation` to
+        /// mint attestation keys: a layout without `attestation` mints none.
+        /// Each algorithm must suit its role. Without `--layout` the VTA mints
+        /// one `attestation` and one `operational` key of the single key's
+        /// algorithm and one `x25519` `messaging` key.
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "ROLE=ALG[,ALG]",
+            value_parser = vta_cli_common::commands::did_raise::parse_role_layout
+        )]
+        layout: Vec<vta_sdk::specs::vta::dids::upgrade::v1_5::RoleLayout>,
         /// Reason recorded in the audit trail.
         #[arg(long)]
         reason: Option<String>,
+        /// Apply the raise although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses the keys
+        /// it uses; the holder must then be given the new keys. See
+        /// `--help` for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::UPGRADE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -4292,6 +4317,15 @@ pub(crate) enum WebvhCommands {
         /// Reason recorded in the audit trail.
         #[arg(long)]
         reason: Option<String>,
+        /// Apply the change although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses keys it
+        /// uses; the holder must then be given the new keys. See `--help`
+        /// for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -4825,9 +4859,34 @@ pub(crate) enum DidMgmtDidCommands {
         /// first have been exposed, RFC 3339. Err early.
         #[arg(long, required_if_eq("previous_keys", "revoke"))]
         compromised_since: Option<String>,
+        /// The roles and algorithms to mint, one `role=alg[,alg]` per role
+        /// (e.g. `--layout attestation=ed25519,mldsa44
+        /// operational=ed25519,mldsa65
+        /// messaging=x25519,mlkem768x25519,mlkem1024` for hybrid post-quantum
+        /// keys). Names `operational` and `messaging`, and `attestation` to
+        /// mint attestation keys: a layout without `attestation` mints none.
+        /// Each algorithm must suit its role. Without `--layout` the VTA mints
+        /// one `attestation` and one `operational` key of the single key's
+        /// algorithm and one `x25519` `messaging` key.
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "ROLE=ALG[,ALG]",
+            value_parser = vta_cli_common::commands::did_raise::parse_role_layout
+        )]
+        layout: Vec<vta_sdk::specs::vta::dids::upgrade::v1_5::RoleLayout>,
         /// Reason recorded in the audit trail.
         #[arg(long)]
         reason: Option<String>,
+        /// Apply the raise although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses the keys
+        /// it uses; the holder must then be given the new keys. See
+        /// `--help` for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::UPGRADE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -4861,6 +4920,15 @@ pub(crate) enum DidMgmtDidCommands {
         /// Reason recorded in the audit trail.
         #[arg(long)]
         reason: Option<String>,
+        /// Apply the change although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses keys it
+        /// uses; the holder must then be given the new keys. See `--help`
+        /// for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -5151,7 +5219,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     level,
                     previous_keys,
                     compromised_since,
+                    layout,
                     reason,
+                    acknowledge_holder_break,
                     no_confirm,
                     approve,
                 } => WebvhCommands::UpgradeDid {
@@ -5159,7 +5229,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     level,
                     previous_keys,
                     compromised_since,
+                    layout,
                     reason,
+                    acknowledge_holder_break,
                     no_confirm,
                     approve,
                 },
@@ -5168,6 +5240,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     posture,
                     attestation_key_type,
                     reason,
+                    acknowledge_holder_break,
                     no_confirm,
                     approve,
                 } => WebvhCommands::PostureDid {
@@ -5175,6 +5248,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     posture,
                     attestation_key_type,
                     reason,
+                    acknowledge_holder_break,
                     no_confirm,
                     approve,
                 },

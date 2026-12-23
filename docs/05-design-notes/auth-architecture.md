@@ -145,15 +145,20 @@ race is closed at the storage layer.
 ### `/auth/challenge`
 
 1. `validate_did` (backend hook; default no-op).
-2. `check_acl` (raises `Forbidden` on miss / expired).
-3. Per-DID rate limit (`count_pending_challenges` vs.
-   `max_pending_challenges_per_did`).
-4. Mint 32-byte hex challenge from OS RNG.
-5. Optional `attest_challenge` (backend hook; default not-
+2. `has_effective_entry` — decides what the handler does, never
+   what it answers (VTI-SES-007).
+3. Per-DID cap (`pending_challenges` / `count_pending_challenges`
+   vs. `max_pending_challenges_per_did`). An enrolled subject under
+   the cap gets a stored challenge: 32 random bytes, hex. Beyond the
+   cap, or with no effective entry, the challenge is stateless — a
+   MAC over the subject and its id, of the same form, stored nowhere
+   and redeemable once by a response that verifies (VTI-SES-005).
+   Never a refusal, never an eviction.
+4. Optional `attest_challenge` (backend hook; default not-
    attested).
-6. Persist `ChallengeSent` session with `tee_attested` from
-   step 5 and empty `amr`/`acr`.
-7. Emit `ChallengeIssued` audit event.
+5. Persist the `ChallengeSent` session (stored path only) with
+   `tee_attested` from step 4 and empty `amr`/`acr`.
+6. Emit `ChallengeIssued` audit event (enrolled subjects).
 8. Return canonical `ChallengeResponse`.
 
 ### `/auth/`

@@ -1323,7 +1323,11 @@ pub async fn update(
         label: body.label.clone().map(|l| l.unwrap_or_default()),
         allowed_contexts,
         step_up_approver: step_up.approver.map(|a| a.unwrap_or_default()),
-        step_up_require: None,
+        // `stepUp.require: null` clears a requirement the entry still carries
+        // (enforced again, `trust_tasks::entry_step_up`); a value was refused
+        // above. Dropping the clear left an administrator no remote way to
+        // remove a `delegated` requirement this VTA refuses to satisfy.
+        step_up_require: matches!(step_up.require, Some(None)).then(String::new),
         approve_scope: approve,
         expires_at: body.expires_at.and_then(|e| e.map(to_epoch)),
         clear_expiry: matches!(body.expires_at, Some(None)),

@@ -182,16 +182,16 @@ pub fn validate_presentation_lifetime(secs: Option<u64>) -> Result<(), AppError>
 /// Refuse a wire `stepUp.require` value.
 ///
 /// This used to parse `self` / `delegated` into a per-entry override that
-/// raised the system floor for that subject. The floors are retired, so there
-/// is nothing left to raise: an accepted override would be stored, echoed back
-/// on every read, and consulted by nothing.
+/// raised the system floor for that subject. #914 retired the floors and with
+/// them the only reader of the override, and new writes were refused rather
+/// than stored and consulted by nothing.
 ///
-/// Accepting it would be worse than refusing it. An operator who runs
-/// `pnm acl update --step-up-require delegated` and sees it come back in the
-/// entry has been told the subject is gated. Nothing would gate them. Absence
-/// of a signal is recoverable; a false one is not — so a caller that asks for
-/// the override is told plainly that it no longer does anything, and where the
-/// requirement now belongs.
+/// An entry that already carries one — written before #914, or restored from
+/// a backup — is enforced again (`trust_tasks::entry_step_up`, VTI-ACL-002,
+/// VTI-CTX-036): `self` as a re-authentication, `delegated` and
+/// `delegated-any` refused outright (VTI-APV-005). Whether a new write may set
+/// `self` again is a separate decision; until it is made, a write is still
+/// refused, and told where the requirement belongs.
 ///
 /// `None`/empty is still fine: that is the overwhelmingly common case (no
 /// override requested), and refusing it would break every unrelated ACL write.
@@ -199,9 +199,8 @@ pub fn parse_step_up_require(s: Option<&str>) -> Result<Option<StepUpMode>, AppE
     match s.map(str::trim) {
         None | Some("") => Ok(None),
         Some(other) => Err(AppError::Validation(format!(
-            "stepUp.require ('{other}') is no longer honoured and this VTA will not \
-             store it — a per-entry override raised an `[auth.step_up]` floor, and \
-             the floors have been retired. Gating is expressed as a rule: \
+            "stepUp.require ('{other}') is not accepted on a new write: this VTA will \
+             not store a per-entry step-up override. Gating is expressed as a rule: \
              `pnm approvals require <task-uri> --reauth` (or `--consent`), which \
              `pnm approvals list` can show you. Re-send this request without the \
              field."
@@ -493,6 +492,18 @@ pub(crate) fn validate_purposes_within_caller(
     )))
 }
 
+/// How strict an entry's step-up requirement is, for the VTI-ACL-053
+/// comparison. Absent and `none` require nothing; then, least to most strict,
+/// `self` < `delegated-any` < `delegated` (the order [`StepUpMode`] documents).
+fn step_up_strictness(m: Option<StepUpMode>) -> u8 {
+    match m {
+        None | Some(StepUpMode::None) => 0,
+        Some(StepUpMode::SelfApprove) => 1,
+        Some(StepUpMode::DelegatedAny) => 2,
+        Some(StepUpMode::Delegated) => 3,
+    }
+}
+
 fn validate_within_caller(
     auth: &AuthClaims,
     caller: &AclEntry,
@@ -615,6 +626,18 @@ fn validate_within_caller(
             }
             Some(_) => {}
         }
+    }
+
+    // Where the caller's entry carries a step-up requirement, the entry it
+    // writes carries one at least as strict (VTI-ACL-053): otherwise a writer
+    // held to step-up could mint a second identifier that is not.
+    let mine = step_up_strictness(caller.step_up_require);
+    if mine > 0 && step_up_strictness(target.step_up_require) < mine {
+        return Err(AppError::Forbidden(format!(
+            "your entry requires step-up ({}), so an entry you write must require step-up at \
+             least as strict — you cannot write one that drops or weakens it (VTI-ACL-053)",
+            step_up_require_to_wire(caller.step_up_require).unwrap_or_default()
+        )));
     }
 
     if let ApproveScope::Contexts(cs) = &target.approve_scope {
@@ -2408,6 +2431,31 @@ pub async fn revoke_from_params(
 mod tests {
     use super::*;
     use crate::acl::ContextDirection;
+
+    /// VTI-ACL-053: where the caller's entry carries a step-up requirement,
+    /// the entry it writes carries one at least as strict — it cannot drop it
+    /// or weaken it.
+    #[test]
+    fn vti_acl_053_a_writer_cannot_drop_or_weaken_step_up() {
+        let auth = crate::test_support::super_admin_claims();
+        let entry = |m: Option<StepUpMode>| {
+            AclEntry::new("did:key:zSubject", Role::Application, "did:key:zCaller")
+                .with_step_up_require(m)
+        };
+        let caller = AclEntry::new("did:key:zCaller", Role::Admin, "did:key:zRoot")
+            .with_step_up_require(Some(StepUpMode::DelegatedAny));
+        let ok = |target: &AclEntry| validate_within_caller(&auth, &caller, target).is_ok();
+
+        assert!(!ok(&entry(None)), "dropping step-up");
+        assert!(!ok(&entry(Some(StepUpMode::None))), "an explicit none");
+        assert!(!ok(&entry(Some(StepUpMode::SelfApprove))), "a weaker mode");
+        assert!(ok(&entry(Some(StepUpMode::DelegatedAny))), "the same mode");
+        assert!(ok(&entry(Some(StepUpMode::Delegated))), "a stricter mode");
+
+        // A caller with no step-up requirement is not constrained on this axis.
+        let free = AclEntry::new("did:key:zCaller", Role::Admin, "did:key:zRoot");
+        assert!(validate_within_caller(&auth, &free, &entry(None)).is_ok());
+    }
 
     /// VTI-ACL-053 over a room's end time and the leaf lifetime cap: where the
     /// caller's reach into a room ends at T, an entry it writes ends there at T

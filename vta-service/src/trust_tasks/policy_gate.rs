@@ -15,6 +15,13 @@
 //! an operation gated says so as a rule, and this gate is the only thing that
 //! reads them.
 //!
+//! Beside the rules, and independent of the enforcement switch, the gate
+//! applies the caller's **entry's** own step-up requirement (`stepUp.require`,
+//! VTI-ACL-002, VTI-CTX-036; [`super::entry_step_up`]). The floor that used to
+//! carry it went with #914 and nothing read it after; it is the entry's
+//! statement about its subject, not a rule about an operation, so turning the
+//! rules off does not turn it off.
+//!
 //! ## Ordering note
 //!
 //! The inline `require_step_up` used to run *after* a handler's role check; the
@@ -289,6 +296,16 @@ pub(crate) async fn decide_scheduled(
     type_uri: &str,
     payload: &Value,
 ) -> Result<(), ScheduledRefusal> {
+    // The initiator's entry's own step-up requirement holds here too
+    // (VTI-CTX-036): a request nobody is sending cannot re-authenticate, so an
+    // entry that carries one is refused, as a `requireStepUp` rule is.
+    if !super::entry_step_up::is_exempt(type_uri) {
+        match super::entry_step_up::requirement(state, &auth.did).await {
+            Ok(super::entry_step_up::EntryStepUp::None) => {}
+            Ok(_) => return Err(ScheduledRefusal::NeedsApproval("stepUp")),
+            Err(_) => return Err(ScheduledRefusal::Unavailable),
+        }
+    }
     let decision = match evaluate(state, auth, type_uri, payload).await {
         Evaluated::Ungated => return Ok(()),
         Evaluated::Unavailable => return Err(ScheduledRefusal::Unavailable),
@@ -499,14 +516,30 @@ async fn decide(
     delegated_out: &mut Vec<String>,
 ) -> Option<GateReject> {
     let decision = match evaluate(state, auth, type_uri, payload).await {
-        Evaluated::Ungated => return None,
+        Evaluated::Ungated => None,
         Evaluated::Unavailable => {
             return Some(GateReject::Reason(RejectReason::PermissionDenied {
                 reason: "policy evaluation unavailable".to_string(),
             }));
         }
-        Evaluated::Decided(d) => d,
+        Evaluated::Decided(d) => Some(d),
     };
+
+    // The caller's entry's own step-up requirement (VTI-ACL-002, VTI-CTX-036),
+    // whatever the rules say and whether or not they are enforced: the rules
+    // speak for an operation, the entry for a subject. After a rule's `deny`,
+    // so nobody is sent to step up for a request that would be refused anyway;
+    // before `requireConsent`, so a request is not put to approvers on behalf
+    // of a caller who has not met its own entry's requirement.
+    let rule_denies = decision
+        .as_ref()
+        .is_some_and(|d| matches!(d.decision, Disposition::Deny));
+    if !rule_denies
+        && let Some(reason) = super::entry_step_up::check(state, auth, type_uri, payload).await
+    {
+        return Some(GateReject::Reason(reason));
+    }
+    let decision = decision?;
 
     match decision.decision {
         Disposition::Allow => None,

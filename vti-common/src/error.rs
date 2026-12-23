@@ -263,8 +263,8 @@ impl AppError {
 ///
 /// - `Forbidden`, `DidMethodRejected` → 403
 /// - `PendingChallengeLimitReached` → 400 via the Validation arm.
-///   Only a store that cannot list a subject's challenges raises it
-///   (`SessionStore::pending_challenges`); the others evict instead.
+///   No longer raised: beyond the per-DID cap `handle_challenge` issues a
+///   stateless challenge (VTI-SES-005). Kept so the enum does not break.
 /// - `SessionNotFound`, `SessionStateMismatch`, `ChallengeMismatch`,
 ///   `ChallengeExpired`, `SignerMismatch`, `StaleMessage`,
 ///   `RefreshTokenInvalid`, `RefreshTokenExpired` → 401
