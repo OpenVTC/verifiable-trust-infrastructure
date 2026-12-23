@@ -444,12 +444,41 @@ fn refuse_unclaimed_writer(
     subject: &str,
 ) -> Result<(), AppError> {
     if caller.is_unclaimed() && subject != auth.did {
-        return Err(AppError::Forbidden(format!(
-            "writerUnclaimed: your entry ({}) is a bootstrap entry not yet claimed — rotate it              onto a key you minted with acl/swap-key first; until then it writes no entry for              another subject (VTI-ACL-053, VTI-CLT-014)",
-            auth.did
-        )));
+        return Err(writer_unclaimed(auth));
     }
     Ok(())
+}
+
+/// The `writerUnclaimed` refusal (VTI-ACL-053, VTI-CLT-014).
+fn writer_unclaimed(auth: &AuthClaims) -> AppError {
+    AppError::Forbidden(format!(
+        "writerUnclaimed: your entry ({}) is a bootstrap entry not yet claimed — rotate it \
+         onto a key you minted with acl/swap-key first; until then it writes, revokes or \
+         removes no entry of another subject and ends no other subject's sessions \
+         (VTI-ACL-053, VTI-CLT-014)",
+        auth.did
+    ))
+}
+
+/// Refuse an access-control write by an unclaimed caller (one whose entry
+/// still carries `claimBy`) that reaches any subject but itself: revoking or
+/// removing entries, ending sessions, deleting a context's entries. A
+/// bootstrap credential must not remove the node's other administrators
+/// before it is claimed (VTI-ACL-053, VTI-CLT-014). The local CLI principal
+/// has no entry and is never unclaimed; a caller with no entry is refused by
+/// the write's own checks.
+pub(crate) async fn refuse_if_unclaimed_for_others<'a>(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    subjects: impl IntoIterator<Item = &'a str>,
+) -> Result<(), AppError> {
+    if auth.is_local_cli_principal() || !subjects.into_iter().any(|s| s != auth.did) {
+        return Ok(());
+    }
+    match get_acl_entry(acl_ks, &auth.did).await? {
+        Some(me) if me.is_unclaimed() => Err(writer_unclaimed(auth)),
+        _ => Ok(()),
+    }
 }
 
 /// Check a bootstrap claim deadline before it is written (VTI-CLT-014): in the
@@ -1966,7 +1995,13 @@ pub async fn may_manage_subject(
     auth: &AuthClaims,
     subject: &str,
 ) -> Result<bool, AppError> {
-    if auth.did == subject || auth.is_super_admin() {
+    if auth.did == subject {
+        return Ok(true);
+    }
+    // An unclaimed bootstrap entry ends no other subject's sessions
+    // (VTI-ACL-053), super-admin or not.
+    refuse_if_unclaimed_for_others(acl_ks, auth, [subject]).await?;
+    if auth.is_super_admin() {
         return Ok(true);
     }
     if auth.require_manage().is_err() {
@@ -2028,7 +2063,9 @@ pub async fn delete_acl(
         // The caller's own row: a caller revoked or expired since its
         // session began withdraws nothing (VTI-ACL-001), and the delete is
         // bound to the row as read.
-        let (_, caller_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+        let (me, caller_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+        // An unclaimed bootstrap entry removes no other subject (VTI-ACL-053).
+        refuse_unclaimed_writer(auth, &me, did)?;
         let bound = caller_bytes.map(|bytes| (auth.did.as_str(), bytes));
         #[cfg(test)]
         write_hook::run().await;
@@ -4958,6 +4995,133 @@ mod tests {
         )
         .await
         .expect("a claimed writer grants");
+    }
+
+    /// VTI-ACL-053: an unclaimed bootstrap entry revokes, removes and ends the
+    /// sessions of no other subject — it cannot remove the node's other
+    /// administrators before it is claimed. Its own subject stays its to manage.
+    #[tokio::test]
+    async fn vti_acl_053_an_unclaimed_writer_removes_nobody_else() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-a"]).await;
+        let writer = "did:key:zUnclaimedRemover";
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry::new(writer, Role::Admin, "did:key:zEnroller")
+                .with_claim_by(Some(now_epoch() + 600)),
+        )
+        .await
+        .unwrap();
+        let auth = super_admin(writer);
+        let other_admin = "did:key:zOtherAdministrator";
+        store_acl_entry(&acl_ks, &AclEntry::new(other_admin, Role::Admin, "seed"))
+            .await
+            .unwrap();
+        seed_target(&acl_ks, "did:key:zScoped", &["ctx-a"]).await;
+        let unclaimed =
+            |e: &AppError| matches!(e, AppError::Forbidden(m) if m.contains("writerUnclaimed"));
+
+        let err = delete_acl(&acl_ks, &audit, &auth, other_admin, "test")
+            .await
+            .expect_err("an unclaimed writer cannot revoke another administrator");
+        assert!(unclaimed(&err), "{err:?}");
+        assert!(get_acl_entry(&acl_ks, other_admin).await.unwrap().is_some());
+        assert!(
+            vti_common::acl::get_revocation_record(&acl_ks, other_admin)
+                .await
+                .unwrap()
+                .is_none(),
+            "no revocation record is written"
+        );
+
+        let err = revoke_from_params(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &auth,
+            "did:key:zScoped",
+            UpdateAclParams {
+                allowed_contexts: Some(Vec::new()),
+                ..no_change()
+            },
+            "test",
+        )
+        .await
+        .expect_err("an unclaimed writer cannot narrow another entry");
+        assert!(unclaimed(&err), "{err:?}");
+
+        let err = may_manage_subject(&acl_ks, &auth, other_admin)
+            .await
+            .expect_err("an unclaimed writer ends no other subject's sessions");
+        assert!(unclaimed(&err), "{err:?}");
+        assert!(may_manage_subject(&acl_ks, &auth, writer).await.unwrap());
+
+        // Claimed, the same administrator removes as any other.
+        vti_common::acl::modify_acl_entry(&acl_ks, writer, |e| {
+            e.claim_by = None;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            may_manage_subject(&acl_ks, &auth, other_admin)
+                .await
+                .unwrap()
+        );
+        delete_acl(&acl_ks, &audit, &auth, other_admin, "test")
+            .await
+            .expect("a claimed administrator revokes");
+    }
+
+    /// VTI-ACL-053: deleting a context removes or narrows the entries acting
+    /// in it, so an unclaimed bootstrap entry may not delete one that holds
+    /// another subject's entry.
+    #[tokio::test]
+    async fn vti_acl_053_an_unclaimed_writer_deletes_no_context_holding_others() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        crate::contexts::create_context(&state.contexts_ks, "ctx-x", "X")
+            .await
+            .unwrap();
+        let writer = "did:key:zUnclaimedContextAdmin";
+        store_acl_entry(
+            &state.acl_ks,
+            &AclEntry::new(writer, Role::Admin, "did:key:zEnroller")
+                .with_claim_by(Some(now_epoch() + 600)),
+        )
+        .await
+        .unwrap();
+        seed_target(&state.acl_ks, "did:key:zMemberOfX", &["ctx-x"]).await;
+        let delete = |auth: AuthClaims| {
+            let state = state.clone();
+            async move {
+                crate::operations::contexts::delete_context(
+                    &crate::operations::keyspaces_from_app_state(&state),
+                    &auth,
+                    "ctx-x",
+                    true,
+                    "test",
+                    #[cfg(feature = "webvh")]
+                    None,
+                    #[cfg(feature = "hcp")]
+                    &crate::operations::contexts::hcp_guard_for_tests(&state),
+                )
+                .await
+            }
+        };
+        let err = delete(super_admin(writer)).await.expect_err("refused");
+        assert!(format!("{err:?}").contains("writerUnclaimed"), "{err:?}");
+        assert!(
+            get_acl_entry(&state.acl_ks, "did:key:zMemberOfX")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            crate::contexts::get_context(&state.contexts_ks, "ctx-x")
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// VTI-B173: concurrent creates of one DID. Each passed the absence check
