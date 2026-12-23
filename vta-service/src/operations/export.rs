@@ -45,10 +45,6 @@ pub struct ExportDeps<'a> {
     /// document: what a bundle for one is checked against.
     pub webs_ks: &'a KeyspaceHandle,
     pub engine: &'a crate::keys::engine::KeyEngine,
-    /// The VTA's own configured DID, when it has one: a release under
-    /// `context-secrets-release` never hands over the node's own keys
-    /// (VTI-CTX-033 item 1).
-    pub vta_did: Option<&'a str>,
 }
 
 /// Every private key of `context_id`'s own DID, for the service that operates it.
@@ -585,7 +581,6 @@ mod tests {
             webvh_ks: &env.webvh_ks,
             webs_ks: &env.webs_ks,
             engine: &env.engine,
-            vta_did: None,
         }
     }
 

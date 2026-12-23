@@ -1996,13 +1996,15 @@ pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(
     validate_context_secrets_release_scope(entry)?;
     // A batch rather than a plain insert, so it is ordered against
     // `update_acl_entry_versioned`'s conditional write: a plain insert could
-    // land between that write's check and its commit and be overwritten. The
-    // only condition is the holder generation (VTI-CTX-032): a delivery
-    // marking a holder meanwhile is read again, never left behind.
+    // land between that write's check and its commit and be overwritten. It
+    // still overwrites whatever is there, but under the row as read and the
+    // holder generation (VTI-CTX-032): the entry it judges the capability's
+    // removal by is the one it replaces, and a write or a delivery landing
+    // meanwhile is read again, never left behind.
     for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
         let mut batch = Batch::new();
+        let previous = read_as_condition(acl, &mut batch, &entry.did).await?;
         batch.insert(acl_key(&entry.did), entry)?;
-        let previous = get_acl_entry(acl, &entry.did).await.ok().flatten();
         let withdrawn =
             secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), Some(entry))
                 .await?;
@@ -2263,14 +2265,37 @@ pub async fn bind_attestation_grant_writers(
     Ok(report)
 }
 
+/// Read `did`'s row and require it unchanged (or still absent) in `batch`,
+/// returning it parsed. An unreadable row is required as its bytes and judged
+/// as no entry: overwriting or deleting it is what an unconditional write did.
+async fn read_as_condition(
+    acl: &KeyspaceHandle,
+    batch: &mut Batch,
+    did: &str,
+) -> Result<Option<AclEntry>, AppError> {
+    let key = acl_key(did);
+    match acl.get_raw(key.clone()).await? {
+        Some(bytes) => {
+            let previous = serde_json::from_slice::<AclEntry>(&bytes).ok();
+            batch.require_unchanged(key, bytes);
+            Ok(previous)
+        }
+        None => {
+            batch.require_absent(key);
+            Ok(None)
+        }
+    }
+}
+
 /// Delete an ACL entry by DID.
 pub async fn delete_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
     // A batch, for the same ordering as `store_acl_entry`: a versioned update
     // racing this delete either lands first (and is deleted) or finds no row.
+    // Conditioned on the row as read, as `store_acl_entry` is.
     for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
         let mut batch = Batch::new();
+        let previous = read_as_condition(acl, &mut batch, did).await?;
         batch.remove(acl_key(did));
-        let previous = get_acl_entry(acl, did).await.ok().flatten();
         let withdrawn =
             secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
         if !acl.apply_batch(batch).await?.is_applied() {

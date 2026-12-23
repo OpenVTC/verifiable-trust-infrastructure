@@ -2137,7 +2137,6 @@ async fn a_did_webs_persona_sends_and_receives_didcomm_through_its_mediator() {
             webvh_ks: &f.ts.webvh_ks,
             webs_ks: &f.ts.webs_ks,
             engine: &engine,
-            vta_did: None,
         },
         &crate::test_support::super_admin_claims(),
         "acme",

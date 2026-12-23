@@ -385,12 +385,12 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
   same DID.
 - It serves only a context an administrator has given a durable DID: a
   `did:webvh` (or `did:scid`) whose log this VTA holds, never a `did:key`, and
-  never the VTA's own DID. Released keys are derived under the context's own
+  never the VTA's own DID (a VTA with no DID configured releases nothing). Released keys are derived under the context's own
   base (not a parent's, child's or sibling's), in force, exportable, not the
   log's update authority, within the entry's key narrowing, and no identifier
-  of the DID or a key is an ACL subject — a key's `did:key`, `did:peer:0`, or
-  a `did:jwk` of it in any form (an ML-DSA key's AKP JWK included); a
-  `did:jwk` subject the VTA cannot read refuses. `attestation` and `update` keys, and
+  of the DID or a key is an ACL subject — a key's `did:key` (an Ed25519 key's
+  X25519 `did:key` included), or a `did:jwk`, `did:peer:0`, `did:peer:2` or
+  `did:peer:4` naming it in any form (an ML-DSA key's AKP JWK included). `attestation` and `update` keys, and
   revoked or retiring keys, are left out.
 - It is carried over TSP or DIDComm only, never HTTPS. The entry's `stepUp`
   applies, and an approval rule on the task can add consent.
@@ -400,8 +400,23 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
   authority, the entry, the key ids and the bundle's digest.
 - The entry is recorded as a holder of the DID's keys, so a later key change
   waits for it. Removing the capability or the entry — an update, a delete, a
-  revocation or expiry — removes that record in the same write, and raises an
-  alert recommending a rotation of the DID's keys.
+  revocation, expiry, a context's deletion or a hand-off — removes that record
+  in the same write, records the removal, and raises an alert recommending a
+  rotation of the DID's keys. Each removal reaches the audit trail as
+  `acl.context_secrets_release.removed` (entry, context, granter, the remover
+  where known, and `record=`, the id by which a rare duplicate row is known).
+
+> **Operator note: conditions that refuse every release.** Three conditions
+> stop every release on the VTA, not one request, because each leaves a key
+> that cannot be ruled out. Each is logged at error level with
+> `security_alert = true`, a `condition`, the row at fault (`culprit`) and a
+> `hint`:
+>
+> | `condition` | Cause | Fix |
+> |---|---|---|
+> | `keys-unreadable` | A `key:` record fails to deserialize, or holds another key's record | Restore the record from a backup, or delete the key |
+> | `acl-subject-undecodable` (not a DID) | An ACL subject is not a DID — stored hashed, or written by another tool | Rewrite the entry under its DID, or `pnm acl delete` it |
+> | `acl-subject-undecodable` (undecodable DID) | A `did:jwk` / `did:peer:0` / `did:peer:2` / `did:peer:4` subject cannot be decoded; a short-form `did:peer:4` carries only a hash | Re-enrol it under its long form or another DID, or `pnm acl delete` it |
 
 ## Alternative: REST API (Any Language)
 

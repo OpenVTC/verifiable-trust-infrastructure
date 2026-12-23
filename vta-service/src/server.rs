@@ -2724,6 +2724,7 @@ fn run_storage_thread(
                             crate::operations::context_secrets_release::audit_capability_removals(
                                 &acl_ks,
                                 &audit_sink,
+                                None,
                             )
                             .await
                         {

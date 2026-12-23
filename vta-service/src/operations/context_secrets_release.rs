@@ -84,7 +84,20 @@
 //! VTI-CTX-036's "applies the entry's `stepUp`" is decided in [`authorize`]
 //! alone: an entry whose `stepUp` names a mode is answered only on a session
 //! the step-up ceremony raised. An approval rule on the task's URI is the
-//! policy gate's, and adds to it.
+//! policy gate's, and adds to it. **The 2.0 handler must be dispatched through
+//! the policy gate** (`trust_tasks::policy_gate`), as every consequential task
+//! is, so an approval rule an operator sets on `vta/contexts/secrets/2.0`, or
+//! an entry's `step_up_approver`, applies on top of this check.
+//!
+//! # Node-wide refusals
+//!
+//! Three conditions refuse **every** release on the node, not one request's,
+//! because each leaves a key that cannot be ruled out: a key record that
+//! cannot be read (or holds another key's record), an ACL subject that is not
+//! a DID, and an ACL subject of a key-carrying method that cannot be decoded
+//! (a short-form `did:peer:4`). Each is logged with `security_alert` and the
+//! fix, naming the row (`alert_node_wide`); the operator note is in
+//! `docs/02-vta/integration-guide.md`.
 
 use crate::auth::AuthClaims;
 use crate::error::AppError;
@@ -334,6 +347,9 @@ pub async fn refuse_v1(
         channel,
         RequestVersion::V1,
         answer.clone(),
+        // 1.x is refused at entitlement, before the node's DID is compared;
+        // were it reached, an empty DID refuses.
+        "",
     )
     .await
     {
@@ -349,6 +365,11 @@ pub async fn refuse_v1(
 ///
 /// `answer` is the `key-export` refusal the caller got: every
 /// `permissionDenied` here is that answer (VTI-CTX-034).
+///
+/// `node_did` is the VTA's own configured DID, required: the node's own keys
+/// are never released (VTI-CTX-033 item 1), and a node with no DID configured
+/// (an empty `node_did`) releases nothing, rather than skipping the check.
+#[allow(clippy::too_many_arguments)]
 pub async fn authorize(
     deps: &ExportDeps<'_>,
     auth: &AuthClaims,
@@ -356,6 +377,7 @@ pub async fn authorize(
     channel: ExportChannel<'_>,
     version: RequestVersion,
     answer: String,
+    node_did: &str,
 ) -> Result<ReleasePlan, Refused> {
     let binding = channel.audit_channel();
     let mut refusal = Refusal {
@@ -422,8 +444,10 @@ pub async fn authorize(
     #[cfg(feature = "webvh")]
     {
         let answer = refusal.answer.clone();
-        let mut plan =
-            plan_held_log(deps, auth, &entry, &entry_id, context_id, binding, refusal).await?;
+        let mut plan = plan_held_log(
+            deps, auth, &entry, &entry_id, context_id, binding, node_did, refusal,
+        )
+        .await?;
         plan.entry_bytes = entry_bytes;
         plan.answer = answer;
         Ok(plan)
@@ -533,7 +557,13 @@ pub fn key_identifiers(record: &vta_sdk::keys::KeyRecord) -> Option<Vec<String>>
 /// no key). A subject that cannot be decoded counts as naming the key, which
 /// refuses: it cannot be ruled out.
 pub fn subject_names_key(subject: &str, material: &KeyMaterial) -> bool {
-    let decoded = if let Some(rest) = subject.strip_prefix("did:jwk:") {
+    subject_decodes_to(subject, material).unwrap_or(true)
+}
+
+/// [`subject_names_key`] before its fail-closed default: `None` when the
+/// subject is of a decoded method and cannot be decoded.
+fn subject_decodes_to(subject: &str, material: &KeyMaterial) -> Option<bool> {
+    if let Some(rest) = subject.strip_prefix("did:jwk:") {
         jwk_names(rest, material)
     } else if let Some(rest) = subject.strip_prefix("did:peer:0") {
         multikey_is(rest, material)
@@ -542,9 +572,23 @@ pub fn subject_names_key(subject: &str, material: &KeyMaterial) -> bool {
     } else if let Some(rest) = subject.strip_prefix("did:peer:4") {
         peer4_names(rest, material)
     } else {
-        return false;
-    };
-    decoded.unwrap_or(true)
+        Some(false)
+    }
+}
+
+/// Log a condition that refuses **every** release on this node, not one
+/// request's (VTI-CTX-033, VTI-CTX-034), with what fixes it. The audit row of
+/// the refusal names the condition; this names the row at fault, for the
+/// operator alone.
+fn alert_node_wide(condition: &str, culprit: &str, hint: &str) {
+    tracing::error!(
+        audit = true,
+        security_alert = true,
+        condition,
+        culprit,
+        hint,
+        "context-secrets-release refuses every release on this node until this is fixed"
+    );
 }
 
 fn bare(s: &str) -> &str {
@@ -789,6 +833,7 @@ struct Candidate {
 
 /// Steps 3 and 4 of the module documentation.
 #[cfg(feature = "webvh")]
+#[allow(clippy::too_many_arguments)]
 async fn plan_held_log(
     deps: &ExportDeps<'_>,
     auth: &AuthClaims,
@@ -796,6 +841,7 @@ async fn plan_held_log(
     entry_id: &str,
     context_id: &str,
     binding: &str,
+    node_did: &str,
     mut refusal: Refusal<'_>,
 ) -> Result<ReleasePlan, Refused> {
     use vta_sdk::did_secrets::select_secret_kid;
@@ -839,7 +885,16 @@ async fn plan_held_log(
     // listing short of a row could leave out the record that decides.
     let all_records = match strict_key_records(deps.keys_ks).await {
         Ok(r) => r,
-        Err(_) => return Err(refusal.deny("keys-unreadable", None).await),
+        Err(e) => {
+            alert_node_wide(
+                "keys-unreadable",
+                &e.to_string(),
+                "a record under the `key:` prefix of the keys keyspace failed to deserialize \
+                 or holds another key's record; restore it from a backup or delete the key, \
+                 then retry",
+            );
+            return Err(refusal.deny("keys-unreadable", None).await);
+        }
     };
     let records: Vec<vta_sdk::keys::KeyRecord> = all_records
         .iter()
@@ -987,6 +1042,14 @@ async fn plan_held_log(
             // they hold no update authority (and a level-1 DID's method key,
             // which is one of them, is releasable). Without pre-rotation, the
             // active `updateKeys` are the authority.
+            //
+            // Residual risk, accepted (recorded in vti-spec's rationale, which
+            // recommends witnesses for a released DID): a released level-1 key
+            // is one of the head's `updateKeys`, so while it cannot extend the
+            // log it could sign a replacement for the head entry. Serving that
+            // fork needs control of the host or a resolver that has not cached
+            // the head, and witnesses and watchers detect it. Refusing these
+            // keys instead would make every level-1 DID unreleasable.
             let authority = if head.next_key_hashes.is_empty() {
                 head.active_update_keys.contains(&c.record.public_key)
             } else {
@@ -1023,9 +1086,13 @@ async fn plan_held_log(
             || crate::operations::did_webvh::holder_guard::same_identity(o, &log_did)
     };
     // The `vta` context's DID, the configured VTA DID, and the raise marker.
+    // With no configured DID the node cannot tell its own: nothing is released.
+    if node_did.is_empty() {
+        return Err(refusal.deny("node-did-unset", None).await);
+    }
     let own = context_id == OWN_IDENTITY_CONTEXT
         || own_did.as_deref().is_some_and(is_own)
-        || deps.vta_did.is_some_and(is_own);
+        || is_own(node_did);
     match crate::webvh_store::own_raised(deps.webvh_ks, &log_did).await {
         Ok(false) if !own => {}
         Ok(_) => return Err(refusal.deny("node-own-did", None).await),
@@ -1066,7 +1133,14 @@ async fn plan_held_log(
         Ok(s) => s,
         Err(_) => return Err(refusal.deny("acl-unreadable", None).await),
     };
-    if subjects.iter().any(|s| !s.starts_with("did:")) {
+    if let Some(bad) = subjects.iter().find(|s| !s.starts_with("did:")) {
+        alert_node_wide(
+            "acl-subject-undecodable",
+            bad,
+            "an ACL subject is not a DID (stored hashed, or written by another tool), so no \
+             key can be ruled out as that subject; rewrite the entry under its DID or delete \
+             it with acl/delete, then retry",
+        );
         return Err(refusal.deny("acl-subject-undecodable", None).await);
     }
     let mut keys: Vec<PlannedKey> = Vec::with_capacity(candidates.len());
@@ -1144,8 +1218,24 @@ async fn plan_held_log(
                 Err(_) => return Err(refusal.deny("acl-unreadable", Some(key_id)).await),
             }
         }
-        if subjects.iter().any(|s| subject_names_key(s, &material)) {
-            return Err(refusal.deny("key-is-acl-subject", Some(key_id)).await);
+        for subject in &subjects {
+            match subject_decodes_to(subject, &material) {
+                Some(false) => {}
+                Some(true) => {
+                    return Err(refusal.deny("key-is-acl-subject", Some(key_id)).await);
+                }
+                None => {
+                    alert_node_wide(
+                        "acl-subject-undecodable",
+                        subject,
+                        "an ACL subject of a key-carrying DID method (did:jwk, did:peer:0, \
+                         did:peer:2, did:peer:4) cannot be decoded — a short-form did:peer:4 \
+                         carries only a hash — so it may name any key; re-enrol it under its \
+                         long form or another DID, or delete it with acl/delete, then retry",
+                    );
+                    return Err(refusal.deny("key-is-acl-subject", Some(key_id)).await);
+                }
+            }
         }
         keys.push(PlannedKey {
             kid: c.kid,
@@ -1290,23 +1380,37 @@ pub async fn deliver(
 /// its own batch, whatever the path, so no path skips this; a record whose
 /// audit row cannot be written stays for the next pass. Run after a removal by
 /// `acl/update` and on every storage-thread pass.
+///
+/// The record is deleted only after its row is written, so a crash between
+/// the two, or two passes draining at once, can audit one removal twice; each
+/// row carries the record's id (`record=`), by which a duplicate is known.
+/// `remover` names who removed the capability from the entry with that
+/// `entryId`, where the caller knows it (`acl/update`); the store layer that
+/// writes the record does not.
 pub async fn audit_capability_removals(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
+    remover: Option<(&str, &str)>,
 ) -> Result<usize, AppError> {
     let mut done = 0;
     for (key, read) in vti_common::acl::list_capability_removals(acl_ks).await? {
+        let record = String::from_utf8_lossy(&key)
+            .trim_start_matches(vti_common::acl::CAPABILITY_REMOVAL_PREFIX)
+            .to_string();
         let (resource, context, detail) = match &read {
             Ok(r) => (
                 r.subject.clone(),
                 r.context.clone(),
                 format!(
-                    "authority={AUTHORITY}; entry={}; subject={}; context={}; granter={}; \
-                     how={}; held={}{}",
+                    "authority={AUTHORITY}; record={record}; entry={}; subject={}; context={}; \
+                     granter={}; remover={}; how={}; held={}{}",
                     r.entry,
                     r.subject,
                     r.context.as_deref().unwrap_or("-"),
                     r.granter,
+                    remover
+                        .filter(|(entry, _)| *entry == r.entry)
+                        .map_or("-", |(_, by)| by),
                     r.how,
                     if r.held.is_empty() {
                         "-".to_string()
@@ -1323,7 +1427,7 @@ pub async fn audit_capability_removals(
             Err(e) => (
                 "-".to_string(),
                 None,
-                format!("authority={AUTHORITY}; record unreadable: {e}"),
+                format!("authority={AUTHORITY}; record={record}; record unreadable: {e}"),
             ),
         };
         if read.is_err() {

@@ -671,6 +671,21 @@ pub(crate) async fn write_legacy_payload(
     let audit_ks = ks.audit;
     let imported_ks = ks.imported;
 
+    // Every full-form ACL entry is checked before anything is written, as the
+    // v2 restore checks its rows (`check_restored_acl_row`, VTI-CTX-031). The
+    // lossy pre-P0.5 form carries no capabilities, so it cannot hold one.
+    for entry in &payload.acl_entries_full {
+        let did = entry
+            .get("did")
+            .and_then(|d| d.as_str())
+            .unwrap_or_default();
+        check_restored_acl_row(
+            vta_keyspaces::ACL,
+            format!("acl:{did}").as_bytes(),
+            &serde_json::to_vec(entry)?,
+        )?;
+    }
+
     set_active_seed_id(keys_ks, payload.active_seed_id)
         .await
         .map_err(|e| AppError::Internal(format!("set active seed id: {e}")))?;
@@ -742,7 +757,9 @@ pub(crate) async fn write_legacy_payload(
                 .and_then(|d| d.as_str())
                 .ok_or_else(|| AppError::Internal("backup ACL entry has no `did` field".into()))?;
             let bytes = serde_json::to_vec(entry)?;
-            acl_ks.insert_raw(format!("acl:{did}"), bytes).await?;
+            let key = format!("acl:{did}");
+            check_restored_acl_row(vta_keyspaces::ACL, key.as_bytes(), &bytes)?;
+            acl_ks.insert_raw(key, bytes).await?;
         }
     } else if !payload.acl_entries.is_empty() {
         warn!(

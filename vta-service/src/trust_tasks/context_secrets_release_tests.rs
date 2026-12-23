@@ -15,6 +15,8 @@ use crate::operations::keys::ExportChannel;
 use vti_common::acl::Capability;
 
 const HOLDER: &str = "did:key:zContextSecretsHolder";
+/// The node's own configured DID in these tests: never a context's.
+const NODE_DID: &str = "did:webvh:QmNodeOwn:node.example";
 
 fn deps(h: &H) -> ExportDeps<'_> {
     ExportDeps {
@@ -27,7 +29,6 @@ fn deps(h: &H) -> ExportDeps<'_> {
         webvh_ks: &h.state.webvh_ks,
         webs_ks: &h.state.webs_ks,
         engine: &h.state.key_engine,
-        vta_did: None,
     }
 }
 
@@ -208,13 +209,33 @@ async fn fetch_in(
     context: &str,
     channel: ExportChannel<'_>,
 ) -> (Result<Vec<String>, AppError>, std::sync::Arc<Rows>) {
+    fetch_as_node(h, auth, context, channel, NODE_DID).await
+}
+
+/// [`fetch_in`] on a node whose configured DID is `node_did`.
+async fn fetch_as_node(
+    h: &H,
+    auth: &AuthClaims,
+    context: &str,
+    channel: ExportChannel<'_>,
+    node_did: &str,
+) -> (Result<Vec<String>, AppError>, std::sync::Arc<Rows>) {
     let rows = std::sync::Arc::new(Rows::default());
     let sink: vta_audit::SharedAuditSink = rows.clone();
     let mut d = deps(h);
     d.audit = &sink;
     let answer = answer(h, auth).await;
     let out = async {
-        let plan = authorize(&d, auth, context, channel, RequestVersion::V2, answer).await?;
+        let plan = authorize(
+            &d,
+            auth,
+            context,
+            channel,
+            RequestVersion::V2,
+            answer,
+            node_did,
+        )
+        .await?;
         deliver(&d, auth, plan).await
     }
     .await
@@ -1156,6 +1177,8 @@ async fn vti_ctx_032_the_capabilitys_removal_removes_the_holder_in_the_same_writ
 #[tokio::test]
 async fn vti_ctx_032_every_removal_of_the_entry_removes_the_holder_in_the_same_write() {
     for way in ["delete", "revoke", "sweep"] {
+        let revoke_rows = std::sync::Arc::new(Rows::default());
+        let revoke_rows_sink: vta_audit::SharedAuditSink = revoke_rows.clone();
         let h = H::new().await;
         let did = level1(&h, 1).await;
         let holder = holder_of(&h, &did).await;
@@ -1171,7 +1194,7 @@ async fn vti_ctx_032_every_removal_of_the_entry_removes_the_holder_in_the_same_w
                 seed_caller(&h, &root, Vec::new()).await;
                 crate::operations::acl::delete_acl(
                     &h.state.acl_ks,
-                    &h.state.audit_sink,
+                    &revoke_rows_sink,
                     &root,
                     HOLDER,
                     "test",
@@ -1200,7 +1223,30 @@ async fn vti_ctx_032_every_removal_of_the_entry_removes_the_holder_in_the_same_w
         );
         assert!(held(&h, &did).await.is_empty(), "{way}");
         assert!(!guard_holds(&h, &did).await, "{way}");
-        assert_removal_audited(&h, "entry-removed", true, way).await;
+        if way == "revoke" {
+            // acl/delete audited it at once, naming the remover.
+            let root = Caller::super_admin().auth.did;
+            let rows = revoke_rows.0.lock().await;
+            let removed: Vec<String> = rows
+                .iter()
+                .filter(|r| r.action == "acl.context_secrets_release.removed")
+                .map(|r| r.detail.clone().unwrap_or_default())
+                .collect();
+            assert_eq!(removed.len(), 1, "{removed:?}");
+            assert!(
+                removed[0].contains(&format!("remover={root}")),
+                "{}",
+                removed[0]
+            );
+            assert!(
+                vti_common::acl::list_capability_removals(&h.state.acl_ks)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        } else {
+            assert_removal_audited(&h, "entry-removed", true, way).await;
+        }
     }
 }
 
@@ -1209,9 +1255,13 @@ async fn vti_ctx_032_every_removal_of_the_entry_removes_the_holder_in_the_same_w
 async fn assert_removal_audited(h: &H, how: &str, held: bool, why: &str) {
     let rows = std::sync::Arc::new(Rows::default());
     let sink: vta_audit::SharedAuditSink = rows.clone();
-    crate::operations::context_secrets_release::audit_capability_removals(&h.state.acl_ks, &sink)
-        .await
-        .unwrap();
+    crate::operations::context_secrets_release::audit_capability_removals(
+        &h.state.acl_ks,
+        &sink,
+        None,
+    )
+    .await
+    .unwrap();
     let removed: Vec<String> = rows
         .0
         .lock()
@@ -1226,6 +1276,7 @@ async fn assert_removal_audited(h: &H, how: &str, held: bool, why: &str) {
     assert!(d.contains(&format!("context={CONTEXT}")), "{why}: {d}");
     assert!(d.contains("granter="), "{why}: {d}");
     assert!(d.contains(&format!("how={how}")), "{why}: {d}");
+    assert!(d.contains("record="), "{why}: {d}");
     assert_eq!(d.contains("recommend=rotate"), held, "{why}: {d}");
     assert!(
         vti_common::acl::list_capability_removals(&h.state.acl_ks)
@@ -1234,6 +1285,31 @@ async fn assert_removal_audited(h: &H, how: &str, held: bool, why: &str) {
             .is_empty(),
         "{why}: cleared once audited"
     );
+}
+
+/// VTI-CTX-033 item 1: the node's configured DID is its own, whatever context
+/// holds it; and a node with no configured DID releases nothing.
+#[tokio::test]
+async fn vti_ctx_033_the_configured_node_did_is_never_released() {
+    for (case, condition) in [("configured", "node-own-did"), ("unset", "node-did-unset")] {
+        let h = H::new().await;
+        let did = level1(&h, 1).await;
+        let holder = holder_of(&h, &did).await;
+        let node_did = if case == "configured" {
+            did.as_str()
+        } else {
+            ""
+        };
+        let out = fetch_as_node(
+            &h,
+            &holder,
+            CONTEXT,
+            ExportChannel::EndToEnd("didcomm"),
+            node_did,
+        )
+        .await;
+        assert_refused(&h, &holder, out, condition).await;
+    }
 }
 
 /// An entry that never released anything is audited too, when its capability
@@ -1269,6 +1345,7 @@ async fn vti_ctx_035_an_entry_changed_before_delivery_takes_nothing() {
         ExportChannel::EndToEnd("didcomm"),
         RequestVersion::V2,
         answer(&h, &holder).await,
+        NODE_DID,
     )
     .await
     .unwrap();

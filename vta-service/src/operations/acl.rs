@@ -1893,8 +1893,11 @@ pub(crate) async fn audit_context_secrets_release_change(
         // (`vti_common::acl::CapabilityRemoval`); audit it now rather than at
         // the next sweep.
         (true, false) => {
+            let removed_from = before.and_then(|e| e.entry_id.as_deref());
             let _ = crate::operations::context_secrets_release::audit_capability_removals(
-                acl_ks, audit,
+                acl_ks,
+                audit,
+                removed_from.map(|entry| (entry, granter.did.as_str())),
             )
             .await;
             return;
@@ -2156,7 +2159,7 @@ pub async fn delete_acl(
     // re-reads and re-judges.
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
-    loop {
+    let removed_entry_id = loop {
         let (entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
@@ -2193,12 +2196,22 @@ pub async fn delete_acl(
         if vti_common::acl::revoke_acl_entry_if_unchanged(acl_ks, did, expected, bound, &auth.did)
             .await?
         {
-            break;
+            break entry.entry_id.clone();
         }
         if !retry.another() {
             return Err(retry.exhausted(did));
         }
-    }
+    };
+    // A removal of `context-secrets-release` the revocation recorded, audited
+    // now with its remover (VTI-CTX-032); the storage pass is the backstop.
+    let _ = crate::operations::context_secrets_release::audit_capability_removals(
+        acl_ks,
+        audit,
+        removed_entry_id
+            .as_deref()
+            .map(|entry| (entry, auth.did.as_str())),
+    )
+    .await;
 
     info!(channel, caller = %auth.did, did = %did, "ACL entry revoked; revocation record written");
     audit!(
