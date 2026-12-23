@@ -4257,12 +4257,14 @@ pub(crate) enum WebvhCommands {
         #[arg(long, required_if_eq("previous_keys", "revoke"))]
         compromised_since: Option<String>,
         /// The roles and algorithms to mint, one `role=alg[,alg]` per role
-        /// (e.g. `--layout operational=ed25519,mldsa65
+        /// (e.g. `--layout attestation=ed25519,mldsa44
+        /// operational=ed25519,mldsa65
         /// messaging=x25519,mlkem768x25519,mlkem1024` for hybrid post-quantum
-        /// keys). Names `operational` and `messaging`, optionally
-        /// `attestation`; each algorithm must suit its role. Without it the VTA
-        /// mints one `attestation` and one `operational` key of the single
-        /// key's algorithm and one `x25519` `messaging` key.
+        /// keys). Names `operational` and `messaging`, and `attestation` to
+        /// mint attestation keys: a layout without `attestation` mints none.
+        /// Each algorithm must suit its role. Without `--layout` the VTA mints
+        /// one `attestation` and one `operational` key of the single key's
+        /// algorithm and one `x25519` `messaging` key.
         #[arg(
             long,
             num_args = 1..,
@@ -4279,7 +4281,7 @@ pub(crate) enum WebvhCommands {
         /// `--help` for what a holder break means.
         #[arg(
             long,
-            long_help = vta_cli_common::commands::did_raise::HOLDER_BREAK_HELP
+            long_help = vta_cli_common::commands::did_raise::UPGRADE_HOLDER_BREAK_HELP
         )]
         acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
@@ -4321,7 +4323,7 @@ pub(crate) enum WebvhCommands {
         /// for what a holder break means.
         #[arg(
             long,
-            long_help = vta_cli_common::commands::did_raise::HOLDER_BREAK_HELP
+            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
         )]
         acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
@@ -4858,12 +4860,14 @@ pub(crate) enum DidMgmtDidCommands {
         #[arg(long, required_if_eq("previous_keys", "revoke"))]
         compromised_since: Option<String>,
         /// The roles and algorithms to mint, one `role=alg[,alg]` per role
-        /// (e.g. `--layout operational=ed25519,mldsa65
+        /// (e.g. `--layout attestation=ed25519,mldsa44
+        /// operational=ed25519,mldsa65
         /// messaging=x25519,mlkem768x25519,mlkem1024` for hybrid post-quantum
-        /// keys). Names `operational` and `messaging`, optionally
-        /// `attestation`; each algorithm must suit its role. Without it the VTA
-        /// mints one `attestation` and one `operational` key of the single
-        /// key's algorithm and one `x25519` `messaging` key.
+        /// keys). Names `operational` and `messaging`, and `attestation` to
+        /// mint attestation keys: a layout without `attestation` mints none.
+        /// Each algorithm must suit its role. Without `--layout` the VTA mints
+        /// one `attestation` and one `operational` key of the single key's
+        /// algorithm and one `x25519` `messaging` key.
         #[arg(
             long,
             num_args = 1..,
@@ -4880,7 +4884,7 @@ pub(crate) enum DidMgmtDidCommands {
         /// `--help` for what a holder break means.
         #[arg(
             long,
-            long_help = vta_cli_common::commands::did_raise::HOLDER_BREAK_HELP
+            long_help = vta_cli_common::commands::did_raise::UPGRADE_HOLDER_BREAK_HELP
         )]
         acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
@@ -4922,7 +4926,7 @@ pub(crate) enum DidMgmtDidCommands {
         /// for what a holder break means.
         #[arg(
             long,
-            long_help = vta_cli_common::commands::did_raise::HOLDER_BREAK_HELP
+            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
         )]
         acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still

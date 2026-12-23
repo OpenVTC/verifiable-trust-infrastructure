@@ -204,6 +204,24 @@ impl UpgradeRequest {
         }
     }
 
+    /// Why a VTA that answers only `vta/dids/upgrade/1.3` cannot be sent this
+    /// request: its layout names `mlkem768x25519`, an algorithm 1.3 cannot
+    /// name (the X-Wing key-agreement key arrived with 1.5).
+    fn refused_before_1_5(&self) -> Option<VtaError> {
+        let xwing = self.layout.iter().flatten().any(|l| {
+            l.algorithms
+                .contains(&dids::upgrade::v1_5::KeyType::Mlkem768x25519)
+        });
+        xwing.then(|| {
+            VtaError::Validation(
+                "the layout names mlkem768x25519, and this VTA predates vta/dids/upgrade/1.5, \
+                 the first version that can mint it; upgrade the VTA, or leave mlkem768x25519 \
+                 out of the layout"
+                    .into(),
+            )
+        })
+    }
+
     fn payload(&self) -> Value {
         let mut p = json!({
             "did": self.did,
@@ -410,16 +428,29 @@ impl VtaClient {
     ///
     /// The answer is returned as JSON, read against 1.5's response, which
     /// admits 1.3's.
+    ///
+    /// A `layout` naming `mlkem768x25519`, which 1.3 cannot name, is refused
+    /// here rather than sent to a VTA that answers only 1.3.
     pub async fn upgrade_did(&self, request: &UpgradeRequest) -> Result<Value, VtaError> {
         let uri = trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5;
-        let answer = self
-            .dispatch_held_keys(
-                uri,
-                trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
-                request.payload(),
-                UPGRADE_TT_TIMEOUT,
-            )
-            .await?;
+        let payload = request.payload();
+        let answer = match self
+            .dispatch_trust_task(uri, payload.clone(), UPGRADE_TT_TIMEOUT)
+            .await
+        {
+            Err(VtaError::UnsupportedTaskType { .. }) => {
+                if let Some(e) = request.refused_before_1_5() {
+                    return Err(e);
+                }
+                self.dispatch_trust_task(
+                    trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
+                    holder_break_as_ext(payload),
+                    UPGRADE_TT_TIMEOUT,
+                )
+                .await
+            }
+            other => other,
+        }?;
         let checked = serde_json::from_value::<dids::upgrade::v1_5::Response>(answer)
             .and_then(serde_json::to_value);
         checked.map_err(|e| {
@@ -717,6 +748,58 @@ mod upgrade_tests {
             }
             Ok(serde_json::Value::Null)
         }
+    }
+
+    /// A layout on the fallback path: a VTA answering only
+    /// `vta/dids/upgrade/1.3` is sent a layout 1.3 can name, and refused, before
+    /// anything is sent, one naming `mlkem768x25519` (1.5's), with a message
+    /// saying the VTA predates 1.5.
+    #[tokio::test]
+    #[allow(deprecated)] // 1.3 is superseded by 1.5; it is the fallback read here.
+    async fn a_layout_on_the_fallback_path_is_sent_only_when_1_3_can_name_it() {
+        use vti_specs::vta::dids::upgrade::v1_5::RoleLayout;
+        let sink = Arc::new(BeforeSection22(RecordingSink::new()));
+        let client = crate::client::VtaClient::loopback(sink.clone());
+        let layout = |messaging: &[&str]| -> Vec<RoleLayout> {
+            serde_json::from_value(serde_json::json!([
+                { "role": "operational", "algorithms": ["ed25519", "mldsa65"] },
+                { "role": "messaging", "algorithms": messaging },
+            ]))
+            .unwrap()
+        };
+
+        let mut request = UpgradeRequest::new("did:webvh:scid:h.example", 2, "keep");
+        request.layout = Some(layout(&["x25519", "mlkem1024"]));
+        request.dry_run = true;
+        let _ = client.upgrade_did(&request).await;
+        let (uri, payload) = sink.0.recorded().pop().expect("the fallback was sent");
+        assert_eq!(uri, crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3);
+        assert_eq!(
+            payload["layout"][1]["algorithms"],
+            serde_json::json!(["x25519", "mlkem1024"])
+        );
+        serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_3::Payload>(payload)
+            .expect("the fallback payload is a valid upgrade/1.3 payload");
+
+        let before = sink.0.recorded().len();
+        request.layout = Some(layout(&["x25519", "mlkem768x25519"]));
+        let e = client.upgrade_did(&request).await.unwrap_err();
+        let crate::error::VtaError::Validation(message) = &e else {
+            panic!("not a validation refusal: {e}");
+        };
+        assert!(
+            message.contains("predates vta/dids/upgrade/1.5"),
+            "{message}"
+        );
+        let sent: Vec<String> = sink.0.recorded()[before..]
+            .iter()
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        assert_eq!(
+            sent,
+            [crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5],
+            "only 1.5 was asked; nothing reached the 1.3 VTA"
+        );
     }
 
     /// A VTA without the §22 versions is asked the version before, the

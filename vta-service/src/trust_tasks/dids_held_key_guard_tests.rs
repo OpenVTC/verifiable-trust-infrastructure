@@ -424,6 +424,10 @@ async fn section_22_a_raise_of_a_held_did_is_refused_with_the_declared_code() {
     let b = call_as(&h, &sa, UPGRADE_1_5, typed(dry(revoke))).await;
     assert_eq!(super::code(&b), "vta/dids:heldElsewhere", "{b}");
     declared(&b, "vta/dids:heldElsewhere");
+    // What tells a client this `heldElsewhere` takes no acknowledgement
+    // (`vta_cli_common::commands::did_raise::NO_OVERRIDE_MARKERS`).
+    assert!(message(&b).contains("VTI-KEY-230"), "{b}");
+    assert!(!message(&b).contains("To proceed anyway"), "{b}");
     assert_eq!(
         holder_breaks(&h).await,
         0,

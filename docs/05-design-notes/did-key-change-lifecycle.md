@@ -333,12 +333,26 @@ then giving it hybrid keys (`vta/dids/posture/set`) are changes this VTA, as
 owner, makes to a held DID. Until the delivery phase below exists
 (VTI-KEY-228), the VTA refuses either one with `vta/dids:heldElsewhere` unless
 the request acknowledges the holder break (VTI-KEY-233). The acknowledgement
-means the operator, not the VTA, gives the service its new keys before senders
-use them: re-deliver them (`vta contexts reprovision`, or the service's own
-re-provisioning) straight after the change, and expect the service to miss
-messages encrypted to keys it does not yet hold until it has them. `pnm
-did-mgmt dids upgrade --layout … --acknowledge-holder-break` and `dids posture
---acknowledge-holder-break` carry it.
+accepts that the document changes *before* the service holds the new keys:
+the operator, not the VTA, re-delivers them straight after the change, and
+until they arrive the service cannot decrypt messages encrypted to the new
+keys. `pnm did-mgmt dids upgrade --layout … --acknowledge-holder-break` and
+`dids posture --acknowledge-holder-break` carry it; `--previous-keys revoke`
+on a held DID is never acknowledged (VTI-KEY-230), and the CLI offers no
+override for it.
+
+The specification records this interim as a divergence: Appendix F.6's row
+for VTI-KEY-147, VTI-KEY-229 and VTI-KEY-228 (raise with overlap, delivery
+before publication), whose resolution is the refusal with an audited
+acknowledgement, then delivery, acknowledgement and overlap
+(`vta/contexts/secrets/changed`, `adopted`).
+
+How the did-hosting service takes re-delivered keys today: in its `vta`
+identity mode it installs a fresh bundle offline, with the service stopped
+(`pnm contexts reprovision --id <context> --recipient <request.json>`, then
+the service's `import-secrets --vta-bundle <bundle>`), and restarts. It does
+not fetch its keys from the VTA at runtime; a runtime fetch, as the mediator
+does (`vta_refresh.rs`), is a planned did-hosting follow-up.
 
 The phases below are written for the owner. Where the owner is another VTA or a
 service, that party plays "VTA" in the diagram, and this VTA, if it holds the

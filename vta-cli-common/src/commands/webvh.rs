@@ -810,13 +810,18 @@ pub async fn cmd_did_posture(
     no_confirm: bool,
     approve: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let fix = super::did_raise::PostureArgs {
-        did,
-        posture,
-        attestation_key_type: attestation_key_type.as_deref(),
-        reason: reason.as_deref(),
-    }
-    .acknowledged(crate::render::bin_name());
+    let bin = crate::render::bin_name();
+    let argv: Vec<String> = std::env::args().collect();
+    let fix = super::did_raise::rerun_acknowledged(&argv, bin, &["posture", "posture-did"])
+        .unwrap_or_else(|| {
+            super::did_raise::PostureArgs {
+                did,
+                posture,
+                attestation_key_type: attestation_key_type.as_deref(),
+                reason: reason.as_deref(),
+            }
+            .acknowledged(bin)
+        });
     let mut request = vta_sdk::client::PostureRequest::new(did, posture);
     request.attestation_key_type = attestation_key_type;
     request.reason = reason;
@@ -928,15 +933,20 @@ pub async fn cmd_did_upgrade(
     if !layout.is_empty() {
         super::did_raise::check_raise_layout(&layout)?;
     }
-    let fix = super::did_raise::UpgradeArgs {
-        did,
-        to_level,
-        previous_keys,
-        compromised_since: compromised_since.as_deref(),
-        layout: Some(&layout),
-        reason: reason.as_deref(),
-    }
-    .acknowledged(crate::render::bin_name());
+    let bin = crate::render::bin_name();
+    let argv: Vec<String> = std::env::args().collect();
+    let fix = super::did_raise::rerun_acknowledged(&argv, bin, &["upgrade", "upgrade-did"])
+        .unwrap_or_else(|| {
+            super::did_raise::UpgradeArgs {
+                did,
+                to_level,
+                previous_keys,
+                compromised_since: compromised_since.as_deref(),
+                layout: Some(&layout),
+                reason: reason.as_deref(),
+            }
+            .acknowledged(bin)
+        });
     let mut request = vta_sdk::client::UpgradeRequest::new(did, to_level, previous_keys);
     request.compromised_since = compromised_since;
     request.reason = reason;
@@ -995,9 +1005,10 @@ pub async fn cmd_did_upgrade(
     }
 }
 
-/// Print the command to run again with `--acknowledge-holder-break` when `e`
-/// is the refusal of a held DID it overrides (VTI-KEY-233), then hand `e`
-/// back for the usual rendering.
+/// When `e` is the refusal of a held DID, print what to do: the command again
+/// with `--acknowledge-holder-break` where that overrides it (VTI-KEY-233),
+/// or that nothing does and the safe sequence (VTI-KEY-230, VTI-KEY-231);
+/// then hand `e` back for the usual rendering.
 fn suggest_holder_break(e: VtaError, acknowledged: bool, command: &str) -> VtaError {
     if let Some(fix) = super::did_raise::holder_break_fix(&e, acknowledged, command) {
         eprintln!("{YELLOW}{fix}{RESET}");
