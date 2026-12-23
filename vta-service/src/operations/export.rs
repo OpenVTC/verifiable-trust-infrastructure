@@ -84,12 +84,12 @@ pub struct ExportDeps<'a> {
 ///
 /// # Without `key-export`: `context-secrets-release`
 ///
-/// A caller `key-export` does not entitle is judged by
-/// [`super::context_secrets_release::release`] under the additive capability
-/// `context-secrets-release` (VTI-CTX-030 – VTI-CTX-036): its own entry, one
-/// context, an end-to-end binding, and only keys derived under that context's
-/// own base. Every refusal there is the `key-export` refusal the caller's entry
-/// gets, whatever failed (VTI-CTX-034). `keys/export-secret` stays `key-export` alone.
+/// The additive capability `context-secrets-release` (VTI-CTX-030 – VTI-CTX-037)
+/// releases a context DID's keys only through `vta/contexts/secrets` 2.0, which
+/// seals them ([`super::context_secrets_release`]). This is 1.x, which carries
+/// keys in the clear, so a caller `key-export` does not entitle is always refused
+/// here ([`super::context_secrets_release::refuse_v1`]), with the `key-export`
+/// refusal its entry gets. `keys/export-secret` stays `key-export` alone.
 ///
 /// # Why it delegates
 ///
@@ -105,17 +105,18 @@ pub async fn get_context_secrets(
     context_id: &str,
     channel: ExportChannel<'_>,
 ) -> Result<DidSecretsBundle, AppError> {
-    // `key-export` first: an administrator holding it for the context does not
-    // need `context-secrets-release`. A caller it does not entitle is judged
-    // under that capability alone, and every refusal there is this same
-    // `key-export` refusal, whatever failed (VTI-CTX-030, VTI-CTX-034).
+    // `key-export` first: where it entitles the caller, the request is an
+    // export under VTI-VTA-003 and nothing else applies (VTI-CTX-030 item 3).
     match super::keys::ensure_may_export(deps.acl_ks, auth, "vta/contexts/secrets").await {
         Ok(()) => {}
         Err(AppError::Forbidden(answer)) => {
-            return super::context_secrets_release::release(
+            // 1.x carries keys in the clear, so it is never answered under
+            // `context-secrets-release` (VTI-CTX-030 item 2): refused, and
+            // audited as a refusal under that authority when the entry holds it.
+            return Err(super::context_secrets_release::refuse_v1(
                 deps, auth, context_id, channel, answer,
             )
-            .await;
+            .await);
         }
         Err(e) => return Err(e),
     }

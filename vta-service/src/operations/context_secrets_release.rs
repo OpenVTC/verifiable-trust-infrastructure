@@ -1,6 +1,6 @@
 //! Releasing a context's secrets without administrative authority:
-//! `vta/contexts/secrets` under the additive capability
-//! `context-secrets-release` (VTI-CTX-030 – VTI-CTX-036).
+//! `vta/contexts/secrets` 2.0 under the additive capability
+//! `context-secrets-release` (VTI-CTX-030 – VTI-CTX-037).
 //!
 //! A service that operates as a context's DID needs that DID's private keys at
 //! every start. The provisioner fetching them on its behalf should be neither an
@@ -8,54 +8,69 @@
 //! key its act scope covers (VTI-VTA-003). This is the one narrow grant that
 //! lets it fetch the keys of one context's DID, and nothing else.
 //!
-//! # What is checked, in order
+//! # Served by 2.0 only
 //!
-//! 1. **The capability and its one context, before the context is looked up**
-//!    (VTI-CTX-034): the caller's *stored* entry (never the token) must be
-//!    live, name `context-secrets-release`, and act in exactly the context
-//!    asked for — not a descendant, ancestor or sibling (VTI-CTX-031 item 1).
-//!    So `notFound` is said only to an entry whose act scope names the context.
-//! 2. **The binding** (VTI-CTX-035): TSP or DIDComm, end to end; never HTTPS.
-//! 3. **The entry's `stepUp`** (VTI-CTX-036): a session below `aal2` is asked
-//!    to step up. Approval rules on the task's Type URI apply through the
-//!    policy gate as for every task.
-//! 4. **The DID** (VTI-CTX-033 items 1, 6): a durable identity whose log this
-//!    node holds (`did:webvh`, or a `did:scid` mapped to one) — never a
-//!    `did:key` or any other method — and the subject of no ACL entry under any
-//!    name it is known by.
-//! 5. **Every verification method of its current document** (VTI-CTX-033
-//!    items 2 – 6): backed by exactly one active record of this context whose
-//!    public key is the published one, derived (never imported or generated)
-//!    at a path whose **owning context** — the deepest base strictly above it
-//!    (`vta_keys::custody::owning_context`) — is this context, so neither an
-//!    ancestor's base (VTI-KEY-032) nor a descendant's, sibling's or any other
-//!    context's; in force; exportable; not the log's update authority; and not
-//!    an ACL subject as its `did:key`. An `attestation` or `update` role key is
-//!    left out (VTI-CTX-034); any other failure refuses the **whole** request,
-//!    before a single key is loaded.
-//! 6. **The holder of record** (VTI-CTX-035), written before any key is loaded,
-//!    and refusing when it cannot be.
-//! 7. **The release**, key by key through the export door
-//!    (`keys::release_under_context_secrets_release`), each with its durable
-//!    `key.secret_export` row naming this authority; then one summary row with
-//!    the key ids and the bundle's digest (VTI-CTX-036).
+//! A release under the capability is answered only by `vta/contexts/secrets`
+//! 2.0, which seals the keys with sealed transfer v3 to the request's
+//! `sealingKey` (VTI-CTX-030 item 2, VTI-CTX-035). 1.x carries keys in the
+//! clear, and is refused to an entry holding the capability without
+//! `key-export` ([`refuse_v1`]). Until 2.0 is pinned and served, every request
+//! under the capability is therefore refused: [`authorize`] and [`deliver`] are
+//! the authorization and delivery layers the 2.0 handler calls, with the seal
+//! added there.
 //!
-//! # One refusal
+//! # What is checked, in the order VTI-CTX-034 gives
 //!
-//! Every refusal — no capability, the capability for another context, a
-//! condition of VTI-CTX-033 or VTI-CTX-035 — is the answer a caller without the
-//! capability receives (VTI-CTX-034): the `key-export` refusal the caller's own
-//! entry gets ([`super::keys::ensure_may_export`]), an [`AppError::Forbidden`]
-//! the spine answers as `permissionDenied`. That text depends on the caller's
-//! entry alone, never on the request, so it never says which condition failed
-//! or which entry, DID or key it concerned: that would tell the holder which
-//! identifiers are ACL subjects (VTI-ACL-009). The reason goes to the audit
-//! trail and a `security_alert` log line, where an administrator reads it.
+//! 1. (2.0's handler) a `sealingKey` the task rejects: `sealingKeyInvalid`.
+//! 2. **Entitlement, before the context is looked up**, each refusal the
+//!    framework's `permissionDenied`: the caller's *stored* entry (never the
+//!    token) is live and identified, holds `context-secrets-release`, acts in
+//!    exactly the context asked for (VTI-CTX-031 item 1), asks by 2.0, and is
+//!    carried end to end, TSP or DIDComm (VTI-CTX-035). Then the entry's
+//!    `stepUp` (VTI-CTX-036).
+//! 3. **The task's own refusals**, to an entitled entry: `notFound`;
+//!    `failedPrecondition` (no DID recorded, the DID deactivated, or every key
+//!    held for it withdrawn); `notReleasable` (a key that ought to be in the
+//!    answer fails VTI-CTX-033 item 5: never-exportable, the DID's update
+//!    authority, marked non-exportable).
+//! 4. **This section's conditions** (VTI-CTX-033 items 1, 2, 3, 6, 7), each the
+//!    same `permissionDenied`: the DID is a durable identity whose log this
+//!    node holds and not one the node presents as itself; every key backs a
+//!    verification method by the node's own records with the published key,
+//!    is derived strictly under a base whose owning context (the deepest base
+//!    strictly above, VTI-CTX-037) is this one, is in force, is within the
+//!    entry's key narrowing, and no identifier of the DID or the key is an ACL
+//!    subject.
+//!
+//! The keys that ought to be in the answer are the DID's keys less those the
+//! task leaves out (revoked and retired keys, retiring keys, and staged keys
+//! for a requester that is not a holder of record) and its `attestation` and
+//! `update` keys (VTI-CTX-034). Any of them failing a condition refuses the
+//! whole request before a key is loaded.
+//!
+//! # One answer
+//!
+//! Every `permissionDenied` here is the answer a caller without the capability
+//! receives: the `key-export` refusal the caller's own entry gets
+//! ([`super::keys::ensure_may_export`]). Its text depends on the caller's entry
+//! alone, so it never says which condition failed or which entry, DID or key it
+//! concerned (VTI-CTX-034, VTI-ACL-009). The reason goes to the audit trail and
+//! the log, where an administrator reads it.
+//!
+//! # Holder of record
+//!
+//! Before the keys leave, the entry is recorded as a holder of record of the
+//! DID by its `entryId` (`webvh_store::mark_secrets_holder`, VTI-CTX-035),
+//! beside any other holder. [`prune_holders`] removes that record once the
+//! entry, or its capability, is gone (VTI-CTX-032), and alerts.
 
 use crate::auth::AuthClaims;
 use crate::error::AppError;
+use vta_sdk::contexts::ContextRecord;
+#[cfg(feature = "webvh")]
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
-use vti_common::acl::{ActScope, Capability};
+use vti_common::acl::{AclEntry, ActScope, Capability};
+use vti_common::store::KeyspaceHandle;
 
 use super::export::ExportDeps;
 use super::keys::ExportChannel;
@@ -66,6 +81,75 @@ pub const AUTHORITY: &str = "context-secrets-release";
 /// The ACR a satisfied step-up reaches.
 const STEP_UP_TARGET_ACR: &str = "aal2";
 
+/// The context whose DID is the VTA's own (`did_webvh::key_roles` and
+/// `did_webs::own_identity` name it alike).
+#[cfg(feature = "webvh")]
+const OWN_IDENTITY_CONTEXT: &str = "vta";
+
+/// Which version of `vta/contexts/secrets` the request is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestVersion {
+    /// 1.0 or 1.1: keys in the clear. Never answered under the capability.
+    V1,
+    /// 2.0: keys sealed to the request's `sealingKey`.
+    V2,
+}
+
+/// A refusal, by the code `vta/contexts/secrets` 2.0 answers it with.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Refused {
+    /// The framework's `permissionDenied`: every entitlement refusal and every
+    /// condition VTI-CTX-033 adds, one answer.
+    PermissionDenied(String),
+    /// The entry's `stepUp` is not met.
+    StepUpRequired(String),
+    /// `vta/contexts/secrets:notFound`.
+    NotFound(String),
+    /// `vta/contexts/secrets:failedPrecondition`.
+    FailedPrecondition(String),
+    /// `vta/contexts/secrets:notReleasable`.
+    NotReleasable(String),
+}
+
+impl From<Refused> for AppError {
+    fn from(r: Refused) -> Self {
+        match r {
+            Refused::PermissionDenied(m) => AppError::Forbidden(m),
+            Refused::StepUpRequired(m) => AppError::StepUpRequired(m),
+            Refused::NotFound(m) => AppError::NotFound(m),
+            Refused::FailedPrecondition(m) => AppError::Validation(m),
+            Refused::NotReleasable(m) => AppError::Conflict(m),
+        }
+    }
+}
+
+/// One key a release hands over.
+#[derive(Debug, Clone)]
+pub struct PlannedKey {
+    /// The id the bundle names it by (a method of the context's DID).
+    pub kid: String,
+    /// Its record.
+    pub record: vta_sdk::keys::KeyRecord,
+}
+
+/// What [`authorize`] decided: the DID and its keys, checked, none loaded.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ReleasePlan {
+    /// The context asked for.
+    pub context_id: String,
+    /// The context's DID.
+    pub did: String,
+    /// The entry the release is made under, by its `entryId`.
+    pub entry_id: String,
+    /// The binding, as audited.
+    pub binding: String,
+    /// The keys, in the order of the DID's key records.
+    pub keys: Vec<PlannedKey>,
+}
+
 /// What a refusal is audited and logged with.
 struct Refusal<'a> {
     deps: &'a ExportDeps<'a>,
@@ -73,15 +157,17 @@ struct Refusal<'a> {
     context_id: &'a str,
     binding: &'a str,
     entry: String,
+    /// Whether the entry holds the capability: only then is a refusal a
+    /// security alert.
+    holds: bool,
     did: Option<String>,
     /// The one answer (see the module documentation).
     answer: String,
 }
 
 impl Refusal<'_> {
-    /// Audit and log `condition` (and the `key` it concerned), and return the
-    /// uniform refusal. Best effort: the refusal itself releases nothing.
-    async fn refuse(&self, condition: &str, key: Option<&str>) -> AppError {
+    /// Audit and log `condition` (and the `key` it concerned).
+    async fn record(&self, condition: &str, key: Option<&str>) {
         let detail = format!(
             "authority={AUTHORITY}; entry={}; did={}; binding={}; condition={condition}{}",
             self.entry,
@@ -89,16 +175,25 @@ impl Refusal<'_> {
             self.binding,
             key.map(|k| format!("; key={k}")).unwrap_or_default(),
         );
-        tracing::warn!(
-            security_alert = true,
-            caller = %self.auth.did,
-            context = %self.context_id,
-            entry = %self.entry,
-            did = self.did.as_deref().unwrap_or("-"),
-            condition,
-            key = key.unwrap_or("-"),
-            "vta/contexts/secrets refused under context-secrets-release (VTI-CTX-034)"
-        );
+        if self.holds {
+            tracing::warn!(
+                security_alert = true,
+                caller = %self.auth.did,
+                context = %self.context_id,
+                entry = %self.entry,
+                did = self.did.as_deref().unwrap_or("-"),
+                condition,
+                key = key.unwrap_or("-"),
+                "vta/contexts/secrets refused under context-secrets-release (VTI-CTX-034)"
+            );
+        } else {
+            tracing::info!(
+                caller = %self.auth.did,
+                context = %self.context_id,
+                condition,
+                "vta/contexts/secrets refused: neither key-export nor context-secrets-release"
+            );
+        }
         vta_audit::record_with_detail_best_effort(
             self.deps.audit,
             "key.secret_export",
@@ -110,7 +205,19 @@ impl Refusal<'_> {
             Some(&detail),
         )
         .await;
-        AppError::Forbidden(self.answer.clone())
+    }
+
+    /// `permissionDenied`, the one answer.
+    async fn deny(&self, condition: &str, key: Option<&str>) -> Refused {
+        self.record(condition, key).await;
+        Refused::PermissionDenied(self.answer.clone())
+    }
+
+    /// One of the task's own declared refusals, told only to an entitled entry.
+    #[cfg(feature = "webvh")]
+    async fn task(&self, condition: &str, key: Option<&str>, refused: Refused) -> Refused {
+        self.record(condition, key).await;
+        refused
     }
 }
 
@@ -121,19 +228,46 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Release `context_id`'s DID's keys to `auth` under `context-secrets-release`.
-///
-/// Called by [`super::export::get_context_secrets`] for a caller `key-export`
-/// does not entitle, with `answer`, the message of the `key-export` refusal it
-/// got: every refusal here is that answer (VTI-CTX-034). See the module
-/// documentation for what is checked.
-pub async fn release(
+/// Refuse a 1.x `vta/contexts/secrets` to a caller `key-export` does not
+/// entitle (VTI-CTX-030 item 2), audited as an export refusal. `answer` is the
+/// `key-export` refusal the caller got, and is what it hears.
+pub async fn refuse_v1(
     deps: &ExportDeps<'_>,
     auth: &AuthClaims,
     context_id: &str,
     channel: ExportChannel<'_>,
     answer: String,
-) -> Result<DidSecretsBundle, AppError> {
+) -> AppError {
+    match authorize(
+        deps,
+        auth,
+        context_id,
+        channel,
+        RequestVersion::V1,
+        answer.clone(),
+    )
+    .await
+    {
+        Err(refused) => refused.into(),
+        // Unreachable: 1.x is refused at entitlement. Refuse all the same.
+        Ok(_) => AppError::Forbidden(answer),
+    }
+}
+
+/// Decide whether `auth` may take `context_id`'s DID's keys under
+/// `context-secrets-release`, and which: every check of the module
+/// documentation, in its order, before any key is loaded.
+///
+/// `answer` is the `key-export` refusal the caller got: every
+/// `permissionDenied` here is that answer (VTI-CTX-034).
+pub async fn authorize(
+    deps: &ExportDeps<'_>,
+    auth: &AuthClaims,
+    context_id: &str,
+    channel: ExportChannel<'_>,
+    version: RequestVersion,
+    answer: String,
+) -> Result<ReleasePlan, Refused> {
     let binding = channel.audit_channel();
     let mut refusal = Refusal {
         deps,
@@ -141,76 +275,178 @@ pub async fn release(
         context_id,
         binding,
         entry: format!("subject:{}", auth.did),
+        holds: false,
         did: None,
         answer,
     };
 
-    // 1. The capability and its one context, from the stored entry, before the
-    //    context is looked up (VTI-CTX-031, VTI-CTX-034). Bound to the entry:
-    //    a removed entry holds nothing, and an entry written later for the same
-    //    subject holds it only by a grant of its own.
+    // 2. Entitlement, from the stored entry, before the context is looked up
+    //    (VTI-CTX-031, VTI-CTX-034). Bound to the entry: a removed entry holds
+    //    nothing, and an entry written later for the same subject holds it
+    //    only by a grant of its own.
     let entry = match vti_common::acl::get_acl_entry(deps.acl_ks, &auth.did).await {
         Ok(Some(entry)) => entry,
-        Ok(None) => return Err(refusal.refuse("no-entry", None).await),
-        Err(_) => return Err(refusal.refuse("acl-unreadable", None).await),
+        Ok(None) => return Err(refusal.deny("no-entry", None).await),
+        Err(_) => return Err(refusal.deny("acl-unreadable", None).await),
     };
-    if let Some(id) = &entry.entry_id {
-        refusal.entry = id.clone();
-    }
-    if entry.expires_at.is_some_and(|at| at <= now_secs()) {
-        return Err(refusal.refuse("entry-expired", None).await);
-    }
-    if !entry
+    refusal.holds = entry
         .capabilities
-        .contains(&Capability::ContextSecretsRelease)
-    {
-        return Err(refusal.refuse("capability-not-held", None).await);
+        .contains(&Capability::ContextSecretsRelease);
+    let Some(entry_id) = entry.entry_id.clone() else {
+        return Err(refusal.deny("entry-unidentified", None).await);
+    };
+    refusal.entry = entry_id.clone();
+    if entry.expires_at.is_some_and(|at| at <= now_secs()) {
+        return Err(refusal.deny("entry-expired", None).await);
+    }
+    if !refusal.holds {
+        return Err(refusal.deny("capability-not-held", None).await);
     }
     match entry.act_scope() {
         ActScope::Contexts(cs) if cs.len() == 1 && cs[0] == context_id => {}
-        _ => return Err(refusal.refuse("capability-for-another-context", None).await),
+        _ => {
+            return Err(refusal.deny("capability-for-another-context", None).await);
+        }
     }
-
-    // 2. End to end only: TSP or DIDComm, never HTTPS (VTI-CTX-035).
+    if version != RequestVersion::V2 {
+        return Err(refusal.deny("version-1x", None).await);
+    }
     if !matches!(channel, ExportChannel::EndToEnd(_)) {
-        return Err(refusal.refuse("binding-not-end-to-end", None).await);
+        return Err(refusal.deny("binding-not-end-to-end", None).await);
     }
-
-    // 3. The entry's `stepUp` applies to the release (VTI-CTX-036).
+    // The entry's `stepUp` applies to the release (VTI-CTX-036).
     if entry
         .step_up_require
         .is_some_and(|m| m != vti_common::auth::step_up::StepUpMode::None)
         && auth.acr != STEP_UP_TARGET_ACR
     {
-        return Err(AppError::StepUpRequired(
+        refusal.record("step-up-required", None).await;
+        return Err(Refused::StepUpRequired(
             "vta/contexts/secrets: this entry requires a step-up for the release".into(),
         ));
     }
 
     #[cfg(feature = "webvh")]
     {
-        release_held_log(deps, auth, &entry, context_id, binding, refusal).await
+        plan_held_log(deps, auth, &entry, &entry_id, context_id, binding, refusal).await
     }
     #[cfg(not(feature = "webvh"))]
     {
-        let _ = entry;
-        Err(refusal.refuse("method-not-served", None).await)
+        let _ = (entry, entry_id);
+        Err(refusal.deny("method-not-served", None).await)
     }
 }
 
-/// One verification method of the DID's current document.
-#[cfg(feature = "webvh")]
-struct Method {
-    /// Its id as the bundle names it (under the context's DID).
-    kid: String,
-    /// Its published `publicKeyMultibase`, when it has one.
-    public_key: Option<String>,
+/// Every context row, failing closed: one row this build cannot read refuses,
+/// because the owning-context check (VTI-CTX-037) over a listing short of a
+/// context could attribute that context's keys to another.
+pub async fn list_contexts_strict(ks: &KeyspaceHandle) -> Result<Vec<ContextRecord>, AppError> {
+    let mut out = Vec::new();
+    for (key, raw) in ks.prefix_iter_raw("ctx:").await? {
+        match serde_json::from_slice::<ContextRecord>(&raw) {
+            Ok(record) => out.push(record),
+            Err(e) => {
+                return Err(AppError::Internal(format!(
+                    "context row {} cannot be read: {e}",
+                    String::from_utf8_lossy(&key)
+                )));
+            }
+        }
+    }
+    Ok(out)
 }
 
-/// Every verification method of `doc` that is one of `did`'s, by its bundle id.
-/// Methods embedded in a relationship count; references do not add a method.
+/// The identifiers a key is known by as an ACL subject (VTI-CTX-033 item 6):
+/// each `did:key` form of its public key, its `did:peer:0`, and its `did:jwk`.
+/// `None` when the public key cannot be read: the condition is then
+/// unestablished, which refuses.
+pub fn key_identifiers(record: &vta_sdk::keys::KeyRecord) -> Option<Vec<String>> {
+    use base64::Engine as _;
+    use vta_sdk::keys::KeyType;
+    let mb = record.public_key.as_str();
+    let (_, bytes) = multibase::decode(mb).ok()?;
+    let mut forms: Vec<String> = Vec::new();
+    // As stored, and in each multibase a `did:key` may write the key in.
+    let mut mbs = vec![mb.to_string()];
+    for base in [multibase::Base::Base58Btc, multibase::Base::Base64Url] {
+        let other = multibase::encode(base, &bytes);
+        if !mbs.contains(&other) {
+            mbs.push(other);
+        }
+    }
+    for m in &mbs {
+        forms.push(format!("did:key:{m}"));
+        forms.push(format!("did:peer:0{m}"));
+    }
+    // The raw key after its two-byte multicodec header.
+    let raw = bytes.get(2..)?;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    // RFC 7638 member order, which is also JCS order.
+    let jwk = match record.key_type {
+        KeyType::Ed25519 => Some(format!(
+            r#"{{"crv":"Ed25519","kty":"OKP","x":"{}"}}"#,
+            b64(raw)
+        )),
+        KeyType::X25519 => Some(format!(
+            r#"{{"crv":"X25519","kty":"OKP","x":"{}"}}"#,
+            b64(raw)
+        )),
+        KeyType::P256 => {
+            use p256::elliptic_curve::sec1::ToSec1Point as _;
+            let point = p256::PublicKey::from_sec1_bytes(raw).ok()?;
+            let enc = point.to_sec1_point(false);
+            Some(format!(
+                r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
+                b64(enc.x()?),
+                b64(enc.y()?)
+            ))
+        }
+        // No registered JWK form (ML-KEM, X-Wing) or none this node writes
+        // yet (ML-DSA's AKP): no `did:jwk` names the key here.
+        _ => None,
+    };
+    if let Some(jwk) = jwk {
+        forms.push(format!("did:jwk:{}", b64(jwk.as_bytes())));
+    }
+    Some(forms)
+}
+
+/// The identifiers a DID is known by (VTI-CTX-033 item 6): the DID, its log
+/// DID, the bare and `did:scid` forms, a `did:webvh`'s `did:web` form, and each
+/// `alsoKnownAs` its document lists.
 #[cfg(feature = "webvh")]
-fn methods_of(did: &str, log_did: &str, doc: &serde_json::Value) -> Vec<Method> {
+fn did_identifiers(did: &str, log_did: &str, document: &serde_json::Value) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    names.insert(did.to_string());
+    names.insert(log_did.to_string());
+    for n in [did, log_did] {
+        if let Some((bare, scid)) = vta_sdk::did_scid::scid_forms(n) {
+            names.insert(bare);
+            names.insert(scid);
+        }
+        if vta_sdk::did_scid::is_scid(n) {
+            names.insert(vta_sdk::did_scid::identity(n));
+        }
+        if let Some(rest) = n.strip_prefix("did:webvh:")
+            && let Some((_, host)) = rest.split_once(':')
+        {
+            names.insert(format!("did:web:{host}"));
+        }
+    }
+    if let Some(aka) = document.get("alsoKnownAs").and_then(|v| v.as_array()) {
+        for a in aka.iter().filter_map(|v| v.as_str()) {
+            names.insert(a.to_string());
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Every verification method of `doc` that is one of `did`'s: its bundle id
+/// and published `publicKeyMultibase`. Methods embedded in a relationship
+/// count; references do not add a method.
+#[cfg(feature = "webvh")]
+fn methods_of(did: &str, log_did: &str, doc: &serde_json::Value) -> Vec<(String, Option<String>)> {
     use vta_sdk::did_secrets::select_secret_kid;
     let mut objects: Vec<&serde_json::Value> = Vec::new();
     if let Some(vms) = doc.get("verificationMethod").and_then(|v| v.as_array()) {
@@ -227,7 +463,7 @@ fn methods_of(did: &str, log_did: &str, doc: &serde_json::Value) -> Vec<Method> 
             objects.extend(list.iter().filter(|v| v.is_object()));
         }
     }
-    let mut out: Vec<Method> = Vec::new();
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
     for vm in objects {
         let Some(id) = vm.get("id").and_then(|v| v.as_str()) else {
             continue;
@@ -240,108 +476,87 @@ fn methods_of(did: &str, log_did: &str, doc: &serde_json::Value) -> Vec<Method> 
         let Some(kid) = select_secret_kid(did, &id, None) else {
             continue;
         };
-        if out.iter().any(|m| m.kid == kid) {
+        if out.iter().any(|(k, _)| *k == kid) {
             continue;
         }
-        out.push(Method {
+        out.push((
             kid,
-            public_key: vm
-                .get("publicKeyMultibase")
+            vm.get("publicKeyMultibase")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
-        });
+        ));
     }
     out
 }
 
-/// Steps 4 – 7 of the module documentation, for a DID whose `did:webvh` log
-/// this VTA holds.
+/// Whether the head entry of `log` deactivates the DID.
 #[cfg(feature = "webvh")]
-async fn release_held_log(
+fn deactivated(log: &str) -> bool {
+    log.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|e| {
+            e.pointer("/parameters/deactivated")
+                .and_then(|v| v.as_bool())
+        })
+        == Some(true)
+}
+
+/// A candidate key, with what the checks after the candidate set need.
+#[cfg(feature = "webvh")]
+struct Candidate {
+    kid: String,
+    record: vta_sdk::keys::KeyRecord,
+    /// The published key of the method it backs (empty when the document
+    /// gives none), or `None` for a staged role key not yet in the document.
+    published: Option<String>,
+}
+
+/// Steps 3 and 4 of the module documentation.
+#[cfg(feature = "webvh")]
+async fn plan_held_log(
     deps: &ExportDeps<'_>,
     auth: &AuthClaims,
-    entry: &vti_common::acl::AclEntry,
+    entry: &AclEntry,
+    entry_id: &str,
     context_id: &str,
     binding: &str,
     mut refusal: Refusal<'_>,
-) -> Result<DidSecretsBundle, AppError> {
-    use std::collections::BTreeSet;
+) -> Result<ReleasePlan, Refused> {
     use vta_sdk::did_secrets::select_secret_kid;
     use vta_sdk::keys::{KeyOrigin, KeyPurpose, KeyStatus};
+    use vti_common::acl::KeyScope;
 
-    // The context, looked up only now (VTI-CTX-034).
+    // 3. The task's own refusals, to an entitled entry, in its order.
     let ctx = match crate::contexts::get_context(deps.contexts_ks, context_id).await {
         Ok(Some(ctx)) => ctx,
         Ok(None) => {
-            return Err(AppError::NotFound(format!(
-                "context not found: {context_id}"
-            )));
+            return Err(refusal
+                .task(
+                    "context-not-found",
+                    None,
+                    Refused::NotFound(format!("context not found: {context_id}")),
+                )
+                .await);
         }
-        Err(_) => return Err(refusal.refuse("context-unreadable", None).await),
+        Err(_) => return Err(refusal.deny("context-unreadable", None).await),
     };
     let Some(did) = ctx.did.clone() else {
-        return Err(refusal.refuse("context-has-no-did", None).await);
+        return Err(refusal
+            .task(
+                "context-has-no-did",
+                None,
+                Refused::FailedPrecondition(format!("context '{context_id}' has no DID assigned")),
+            )
+            .await);
     };
     refusal.did = Some(did.clone());
 
-    // 4. A durable identity whose log this node holds (VTI-CTX-033 item 1).
-    if did.starts_with("did:key:") {
-        return Err(refusal.refuse("did-key", None).await);
-    }
-    let log_did = if did.starts_with("did:webvh:") {
-        did.clone()
-    } else if vta_sdk::did_scid::is_scid(&did) {
-        match crate::webvh_store::log_did_for(deps.webvh_ks, &did).await {
-            Ok(Some(log)) if log.starts_with("did:webvh:") => log,
-            Ok(_) => return Err(refusal.refuse("log-not-held", None).await),
-            Err(_) => return Err(refusal.refuse("log-unreadable", None).await),
-        }
-    } else {
-        return Err(refusal.refuse("method-not-node-owned-durable", None).await);
-    };
-
-    // The DID, under every name it is known by, is no ACL subject
-    // (VTI-CTX-033 item 6).
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    names.insert(did.clone());
-    names.insert(log_did.clone());
-    for n in [did.as_str(), log_did.as_str()] {
-        if let Some((bare, _)) = vta_sdk::did_scid::scid_forms(n) {
-            names.insert(bare);
-        }
-        if vta_sdk::did_scid::is_scid(n) {
-            names.insert(vta_sdk::did_scid::identity(n));
-        }
-    }
-    for name in &names {
-        match vti_common::acl::get_acl_entry(deps.acl_ks, name).await {
-            Ok(None) => {}
-            Ok(Some(_)) => return Err(refusal.refuse("did-is-acl-subject", None).await),
-            Err(_) => return Err(refusal.refuse("acl-unreadable", None).await),
-        }
-    }
-
-    // The current document and the log's update authority, from this node's
-    // own records (VTI-CTX-033: established when the request is answered).
-    let Some(document) =
-        crate::self_keys::own_document(&log_did, Some(deps.webvh_ks), Some(deps.webs_ks)).await
-    else {
-        return Err(refusal.refuse("document-unreadable", None).await);
-    };
-    let head =
-        match crate::operations::did_webvh::key_role_append::read_head(deps.webvh_ks, &log_did)
-            .await
-        {
-            Ok(Some(head)) => head,
-            Ok(None) => return Err(refusal.refuse("log-not-held", None).await),
-            Err(_) => return Err(refusal.refuse("log-unreadable", None).await),
-        };
-    let methods = methods_of(&did, &log_did, &document);
-
-    // Every context's base, for the owning-context check.
-    let contexts = match crate::contexts::list_contexts(deps.contexts_ks).await {
+    // Every context's base, failing closed on a row that cannot be read.
+    let contexts = match list_contexts_strict(deps.contexts_ks).await {
         Ok(cs) => cs,
-        Err(_) => return Err(refusal.refuse("contexts-unreadable", None).await),
+        Err(_) => return Err(refusal.deny("contexts-unreadable", None).await),
     };
 
     // Every record of the context, whatever its status.
@@ -363,7 +578,7 @@ async fn release_held_log(
         .await
         {
             Ok(page) => page,
-            Err(_) => return Err(refusal.refuse("keys-unreadable", None).await),
+            Err(_) => return Err(refusal.deny("keys-unreadable", None).await),
         };
         if page.keys.is_empty() {
             break;
@@ -375,59 +590,246 @@ async fn release_held_log(
         }
     }
 
-    // 5. Every verification method, before any key is loaded (VTI-CTX-033,
-    //    VTI-CTX-034): all or nothing, attestation and update keys left out.
-    let mut cleared: Vec<(String, vta_sdk::keys::KeyRecord)> = Vec::new();
-    for method in &methods {
-        let kid = method.kid.as_str();
-        let Some(public_key) = method.public_key.as_deref() else {
-            return Err(refusal
-                .refuse("method-public-key-unreadable", Some(kid))
-                .await);
+    // The log this node holds for the DID, when it holds one. A DID of any
+    // other kind is refused below (item 1), after the task's refusals.
+    let log_did: Option<String> = if did.starts_with("did:webvh:") {
+        Some(did.clone())
+    } else if vta_sdk::did_scid::is_scid(&did) {
+        match crate::webvh_store::log_did_for(deps.webvh_ks, &did).await {
+            Ok(Some(log)) if log.starts_with("did:webvh:") => Some(log),
+            Ok(_) => None,
+            Err(_) => return Err(refusal.deny("log-unreadable", None).await),
+        }
+    } else {
+        None
+    };
+    let head = match &log_did {
+        Some(log) => {
+            match crate::operations::did_webvh::key_role_append::read_head(deps.webvh_ks, log).await
+            {
+                Ok(head) => head,
+                Err(_) => return Err(refusal.deny("log-unreadable", None).await),
+            }
+        }
+        None => None,
+    };
+    if head.as_ref().is_some_and(|h| deactivated(&h.log)) {
+        return Err(refusal
+            .task(
+                "did-deactivated",
+                None,
+                Refused::FailedPrecondition(format!(
+                    "the DID of context '{context_id}' is deactivated"
+                )),
+            )
+            .await);
+    }
+    let document = match (&log_did, &head) {
+        (Some(log), Some(_)) => {
+            crate::self_keys::own_document(log, Some(deps.webvh_ks), Some(deps.webs_ks)).await
+        }
+        _ => None,
+    };
+    let methods = match (&log_did, &document) {
+        (Some(log), Some(doc)) => methods_of(&did, log, doc),
+        _ => Vec::new(),
+    };
+    let holder = match crate::webvh_store::is_secrets_holder(deps.webvh_ks, &did, entry_id).await {
+        Ok(h) => h,
+        Err(_) => return Err(refusal.deny("holders-unreadable", None).await),
+    };
+
+    // The candidate set: the DID's keys the task puts in the answer to this
+    // requester (VTI-CTX-033 item 4, VTI-CTX-034). Revoked records, retiring
+    // keys (held out of force by a pending retirement, whose `holdUntil` this
+    // node does not record), and staged role keys for a requester that is not
+    // a holder of record are left out without refusing; so are `attestation`
+    // and `update` keys.
+    let mut withdrawn_only = true;
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for record in &records {
+        let Some(kid) = select_secret_kid(&did, &record.key_id, None) else {
+            continue;
         };
-        // Item 2: backed by exactly one active record whose public half is the
-        // published one. A record naming the method's id with other material
-        // backs nothing.
-        let backing: Vec<&vta_sdk::keys::KeyRecord> = records
+        if record.status != KeyStatus::Active {
+            continue;
+        }
+        match crate::operations::dids::role_keys::retirement_pending(deps.keys_ks, &record.key_id)
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(_) => return Err(refusal.deny("marks-unreadable", Some(&record.key_id)).await),
+        }
+        withdrawn_only = false;
+        let role_binding =
+            match crate::operations::dids::role_keys::binding(deps.keys_ks, &record.key_id).await {
+                Ok(b) => b,
+                Err(_) => {
+                    return Err(refusal
+                        .deny("binding-unreadable", Some(&record.key_id))
+                        .await);
+                }
+            };
+        // An `attestation` or `update` key is left out, and so is a level-1
+        // identity's committed (pre-rotation) update key, which the task
+        // leaves out for every caller (VTI-CTX-034, VTI-KEY-021).
+        if role_binding
+            .as_ref()
+            .is_some_and(|b| b.role == "attestation" || b.role == "update")
+            || record.effective_purpose() == Some(KeyPurpose::DidUpdate)
+        {
+            continue;
+        }
+        let published = methods
+            .iter()
+            .find(|(k, _)| *k == kid)
+            .map(|(_, pk)| pk.clone().unwrap_or_default());
+        // A role key of the identity not yet in its document is staged: only
+        // a holder of record takes it.
+        let staged = published.is_none()
+            && role_binding
+                .as_ref()
+                .is_some_and(|b| log_did.as_deref() == Some(b.did.as_str()));
+        if staged && !holder {
+            continue;
+        }
+        candidates.push(Candidate {
+            kid,
+            record: record.clone(),
+            published,
+        });
+    }
+    if withdrawn_only {
+        return Err(refusal
+            .task(
+                "every-key-withdrawn",
+                None,
+                Refused::FailedPrecondition(format!(
+                    "no key of the DID of context '{context_id}' is in force"
+                )),
+            )
+            .await);
+    }
+
+    // `notReleasable`: a key no caller may take (VTI-CTX-033 item 5).
+    let not_releasable =
+        |key: &str| Refused::NotReleasable(format!("{key} is a key no caller may take"));
+    for c in &candidates {
+        let key_id = c.record.key_id.as_str();
+        match crate::operations::dids::role_keys::binding(deps.keys_ks, key_id).await {
+            Ok(Some(b)) if b.export.never_exportable => {
+                return Err(refusal
+                    .task("never-exportable", Some(key_id), not_releasable(key_id))
+                    .await);
+            }
+            Ok(_) => {}
+            Err(_) => return Err(refusal.deny("binding-unreadable", Some(key_id)).await),
+        }
+        if c.record.exportable == Some(false) {
+            return Err(refusal
+                .task("non-exportable", Some(key_id), not_releasable(key_id))
+                .await);
+        }
+        // The log's update authority: the update keys in force, or once
+        // pre-rotation commits the next, the key whose hash it commits (a
+        // level-1 did:webvh without pre-rotation signs its log with `#key-0`).
+        if let Some(head) = &head {
+            let authority = if head.next_key_hashes.is_empty() {
+                head.active_update_keys.contains(&c.record.public_key)
+            } else {
+                match affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(
+                    &c.record.public_key,
+                ) {
+                    Ok(hash) => head.next_key_hashes.contains(&hash),
+                    Err(_) => return Err(refusal.deny("key-unhashable", Some(key_id)).await),
+                }
+            };
+            if authority {
+                return Err(refusal
+                    .task("update-authority", Some(key_id), not_releasable(key_id))
+                    .await);
+            }
+        }
+    }
+
+    // 4. This section's conditions, each the one `permissionDenied`.
+    // Item 1: a durable identity whose log this node holds, never a `did:key`
+    // or any other kind, and never a DID the node presents as itself.
+    if did.starts_with("did:key:") {
+        return Err(refusal.deny("did-key", None).await);
+    }
+    let (Some(log_did), Some(_), Some(document)) = (log_did, head.as_ref(), document) else {
+        return Err(refusal.deny("method-not-node-owned-durable", None).await);
+    };
+    let own_did = contexts
+        .iter()
+        .find(|c| c.id == OWN_IDENTITY_CONTEXT)
+        .and_then(|c| c.did.clone());
+    let own = context_id == OWN_IDENTITY_CONTEXT
+        || own_did.as_deref().is_some_and(|o| {
+            crate::operations::did_webvh::holder_guard::same_identity(o, &did)
+                || crate::operations::did_webvh::holder_guard::same_identity(o, &log_did)
+        });
+    match crate::webvh_store::own_raised(deps.webvh_ks, &log_did).await {
+        Ok(false) if !own => {}
+        Ok(_) => return Err(refusal.deny("node-own-did", None).await),
+        Err(_) => return Err(refusal.deny("log-unreadable", None).await),
+    }
+
+    // Item 6: no identifier of the DID is an ACL subject.
+    for name in did_identifiers(&did, &log_did, &document) {
+        match vti_common::acl::get_acl_entry(deps.acl_ks, &name).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(refusal.deny("did-is-acl-subject", None).await),
+            Err(_) => return Err(refusal.deny("acl-unreadable", None).await),
+        }
+    }
+
+    // Item 7: the entry's key narrowing; `none` releases nothing.
+    let scope = entry.key_scope();
+    if matches!(&scope, KeyScope::Keys(k) if k.is_empty()) {
+        return Err(refusal.deny("key-narrowing-none", None).await);
+    }
+
+    let mut keys: Vec<PlannedKey> = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let key_id = c.record.key_id.as_str();
+        // Item 2: backs a method by the node's own records, its public half
+        // the published one; one active record per method.
+        let backing = records
             .iter()
             .filter(|r| {
                 r.status == KeyStatus::Active
-                    && r.public_key == public_key
-                    && select_secret_kid(&did, &r.key_id, None).as_deref() == Some(kid)
+                    && select_secret_kid(&did, &r.key_id, None).as_deref() == Some(c.kid.as_str())
             })
-            .collect();
-        let [record] = backing.as_slice() else {
-            return Err(refusal.refuse("method-not-backed", Some(kid)).await);
-        };
-        let record = (*record).clone();
-        let key_id = record.key_id.as_str();
-
-        // Item 5 / VTI-CTX-034: an `attestation` or `update` role key is left
-        // out; any other never-exportable binding refuses. An unreadable
-        // custodian record reads as never-exportable (`role_keys::binding`).
-        match crate::operations::dids::role_keys::binding(deps.keys_ks, key_id).await {
-            Ok(Some(b)) if b.role == "attestation" || b.role == "update" => continue,
-            Ok(Some(b)) if b.export.never_exportable => {
-                return Err(refusal.refuse("never-exportable", Some(key_id)).await);
-            }
-            Ok(_) => {}
-            Err(_) => return Err(refusal.refuse("binding-unreadable", Some(key_id)).await),
+            .count();
+        let backs = backing == 1
+            && match &c.published {
+                Some(pk) => !pk.is_empty() && *pk == c.record.public_key,
+                // A staged role key, whose custodian record names this
+                // identity (checked when the candidate was taken).
+                None => crate::operations::dids::role_keys::binding(deps.keys_ks, key_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|b| b.did == log_did),
+            };
+        if !backs {
+            return Err(refusal.deny("method-not-backed", Some(key_id)).await);
         }
-        if record.effective_purpose() == Some(KeyPurpose::DidUpdate) {
-            return Err(refusal.refuse("update-key", Some(key_id)).await);
-        }
-        if record.context_id.as_deref() != Some(context_id) {
+        if c.record.context_id.as_deref() != Some(context_id) {
             return Err(refusal
-                .refuse("record-of-another-context", Some(key_id))
+                .deny("record-of-another-context", Some(key_id))
                 .await);
         }
-        // Item 3: derived, never generated or imported, at a path this
-        // context owns — the deepest base strictly above it is this one.
-        if record.origin != KeyOrigin::Derived {
-            return Err(refusal.refuse("not-derived", Some(key_id)).await);
+        // Item 3: derived, strictly under a base whose owning context is this
+        // one (VTI-CTX-037).
+        if c.record.origin != KeyOrigin::Derived {
+            return Err(refusal.deny("not-derived", Some(key_id)).await);
         }
-        let Ok(path) = vta_keys::custody::parse_path(&record.derivation_path) else {
-            return Err(refusal.refuse("path-unreadable", Some(key_id)).await);
+        let Ok(path) = vta_keys::custody::parse_path(&c.record.derivation_path) else {
+            return Err(refusal.deny("path-unreadable", Some(key_id)).await);
         };
         let owner = vta_keys::custody::owning_context(
             &path,
@@ -437,11 +839,11 @@ async fn release_held_log(
         );
         if owner != Some(context_id) {
             return Err(refusal
-                .refuse("path-outside-context-base", Some(key_id))
+                .deny("path-outside-context-base", Some(key_id))
                 .await);
         }
-        // Item 4: active (above) and in force — not held by a rotation, a
-        // retirement or a room's end.
+        // Item 4: in force — not held by a rotation, a retirement or a
+        // room's end.
         if crate::operations::key_custody::require_key_in_force(
             deps.keys_ks,
             deps.audit,
@@ -452,57 +854,82 @@ async fn release_held_log(
         .await
         .is_err()
         {
-            return Err(refusal.refuse("key-not-in-force", Some(key_id)).await);
+            return Err(refusal.deny("key-not-in-force", Some(key_id)).await);
         }
-        // Item 5: marked non-exportable at creation, or since.
-        if record.exportable == Some(false) {
-            return Err(refusal.refuse("non-exportable", Some(key_id)).await);
+        // Item 7: within the entry's key narrowing.
+        if !scope.allows(key_id) {
+            return Err(refusal.deny("key-outside-narrowing", Some(key_id)).await);
         }
-        // Item 5: not the log's update authority — the update keys in force,
-        // or once pre-rotation commits the next, the key whose hash it commits
-        // (a level-1 did:webvh without pre-rotation signs its log with
-        // `#key-0`).
-        let authority = if head.next_key_hashes.is_empty() {
-            head.active_update_keys.contains(&record.public_key)
-        } else {
-            match affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(
-                &record.public_key,
-            ) {
-                Ok(hash) => head.next_key_hashes.contains(&hash),
-                Err(_) => return Err(refusal.refuse("key-unhashable", Some(key_id)).await),
-            }
+        // Item 6: no identifier of the key is an ACL subject.
+        let Some(forms) = key_identifiers(&c.record) else {
+            return Err(refusal.deny("key-identifiers-unknown", Some(key_id)).await);
         };
-        if authority {
-            return Err(refusal.refuse("update-authority", Some(key_id)).await);
+        for form in forms {
+            match vti_common::acl::get_acl_entry(deps.acl_ks, &form).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Err(refusal.deny("key-is-acl-subject", Some(key_id)).await);
+                }
+                Err(_) => return Err(refusal.deny("acl-unreadable", Some(key_id)).await),
+            }
         }
-        // Item 6: the key is no ACL subject as its `did:key`.
-        match vti_common::acl::get_acl_entry(deps.acl_ks, &format!("did:key:{}", record.public_key))
-            .await
-        {
-            Ok(None) => {}
-            Ok(Some(_)) => return Err(refusal.refuse("key-is-acl-subject", Some(key_id)).await),
-            Err(_) => return Err(refusal.refuse("acl-unreadable", Some(key_id)).await),
-        }
-        cleared.push((kid.to_string(), record));
+        keys.push(PlannedKey {
+            kid: c.kid,
+            record: c.record,
+        });
     }
 
-    // 6. The holder of record, before any key is loaded (VTI-CTX-035).
-    let holder = crate::webvh_store::SecretsHolder::new(entry.entry_id.clone(), auth.did.clone());
-    if crate::webvh_store::mark_secrets_holder(deps.webvh_ks, &did, &holder)
+    Ok(ReleasePlan {
+        context_id: context_id.to_string(),
+        did,
+        entry_id: entry_id.to_string(),
+        binding: binding.to_string(),
+        keys,
+    })
+}
+
+/// Hand over `plan`'s keys to `auth`: record the entry as a holder of record
+/// of the DID, then load each key through the export door, each with its own
+/// row naming this authority, then one summary row with the key ids and the
+/// bundle's digest (VTI-CTX-035, VTI-CTX-036).
+///
+/// What this returns is the bundle **before** it is sealed: the 2.0 handler
+/// seals it, v3 to the request's `sealingKey` under `PinnedOnly`, and never
+/// sends it any other way (VTI-CTX-035).
+#[cfg(feature = "webvh")]
+pub async fn deliver(
+    deps: &ExportDeps<'_>,
+    auth: &AuthClaims,
+    plan: ReleasePlan,
+) -> Result<DidSecretsBundle, Refused> {
+    let refusal = Refusal {
+        deps,
+        auth,
+        context_id: &plan.context_id,
+        binding: &plan.binding,
+        entry: plan.entry_id.clone(),
+        holds: true,
+        did: Some(plan.did.clone()),
+        answer: String::new(),
+    };
+    let deny = |m: &str| Refused::PermissionDenied(m.to_string());
+
+    // The holder of record, by the entry, before any key is loaded
+    // (VTI-CTX-035), beside any other.
+    let holder = crate::webvh_store::SecretsHolder::new(plan.entry_id.clone(), auth.did.clone());
+    if crate::webvh_store::mark_secrets_holder(deps.webvh_ks, &plan.did, &holder)
         .await
         .is_err()
-        || (!cleared.is_empty()
-            && crate::webvh_store::mark_secrets_exported(deps.webvh_ks, &did, binding)
-                .await
-                .is_err())
     {
-        return Err(refusal.refuse("holder-of-record-unwritten", None).await);
+        refusal.record("holder-of-record-unwritten", None).await;
+        return Err(deny(
+            "vta/contexts/secrets: the release could not be recorded",
+        ));
     }
 
-    // 7. The release, each key through the export door with its own row.
-    let detail = format!("authority={AUTHORITY}; entry={}", refusal.entry);
-    let mut secrets: Vec<SecretEntry> = Vec::with_capacity(cleared.len());
-    for (kid, record) in &cleared {
+    let detail = format!("authority={AUTHORITY}; entry={}", plan.entry_id);
+    let mut secrets: Vec<SecretEntry> = Vec::with_capacity(plan.keys.len());
+    for key in &plan.keys {
         match super::keys::release_under_context_secrets_release(
             deps.keys_ks,
             deps.imported_ks,
@@ -510,58 +937,141 @@ async fn release_held_log(
             deps.engine,
             deps.audit,
             auth,
-            &record.key_id,
-            binding,
+            &key.record.key_id,
+            &plan.binding,
             &detail,
         )
         .await
         {
             Ok(secret) => secrets.push(SecretEntry {
-                key_id: kid.clone(),
+                key_id: key.kid.clone(),
                 key_type: secret.key_type,
                 private_key_multibase: secret.private_key_multibase,
             }),
             Err(_) => {
                 zeroize_all(&mut secrets);
-                return Err(refusal.refuse("release-failed", Some(&record.key_id)).await);
+                refusal
+                    .record("release-failed", Some(&key.record.key_id))
+                    .await;
+                return Err(deny("vta/contexts/secrets: the release failed"));
             }
         }
     }
 
-    // The summary row: the key ids released and the bundle's digest, never the
-    // material (VTI-CTX-036). Durable, as an export's row is.
-    let digest = bundle_digest(&did, &secrets);
+    // The summary row: the key ids released and the bundle's digest, never
+    // the material (VTI-CTX-036). Durable, as an export's row is.
+    let digest = bundle_digest(&plan.did, &secrets);
     let ids: Vec<&str> = secrets.iter().map(|s| s.key_id.as_str()).collect();
     let summary = format!(
-        "authority={AUTHORITY}; entry={}; did={did}; binding={binding}; keys={}; digest=sha256:{digest}",
-        refusal.entry,
+        "authority={AUTHORITY}; entry={}; did={}; binding={}; keys={}; digest=sha256:{digest}",
+        plan.entry_id,
+        plan.did,
+        plan.binding,
         ids.join(",")
     );
     if vta_audit::record_with_detail(
         deps.audit,
         "key.secret_export",
         &auth.did,
-        Some(&did),
+        Some(&plan.did),
         "success",
-        Some(binding),
-        Some(context_id),
+        Some(&plan.binding),
+        Some(&plan.context_id),
         Some(&summary),
     )
     .await
     .is_err()
     {
         zeroize_all(&mut secrets);
-        return Err(refusal.refuse("audit-unwritten", None).await);
+        refusal.record("audit-unwritten", None).await;
+        return Err(deny(
+            "vta/contexts/secrets: the release could not be audited",
+        ));
     }
     tracing::info!(
-        channel = binding,
-        context = %context_id,
-        %did,
+        channel = %plan.binding,
+        context = %plan.context_id,
+        did = %plan.did,
         keys = secrets.len(),
         authority = AUTHORITY,
         "context secrets released under context-secrets-release"
     );
-    Ok(DidSecretsBundle { did, secrets })
+    Ok(DidSecretsBundle {
+        did: plan.did,
+        secrets,
+    })
+}
+
+/// Remove every holder-of-record row a release under the capability made for
+/// an entry that no longer exists or no longer holds the capability
+/// (VTI-CTX-032), and alert: the keys released through it are still out, and
+/// should be rotated. Run by the storage thread beside the ACL sweep.
+pub async fn prune_holders(
+    acl_ks: &KeyspaceHandle,
+    webvh_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+) -> Result<(), AppError> {
+    #[cfg(feature = "webvh")]
+    {
+        use std::collections::BTreeSet;
+        let mut held_by: BTreeSet<String> = BTreeSet::new();
+        for (_, raw) in webvh_ks.prefix_iter_raw("secrets_holder:").await? {
+            if let Ok(h) = serde_json::from_slice::<crate::webvh_store::SecretsHolder>(&raw) {
+                held_by.insert(h.entry);
+            }
+        }
+        if held_by.is_empty() {
+            return Ok(());
+        }
+        // The entries that hold the capability now. An unreadable ACL row
+        // could be one of them: keep every record rather than remove one
+        // whose entry still stands.
+        let mut live: BTreeSet<String> = BTreeSet::new();
+        for (_, raw) in acl_ks.prefix_iter_raw("acl:").await? {
+            let Ok(entry) = serde_json::from_slice::<AclEntry>(&raw) else {
+                return Ok(());
+            };
+            if entry
+                .capabilities
+                .contains(&Capability::ContextSecretsRelease)
+                && let Some(id) = entry.entry_id
+            {
+                live.insert(id);
+            }
+        }
+        for entry in held_by.difference(&live) {
+            let dids = crate::webvh_store::remove_secrets_holder_entry(webvh_ks, entry).await?;
+            for did in dids {
+                tracing::warn!(
+                    security_alert = true,
+                    entry = %entry,
+                    %did,
+                    "an entry that took delivery of this DID's keys under context-secrets-release \
+                     is gone or lost the capability: its holder-of-record record is removed; \
+                     rotate the DID's keys (VTI-CTX-032)"
+                );
+                vta_audit::record_with_detail_best_effort(
+                    audit,
+                    "acl.context_secrets_release.holder_removed",
+                    "system:sweeper",
+                    Some(&did),
+                    "success",
+                    None,
+                    None,
+                    Some(&format!(
+                        "authority={AUTHORITY}; entry={entry}; did={did}; recommend=rotate"
+                    )),
+                )
+                .await;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "webvh"))]
+    {
+        let _ = (acl_ks, webvh_ks, audit);
+        Ok(())
+    }
 }
 
 #[cfg(feature = "webvh")]

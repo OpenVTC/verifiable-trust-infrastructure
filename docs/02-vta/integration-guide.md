@@ -363,30 +363,41 @@ or restate an admin's narrowing with `key-export` added
 
 The process that fetches a context's keys for a service often runs unattended
 on a host that faces the network, so it should hold least. The additive
-capability `context-secrets-release` (VTI-CTX-030 – VTI-CTX-036) lets an entry
-of any role fetch the keys of **one** context's DID through
-`vta/contexts/secrets`, without `key-export`:
+capability `context-secrets-release` (VTI-CTX-030 – VTI-CTX-037) lets an entry
+of any role fetch the keys of **one** context's DID, without `key-export`:
 
 ```sh
 pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
   --capabilities context-secrets-release
 ```
 
+> **Not served yet.** A release under the capability is answered only by
+> `vta/contexts/secrets` 2.0, which seals the keys to a key the request names.
+> Until this VTA serves 2.0, every request under the capability is refused;
+> 1.x, which carries keys in the clear, is always refused to it.
+
 - Granting it needs an unrestricted administrator, and it is held only by an
-  entry acting in exactly one context; a write that would widen that entry is
-  refused unless it drops the capability. It follows a rotation of the entry,
-  is never carried by a hand-off, and does not come back for a new entry of the
+  entry acting in exactly one context. A later change to that entry's act
+  scope, expiry, `stepUp` or key narrowing needs an unrestricted administrator
+  too, unless it drops the capability. It follows a rotation of the entry, is
+  never carried by a hand-off, and does not come back for a new entry of the
   same DID.
-- It releases only over TSP or DIDComm, never HTTPS, and only when every key of
-  the context's DID is one it may release: a `did:webvh` (or `did:scid`) whose
-  log this VTA holds, never a `did:key`; keys derived under the context's own
-  base (not a parent's, child's or sibling's); active, in force, exportable, not
-  the log's update authority, and neither the DID nor a key an ACL subject. A
-  level-2 identity's `attestation` and `update` keys are left out.
-- Every refusal is the same `permissionDenied`; the reason is in the audit trail
-  (`key.secret_export`, `denied`, `condition=…`). Every release is audited as an
-  export naming this authority, the key ids and the bundle's digest.
-- The entry's `stepUp` applies, and an approval rule on the task can add consent.
+- It serves only a context an administrator has given a durable DID: a
+  `did:webvh` (or `did:scid`) whose log this VTA holds, never a `did:key`, and
+  never the VTA's own DID. Released keys are derived under the context's own
+  base (not a parent's, child's or sibling's), in force, exportable, not the
+  log's update authority, within the entry's key narrowing, and no identifier
+  of the DID or a key is an ACL subject. `attestation` and `update` keys, and
+  revoked or retiring keys, are left out.
+- It is carried over TSP or DIDComm only, never HTTPS. The entry's `stepUp`
+  applies, and an approval rule on the task can add consent.
+- A refusal for a condition the capability adds is the same `permissionDenied`
+  whatever failed; the reason is in the audit trail (`key.secret_export`,
+  `denied`, `condition=…`). Every release is audited as an export naming this
+  authority, the entry, the key ids and the bundle's digest.
+- The entry is recorded as a holder of the DID's keys, so a later key change
+  waits for it. Removing the capability or the entry removes that record and
+  raises an alert recommending a rotation of the DID's keys.
 
 ## Alternative: REST API (Any Language)
 

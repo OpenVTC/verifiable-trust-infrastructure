@@ -1,11 +1,15 @@
-//! `vta/contexts/secrets/1.0` released under `context-secrets-release`
-//! (VTI-CTX-030 – VTI-CTX-036), against real identities: the grant, its one
-//! context, the derivation-base bound, the key conditions, the one refusal, the
-//! binding and the audit trail.
+//! `vta/contexts/secrets` under `context-secrets-release` (VTI-CTX-030 –
+//! VTI-CTX-037), against real identities: the grant, its one context, the
+//! derivation-base bound, the key conditions, the one refusal, the binding, the
+//! holder of record and the audit trail.
+//!
+//! 2.0 is not pinned yet, so the 2.0 path is driven through its authorization
+//! and delivery layers ([`authorize`], [`deliver`]); the 1.x route, which is
+//! served, refuses every request under the capability.
 
 use super::*;
 use crate::error::AppError;
-use crate::operations::context_secrets_release::AUTHORITY;
+use crate::operations::context_secrets_release::{AUTHORITY, RequestVersion, authorize, deliver};
 use crate::operations::export::{ExportDeps, get_context_secrets};
 use crate::operations::keys::ExportChannel;
 use vti_common::acl::Capability;
@@ -178,7 +182,25 @@ impl Rows {
     }
 }
 
-/// `get_context_secrets` for `context` as `auth`, auditing into a fresh [`Rows`].
+/// The caller's own `key-export` refusal: what every `permissionDenied` under
+/// the capability says (VTI-CTX-034).
+async fn answer(h: &H, auth: &AuthClaims) -> String {
+    match crate::operations::keys::ensure_may_export(&h.state.acl_ks, auth, "vta/contexts/secrets")
+        .await
+    {
+        Err(AppError::Forbidden(m)) => m,
+        other => panic!("the caller holds no key-export: {other:?}"),
+    }
+}
+
+fn ids_of(b: vta_sdk::did_secrets::DidSecretsBundle) -> Vec<String> {
+    let mut ids: Vec<String> = b.secrets.iter().map(|s| s.key_id.clone()).collect();
+    ids.sort();
+    ids
+}
+
+/// A 2.0 release of `context` to `auth` — [`authorize`] then [`deliver`], the
+/// layers the 2.0 handler calls — auditing into a fresh [`Rows`].
 async fn fetch_in(
     h: &H,
     auth: &AuthClaims,
@@ -189,13 +211,30 @@ async fn fetch_in(
     let sink: vta_audit::SharedAuditSink = rows.clone();
     let mut d = deps(h);
     d.audit = &sink;
-    let out = get_context_secrets(&d, auth, context, channel)
+    let answer = answer(h, auth).await;
+    let out = async {
+        let plan = authorize(&d, auth, context, channel, RequestVersion::V2, answer).await?;
+        deliver(&d, auth, plan).await
+    }
+    .await
+    .map_err(AppError::from)
+    .map(ids_of);
+    (out, rows)
+}
+
+/// `vta/contexts/secrets` 1.x (`get_context_secrets`), auditing into a fresh
+/// [`Rows`].
+async fn fetch_v1(
+    h: &H,
+    auth: &AuthClaims,
+) -> (Result<Vec<String>, AppError>, std::sync::Arc<Rows>) {
+    let rows = std::sync::Arc::new(Rows::default());
+    let sink: vta_audit::SharedAuditSink = rows.clone();
+    let mut d = deps(h);
+    d.audit = &sink;
+    let out = get_context_secrets(&d, auth, CONTEXT, ExportChannel::EndToEnd("didcomm"))
         .await
-        .map(|b| {
-            let mut ids: Vec<String> = b.secrets.iter().map(|s| s.key_id.clone()).collect();
-            ids.sort();
-            ids
-        });
+        .map(ids_of);
     (out, rows)
 }
 
@@ -214,22 +253,32 @@ async fn assert_refused(
     let (out, rows) = out;
     // The answer a caller without the capability receives: the caller's own
     // `key-export` refusal, whatever failed (VTI-CTX-034).
-    let want = match crate::operations::keys::ensure_may_export(
-        &h.state.acl_ks,
-        auth,
-        "vta/contexts/secrets",
-    )
-    .await
-    {
-        Err(AppError::Forbidden(m)) => m,
-        other => panic!("the caller holds no key-export: {other:?}"),
-    };
+    let want = answer(h, auth).await;
     match out {
         Err(AppError::Forbidden(m)) => {
             assert_eq!(m, want, "one answer for every refusal");
             assert!(!m.contains(condition), "the answer names no condition");
         }
         other => panic!("expected the uniform refusal ({condition}), got {other:?}"),
+    }
+    assert!(
+        rows.released().await.is_empty(),
+        "{condition}: nothing released"
+    );
+    assert_eq!(rows.condition().await, condition);
+}
+
+/// One of the task's own refusals, said only to an entitled entry
+/// (VTI-CTX-034 item 3), with nothing released and the reason audited.
+async fn assert_task(
+    out: (Result<Vec<String>, AppError>, std::sync::Arc<Rows>),
+    condition: &str,
+    is_code: impl FnOnce(&AppError) -> bool,
+) {
+    let (out, rows) = out;
+    match out {
+        Err(e) => assert!(is_code(&e), "{condition}: {e:?}"),
+        Ok(ids) => panic!("expected the task's refusal ({condition}), got {ids:?}"),
     }
     assert!(
         rows.released().await.is_empty(),
@@ -339,12 +388,20 @@ async fn vti_ctx_030_the_holder_gets_the_dids_keys_and_every_row_names_the_autho
     assert!(summary.2.contains(&format!("did={did}")), "{}", summary.2);
     assert!(summary.2.contains("binding=didcomm"), "{}", summary.2);
     assert!(summary.2.contains(&want.join(",")), "{}", summary.2);
-    // VTI-CTX-035: the holder of record is the entry's subject, written first.
-    let recorded = crate::webvh_store::secrets_holder(&h.state.webvh_ks, &did)
+    // VTI-CTX-035: the holder of record is the entry, by its id, beside any
+    // other holder.
+    let entry_id = vti_common::acl::get_acl_entry(&h.state.acl_ks, HOLDER)
         .await
         .unwrap()
-        .expect("a holder of record");
-    assert_eq!(recorded.subject, HOLDER);
+        .unwrap()
+        .entry_id
+        .unwrap();
+    let recorded = crate::webvh_store::secrets_holders(&h.state.webvh_ks, &did)
+        .await
+        .unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].entry, entry_id);
+    assert_eq!(recorded[0].subject, HOLDER);
 }
 
 /// VTI-CTX-034: an `attestation` or `update` key of a level-2 identity is left
@@ -354,7 +411,7 @@ async fn vti_ctx_034_a_level_2_identitys_attestation_and_update_keys_are_left_ou
     let h = H::new().await;
     let (did, _) = h.create(&Caller::super_admin()).await;
     let holder = holder_of(&h, &did).await;
-    let (admin, _) = fetch(&h, &Caller::super_admin().auth).await;
+    let (admin, _) = fetch_v1(&h, &Caller::super_admin().auth).await;
     let admin = admin.unwrap();
     let (out, rows) = fetch(&h, &holder).await;
     assert!(!admin.is_empty());
@@ -609,61 +666,161 @@ async fn vti_ctx_036_the_entrys_step_up_applies() {
     assert_eq!(out.unwrap().len(), 2);
 }
 
+// ── the task's own refusals (VTI-CTX-034 item 3) ────────────────────────────
+
+/// A context with no DID: the task's `failedPrecondition`, to an entitled entry.
+#[tokio::test]
+async fn vti_ctx_034_a_context_without_a_did_is_failed_precondition() {
+    let h = H::new().await;
+    entry(
+        &h,
+        HOLDER,
+        &[CONTEXT],
+        vec![Capability::ContextSecretsRelease],
+    )
+    .await
+    .unwrap();
+    let auth = auth_as(HOLDER, Role::Initiator, &[CONTEXT]);
+    assert_task(fetch(&h, &auth).await, "context-has-no-did", |e| {
+        matches!(e, AppError::Validation(_))
+    })
+    .await;
+}
+
+/// A DID with no key in force (none held for it here): `failedPrecondition`,
+/// said before any condition of the capability.
+#[tokio::test]
+async fn vti_ctx_034_a_did_with_no_key_held_is_failed_precondition() {
+    let h = H::new().await;
+    let holder = holder_of(&h, "did:peer:2.Vz6Mkabc").await;
+    assert_task(fetch(&h, &holder).await, "every-key-withdrawn", |e| {
+        matches!(e, AppError::Validation(_))
+    })
+    .await;
+}
+
+/// Item 5: a key marked non-exportable is `notReleasable`, refusing the whole
+/// request — never left out.
+#[tokio::test]
+async fn vti_ctx_033_a_non_exportable_key_is_not_releasable() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    edit_key(&h, &vm(&did, "key-1"), |k| k.exportable = Some(false)).await;
+    assert_task(fetch(&h, &holder).await, "non-exportable", |e| {
+        matches!(e, AppError::Conflict(_))
+    })
+    .await;
+}
+
+/// Item 5: a level-1 DID without pre-rotation signs its log with `#key-0`, its
+/// update authority: `notReleasable`, while an administrator holding
+/// `key-export` is unaffected.
+#[tokio::test]
+async fn vti_ctx_033_the_logs_update_authority_is_not_releasable() {
+    let h = H::new().await;
+    let did = level1(&h, 0).await;
+    let holder = holder_of(&h, &did).await;
+    assert_task(fetch(&h, &holder).await, "update-authority", |e| {
+        matches!(e, AppError::Conflict(_))
+    })
+    .await;
+    let (admin, _) = fetch_v1(&h, &Caller::super_admin().auth).await;
+    assert_eq!(admin.unwrap(), vec![vm(&did, "key-0"), vm(&did, "key-1")]);
+}
+
 // ── the DID (VTI-CTX-033 items 1, 6) ────────────────────────────────────────
 
-/// A `did:key` context DID is never released under the capability.
+/// Item 1: a `did:key` context DID is never released under the capability,
+/// even with a key record of its own.
 #[tokio::test]
 async fn vti_ctx_033_a_did_key_did_is_refused() {
     let h = H::new().await;
     let did = level1(&h, 1).await;
-    let k = key(&h, &vm(&did, "key-0")).await;
-    let holder = holder_of(&h, &format!("did:key:{}", k.public_key)).await;
+    let mut k = key(&h, &vm(&did, "key-0")).await;
+    let did_key = format!("did:key:{}", k.public_key);
+    k.key_id = format!("{did_key}#{}", k.public_key);
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&k.key_id), &k)
+        .await
+        .unwrap();
+    let holder = holder_of(&h, &did_key).await;
     assert_refused(&h, &holder, fetch(&h, &holder).await, "did-key").await;
 }
 
-/// Any other method this node holds no log for is refused.
+/// Item 1: the DID the node presents as itself is never released, even when
+/// another context records it.
 #[tokio::test]
-async fn vti_ctx_033_a_did_of_another_method_is_refused() {
+async fn vti_ctx_033_the_nodes_own_did_is_refused() {
     let h = H::new().await;
-    let holder = holder_of(&h, "did:peer:2.Vz6Mkabc").await;
-    assert_refused(
-        &h,
-        &holder,
-        fetch(&h, &holder).await,
-        "method-not-node-owned-durable",
-    )
-    .await;
+    let did = level1(&h, 1).await;
+    let mut own = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap();
+    own.id = "vta".into();
+    own.base_path = "m/26'/2'/900'".into();
+    own.did = Some(did.clone());
+    crate::contexts::store_context(&h.state.contexts_ks, &own)
+        .await
+        .unwrap();
+    let holder = holder_of(&h, &did).await;
+    assert_refused(&h, &holder, fetch(&h, &holder).await, "node-own-did").await;
 }
 
-/// The DID, under any name it is known by, an ACL subject: refused.
+/// Item 6: the DID, under any identifier the set names — itself, its bare
+/// `did:webvh` form, its `did:web` form, an `alsoKnownAs` — an ACL subject:
+/// refused.
 #[tokio::test]
 async fn vti_ctx_033_a_did_that_is_an_acl_subject_is_refused() {
-    for alias in [false, true] {
+    for form in ["did", "bare", "web"] {
         let h = H::new().await;
         let did = level1(&h, 1).await;
         let holder = holder_of(&h, &did).await;
-        let subject = if alias {
-            vta_sdk::did_scid::scid_forms(&did).unwrap().0
-        } else {
-            did.clone()
+        let subject = match form {
+            "did" => did.clone(),
+            "bare" => vta_sdk::did_scid::scid_forms(&did).unwrap().0,
+            _ => {
+                let rest = did.strip_prefix("did:webvh:").unwrap();
+                format!("did:web:{}", rest.split_once(':').unwrap().1)
+            }
         };
         acl_subject(&h, &subject).await;
         assert_refused(&h, &holder, fetch(&h, &holder).await, "did-is-acl-subject").await;
     }
 }
 
-// ── the keys (VTI-CTX-033 items 2 – 6) ──────────────────────────────────────
+// ── the keys (VTI-CTX-033 items 2 – 7) ──────────────────────────────────────
 
-/// Item 6: a key that is an ACL subject as its `did:key` refuses the whole
-/// request, with no row for a key before it.
+/// Item 6: a key that is an ACL subject under any identifier of the set — its
+/// `did:key`, its `did:peer:0` or its `did:jwk` — refuses the whole request,
+/// with no row for a key before it.
 #[tokio::test]
 async fn vti_ctx_033_a_key_that_is_an_acl_subject_is_refused() {
     let h = H::new().await;
     let did = level1(&h, 1).await;
-    let holder = holder_of(&h, &did).await;
-    let k = key(&h, &vm(&did, "key-1")).await;
-    acl_subject(&h, &format!("did:key:{}", k.public_key)).await;
-    assert_refused(&h, &holder, fetch(&h, &holder).await, "key-is-acl-subject").await;
+    let k = key(&h, &vm(&did, "key-0")).await;
+    let forms = crate::operations::context_secrets_release::key_identifiers(&k).unwrap();
+    for prefix in ["did:key:", "did:peer:0", "did:jwk:"] {
+        assert!(
+            forms.iter().any(|f| f.starts_with(prefix)),
+            "{prefix}: {forms:?}"
+        );
+    }
+    for prefix in ["did:key:", "did:peer:0", "did:jwk:"] {
+        let h = H::new().await;
+        let did = level1(&h, 1).await;
+        let holder = holder_of(&h, &did).await;
+        let k = key(&h, &vm(&did, "key-1")).await;
+        let form = crate::operations::context_secrets_release::key_identifiers(&k)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.starts_with(prefix))
+            .unwrap();
+        acl_subject(&h, &form).await;
+        assert_refused(&h, &holder, fetch(&h, &holder).await, "key-is-acl-subject").await;
+    }
 }
 
 /// Item 3, the key-copy record (review M1): a record of the context naming a
@@ -671,21 +828,17 @@ async fn vti_ctx_033_a_key_that_is_an_acl_subject_is_refused() {
 /// never released, whatever else it states.
 #[tokio::test]
 async fn vti_ctx_033_a_record_naming_a_path_outside_the_contexts_own_base_is_refused() {
-    for (case, path) in [
-        ("sibling", None),
-        ("descendant", Some(true)),
-        ("unowned", Some(false)),
-    ] {
+    for case in ["sibling", "descendant", "unowned"] {
         let h = H::new().await;
         let did = level1(&h, 1).await;
         let holder = holder_of(&h, &did).await;
-        let foreign = match path {
-            None => format!("{}/0'", add_context(&h, "sibling", false).await),
-            Some(true) => format!(
+        let foreign = match case {
+            "sibling" => format!("{}/0'", add_context(&h, "sibling", false).await),
+            "descendant" => format!(
                 "{}/0'",
                 add_context(&h, &format!("{CONTEXT}/sub"), true).await
             ),
-            Some(false) => "m/26'/2'/999'/0'".to_string(),
+            _ => "m/26'/2'/999'/0'".to_string(),
         };
         edit_key(&h, &vm(&did, "key-1"), |k| k.derivation_path = foreign).await;
         assert_refused(
@@ -695,8 +848,22 @@ async fn vti_ctx_033_a_record_naming_a_path_outside_the_contexts_own_base_is_ref
             "path-outside-context-base",
         )
         .await;
-        let _ = case;
     }
+}
+
+/// VTI-CTX-037: a context row this build cannot read refuses the release: the
+/// owning-context check never runs over a listing short of a context.
+#[tokio::test]
+async fn vti_ctx_037_an_unreadable_context_row_refuses() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    h.state
+        .contexts_ks
+        .insert_raw("ctx:broken".to_string(), b"not json".to_vec())
+        .await
+        .unwrap();
+    assert_refused(&h, &holder, fetch(&h, &holder).await, "contexts-unreadable").await;
 }
 
 /// Item 3: material that is not derived — here imported — is never released.
@@ -712,10 +879,10 @@ async fn vti_ctx_033_an_imported_key_is_refused() {
     assert_refused(&h, &holder, fetch(&h, &holder).await, "not-derived").await;
 }
 
-/// Item 4: a revoked (retired) key backs no method, and refuses the request;
-/// so does a key a retirement holds out of use.
+/// Item 4, VTI-CTX-034: a revoked key, and a key a pending retirement holds
+/// (retiring), are left out without refusing; the rest is released.
 #[tokio::test]
-async fn vti_ctx_033_a_retired_or_revoked_key_is_refused() {
+async fn vti_ctx_034_revoked_and_retiring_keys_are_left_out() {
     let h = H::new().await;
     let did = level1(&h, 1).await;
     let holder = holder_of(&h, &did).await;
@@ -723,7 +890,8 @@ async fn vti_ctx_033_a_retired_or_revoked_key_is_refused() {
         k.status = vta_sdk::keys::KeyStatus::Revoked;
     })
     .await;
-    assert_refused(&h, &holder, fetch(&h, &holder).await, "method-not-backed").await;
+    let (out, _) = fetch(&h, &holder).await;
+    assert_eq!(out.unwrap(), vec![vm(&did, "key-0")]);
 
     let h = H::new().await;
     let did = level1(&h, 1).await;
@@ -740,30 +908,8 @@ async fn vti_ctx_033_a_retired_or_revoked_key_is_refused() {
         )
         .await
         .unwrap();
-    assert_refused(&h, &holder, fetch(&h, &holder).await, "key-not-in-force").await;
-}
-
-/// Item 5: a key marked non-exportable is never released.
-#[tokio::test]
-async fn vti_ctx_033_a_non_exportable_key_is_refused() {
-    let h = H::new().await;
-    let did = level1(&h, 1).await;
-    let holder = holder_of(&h, &did).await;
-    edit_key(&h, &vm(&did, "key-1"), |k| k.exportable = Some(false)).await;
-    assert_refused(&h, &holder, fetch(&h, &holder).await, "non-exportable").await;
-}
-
-/// Item 5: a level-1 DID without pre-rotation signs its log with `#key-0`, its
-/// update authority: refused, while an administrator holding `key-export` is
-/// unaffected.
-#[tokio::test]
-async fn vti_ctx_033_the_logs_update_authority_is_refused() {
-    let h = H::new().await;
-    let did = level1(&h, 0).await;
-    let holder = holder_of(&h, &did).await;
-    assert_refused(&h, &holder, fetch(&h, &holder).await, "update-authority").await;
-    let (admin, _) = fetch(&h, &Caller::super_admin().auth).await;
-    assert_eq!(admin.unwrap(), vec![vm(&did, "key-0"), vm(&did, "key-1")]);
+    let (out, _) = fetch(&h, &holder).await;
+    assert_eq!(out.unwrap(), vec![vm(&did, "key-0")]);
 }
 
 /// Item 2: a record naming the method's id with material other than the
@@ -778,20 +924,174 @@ async fn vti_ctx_033_a_record_whose_public_key_is_not_the_published_one_is_refus
     assert_refused(&h, &holder, fetch(&h, &holder).await, "method-not-backed").await;
 }
 
+/// Item 7: the entry's key narrowing applies; `none` releases nothing, and a
+/// narrowing short of a key refuses.
+#[tokio::test]
+async fn vti_ctx_033_the_entrys_key_narrowing_applies() {
+    for (case, keys) in [("none", vec![]), ("short", vec!["key-0"])] {
+        let h = H::new().await;
+        let did = level1(&h, 1).await;
+        set_context_did(&h, &did).await;
+        let allowed = keys.iter().map(|k| vm(&did, k)).collect();
+        let mut e = crate::acl::AclEntry::new(HOLDER, Role::Initiator, "did:key:zRoot")
+            .with_contexts(vec![CONTEXT.into()])
+            .with_capabilities(vec![Capability::ContextSecretsRelease]);
+        e.allowed_keys = Some(allowed);
+        vti_common::acl::store_acl_entry(&h.state.acl_ks, &e)
+            .await
+            .unwrap();
+        let auth = auth_as(HOLDER, Role::Initiator, &[CONTEXT]);
+        let condition = if case == "none" {
+            "key-narrowing-none"
+        } else {
+            "key-outside-narrowing"
+        };
+        assert_refused(&h, &auth, fetch(&h, &auth).await, condition).await;
+    }
+}
+
+// ── the holder of record (VTI-CTX-035, VTI-CTX-032) ─────────────────────────
+
+/// The entry is recorded beside any other holder, and removed — alone — once
+/// the entry or the capability is gone.
+#[tokio::test]
+async fn vti_ctx_032_the_holder_of_record_goes_with_the_entry_or_the_capability() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    // Another holder, recorded by another entry's delivery.
+    crate::webvh_store::mark_secrets_holder(
+        &h.state.webvh_ks,
+        &did,
+        &crate::webvh_store::SecretsHolder::new("other-entry", "did:key:zOther"),
+    )
+    .await
+    .unwrap();
+    fetch(&h, &holder).await.0.unwrap();
+    let held = crate::webvh_store::secrets_holders(&h.state.webvh_ks, &did)
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 2, "{held:?}");
+
+    // The capability removed: only this entry's record goes.
+    vti_common::acl::modify_acl_entry(&h.state.acl_ks, HOLDER, |e| {
+        e.capabilities.clear();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    crate::operations::context_secrets_release::prune_holders(
+        &h.state.acl_ks,
+        &h.state.webvh_ks,
+        &h.state.audit_sink,
+    )
+    .await
+    .unwrap();
+    let held = crate::webvh_store::secrets_holders(&h.state.webvh_ks, &did)
+        .await
+        .unwrap();
+    // "other-entry" is no live holder of the capability either, so it goes too
+    // — it stands for a removed entry here; a record a `key-export` delivery
+    // made is another marker (`secrets_exported`) and is never touched.
+    assert!(held.is_empty(), "{held:?}");
+}
+
+/// A capability release is evidenced to the held-key guard by its holder of
+/// record alone: once that is removed, its audit rows do not hold the DID.
+#[tokio::test]
+async fn vti_ctx_032_a_removed_holder_no_longer_holds_the_did() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    // Audit into the real sink, so the guard's fallback reads the rows.
+    let d = deps(&h);
+    let plan = authorize(
+        &d,
+        &holder,
+        CONTEXT,
+        ExportChannel::EndToEnd("didcomm"),
+        RequestVersion::V2,
+        answer(&h, &holder).await,
+    )
+    .await
+    .unwrap();
+    deliver(&d, &holder, plan).await.unwrap();
+    let stores =
+        crate::operations::did_webvh::holder_guard::GuardStores::from_app_state(&h.state, None);
+    assert!(
+        crate::operations::did_webvh::holder_guard::holding(stores, &did, &did)
+            .await
+            .unwrap()
+            .is_held()
+    );
+    vti_common::acl::delete_acl_entry(&h.state.acl_ks, HOLDER)
+        .await
+        .unwrap();
+    crate::operations::context_secrets_release::prune_holders(
+        &h.state.acl_ks,
+        &h.state.webvh_ks,
+        &h.state.audit_sink,
+    )
+    .await
+    .unwrap();
+    let stores =
+        crate::operations::did_webvh::holder_guard::GuardStores::from_app_state(&h.state, None);
+    let holding = crate::operations::did_webvh::holder_guard::holding(stores, &did, &did)
+        .await
+        .unwrap();
+    assert!(!holding.is_held(), "{holding:?}");
+}
+
+/// VTI-CTX-031 item 2: a change to the entry's act scope, expiry, `stepUp` or
+/// key narrowing needs unrestricted act authority unless it drops the
+/// capability.
+#[test]
+fn vti_ctx_031_a_change_to_the_holders_entry_is_held_to_the_grants_authority() {
+    use crate::operations::acl::require_context_secrets_release_change_authority as check;
+    let before = crate::acl::AclEntry::new(HOLDER, Role::Initiator, "did:key:zRoot")
+        .with_contexts(vec![CONTEXT.into()])
+        .with_capabilities(vec![Capability::ContextSecretsRelease])
+        .with_expires_at(Some(100));
+    let admin = Caller::context_admin().auth;
+    let root = Caller::super_admin().auth;
+    let changes: Vec<Box<dyn Fn(&mut crate::acl::AclEntry)>> = vec![
+        Box::new(|e| e.allowed_contexts = vec!["other".into()]),
+        Box::new(|e| e.expires_at = Some(200)),
+        Box::new(|e| e.expires_at = None),
+        Box::new(|e| e.step_up_require = Some(vti_common::auth::step_up::StepUpMode::SelfApprove)),
+    ];
+    for change in &changes {
+        let mut after = before.clone();
+        change(&mut after);
+        assert!(check(&admin, &before, &after).is_err());
+        assert!(check(&root, &before, &after).is_ok());
+        // Dropping the capability in the same change is not refused here.
+        after.capabilities.clear();
+        assert!(check(&admin, &before, &after).is_ok());
+    }
+    // A shorter expiry narrows: not refused.
+    let mut after = before.clone();
+    after.expires_at = Some(50);
+    assert!(check(&admin, &before, &after).is_ok());
+}
+
 // ── the route ───────────────────────────────────────────────────────────────
 
-/// The Trust Task route end to end (`dispatch_trust_task_core`: schema, proof,
-/// the policy gate, then `handle_secrets`) serves an `Initiator` holding the
-/// capability over an end-to-end binding, and refuses HTTPS with
-/// `permissionDenied` saying nothing about why.
+/// 1.x carries keys in the clear, so under the capability it is refused on
+/// every binding (VTI-CTX-030 item 2): `get_context_secrets` with the one
+/// answer, and the route end to end (`dispatch_trust_task_core`: schema,
+/// proof, the policy gate, then `handle_secrets`) with `permissionDenied`
+/// saying nothing about why.
 #[tokio::test]
-async fn vti_ctx_035_the_route_serves_end_to_end_and_refuses_https() {
+async fn vti_ctx_030_version_1x_is_refused_to_the_capability() {
     use crate::trust_tasks::transport::TransportConfidentiality as C;
     let h = H::new().await;
     let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    assert_refused(&h, &holder, fetch_v1(&h, &holder).await, "version-1x").await;
+
     let sk = SigningKey::from_bytes(&[0x74; 32]);
     let subject = did_key(&sk).0;
-    set_context_did(&h, &did).await;
     entry(
         &h,
         &subject,
@@ -853,16 +1153,10 @@ async fn vti_ctx_035_the_route_serves_end_to_end_and_refuses_https() {
         }
     };
 
-    let ok = route(C::EndToEnd).await;
-    let ids: Vec<&str> = ok["payload"]["secrets"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{ok}"))
-        .iter()
-        .map(|e| e["keyId"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, vec![vm(&did, "key-0"), vm(&did, "key-1")]);
-
-    let refused = route(C::HopByHop).await;
-    assert_eq!(refused["payload"]["code"], "permissionDenied", "{refused}");
-    assert!(!refused.to_string().contains("binding"), "{refused}");
+    for confidentiality in [C::EndToEnd, C::HopByHop] {
+        let refused = route(confidentiality).await;
+        assert_eq!(refused["payload"]["code"], "permissionDenied", "{refused}");
+        assert!(!refused.to_string().contains("version"), "{refused}");
+        assert!(refused["payload"].get("secrets").is_none(), "{refused}");
+    }
 }

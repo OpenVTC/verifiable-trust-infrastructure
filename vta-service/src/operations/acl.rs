@@ -1717,6 +1717,9 @@ async fn update_acl_as(
         validate_role_assignment(auth, &entry.role)?;
         validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
         validate_within_caller(auth, &me, &entry)?;
+        // A change to an entry holding `context-secrets-release` that alters
+        // what the grant was decided over is a new grant (VTI-CTX-031 item 2).
+        require_context_secrets_release_change_authority(auth, &before, &entry)?;
         // Whoever writes the grantee's entry must hold sign-attestation for
         // every grant it goes on carrying (VTI-ACL-053, VTI-ACL-112).
         super::attestation_grants::require_rewriter_holds_every_grant(
@@ -1802,6 +1805,55 @@ async fn update_acl_as(
     audit_context_secrets_release_change(audit, auth, Some(&landed_over), Some(&entry), channel)
         .await;
     Ok(to_result_body(&entry))
+}
+
+/// Refuse a change to an entry that holds `context-secrets-release` before and
+/// after it, unless made under unrestricted act authority, where the change
+/// alters the entry's act scope (another single context included), extends or
+/// removes its expiry, changes or removes its `stepUp`, or widens its key
+/// narrowing (VTI-CTX-031 item 2): the person who granted it decided over one
+/// context, one expiry and one step-up requirement. A change removing the
+/// capability in the same write is not refused here. Consent, where a rule
+/// requires it, is the policy gate's, as for the grant (VTI-CTX-032).
+pub(crate) fn require_context_secrets_release_change_authority(
+    auth: &AuthClaims,
+    before: &AclEntry,
+    after: &AclEntry,
+) -> Result<(), AppError> {
+    let holds = |e: &AclEntry| e.capabilities.contains(&Capability::ContextSecretsRelease);
+    if !holds(before) || !holds(after) || auth.is_super_admin() {
+        return Ok(());
+    }
+    let mut changed: Vec<&str> = Vec::new();
+    if before.allowed_contexts != after.allowed_contexts {
+        changed.push("act scope");
+    }
+    match (before.expires_at, after.expires_at) {
+        (Some(_), None) => changed.push("expiry removed"),
+        (Some(a), Some(b)) if b > a => changed.push("expiry extended"),
+        (None, Some(_)) | (None, None) | (Some(_), Some(_)) => {}
+    }
+    if before.step_up_require != after.step_up_require {
+        changed.push("stepUp");
+    }
+    let widened = match (&before.allowed_keys, &after.allowed_keys) {
+        (Some(_), None) => true,
+        (Some(b), Some(a)) => !a.is_subset(b),
+        (None, _) => false,
+    };
+    if widened {
+        changed.push("key narrowing widened");
+    }
+    if before.did != after.did {
+        changed.push("subject");
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(format!(
+        "this entry holds context-secrets-release, and a change to its {} is a new grant of it,          which needs unrestricted act authority (VTI-CTX-031 item 2); remove the capability in          the same change, or have an unrestricted administrator make it",
+        changed.join(", ")
+    )))
 }
 
 /// Audit a grant or removal of `context-secrets-release` by `granter` between

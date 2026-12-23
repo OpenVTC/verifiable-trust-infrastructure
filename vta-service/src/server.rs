@@ -1645,6 +1645,9 @@ pub async fn run_with(
         // The provisioning answer sweep spends an expired answer's nonce
         // before it drops the answer (#3387 review, L3).
         let storage_sealed_nonces_ks = store.keyspace(crate::keyspaces::SEALED_NONCES)?;
+        // Holder-of-record rows of an entry the ACL sweep removed go with it
+        // (VTI-CTX-032).
+        let storage_webvh_ks = store.keyspace(crate::keyspaces::WEBVH)?;
         let storage_notifications_ks = store.keyspace(crate::keyspaces::NOTIFICATIONS)?;
         let storage_notifications_retain_days = config.notifications.retain_lapsed_days;
         let storage_room_groups_ks = store.keyspace(crate::keyspaces::ROOM_GROUPS)?;
@@ -2430,6 +2433,7 @@ pub async fn run_with(
                     storage_dids_plans_ks,
                     storage_keys_ks,
                     storage_sealed_nonces_ks,
+                    storage_webvh_ks,
                     storage_notifications_ks,
                     storage_notifications_retain_days,
                     storage_room_groups_ks,
@@ -2646,6 +2650,7 @@ fn run_storage_thread(
     dids_plans_ks: KeyspaceHandle,
     keys_ks: KeyspaceHandle,
     #[cfg_attr(not(feature = "webvh"), allow(unused_variables))] sealed_nonces_ks: KeyspaceHandle,
+    webvh_ks: KeyspaceHandle,
     notifications_ks: KeyspaceHandle,
     notifications_retain_days: u32,
     room_groups_ks: KeyspaceHandle,
@@ -2716,6 +2721,19 @@ fn run_storage_thread(
                             crate::acl_sweeper::sweep_expired(&acl_ks, &audit_sink).await
                         {
                             warn!("acl sweeper error: {e}");
+                        }
+                        // A holder of record a release under
+                        // `context-secrets-release` recorded goes with its
+                        // entry or its capability, whichever way that went
+                        // (VTI-CTX-032).
+                        if let Err(e) = crate::operations::context_secrets_release::prune_holders(
+                            &acl_ks,
+                            &webvh_ks,
+                            &audit_sink,
+                        )
+                        .await
+                        {
+                            warn!("holder-of-record prune error: {e}");
                         }
                         // Prune expired pending consents (never answered) and
                         // lapsed grants, so the consent keyspace can't grow

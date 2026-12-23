@@ -280,51 +280,109 @@ pub async fn mark_secrets_exported(
     ks.insert_raw(key, channel.as_bytes().to_vec()).await
 }
 
-fn secrets_holder_key(did: &str) -> String {
-    format!("secrets_holder:{did}")
+fn secrets_holder_prefix(did: &str) -> String {
+    format!("secrets_holder:{did}\0")
 }
 
-/// The DID's holder of record (VTI-KEY-227) as `vta/contexts/secrets` records
-/// it for a release under `context-secrets-release` (VTI-CTX-035): the entry
-/// that released the keys, and its subject when it did.
+fn secrets_holder_key(did: &str, entry: &str) -> String {
+    format!("{}{entry}", secrets_holder_prefix(did))
+}
+
+/// One holder of record (VTI-KEY-227) of a DID's keys, recorded **by the
+/// access control entry** through which it took delivery under
+/// `context-secrets-release` (VTI-CTX-035): the entry's `entryId`, and its
+/// subject when it did. One row per (DID, entry), added beside any other
+/// holder and never in place of one, and removed only with that entry or its
+/// capability (VTI-CTX-032).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct SecretsHolder {
-    /// The releasing entry's `entryId`, when it carries one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry: Option<String>,
-    /// The entry's subject when it released the keys.
+    /// The releasing entry's `entryId`.
+    pub entry: String,
+    /// The entry's subject when it took delivery.
     pub subject: String,
 }
 
 impl SecretsHolder {
-    /// The holder `entry` (its `entryId`, when it has one) with `subject`.
-    pub fn new(entry: Option<String>, subject: impl Into<String>) -> Self {
+    /// The holder `entry` (its `entryId`) with `subject`.
+    pub fn new(entry: impl Into<String>, subject: impl Into<String>) -> Self {
         Self {
-            entry,
+            entry: entry.into(),
             subject: subject.into(),
         }
     }
 }
 
-/// Record `holder` as `did`'s holder of record, replacing any earlier one.
+/// Record `holder` as a holder of record of `did`, beside any others.
 /// Written before the keys leave (VTI-CTX-035): a failed write refuses the
-/// release.
+/// release. Writing it again for the same entry changes nothing.
 pub async fn mark_secrets_holder(
     ks: &KeyspaceHandle,
     did: &str,
     holder: &SecretsHolder,
 ) -> Result<(), AppError> {
-    ks.insert(secrets_holder_key(did), holder).await
+    ks.insert(secrets_holder_key(did, &holder.entry), holder)
+        .await
 }
 
-/// `did`'s holder of record, as [`mark_secrets_holder`] last wrote it.
-pub async fn secrets_holder(
+/// Every holder of record of `did` that a release under
+/// `context-secrets-release` recorded, in entry order. An unreadable row is an
+/// error, never "no holder".
+pub async fn secrets_holders(
     ks: &KeyspaceHandle,
     did: &str,
-) -> Result<Option<SecretsHolder>, AppError> {
-    ks.get(secrets_holder_key(did)).await
+) -> Result<Vec<SecretsHolder>, AppError> {
+    let mut out = Vec::new();
+    for (_, raw) in ks.prefix_iter_raw(secrets_holder_prefix(did)).await? {
+        out.push(serde_json::from_slice(&raw)?);
+    }
+    Ok(out)
+}
+
+/// Whether `entry` is recorded as a holder of record of `did`.
+pub async fn is_secrets_holder(
+    ks: &KeyspaceHandle,
+    did: &str,
+    entry: &str,
+) -> Result<bool, AppError> {
+    Ok(ks.get_raw(secrets_holder_key(did, entry)).await?.is_some())
+}
+
+/// Remove every holder-of-record row `entry` holds, whatever the DID: called
+/// when the entry, or its `context-secrets-release`, is removed (VTI-CTX-032).
+/// Only these rows go; a marker any other delivery wrote stays. Returns the
+/// DIDs the entry had been a holder of.
+pub async fn remove_secrets_holder_entry(
+    ks: &KeyspaceHandle,
+    entry: &str,
+) -> Result<Vec<String>, AppError> {
+    let mut dids = Vec::new();
+    let mut batch = vti_common::store::Batch::new();
+    for (key, raw) in ks.prefix_iter_raw("secrets_holder:").await? {
+        // Unreadable: it may be this entry's; matched by the key's tail.
+        let tail = key
+            .rsplit(|b| *b == 0)
+            .next()
+            .map(|t| String::from_utf8_lossy(t).into_owned());
+        let held: Option<SecretsHolder> = serde_json::from_slice(&raw).ok();
+        let is_this = held.as_ref().map(|h| h.entry == entry).unwrap_or(false)
+            || tail.as_deref() == Some(entry);
+        if !is_this {
+            continue;
+        }
+        let did = String::from_utf8_lossy(&key["secrets_holder:".len()..])
+            .split('\0')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        dids.push(did);
+        batch.remove(key);
+    }
+    if !dids.is_empty() {
+        ks.apply_batch(batch).await?;
+    }
+    Ok(dids)
 }
 
 /// The channel of the first release [`mark_secrets_exported`] recorded for
