@@ -317,6 +317,11 @@ pub async fn export_key_secret_in(
 ///
 /// `contexts`: the custody context set, if the caller already read it for this
 /// request (a release of many keys); `None` reads it here for a derived key.
+///
+/// `pub(crate)` for the context-secrets release path (#3476), which runs its
+/// own gates and passes its own strict listing
+/// ([`crate::operations::key_custody::list_custody_contexts`]); every other
+/// caller goes through [`get_key_secret`] / [`export_key_secret`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn release_key_secret(
     keys_ks: &KeyspaceHandle,

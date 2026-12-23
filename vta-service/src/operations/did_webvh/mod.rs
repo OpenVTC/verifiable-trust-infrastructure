@@ -813,12 +813,31 @@ async fn load_key_as_secret(
     // caller's reach as it answers a missing one; and it holds the key to the
     // caller's own `allowed_keys` filter, live from the ACL row, as signing
     // does — naming a key as a DID's verification method is controlling it.
-    // The offline CLI has no ACL keyspace and no row to narrow it.
+    // Only the on-host offline CLI principal runs without an ACL keyspace (it
+    // has no row to narrow it). Anyone else arriving without one is a wiring
+    // mistake that would silently drop the `allowed_keys` filter, so it is
+    // refused rather than trusted — checked here, in release builds too.
     let record = match acl_ks {
         Some(acl_ks) => {
             crate::operations::keys::require_key_nameable(keys_ks, acl_ks, auth, key_id).await?
         }
-        None => crate::operations::keys::load_record_in_caller_scope(keys_ks, auth, key_id).await?,
+        None if auth.is_local_cli_principal() => {
+            crate::operations::keys::load_record_in_caller_scope(keys_ks, auth, key_id).await?
+        }
+        None => {
+            tracing::error!(
+                security_alert = true,
+                actor = %auth.did,
+                key_id,
+                "a caller-named key reached did:webvh create without an ACL keyspace; \
+                 refusing, since the caller's allowed_keys filter could not be read"
+            );
+            return Err(AppError::Internal(
+                "a named key cannot be checked against the caller's allowed keys here; \
+                 refusing"
+                    .into(),
+            ));
+        }
     };
     let key_id = record.key_id.as_str();
 

@@ -470,6 +470,10 @@ pub async fn list_custody_contexts(
                 actor,
                 channel,
                 reason = %reason,
+                hint = "a context record under the `ctx:` prefix of the contexts keyspace \
+                        failed to deserialize; the warning `skipping undeserializable context \
+                        row` logged just before names its key. Restore that record from a \
+                        backup, or delete the context, then retry",
                 "key custody refused: the context set could not be read whole",
             );
             audit::record_with_detail_best_effort(
@@ -2635,11 +2639,33 @@ mod tests {
             crate::operations::keys::ExportChannel::Local("t"),
         )
         .await;
+        let Err(err) = released else {
+            panic!("no release without the whole context set");
+        };
+        assert!(matches!(err, AppError::Internal(_)), "{err:?}");
+        let rows = denied_rows(&h, CUSTODY_VIOLATION_ACTION).await;
+        assert_eq!(rows.len(), 2, "the release's refusal is audited too");
+        let release_row = rows
+            .iter()
+            .find(|r| r.actor == "did:key:z6MkTenant")
+            .expect("the release's own refusal row");
+        assert_eq!(release_row.channel.as_deref(), Some("t"));
         assert!(
-            released.is_err(),
-            "no release without the whole context set"
+            release_row
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("could not be read")),
+            "{release_row:?}"
         );
-        assert_eq!(denied_rows(&h, CUSTODY_VIOLATION_ACTION).await.len(), 2);
+        assert!(
+            h.audit_ks
+                .prefix_iter_raw("log:")
+                .await
+                .unwrap()
+                .iter()
+                .all(|(_, v)| !String::from_utf8_lossy(v).contains("key.secret_export")),
+            "nothing was released"
+        );
     }
 
     /// The signing path reads a key's context once, through
