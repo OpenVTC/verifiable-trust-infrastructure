@@ -1417,8 +1417,8 @@ When adding a flow, add it here and a line to the root index.
   signs with the console key only; the portal (`admin-ui/src/members/Events.tsx` over
   `members/events-api.ts`, styles `members/events.css`, home tile + `eventsStatus` /
   `eventsAttention`) signs with `K_b` through `send`. Time and the `.ics` file are
-  `lib/event-time.ts`, which resolves a skipped local time forward a quarter hour at a time to
-  match `community_events::resolve_local` — keep the two in step. Never show an access detail,
+  `lib/event-time.ts`, which reads a skipped local time with the offset before the gap
+  (RFC 5545 §3.3.5, VTI-EVT-005) to match `clock::resolve_local` — keep the two in step. Never show an access detail,
   answer or roster the API did not return. The Type URIs are spelled out in full in both API
   modules (the list-limit census matches the literal) and listed in
   `tests/it/trust_task_manifest.rs`; the console's wire types are the `Events*01` / `*02` / `*03` wrappers in
