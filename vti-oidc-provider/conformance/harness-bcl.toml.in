@@ -1,0 +1,22 @@
+# Rendered by scripts/run-suite.sh for the back-channel logout plans. Test values only.
+listen = "0.0.0.0:@PORT@"
+issuer = "https://@HOST@"
+
+# The suite's own self-signed certificate (copied out of its nginx image), so the sweeper's
+# hardened client can post a logout token to https://localhost.emobix.co.uk:8443 over the
+# docker network. Naming a root also permits private-network endpoints, for this process only.
+logout_trust_roots = ["/harness/suite-nginx.crt"]
+
+# The harness-only logout trigger (plan `bcl`). The line below is commented out for plan
+# `bcl-plain`, where the provider is run exactly as it is, with no end_session_endpoint.
+#TRIGGER#[logout_trigger]
+#TRIGGER#post_logout_redirect_uris = ["@SUITE@/test/a/tessero-bcl/post_logout_redirect"]
+#TRIGGER#wait_secs = 120
+
+[[clients]]
+client_id = "bcl"
+client_secret = "@SECRET_BCL@"
+redirect_uris = ["@SUITE@/test/a/tessero-bcl/callback"]
+require_pkce = false
+backchannel_logout_uri = "@SUITE@/test/a/tessero-bcl/backchannel_logout"
+backchannel_logout_session_secs = 3600

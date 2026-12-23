@@ -51,7 +51,7 @@ pub use host::{
     DEFAULT_PROVE_REFUSAL_FLOOR, Eligibility, Gate, OobHost, OobMessages, SignInEvent,
     carried_freshness_policy,
 };
-pub use http::HttpContext;
+pub use http::{DuplicateCookie, HttpContext};
 pub use poll::{NOTIFIER, Notifier, PollGuard, PollRefused};
 pub use record::{
     CLAIM_WINDOW_SECS, DECISION_WINDOW_SECS, ENDED_RETENTION_SECS, MAX_PENDING_PER_ADDRESS,
