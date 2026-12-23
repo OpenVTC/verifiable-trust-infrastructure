@@ -101,7 +101,7 @@ pub enum Eligibility {
     /// `reason` reaches the audit row and the service log only.
     Refused { reason: String },
     /// Decline the request and tell the starter why, at `redeem`
-    /// (`details.reason`). Honoured only at [`Gate::Decided`], after the
+    /// (`redeem/0.7`'s `reason`, `redeem/0.2`'s `details.reason`). Honoured only at [`Gate::Decided`], after the
     /// person approved; at [`Gate::Known`] and [`Gate::Proved`] it is read as
     /// [`Eligibility::Refused`] and nothing is told (T15, VTI-OPS-035). The
     /// wallet is told no reason: it gets the family's generic
@@ -111,8 +111,9 @@ pub enum Eligibility {
     RefusedTelling {
         /// For the audit row and the service log.
         reason: String,
-        /// The `details.reason` the starter receives at `redeem`, recorded on
-        /// the request.
+        /// The reason the starter receives at `redeem`, recorded on the
+        /// request. `redeem/0.7` sends it only when it is a value 0.7
+        /// declares (a closed list: `notAdministrator`).
         told: String,
     },
 }
@@ -205,11 +206,14 @@ pub enum Completion {
         /// [`Approved::not_after`].
         ends_at: u64,
     },
-    /// Refused with the family's vague `notAuthorized`: the subject no longer
-    /// qualifies, and is not told why (T18).
+    /// Refused, and not told why (T18): the subject no longer qualifies.
+    /// `redeem/0.2` answers the family's vague `notAuthorized`; `redeem/0.7`
+    /// the response `{ state: declined }` with no reason (service item 4).
     NotAuthorized,
-    /// Refused as `redeem`'s `declined`, with `details.reason: told` and the
-    /// message [`OobHost::told_message`] gives. The person approved, so this
+    /// Refused as declined, telling the starter `told`: `redeem/0.7`'s
+    /// response `{ state: declined, reason }` (the reason only when 0.7
+    /// declares it), `redeem/0.2`'s error `declined` with `details.reason`
+    /// and the message [`OobHost::told_message`] gives. The person approved, so this
     /// is a decline decided after approval and may say why. The host audits
     /// it, if it should be.
     Declined { told: String },
@@ -400,7 +404,7 @@ pub trait OobHost: Send + Sync {
         did: &str,
     ) -> Result<Eligibility, AppError>;
 
-    /// The message `redeem`'s `declined` carries for a request declined with
+    /// The message `redeem/0.2`'s `declined` carries for a request declined with
     /// `told` ([`Eligibility::RefusedTelling`] at [`Gate::Decided`],
     /// [`Completion::Declined`]).
     /// `None`: the generic "the sign-in was declined".

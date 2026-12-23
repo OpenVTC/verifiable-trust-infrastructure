@@ -21,6 +21,23 @@ const json = (status: number, body: unknown) =>
     headers: { "Content-Type": "application/json" },
   });
 
+const REDEEM = "https://trusttasks.org/spec/auth/oob/redeem/0.7";
+
+/** redeem 0.7's "not yet": a next step asking for another poll, its hint a
+ *  `PendingHint`. */
+const nextStep = (hint: Record<string, unknown>, typeUri = REDEEM) =>
+  json(202, {
+    type: "https://trusttasks.org/spec/trust-task-next-step/0.1",
+    payload: {
+      continuation: "resubmit",
+      expects: [{ typeUri, reason: "Approve on your phone.", hint }],
+    },
+  });
+
+/** A redeem 0.7 response. */
+const redeemed = (payload: Record<string, unknown>) =>
+  json(200, { type: `${REDEEM}#response`, payload });
+
 const err = (code: string, details: Record<string, unknown> = {}) =>
   json(422, {
     type: "https://trusttasks.org/spec/trust-task-error/0.6",
@@ -45,7 +62,7 @@ function stubService(redeems: Array<() => Response>) {
           payload: { requestId: RID, claimClosesAt: new Date(Date.now() + 120_000).toISOString() },
         });
       }
-      if (doc.type.endsWith("/redeem/0.2")) {
+      if (doc.type.endsWith("/redeem/0.7")) {
         const next = redeems[Math.min(poll, redeems.length - 1)]!;
         poll += 1;
         return next();
@@ -72,7 +89,7 @@ describe("wallet sign-in", () => {
 
   it("shows a clickable code, then the number, then asks 'Continue as …?'", async () => {
     const posted = stubService([
-      () => err("auth/oob/redeem:pending", { state: "claimed", matchNumber: "47" }),
+      () => nextStep({ state: "claimed", matchNumber: "47" }),
       // Later polls stay open.
       () => new Promise<Response>(() => {}) as unknown as Response,
     ]);
@@ -86,7 +103,7 @@ describe("wallet sign-in", () => {
     expect(posted[0]!.type).toMatch(/auth\/oob\/request\/0\.2$/);
     expect(posted[0]!.payload).toEqual({ purpose: "login", mode: "scan" });
     expect(posted[0]!.proofPurpose).toBe("authentication");
-    expect(posted[1]!.type).toMatch(/auth\/oob\/redeem\/0\.2$/);
+    expect(posted[1]!.type).toMatch(/auth\/oob\/redeem\/0\.7$/);
     expect(posted[1]!.payload).toEqual({ requestId: RID });
   });
 
@@ -128,14 +145,11 @@ describe("wallet sign-in", () => {
   it("confirms the identity before use, and 'Not me' signs out", async () => {
     stubService([
       () =>
-        json(200, {
-          type: "https://trusttasks.org/spec/auth/oob/redeem/0.2#response",
-          payload: {
-            subject: "did:webvh:x:alice",
-            displayName: "Alice",
-            sessionEndsAt: new Date(Date.now() + 3_600_000).toISOString(),
-            amr: ["did", "oob", "uv"],
-          },
+        redeemed({
+          subject: "did:webvh:x:alice",
+          displayName: "Alice",
+          sessionEndsAt: new Date(Date.now() + 3_600_000).toISOString(),
+          amr: ["did", "oob", "uv"],
         }),
     ]);
     const onSignedIn = vi.fn();
@@ -153,15 +167,12 @@ describe("wallet sign-in", () => {
   });
 
   it("lets a browser straight in as the identity it last continued as, and asks for any other", async () => {
-    const redeemed = (subject: string, displayName: string) => () =>
-      json(200, {
-        type: "https://trusttasks.org/spec/auth/oob/redeem/0.2#response",
-        payload: {
-          subject,
-          displayName,
-          sessionEndsAt: new Date(Date.now() + 3_600_000).toISOString(),
-          amr: ["did", "oob", "uv"],
-        },
+    const signedIn = (subject: string, displayName: string) => () =>
+      redeemed({
+        subject,
+        displayName,
+        sessionEndsAt: new Date(Date.now() + 3_600_000).toISOString(),
+        amr: ["did", "oob", "uv"],
       });
     const store = new Map<string, string>();
     vi.stubGlobal("localStorage", {
@@ -171,7 +182,7 @@ describe("wallet sign-in", () => {
     });
 
     // First time: asked, and Continue remembers Alice.
-    stubService([redeemed("did:webvh:x:alice", "Alice")]);
+    stubService([signedIn("did:webvh:x:alice", "Alice")]);
     const first = vi.fn();
     const a = render(<WalletSignIn onSignedIn={first} />);
     fireEvent.click(await screen.findByRole("button", { name: /^continue$/i }));
@@ -179,7 +190,7 @@ describe("wallet sign-in", () => {
     a.unmount();
 
     // Alice again: no question.
-    stubService([redeemed("did:webvh:x:alice", "Alice")]);
+    stubService([signedIn("did:webvh:x:alice", "Alice")]);
     const second = vi.fn();
     const b = render(<WalletSignIn onSignedIn={second} />);
     await waitFor(() => expect(second).toHaveBeenCalledTimes(1));
@@ -187,7 +198,7 @@ describe("wallet sign-in", () => {
     b.unmount();
 
     // Someone else signing this browser in (T4): asked, and Not me keeps Alice.
-    stubService([redeemed("did:webvh:x:mallory", "Mallory")]);
+    stubService([signedIn("did:webvh:x:mallory", "Mallory")]);
     const third = vi.fn();
     render(<WalletSignIn onSignedIn={third} />);
     await screen.findByText(/continue as/i);
@@ -199,23 +210,64 @@ describe("wallet sign-in", () => {
   });
 
   it("tells a cancelled sign-in from a declined one", async () => {
-    stubService([() => err("auth/oob/redeem:declined", { state: "cancelled" })]);
+    stubService([() => redeemed({ state: "cancelled" })]);
     render(<WalletSignIn onSignedIn={() => {}} />);
     expect(await screen.findByText(/sign-in was cancelled/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: /get a new code/i })).toBeTruthy();
   });
 
+  it("says only 'declined' for a decline with no reason", async () => {
+    stubService([() => redeemed({ state: "declined" })]);
+    render(<WalletSignIn onSignedIn={() => {}} />);
+    expect(await screen.findByText("The sign-in was declined.")).toBeTruthy();
+    expect(screen.queryByText(/not an administrator/i)).toBeNull();
+  });
+
+  it("says why for a decline after approval with notAdministrator", async () => {
+    stubService([
+      () => nextStep({ state: "claimed", matchNumber: "47" }),
+      () => redeemed({ state: "declined", reason: "notAdministrator" }),
+    ]);
+    render(<WalletSignIn onSignedIn={() => {}} />);
+    expect(
+      await screen.findByText("This identity is not an administrator of this community."),
+    ).toBeTruthy();
+    expect(screen.queryByText("notAdministrator")).toBeNull();
+  });
+
+  it("ignores a reason anywhere but beside 'declined'", async () => {
+    stubService([() => redeemed({ state: "cancelled", reason: "notAdministrator" })]);
+    render(<WalletSignIn onSignedIn={() => {}} />);
+    expect(await screen.findByText(/sign-in was cancelled/i)).toBeTruthy();
+    expect(screen.queryByText(/not an administrator/i)).toBeNull();
+  });
+
+  it("shows no number from a next step that asks for another task or a bad hint", async () => {
+    for (const bad of [
+      () => nextStep({ state: "claimed", matchNumber: "47" }, "https://trusttasks.org/spec/auth/oob/cancel/0.1"),
+      () => nextStep({ state: "claimed", matchNumber: "4x" }),
+      () => nextStep({ state: "claimed", matchNumber: "47", extra: true }),
+    ]) {
+      stubService([bad]);
+      const { unmount } = render(<WalletSignIn onSignedIn={() => {}} />);
+      expect(await screen.findByText(/shape this page can't read/i)).toBeTruthy();
+      expect(screen.queryByText("47")).toBeNull();
+      unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("shows a claimed code that expires as expired", async () => {
     stubService([
-      () => err("auth/oob/redeem:pending", { state: "claimed", matchNumber: "47" }),
-      () => err("auth/oob/redeem:requestExpired"),
+      () => nextStep({ state: "claimed", matchNumber: "47" }),
+      () => err("auth/oob:requestExpired"),
     ]);
     render(<WalletSignIn onSignedIn={() => {}} />);
     expect(await screen.findByText(/code expired/i)).toBeTruthy();
   });
 
   it("ends a code that dies at once as expired rather than making code after code", async () => {
-    const posted = stubService([() => err("auth/oob/redeem:requestExpired")]);
+    const posted = stubService([() => err("auth/oob:requestExpired")]);
     render(<WalletSignIn onSignedIn={() => {}} />);
     expect(await screen.findByText(/code expired/i)).toBeTruthy();
     expect(posted.filter((p) => p.type.endsWith("/request/0.2"))).toHaveLength(1);
@@ -231,7 +283,7 @@ describe("wallet sign-in", () => {
     const requests = (posted: Array<{ type: string }>) =>
       posted.filter((p) => p.type.endsWith("/request/0.2")).length;
     const redeems = (posted: Array<{ type: string }>) =>
-      posted.filter((p) => p.type.endsWith("/redeem/0.2")).length;
+      posted.filter((p) => p.type.endsWith("/redeem/0.7")).length;
     /** Let pending promises and effects run out. */
     const settle = () => act(() => new Promise<void>((r) => setTimeout(r, 20)));
 
@@ -239,7 +291,7 @@ describe("wallet sign-in", () => {
     function stubExpiring() {
       let expire!: () => void;
       const first = new Promise<Response>((r) => {
-        expire = () => r(err("auth/oob/redeem:requestExpired"));
+        expire = () => r(err("auth/oob:requestExpired"));
       });
       const posted = stubService([
         () => first as unknown as Response,
@@ -383,7 +435,7 @@ describe("wallet sign-in", () => {
               }),
             );
           }
-          if (doc.type.endsWith("/redeem/0.2")) {
+          if (doc.type.endsWith("/redeem/0.7")) {
             return pick(
               opts.redeems,
               count.redeem++,
@@ -400,7 +452,7 @@ describe("wallet sign-in", () => {
       const count = stubWith({
         redeems: [
           limited,
-          () => err("auth/oob/redeem:pending", { state: "claimed", matchNumber: "47" }),
+          () => nextStep({ state: "claimed", matchNumber: "47" }),
           () => new Promise<Response>(() => {}) as unknown as Response,
         ],
       });
