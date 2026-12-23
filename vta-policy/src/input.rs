@@ -48,6 +48,36 @@ pub fn origin_of(payload: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Payload field carrying the list of contexts a task acts in (`acl/grant`,
+/// `acl/update`, …).
+const CONTEXTS_FIELD: &str = "contexts";
+
+/// Every context the payload names as one the task reaches: its `contextId`
+/// and each entry of its `contexts` list, in that order, without repeats.
+/// Empty where it names none — the caller then evaluates the single
+/// [`PolicyInput::context_id`] [`build_policy_input`] falls back to.
+///
+/// An operation that reaches several contexts must satisfy the approval rule
+/// that applies in each (VTI-APV-001), so the gate evaluates the policy once
+/// per context this returns.
+pub fn contexts_reached(payload: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |c: &str| {
+        if !c.is_empty() && !out.iter().any(|o| o == c) {
+            out.push(c.to_string());
+        }
+    };
+    if let Some(c) = first_string(payload, CONTEXT_FIELDS) {
+        push(c);
+    }
+    if let Some(list) = payload.get(CONTEXTS_FIELD).and_then(Value::as_array) {
+        for c in list.iter().filter_map(Value::as_str) {
+            push(c);
+        }
+    }
+    out
+}
+
 fn first_string<'a>(payload: &'a Value, fields: &[&str]) -> Option<&'a str> {
     fields
         .iter()
@@ -120,6 +150,17 @@ mod tests {
     use super::*;
     use crate::types::{Discloses, SideEffectLevel};
     use serde_json::json;
+
+    /// VTI-APV-001: every context a task names is one it reaches.
+    #[test]
+    fn vti_apv_001_contexts_reached_lists_every_named_context_once() {
+        assert_eq!(
+            contexts_reached(&json!({ "contextId": "a", "contexts": ["b", "a", "", 3, "c"] })),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(contexts_reached(&json!({ "contexts": ["x"] })), vec!["x"]);
+        assert!(contexts_reached(&json!({ "did": "did:key:z" })).is_empty());
+    }
 
     #[test]
     fn uses_supplied_class_and_extracts_subject_and_context() {

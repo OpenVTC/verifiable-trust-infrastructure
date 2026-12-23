@@ -346,29 +346,95 @@ async fn evaluate(
         policy::build_policy_input(type_uri, payload, &auth.did, &auth.acr, &auth.amr, class);
     input.request.subject = task_subject(state, auth, type_uri, payload).await;
 
-    // Compiled once per change to the policy keyspace, not per task (#2623).
-    let policies = match state
-        .policy_cache
-        .active_for_context(&state.policy_ks, &input.context_id)
-        .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!(error = %e, type_uri, "policy load failed — denying (fail-closed)");
-            return Evaluated::Unavailable;
-        }
-    };
+    // VTI-APV-001: an operation that reaches several contexts must satisfy the
+    // rule that applies in each, so it is decided once per context it names
+    // and the answers combined ([`combine_per_context`]). One that names none
+    // or one is decided once, as before.
+    let mut reached = policy::input::contexts_reached(payload);
+    if reached.is_empty() {
+        reached.push(input.context_id.clone());
+    }
 
-    // On the blocking pool: evaluation is synchronous, CPU-bound and allowed up
-    // to `POLICY_EVAL_TIME_LIMIT` per policy (twice for a `GATED_AS` URI), and on
-    // an executor thread one slow policy stalled unrelated requests (#2623).
-    match tokio::task::spawn_blocking(move || decide_with_extended(&policies, &input)).await {
-        Ok(decision) => Evaluated::Decided(decision),
-        Err(e) => {
-            tracing::error!(error = %e, type_uri, "policy evaluation panicked — denying (fail-closed)");
-            Evaluated::Unavailable
+    let mut decisions = Vec::with_capacity(reached.len());
+    for context in reached {
+        let mut input = input.clone();
+        input.context_id = context;
+        // Compiled once per change to the policy keyspace, not per task (#2623).
+        let policies = match state
+            .policy_cache
+            .active_for_context(&state.policy_ks, &input.context_id)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(error = %e, type_uri, "policy load failed — denying (fail-closed)");
+                return Evaluated::Unavailable;
+            }
+        };
+
+        // On the blocking pool: evaluation is synchronous, CPU-bound and allowed
+        // up to `POLICY_EVAL_TIME_LIMIT` per policy (twice for a `GATED_AS` URI),
+        // and on an executor thread one slow policy stalled unrelated requests
+        // (#2623).
+        match tokio::task::spawn_blocking(move || decide_with_extended(&policies, &input)).await {
+            Ok(decision) => decisions.push(decision),
+            Err(e) => {
+                tracing::error!(error = %e, type_uri, "policy evaluation panicked — denying (fail-closed)");
+                return Evaluated::Unavailable;
+            }
         }
     }
+    Evaluated::Decided(combine_per_context(decisions))
+}
+
+/// One decision for an operation decided once per context it reaches
+/// (VTI-APV-001: it must satisfy the rule that applies in each).
+///
+/// A `deny` anywhere denies. Otherwise the strictest answer wins — a step-up
+/// satisfies every context asking for one, and a consent requirement asked for
+/// by every context that asks for consent satisfies them all. Two contexts
+/// asking for **different** consent (another approver set, threshold or
+/// exclusion) cannot both be met by the one grant a consent ceremony yields, so
+/// the operation is denied with an explanation rather than held for one of
+/// them: an approval of the one would carry it through the other's rule.
+/// `decisions` is never empty; an empty list is denied (fail closed).
+pub(crate) fn combine_per_context(
+    decisions: Vec<policy::PolicyDecision>,
+) -> policy::PolicyDecision {
+    if let Some(denied) = decisions.iter().find(|d| d.decision == Disposition::Deny) {
+        return denied.clone();
+    }
+    let key = |rc: &Option<RequireConsent>| {
+        rc.as_ref().map(|rc| {
+            (
+                rc.approver_set.clone(),
+                rc.min_approvals,
+                rc.exclude_requester,
+            )
+        })
+    };
+    let mut consents = decisions
+        .iter()
+        .filter(|d| d.decision == Disposition::RequireConsent)
+        .map(|d| key(&d.require_consent));
+    if let Some(first) = consents.next()
+        && consents.any(|k| k != first)
+    {
+        return policy::PolicyDecision::default_deny(
+            "the operation reaches contexts whose approval rules require different consent, \
+             which one approval cannot satisfy (VTI-APV-001); submit it once per context",
+        );
+    }
+    decisions
+        .into_iter()
+        .reduce(|a, b| {
+            if strictness(b.decision) > strictness(a.decision) {
+                b
+            } else {
+                a
+            }
+        })
+        .unwrap_or_else(|| policy::PolicyDecision::default_deny("no policy decision was reached"))
 }
 
 /// The gate proper: one decision, no transport.
@@ -2207,6 +2273,42 @@ mod tests {
 
     /// A `requires: reauth` rule written for 1.0 sends an un-elevated 1.1
     /// request to step-up, and lets an elevated one through.
+    /// VTI-APV-001 at the gate: a rule scoped to `acme` holds a task in a
+    /// descendant of `acme`, and in any one of several contexts a task reaches.
+    #[tokio::test]
+    async fn vti_apv_001_a_scoped_rule_holds_descendants_and_every_context_reached() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let mut rule = vta_sdk::approvals::ApprovalRule::reauth(UNGATED_URI);
+        rule.contexts = vec!["acme".into()];
+        gate_with_rules(&state, &[rule]).await;
+        let mut auth = crate::test_support::super_admin_claims();
+        auth.acr = "aal1".into();
+        let with = |payload: Value| -> TrustTask<Value> {
+            let mut d = doc(UNGATED_URI);
+            d.payload = payload;
+            d
+        };
+        for (payload, held) in [
+            (json!({ "contextId": "acme" }), true),
+            (json!({ "contextId": "acme/eng/team-a" }), true),
+            (json!({ "contexts": ["other", "acme/eng"] }), true),
+            (json!({ "contextId": "other", "contexts": ["acme"] }), true),
+            (json!({ "contextId": "acme-evil" }), false),
+            (json!({ "contexts": ["other", "default"] }), false),
+        ] {
+            let got = policy_gate(
+                &state,
+                &auth,
+                UNGATED_URI,
+                &with(payload.clone()),
+                &mut Vec::new(),
+            )
+            .await
+            .is_some();
+            assert_eq!(got, held, "{payload}");
+        }
+    }
+
     #[tokio::test]
     async fn a_reauth_rule_for_1_0_holds_1_1() {
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
@@ -2326,6 +2428,53 @@ mod tests {
     }
 
     /// The stricter of the two decisions wins, whichever URI produced it.
+    #[test]
+    fn vti_apv_001_each_context_s_rule_must_be_met() {
+        let at = |d: Disposition, set: Option<(&str, u32)>| crate::policy::PolicyDecision {
+            decision: d,
+            mode: None,
+            step_up: None,
+            require_consent: set.map(|(s, n)| RequireConsent {
+                approver_set: s.into(),
+                exclude_requester: false,
+                min_approvals: n,
+            }),
+            ttl_seconds_cap: None,
+            explanation: None,
+        };
+        use Disposition::{Allow, Deny, RequireStepUp};
+        let consent = Disposition::RequireConsent;
+        // The strictest requirement among the contexts.
+        let d = combine_per_context(vec![
+            at(Allow, None),
+            at(RequireStepUp, None),
+            at(consent, Some(("ops", 1))),
+        ]);
+        assert_eq!(d.decision, consent);
+        assert_eq!(d.require_consent.unwrap().approver_set, "ops");
+        // The same consent in two contexts is met by one approval.
+        let d = combine_per_context(vec![
+            at(consent, Some(("ops", 2))),
+            at(consent, Some(("ops", 2))),
+        ]);
+        assert_eq!(d.decision, consent);
+        // Different consent cannot be met by one grant: denied, not held for
+        // one of them.
+        for other in [("eng", 2), ("ops", 1)] {
+            let d = combine_per_context(vec![
+                at(consent, Some(("ops", 2))),
+                at(Allow, None),
+                at(consent, Some(other)),
+            ]);
+            assert_eq!(d.decision, Deny, "{other:?}");
+        }
+        // A deny anywhere denies.
+        let d = combine_per_context(vec![at(RequireStepUp, None), at(Deny, None)]);
+        assert_eq!(d.decision, Deny);
+        assert_eq!(combine_per_context(vec![]).decision, Deny);
+        assert_eq!(combine_per_context(vec![at(Allow, None)]).decision, Allow);
+    }
+
     #[test]
     fn the_stricter_decision_wins() {
         let deny_1_0 = format!(
