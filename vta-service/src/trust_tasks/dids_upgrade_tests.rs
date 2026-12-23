@@ -3652,6 +3652,52 @@ mod own_identity {
         .await;
     }
 
+    /// Under `revoke` the VTA's own ML-KEM-1024 key is not carried: it is
+    /// revoked with the other level-1 keys, and a fresh one is minted into
+    /// `messaging`, so the document never lists a revoked key as in use.
+    #[tokio::test]
+    async fn the_own_ml_kem_1024_key_is_replaced_under_revoke() {
+        let h = H::new().await;
+        store_pq_ka_template(&h).await;
+        let did = own_level_one(&h, false, Some("pq-ka")).await;
+        let before = h.document(&did).await;
+        let old_id = format!("{did}#key-2");
+        let old = before["verificationMethod"][2]["publicKeyMultibase"].clone();
+        let ml_kem_1024 = record(&h, &old_id).await.expect("recorded").key_type;
+
+        let (preview, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "revoke",
+                    "compromisedSince": "2026-01-01T00:00:00Z" }),
+        )
+        .await;
+        let notes = &preview["ext"][own_raise::PREVIEW_EXT]["document"];
+        assert!(notes.as_str().unwrap().contains("replaced"), "{preview}");
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+
+        let doc = h.document(&did).await;
+        let mut fresh = Vec::new();
+        for id in role_ids(&doc, "messaging") {
+            let r = record(&h, id).await.expect("a messaging key's record");
+            if r.key_type == ml_kem_1024 {
+                fresh.push((id.to_string(), r));
+            }
+        }
+        assert_eq!(fresh.len(), 1, "one new ML-KEM-1024 key: {doc}");
+        let (id, r) = &fresh[0];
+        assert_eq!(r.status, KeyStatus::Active);
+        assert_ne!(json!(r.public_key), old, "the old key is not reused");
+
+        let shared = (**h.state.secrets_resolver.as_ref().unwrap()).clone();
+        assert!(shared.get_secret(id).await.is_some(), "{id} is not held");
+        assert!(
+            record(&h, &old_id)
+                .await
+                .is_none_or(|r| r.status != KeyStatus::Active)
+        );
+        refused_everywhere(&h, &[format!("{did}#key-0"), old_id]).await;
+    }
+
     /// A did:scid VTA is raised as a did:webvh one is: its log's raise is
     /// recognised as its own, it switches in process under its did:scid's
     /// ids, and the level-1 keys are refused under every form.
