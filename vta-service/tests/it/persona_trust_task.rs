@@ -246,6 +246,20 @@ async fn post_to(
     uri: &str,
     payload: Value,
 ) -> (StatusCode, Value) {
+    post_to_for(router, token, recipient, uri, "assertionMethod", payload).await
+}
+
+/// As [`post_to`], with the holder's proof made for `purpose` — what a
+/// document whose version fixes the relationship (approve-response/0.8:
+/// `authentication`, VTI-KEY-089) needs.
+async fn post_to_for(
+    router: &axum::Router,
+    token: &str,
+    recipient: &str,
+    uri: &str,
+    purpose: &str,
+    payload: Value,
+) -> (StatusCode, Value) {
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("tt-{}", uuid::Uuid::new_v4()),
         "type": uri,
@@ -255,7 +269,7 @@ async fn post_to(
         "payload": payload,
     }))
     .expect("envelope deserialises");
-    vta_service::test_support::sign_as(7, &mut typed);
+    vta_service::test_support::sign_as_for(7, purpose, &mut typed);
     let doc = serde_json::to_value(&typed).expect("envelope serialises");
 
     let req = Request::builder()
@@ -1899,6 +1913,23 @@ async fn a_correlation_finding_names_where_the_shared_value_went() {
 // ---------------------------------------------------------------------------
 
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
+const APPROVE_RESPONSE_0_8: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.8";
+
+/// The approve-response versions a `stepUpRequired` refusal names in its
+/// `details.expects`, in order.
+fn expected_versions(body: &Value) -> Vec<String> {
+    payload_of(body)["details"]["expects"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the refusal names no expects: {body}"))
+        .iter()
+        .map(|e| {
+            e["typeUri"]
+                .as_str()
+                .unwrap_or_else(|| panic!("an expects entry names no typeUri: {body}"))
+                .to_string()
+        })
+        .collect()
+}
 
 /// Build the face, bind it, preview it, and return `(scoped token, previewId)`.
 ///
@@ -2057,6 +2088,15 @@ async fn a_step_up_claim_needs_an_approval_bound_to_that_preview() {
         "the approve request carries the card number to a second device: {approve_request:#}"
     );
 
+    // The refusal names both answers it takes (approve-response/0.8 consumer
+    // item 6a, VTI-KEY-089): 0.8 so a wallet that signs only for
+    // `authentication` can answer, 0.7 beside it for one that speaks only 0.7.
+    assert_eq!(
+        expected_versions(&body),
+        [APPROVE_RESPONSE, APPROVE_RESPONSE_0_8],
+        "the refusal does not name both approve-response versions it accepts: {body}"
+    );
+
     // 3. The same preview, refused again the same way — it was not consumed.
     let (status, body) = post_to(
         &router,
@@ -2102,6 +2142,95 @@ async fn a_step_up_claim_needs_an_approval_bound_to_that_preview() {
     assert!(
         !refused(status, &body),
         "the approval did not authorise the disclosure it was taken for: {status} {body}"
+    );
+}
+
+/// A holder whose key signs only for `authentication` answers the disclosure
+/// step-up with approve-response/0.8, and the disclosure completes
+/// (VTI-KEY-089; approve-response/0.8 consumer item 6a).
+///
+/// The refusal names 0.8, so a wallet at key level 2 or 3 answers it; the
+/// answer is checked under `authentication`, so the same 0.8 document signed
+/// for `assertionMethod` is refused — and that refusal must not spend the
+/// challenge (consumer item 1a), or the holder's real answer would find nothing.
+#[tokio::test]
+async fn a_disclosure_step_up_is_answered_with_0_8_under_authentication() {
+    let (router, ctx) = build_provisionable_test_app().await;
+    let (scoped, preview_id) =
+        preview_a_face_holding(&router, &ctx, "gated08", "payment.card", "4242424242424242").await;
+
+    let (status, body) = post_to(
+        &router,
+        &scoped,
+        &ctx.vta_did,
+        PRESENT,
+        json!({ "contextId": CTX, "previewId": preview_id }),
+    )
+    .await;
+    assert!(refused(status, &body), "{status} {body}");
+    assert_eq!(
+        payload_of(&body)["code"],
+        "persona/disclosure/present:stepUpRequired",
+        "{body}"
+    );
+    assert!(
+        expected_versions(&body)
+            .iter()
+            .any(|v| v == APPROVE_RESPONSE_0_8),
+        "the refusal does not name approve-response/0.8, so a wallet that signs only \
+         for `authentication` has no answer it can make: {body}"
+    );
+    let approve_request = payload_of(&body)["details"]["approveRequest"].clone();
+    let answer = json!({
+        "subject": holder_did(),
+        "sessionId": approve_request["payload"]["sessionId"],
+        "challenge": approve_request["payload"]["challenge"],
+        "decision": "approved",
+        "grantedAcr": "aal2",
+    });
+
+    // 0.8 made for `assertionMethod` is 0.7's check, not 0.8's: refused.
+    let (status, body) = post_to_for(
+        &router,
+        &scoped,
+        &ctx.vta_did,
+        APPROVE_RESPONSE_0_8,
+        "assertionMethod",
+        answer.clone(),
+    )
+    .await;
+    assert!(
+        refused(status, &body),
+        "an approve-response/0.8 signed for assertionMethod was accepted: {status} {body}"
+    );
+
+    // 0.8 made for `authentication` is accepted, on the challenge the refused
+    // document did not spend.
+    let (status, body) = post_to_for(
+        &router,
+        &scoped,
+        &ctx.vta_did,
+        APPROVE_RESPONSE_0_8,
+        "authentication",
+        answer,
+    )
+    .await;
+    assert!(
+        !refused(status, &body),
+        "approve-response/0.8 under authentication: {status} {body}"
+    );
+
+    let (status, body) = post_to(
+        &router,
+        &scoped,
+        &ctx.vta_did,
+        PRESENT,
+        json!({ "contextId": CTX, "previewId": preview_id }),
+    )
+    .await;
+    assert!(
+        !refused(status, &body),
+        "a 0.8 approval did not authorise the disclosure it was taken for: {status} {body}"
     );
 }
 
