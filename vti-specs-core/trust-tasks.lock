@@ -399,6 +399,12 @@ type_uri = "https://trusttasks.org/spec/auth/step-up/approve-request/0.6"
 digest = "sha256:747fd0bf941aaca06fec32fcf27ad1b5b13e2e2e37dd8164fd58ef7d29005c6f"
 
 [[task]]
+slug = "auth/step-up/approve-request"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approve-request/0.7"
+digest = "sha256:0246a9de7a5dd37d5afc3e70123e6780f5c14b723ed3d571b5e2179043620a5f"
+
+[[task]]
 slug = "auth/step-up/approve-response"
 version = "0.7"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7"
@@ -499,6 +505,12 @@ slug = "auth/step-up/requests/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/requests/show/0.1"
 digest = "sha256:ba32f26c8b5ae1fad912f468e63f7ea3789497ec6fae746b9f6a19c7701d6fd8"
+
+[[task]]
+slug = "auth/step-up/requests/show"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/requests/show/0.2"
+digest = "sha256:fb44695bb049cad3be3bb8508a60642f4abbbb88ed37784861167bb0cdda660a"
 
 [[task]]
 slug = "auth/whoami"

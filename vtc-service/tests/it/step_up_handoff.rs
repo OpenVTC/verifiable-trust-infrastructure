@@ -1,5 +1,5 @@
-//! The step-up hand-off — `auth/step-up/requests/show/0.1`, VTI-LNK-125 –
-//! VTI-LNK-131.
+//! The step-up hand-off — `auth/step-up/requests/show/0.2` (and 0.1),
+//! VTI-LNK-125 – VTI-LNK-131.
 //!
 //! A key the subject delegated (an assistant's, here a console key) is refused
 //! a gated act with the step-up inline and a single-use handle beside it. The
@@ -24,8 +24,10 @@ const RP_ORIGIN: &str = "https://vtc.example.com";
 const INVITE: &str = "https://trusttasks.org/spec/auth/step-up/approver/invite/0.2";
 const ATTEST: &str = "https://trusttasks.org/spec/auth/step-up/approver/attest/0.1";
 const APPROVE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
-const APPROVE_REQUEST: &str = "https://trusttasks.org/spec/auth/step-up/approve-request/0.5";
-const SHOW: &str = "https://trusttasks.org/spec/auth/step-up/requests/show/0.1";
+const APPROVE_REQUEST: &str = "https://trusttasks.org/spec/auth/step-up/approve-request/0.7";
+const APPROVE_REQUEST_V0_5: &str = "https://trusttasks.org/spec/auth/step-up/approve-request/0.5";
+const SHOW: &str = "https://trusttasks.org/spec/auth/step-up/requests/show/0.2";
+const SHOW_V0_1: &str = "https://trusttasks.org/spec/auth/step-up/requests/show/0.1";
 const NOT_FOUND: &str = "auth/step-up/requests/show:notFound";
 
 async fn vtc() -> TestVtc {
@@ -76,11 +78,16 @@ async fn delegated_admin(vtc: &TestVtc) -> (Party, Party, Party) {
     (admin, approver, delegated)
 }
 
-/// `reader`'s `requests/show` for `handle`, carrying the handle as
+/// `reader`'s `requests/show/0.2` for `handle`, carrying the handle as
 /// `parentThreadId` too (VTI-LNK-054).
 async fn show(vtc: &TestVtc, reader: &Party, handle: &str) -> Value {
+    show_as(vtc, SHOW, reader, handle).await
+}
+
+/// `reader`'s `requests/show` of version `show_type` for `handle`.
+async fn show_as(vtc: &TestVtc, show_type: &str, reader: &Party, handle: &str) -> Value {
     let mut doc = vta_sdk::trust_task_sign::build_unsigned(
-        SHOW,
+        show_type,
         json!({ "handle": handle }),
         &reader.did,
         &vtc_did(vtc).await,
@@ -143,7 +150,7 @@ async fn vti_lnk_130_a_delegated_keys_step_up_is_answered_from_the_subjects_wall
     let details = &first["payload"]["details"];
     let inline = details["stepUpRequest"].clone();
     let handoff = details["stepUpHandoff"].clone();
-    assert_eq!(handoff["show"], SHOW, "{details}");
+    assert_eq!(handoff["show"], SHOW_V0_1, "{details}");
     let handle = handoff["handle"].as_str().expect("a handle").to_string();
     assert_eq!(handle.len(), 22, "a 16-byte handle (VTI-LNK-126)");
     assert!(handoff["expiresAt"].is_string());
@@ -275,14 +282,16 @@ async fn vti_lnk_126_a_reading_by_anyone_but_the_subject_is_refused_and_spends_n
     let unknown = show(&vtc, &Party::new(), "AAAAAAAAAAAAAAAAAAAAAA").await;
     assert_eq!(error_code(&unknown), Some(NOT_FOUND), "{unknown}");
 
-    // Someone who saw the link, with a key of their own.
-    let onlooker = show(&vtc, &Party::new(), &handle).await;
-    assert_eq!(error_code(&onlooker), Some(NOT_FOUND), "{onlooker}");
-    assert_eq!(
-        onlooker["payload"]["message"], unknown["payload"]["message"],
-        "the same refusal as an unknown handle"
-    );
-    assert!(onlooker["payload"].get("details").is_none(), "{onlooker}");
+    // Someone who saw the link, with a key of their own — in either version.
+    for show_type in [SHOW, SHOW_V0_1] {
+        let onlooker = show_as(&vtc, show_type, &Party::new(), &handle).await;
+        assert_eq!(error_code(&onlooker), Some(NOT_FOUND), "{onlooker}");
+        assert_eq!(
+            onlooker["payload"]["message"], unknown["payload"]["message"],
+            "the same refusal as an unknown handle"
+        );
+        assert!(onlooker["payload"].get("details").is_none(), "{onlooker}");
+    }
     // The delegated key that made the link, which acts for the subject.
     let assistant = show(&vtc, &delegated, &handle).await;
     assert_eq!(error_code(&assistant), Some(NOT_FOUND), "{assistant}");
@@ -332,4 +341,22 @@ async fn vti_lnk_126_the_subjects_proof_must_be_made_for_authentication() {
     // Unspent: the subject's reading for `authentication` still gets it.
     let shown = show(&vtc, &admin, &handle).await;
     assert!(error_code(&shown).is_none(), "{shown}");
+}
+
+#[tokio::test]
+async fn vti_lnk_126_show_0_1_is_answered_to_the_subject_alone_with_approve_request_0_5() {
+    let vtc = vtc().await;
+    let (admin, _approver, delegated) = delegated_admin(&vtc).await;
+    let (handle, inline) = refused_with_handoff(&vtc, &delegated).await;
+    let onlooker = show_as(&vtc, SHOW_V0_1, &Party::new(), &handle).await;
+    assert_eq!(error_code(&onlooker), Some(NOT_FOUND), "{onlooker}");
+    let shown = show_as(&vtc, SHOW_V0_1, &admin, &handle).await;
+    assert!(error_code(&shown).is_none(), "{shown}");
+    let request_doc = &payload(&shown)["request"];
+    assert_eq!(request_doc["type"], APPROVE_REQUEST_V0_5);
+    assert_eq!(request_doc["recipient"], admin.did);
+    assert_eq!(request_doc["payload"], inline);
+    // Spent across versions: one handle, one read.
+    let again = show(&vtc, &admin, &handle).await;
+    assert_eq!(error_code(&again), Some(NOT_FOUND), "{again}");
 }

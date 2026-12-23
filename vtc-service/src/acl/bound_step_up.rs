@@ -712,7 +712,7 @@ async fn mint_handoff(
 /// Read a hand-off and spend it, for the step-up's subject only: the first
 /// read of a live handle by `reader`, when `reader` is the subject, gets the
 /// step-up and its operation, and every later one `None`
-/// (`auth/step-up/requests/show/0.1`, consumer items 1 and 2; VTI-LNK-126). `None` too for a
+/// (`auth/step-up/requests/show/0.2`, consumer items 1 – 3). `None` too for a
 /// handle never minted, past its expiry, or whose step-up was already
 /// answered — one answer for all, so a handle tells nothing about which.
 ///

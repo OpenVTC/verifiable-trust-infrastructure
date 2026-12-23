@@ -978,7 +978,7 @@ When adding a flow, add it here and a line to the root index.
   themselves; a revoked approver DID is never bound again. Once a subject holds
   a dedicated factor, their session passkeys stop counting. A
   console-key-signed answer is `subjectMismatch`.
-- **The hand-off** (`auth/step-up/requests/show/0.1`, VTI-LNK-125 – 131): a
+- **The hand-off** (`auth/step-up/requests/show/0.2` and `0.1`, VTI-LNK-125 – 131): a
   refusal for a subject holding an approver carries `details.stepUpHandoff`
   beside the inline request — a 16-byte handle naming the pending step-up, the
   inline request and the operation **as received** (`handoff:<handle>` in
@@ -987,7 +987,8 @@ When adding a flow, add it here and a line to the root index.
   accepts — `signed-act.ts`'s `handOffToWallet`, the link built byte for byte as
   `vtc_client::step_up::link`) shows the subject a `step-up` link; their wallet
   reads it **signed as the subject** (VTI-LNK-129) and gets the request as a
-  document this community signs to the subject, plus the operation. Keep: the handle is answered **only to a
+  document this community signs to the subject (approve-request 0.7 for a 0.2 reading, 0.5
+  for a 0.1 one), plus the operation. Keep: the handle is answered **only to a
   reading signed by its step-up's subject** for `authentication`, never by a
   key recorded as acting for someone (`acts_for_approver`); any other reading
   is the same `notFound` and does **not** spend it — `take_handoff` looks the

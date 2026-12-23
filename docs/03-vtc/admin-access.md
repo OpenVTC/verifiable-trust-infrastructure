@@ -483,8 +483,8 @@ must come from the actor's **own additional factor**, one of:
   rather than the browser plugin, the refusal also carries a hand-off
   (`details.stepUpHandoff`, VTI-LNK-125 – 131). The console shows a
   `step-up` code in the confirmation; the wallet scans it, reads the step-up
-  and the operation from the community (`auth/step-up/requests/show/0.1`)
-  **signed as the administrator** — the step-up's subject — shows the
+  and the operation from the community (`auth/step-up/requests/show/0.2`, or
+  `0.1`) **signed as the administrator** — the step-up's subject — shows the
   administrator what will be done and answers as them. The VTC answers the
   code only to a reading signed by the administrator's own DID for
   `authentication`; anyone else who saw it, the delegated key that asked
