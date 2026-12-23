@@ -19,7 +19,7 @@ There is now one model and one place it is enforced.
 | A floor keyed on one of 11 op-class slugs (`acl/grant`, `context/delete`, …) | a rule keyed on the **task type URI** itself — finer, and never out of step with what the VTA actually dispatches |
 | `mode = "self"` | `pnm approvals require <task-uri> --reauth` |
 | `mode = "delegated"` / `"delegated-any"` | `pnm approvals require <task-uri> --consent --set <approver-set>` |
-| Per-entry `stepUp.require` override | nothing — a rule may be scoped with `--context`, and an ACL write that still sends the field is refused rather than stored and ignored |
+| Per-entry `stepUp.require` override | as an override of a floor, nothing — a rule may be scoped with `--context`, and an ACL write that still sends the field is refused. An entry that **already carries** one is enforced on its own; see [An entry's own step-up requirement](#an-entrys-own-step-up-requirement) |
 | `allowAal1IfNonEscalating` carve-out | nothing needed — a rule names the exact task, so there is no blunt class to carve an exception out of |
 | `auth/step-up/policy/0.2` Trust Task, `GET`/`PUT /step-up/policy`, `pnm step-up policy …`, offline `vta step-up …` | `policy/{list,get,upsert,delete}` Trust Tasks, `pnm approvals`, `pnm policy` |
 
@@ -46,10 +46,34 @@ operations are gated, the operator believing it, and nothing enforcing it.
 4. `pnm approvals list` — every gated operation, in one place. The old floors
    had no equivalent.
 
+## An entry's own step-up requirement
+
+An entry written before the floors were retired, or restored from a backup that
+carried one, may still hold `stepUp.require`. From #914 until this change it was
+stored, shown by `pnm acl get`, and enforced by nothing. It is enforced again
+(VTI-ACL-002, VTI-CTX-036), independently of the approval rules and of
+`[policy] enforcement`:
+
+| `stepUp.require` | What the subject meets |
+|---|---|
+| absent, `none` | nothing |
+| `self` | every Trust Task it sends, on every transport, and the passkey-VM REST routes, is refused with `auth:step_up_required` and a VTA-signed `auth/step-up/approve-request` until its session carries a **live** step-up elevation (the 15-minute window an approve-response or a passkey step-up opens). An `aal2` token from a passkey sign-in is not enough on its own. A scheduled request made on its authority (a key-role auto-retire) is withheld |
+| `delegated`, `delegated-any` | every request is **refused**. These elevated the subject's session on someone else's approval, which VTI-APV-005 forbids; this VTA does not do it |
+
+Not gated: the step-up and consent answers themselves, signing out
+(`auth/revoke-session`), `auth/whoami`, the public tasks, and the person's
+unconditioned HCP revocation.
+
+To find and fix an entry this now refuses: `pnm acl get <did>` shows its
+`stepUp`. Replace a `delegated` requirement with a consent rule —
+`pnm approvals require <task-uri> --consent --set <approver-set>` — and clear the
+field with `pnm acl update <did> --step-up-require ''`.
+
 ## What did *not* change
 
 The step-up **ceremony** is untouched: `auth/step-up/approve-request` (now `0.5`) and
 `auth/step-up/approve-response` (now `0.6`), the did-signed and WebAuthn gates,
 the pending-step-up store, the bounded elevation window, and the push to an
 approver's device all work exactly as before. What changed is only what decides
-that a ceremony is needed — which is now the rules, and only the rules.
+that a ceremony is needed — which is now the rules, and an entry's own
+requirement above.

@@ -133,7 +133,8 @@ client is `pnm did-mgmt dids posture`.
 | **Voting service** | Same pattern (`vti-voting-service/src/identity.rs`) | It does not. |
 | **Room host** (`room-host`) | Fetches `vta/contexts/secrets` at boot through `vti_secrets::IntegrationOnboarding` (`src/onboarding.rs`), and falls back to its cache | Only at restart. |
 | **Trust registry** (`affinidi-trust-registry-rs`) | `integration::startup` at boot, with an offline cache (`trust-registry/src/configs/vta.rs`) | Only at restart. |
-| **webvh hosting service** | Uses the VTA only at setup. After that its keys live in its own `ServerSecrets`. | It manages its own **identity generations** (`did-hosting-common/src/server/identity.rs`). Retired key-agreement secrets stay loaded for `rotation_grace_period`. On reload it drops its own DID from the resolver cache. A periodic backstop also runs. This is the in-house model to copy. |
+| **webvh hosting service** (`[identity] mode = "vta"`, the default) | Provisioned by the VTA at setup (`provision-integration`, a `did-host-*` template). Its operating keys then live in its own `ServerSecrets`. The VTA keeps the update key's successors: the genesis entry commits `nextKeyHashes` to pre-rotation keys only the VTA holds (`operations/did_webvh/mod.rs`, `DEFAULT_PRE_ROTATION_COUNT`). | It keeps **identity generations** (`did-hosting-common/src/server/identity.rs`): retired key-agreement secrets stay loaded for `rotation_grace_period`, and on reload it drops its own DID from the resolver cache. A periodic backstop also runs. This is the in-house model to copy. It cannot publish a key change itself: an entry needs a pre-rotation key it does not hold, and its offline `identity-rotate-keys` refuses a key-role identity outright, deferring to `vta/dids/*`. |
+| **webvh hosting service** (`[identity] mode = "self-managed"`, daemon only) | Not from a VTA. The daemon generates its own keys and signs its own log. | It is its own owner (see *The owner*). No VTA holds its keys. |
 | **openvtc / did-git-sign** | did-git-sign signs through the VTA (`keys/sign-sshsig`) and holds no key. openvtc fetches persona keys when it loads. | No refresh. These are persona DIDs, not service DIDs. |
 | **vgi-bridge** (`verifiable-git-infrastructure`) | Keys in memory. `refresh_keys` runs every `key_refresh_secs` and on SIGHUP. | It compares the keys the VTA lists with the keys its document lists, and holds "what its current DID document lists, through every step of a rotation". A second model to copy. |
 
@@ -292,17 +293,66 @@ answer to who that is, so the owner is modelled explicitly, per DID:
 
 | Owner | Example | Who drives the phases | What this VTA does |
 |---|---|---|---|
-| **This VTA** | A mediator, VTC, witness, voting service, room host or registry DID that this VTA minted and whose keys it delivers (VTI-VTA-033) | This VTA | Everything below: deliver, publish, switch, remove, gated on the holder. |
+| **This VTA** | A mediator, VTC, witness, voting service, room host, registry or did-hosting (webvh) service DID that this VTA minted and whose keys it delivers (VTI-VTA-033) | This VTA | Everything below: deliver, publish, switch, remove, gated on the holder. |
 | **Another VTA** | A DID this VTA only resolves or holds a delegated copy of; or a service whose operator moved custody to a different VTA | That VTA | Never publishes a key change. Refuses `vta/dids:notOwner`, naming the owner. |
-| **A service owner** | The webvh hosting service, which rotates its own keys as **identity generations** (`did-hosting-common/src/server/identity.rs`) after the VTA minted the first one at setup | The service | Treats the DID as foreign for key changes (refuses `notOwner`). If it still holds the service's setup context, it shows the DID as owned elsewhere rather than as stale. |
+| **A service owner** | A service that rotates its own keys with no VTA: a did-hosting daemon in self-managed mode, which generates its keys and signs its own log | The service | Treats the DID as foreign for key changes (refuses `notOwner`). Such a DID stays at level 1: key roles need a VTA to hold the `attestation` and the routine `update` key (VTI-KEY-072, VTI-KEY-113). |
 
 The owner is a field of the holder record (below), set when the DID is minted
 or provisioned, and changed only by an explicit, audited hand-over (`pnm
-did-mgmt dids owner set`), never inferred from who last published. A hand-over
-from this VTA to a service is what `provision-integration` does today for the
-webvh host, without saying so; the record makes it visible. Today the two sides
-would diverge silently: the VTA could rotate keys of a DID whose service has
-already moved to its next generation, or the reverse.
+did-mgmt dids owner set`), never inferred from who last published
+(VTI-KEY-226).
+
+#### A VTA-provisioned service DID is owned by the VTA (2026-12-23)
+
+An earlier draft of this note listed the webvh hosting service as the owner of
+its own DID, on the reading that `provision-integration` hands the DID over
+once the service has its keys. The code says otherwise, and the decision is
+recorded here:
+
+- **A service DID the VTA provisions is owned by the VTA**, whichever service
+  it is. The VTA holds the update key and the pre-rotation keys its genesis
+  entry commits to (`nextKeyHashes`), so only the VTA can author the next log
+  entry; that is what owning the DID's key changes means (VTI-KEY-226: "the VTA
+  that manages it"). The service is the **holder of record** of the
+  `operational` and `messaging` keys delivered to it (VTI-KEY-227, which a
+  service process may hold under VTI-KEY-114); for the
+  did-hosting service that is the delivery `provision-integration` makes at
+  setup.
+- **The did-hosting service in its default `vta` identity mode is such a DID.**
+  `provision-integration` is not a hand-over: no update authority leaves the
+  VTA. Its generations (`identity.rs`) are how it, as holder, keeps old
+  key-agreement secrets through an overlap, not a sign that it drives the
+  change. Its offline `identity-rotate-keys` refuses a key-role identity and
+  names `vta/dids/*` as the way to change one.
+- **A self-managed did-hosting daemon owns its DID** (VTI-KEY-226: "the
+  service itself where the service rotates its own keys"). No VTA holds it, so
+  none publishes a change, and it stays at key assurance level 1.
+
+So raising the did-hosting service's DID to level 2 (`vta/dids/upgrade`) and
+then giving it hybrid keys (`vta/dids/posture/set`) are changes this VTA, as
+owner, makes to a held DID. Until the delivery phase below exists
+(VTI-KEY-228), the VTA refuses either one with `vta/dids:heldElsewhere` unless
+the request acknowledges the holder break (VTI-KEY-233). The acknowledgement
+accepts that the document changes *before* the service holds the new keys:
+the operator, not the VTA, re-delivers them straight after the change, and
+until they arrive the service cannot decrypt messages encrypted to the new
+keys. `pnm did-mgmt dids upgrade --layout … --acknowledge-holder-break` and
+`dids posture --acknowledge-holder-break` carry it; `--previous-keys revoke`
+on a held DID is never acknowledged (VTI-KEY-230), and the CLI offers no
+override for it.
+
+The specification records this interim as a divergence: Appendix F.6's row
+for VTI-KEY-147, VTI-KEY-229 and VTI-KEY-228 (raise with overlap, delivery
+before publication), whose resolution is the refusal with an audited
+acknowledgement, then delivery, acknowledgement and overlap
+(`vta/contexts/secrets/changed`, `adopted`).
+
+How the did-hosting service takes re-delivered keys today: in its `vta`
+identity mode it installs a fresh bundle offline, with the service stopped
+(`pnm contexts reprovision --id <context> --recipient <request.json>`, then
+the service's `import-secrets --vta-bundle <bundle>`), and restarts. It does
+not fetch its keys from the VTA at runtime; a runtime fetch, as the mediator
+does (`vta_refresh.rs`), is a planned did-hosting follow-up.
 
 The phases below are written for the owner. Where the owner is another VTA or a
 service, that party plays "VTA" in the diagram, and this VTA, if it holds the
@@ -810,9 +860,10 @@ tasks above.
    an outside holder.
 4. **Ownership.** Rotation is owned by the DID's owner: this VTA, another VTA,
    or a service owner. Not one size fits all: the owner is modelled explicitly
-   (*The owner*), and only the owner drives the phases. The webvh hosting
-   service that manages its own key generations owns its DID; a VTA-managed DID
-   is owned by the VTA.
+   (*The owner*), and only the owner drives the phases. A self-managed webvh
+   hosting daemon owns its DID; a VTA-managed DID is owned by the VTA,
+   including the hosting service's DID when the VTA provisioned it (*A
+   VTA-provisioned service DID is owned by the VTA*, 2026-12-23).
 
 ### Still open
 

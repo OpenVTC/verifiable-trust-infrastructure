@@ -207,12 +207,12 @@ async fn acl_step_up_and_approve_survive_their_canonical_nesting() {
 
 /// `stepUp.require` is refused, not carried.
 ///
-/// It used to round-trip here, and that assertion was correct while a per-entry
-/// override could raise an `[auth.step_up]` floor. The floors are retired, so
-/// there is no floor for an override to raise: storing one would echo back on
-/// every read as a gate that does not exist, which is a worse outcome than
-/// refusing the write. The refusal has to reach the client — a caller that sets
-/// the field and gets a success has been told something false.
+/// It used to round-trip here, while a per-entry override could raise an
+/// `[auth.step_up]` floor. #914 retired the floors and new writes have been
+/// refused since; an entry that already carries one is enforced
+/// (`trust_tasks::entry_step_up`), but a new write is still refused, and the
+/// refusal has to reach the client — a caller that sets the field and gets a
+/// success has been told something false.
 #[tokio::test]
 async fn acl_step_up_require_is_refused_rather_than_stored() {
     let mock = MockVta::start().await;
@@ -229,8 +229,8 @@ async fn acl_step_up_require_is_refused_rather_than_stored() {
 
     let msg = err.to_string();
     assert!(
-        msg.contains("no longer honoured"),
-        "the refusal must say the field is dead, got: {msg}"
+        msg.contains("not accepted on a new write"),
+        "the refusal must say the write is not accepted, got: {msg}"
     );
     assert!(
         msg.contains("pnm approvals require"),
