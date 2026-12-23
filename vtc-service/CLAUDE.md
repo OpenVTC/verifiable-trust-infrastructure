@@ -1513,8 +1513,10 @@ When adding a flow, add it here and a line to the root index.
   `anonymous` event's board; `Authors::for_viewer` takes the board and hides authors on a
   hidden roster (but to hosts and the author) and on an anonymous one (to all). A 0.1
   `create`/`update`/`show`/`list` never sees an event-audience board (`version_reads`); the
-  idea and note tasks are 0.1 only and serve it. An idea's roll on such a board is `listed`
-  (`attachments::going_dids`). `vtc-client` and the admin UI stay on boards 0.1 deliberately.
+  idea and note tasks are 0.1 only and serve it. An idea's roll on such a board is `listed` —
+  the registrants going and the hosts (`attachments::going_dids`, `host_dids`) — so on a
+  `hidden` or `anonymous` roster no idea is accepted (`boards::ops::open_election`, code
+  `rosterNotListable`), as no meeting motion is opened (VTI-EVT-250, 262). `vtc-client` and the admin UI stay on boards 0.1 deliberately.
   **Opt-in rooms** (VTI-EVT-244, 246; `attachments/{enter,leave}`): an `optInRoom` is read
   by the same reconciler as a binding of `event:<eventId>` whose members are its **entries**
   that still stand (`attachments::Entry`, records `eopt:<attachmentId>:<identifier>`), never the
