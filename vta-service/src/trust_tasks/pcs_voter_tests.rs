@@ -691,6 +691,137 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
 }
 
 /// `vta/pcs/voter/read`: one of the election reads, signed as the member — and nothing else.
+/// A `MakeWriter` that keeps everything written.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+async fn holds(ks: &crate::store::KeyspaceHandle, needle: &str) -> bool {
+    let contains = |hay: &[u8]| hay.windows(needle.len()).any(|w| w == needle.as_bytes());
+    ks.prefix_iter_raw("")
+        .await
+        .unwrap()
+        .iter()
+        .any(|(k, v)| contains(k.as_ref()) || contains(v.as_ref()))
+}
+
+/// VTI-VOT-100, `vta/pcs/vote` *Retention*: through the whole spine, a vote leaves no copy of
+/// the ballot or the cast in either record that answers a repeat, keyed or not, and a client
+/// whose response was lost gets a cast by asking again.
+#[tokio::test]
+async fn vti_vot_100_no_record_of_a_request_keeps_the_ballot() {
+    let log = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(log.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = crate::test_support::super_admin_claims();
+    let mut rng = StdRng::seed_from_u64(0xB9);
+    let reg = Registrar::generate(COMMUNITY, &mut rng).unwrap();
+    let (box_did, _) = box_key(11);
+    let m = manifest("agm-2030", &box_did, true, "open");
+    let params = params_for(&reg, &m);
+    let first = ok(&handle_voter_register(&state, &auth, register_doc(&params, &m)).await);
+    let election = Election::new(
+        COMMUNITY,
+        ElectionId::new("agm-2030").unwrap(),
+        manifest_digest(&m).unwrap(),
+    )
+    .unwrap();
+    let id =
+        vti_vetting_pcs::scheme::point_from_text(first["request"]["id"].as_str().unwrap()).unwrap();
+    let request =
+        vti_vetting_pcs::issuer::request_from_value(&first["request"]["request"]).unwrap();
+    let pre = reg
+        .issue_ticket(&election, &id, &request, &mut rng)
+        .unwrap();
+    let pre = vti_vetting_pcs::scheme::enc(&pre).unwrap();
+    ok(&handle_voter_accept(&state, &auth, accept_doc("agm-2030", &params, &pre)).await);
+
+    let vta_did = state.config.read().await.vta_did.clone();
+    let document = |b: Value| {
+        let mut d = vote_doc(&params, &m, b);
+        d.issuer = Some(auth.did.clone());
+        d.recipient = vta_did.clone();
+        d.issued_at = Some(vta_sdk::tt_time::stamp(crate::clock::now()));
+        d.extra
+            .insert("idempotencyKey".into(), json!("one-vote-one-key"));
+        crate::test_support::sign_as_test_admin(&mut d);
+        d
+    };
+    let send = async |d: &TrustTask<Value>| {
+        super::super::dispatch_trust_task_core(
+            &state,
+            &auth,
+            &serde_json::to_vec(d).unwrap(),
+            super::super::transport::TransportConfidentiality::EndToEnd,
+        )
+        .await
+    };
+
+    let request = document(ballot(&m, "yes"));
+    let cast = ok(&send(&request).await);
+    // The same document again is absorbed: not executed a second time, and no cast to give.
+    let again = send(&request).await;
+    assert_eq!(again.status, axum::http::StatusCode::NO_CONTENT);
+    assert!(again.body.is_empty());
+    // A new document is answered, whatever key it carries, with a new cast under the same tag:
+    // the ballot box counts one of them (VTI-VOT-041).
+    let retry = ok(&send(&document(ballot(&m, "yes"))).await);
+    assert_ne!(retry["castDocument"]["id"], cast["castDocument"]["id"]);
+    assert_eq!(retry["tag"], cast["tag"]);
+
+    // A malformed ballot is refused with its reason, which the log does not repeat.
+    let mut bad = ballot(&m, "yes");
+    bad["answers"][0]["choice"] = json!("a-choice-nobody-may-read");
+    assert_eq!(code(&send(&document(bad)).await), "malformedRequest");
+
+    drop(_guard);
+    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    assert!(
+        logged.contains("payload failed schema validation"),
+        "the log capture is broken, not the code"
+    );
+    assert!(!logged.contains("a-choice-nobody-may-read"), "{logged}");
+    assert!(
+        holds(&state.accepted_ids_ks, &request.id).await,
+        "the request itself is recorded, by its digest"
+    );
+    for answer in [&cast, &retry] {
+        for needle in [
+            answer["tag"].as_str().unwrap(),
+            answer["castDocument"]["id"].as_str().unwrap(),
+            answer["castDocument"]["issuer"].as_str().unwrap(),
+        ] {
+            assert!(!holds(&state.accepted_ids_ks, needle).await, "{needle}");
+            assert!(!holds(&state.idempotency_ks, needle).await, "{needle}");
+            assert!(!logged.contains(needle), "{needle} is in the log");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_election_read_is_signed_as_the_member() {
     let (state, _dir) = build_signing_test_app_state().await;
