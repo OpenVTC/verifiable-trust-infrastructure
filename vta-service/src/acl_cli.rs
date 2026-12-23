@@ -297,16 +297,10 @@ pub async fn run_acl_update(
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
+    // Empty or `none` clears the requirement, `self` sets it; a delegated
+    // mode is refused here as on every other write path.
     let step_up_require = step_up_require
-        .map(|require| {
-            // Empty string clears the per-entry override; otherwise parse +
-            // validate.
-            if require.trim().is_empty() {
-                Ok(None)
-            } else {
-                crate::operations::acl::parse_step_up_require(Some(&require))
-            }
-        })
+        .map(|require| crate::operations::acl::parse_step_up_require(Some(&require)))
         .transpose()?;
 
     // Applied to the entry as it stands when the write lands and written only

@@ -139,11 +139,12 @@ design call of its own.
 
 **`AclEntry.step_up_approver` / `step_up_require`.** Published wire fields across
 ~250 VTA-side references (`operations/acl.rs` alone has 49) plus CLI flags.
-`step_up_require` is now *refused* on write rather than stored-and-ignored, but
-the removal is its own slice with its own wire consequences. #914 also left an
-entry that already carried `step_up_require` ungated; that is closed
+#914 refused `step_up_require` on write rather than store it and ignore it, and
+left an entry that already carried one ungated; that is closed
 (`trust_tasks::entry_step_up`): `self` is enforced on every transport,
-`delegated`/`delegated-any` are refused (VTI-APV-005).
+`delegated`/`delegated-any` are refused (VTI-APV-005). With the requirement
+enforced again, a write may set `self` (and clear it); a delegated mode is
+still refused on write.
 
 **`trusted_presentation_verifiers`.** A config allowlist of verifier DIDs that
 auto-consent credential presentation; everything else defers
