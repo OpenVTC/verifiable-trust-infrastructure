@@ -182,16 +182,16 @@ pub fn validate_presentation_lifetime(secs: Option<u64>) -> Result<(), AppError>
 /// Refuse a wire `stepUp.require` value.
 ///
 /// This used to parse `self` / `delegated` into a per-entry override that
-/// raised the system floor for that subject. The floors are retired, so there
-/// is nothing left to raise: an accepted override would be stored, echoed back
-/// on every read, and consulted by nothing.
+/// raised the system floor for that subject. #914 retired the floors and with
+/// them the only reader of the override, and new writes were refused rather
+/// than stored and consulted by nothing.
 ///
-/// Accepting it would be worse than refusing it. An operator who runs
-/// `pnm acl update --step-up-require delegated` and sees it come back in the
-/// entry has been told the subject is gated. Nothing would gate them. Absence
-/// of a signal is recoverable; a false one is not — so a caller that asks for
-/// the override is told plainly that it no longer does anything, and where the
-/// requirement now belongs.
+/// An entry that already carries one — written before #914, or restored from
+/// a backup — is enforced again (`trust_tasks::entry_step_up`, VTI-ACL-002,
+/// VTI-CTX-036): `self` as a re-authentication, `delegated` and
+/// `delegated-any` refused outright (VTI-APV-005). Whether a new write may set
+/// `self` again is a separate decision; until it is made, a write is still
+/// refused, and told where the requirement belongs.
 ///
 /// `None`/empty is still fine: that is the overwhelmingly common case (no
 /// override requested), and refusing it would break every unrelated ACL write.
@@ -199,9 +199,8 @@ pub fn parse_step_up_require(s: Option<&str>) -> Result<Option<StepUpMode>, AppE
     match s.map(str::trim) {
         None | Some("") => Ok(None),
         Some(other) => Err(AppError::Validation(format!(
-            "stepUp.require ('{other}') is no longer honoured and this VTA will not \
-             store it — a per-entry override raised an `[auth.step_up]` floor, and \
-             the floors have been retired. Gating is expressed as a rule: \
+            "stepUp.require ('{other}') is not accepted on a new write: this VTA will \
+             not store a per-entry step-up override. Gating is expressed as a rule: \
              `pnm approvals require <task-uri> --reauth` (or `--consent`), which \
              `pnm approvals list` can show you. Re-send this request without the \
              field."
