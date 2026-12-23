@@ -28,6 +28,26 @@ const SERVICE: &str = "did:webvh:scidvtn:vtn.example.org";
 const ORIGIN: &str = "https://vtn.example.org";
 const BASE: &str = "https://trusttasks.org/spec/auth/oob";
 const SCOPE: &str = "vtn/groups";
+/// The hold most tests use: they do not care how long a poll waits.
+const SHORT_HOLD: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Set how long `redeem` holds a poll, for as long as the returned permit lives.
+///
+/// The hold is one value for the process, and `cargo test` runs these tests in
+/// one process (nextest does not). So a test that needs another hold than
+/// [`SHORT_HOLD`] runs alone, and the others run at most
+/// [`MAX_POLLS_PER_ADDRESS`](vti_oob_server::MAX_POLLS_PER_ADDRESS) at a time:
+/// each has one poll open, all from one address, and that cap is process-wide
+/// too.
+async fn redeem_hold(hold: std::time::Duration) -> tokio::sync::SemaphorePermit<'static> {
+    const ALL: usize = vti_oob_server::MAX_POLLS_PER_ADDRESS;
+    static RUNNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(ALL);
+    let permits = if hold == SHORT_HOLD { 1 } else { ALL as u32 };
+    let permit = RUNNING.acquire_many(permits).await.unwrap();
+    vti_oob_server::set_redeem_hold_for_tests(hold);
+    permit
+}
+
 /// A `proofValue` the test host's verifier refuses.
 const FORGED: &str = "zForged";
 
@@ -360,7 +380,7 @@ async fn host_at(approvers: &[&str], attested: bool) -> (NetworkHost, tempfile::
 
 #[tokio::test]
 async fn a_wallet_approves_k_b_and_redeem_arms_it_as_a_delegated_key() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (h, _dir) = host(&[alice]).await;
     let (k_b, k_a) = (did_key(1), did_key(2));
@@ -546,7 +566,7 @@ async fn a_wallet_approves_k_b_and_redeem_arms_it_as_a_delegated_key() {
 
 #[tokio::test]
 async fn an_unknown_approver_is_refused_before_resolution_and_the_request_declines() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let (h, _dir) = host(&[]).await;
     let (k_b, k_a) = (did_key(3), did_key(4));
     let (r, _) = send(
@@ -776,7 +796,7 @@ fn assert_reply(reply: &Value, purpose: &str, k_a: &str, answers: &str) {
 /// item 4, prove/0.6 service item 6).
 #[tokio::test]
 async fn vti_key_087_a_level_2_service_signs_in_with_the_operational_exchange() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (h, _dir) = host_at(&[alice], false).await;
     let (k_b, k_a) = (did_key(11), did_key(12));
@@ -876,7 +896,7 @@ async fn vti_key_087_a_level_2_service_signs_in_with_the_operational_exchange() 
 /// request a refused claim named can still be claimed with `claim/0.4`.
 #[tokio::test]
 async fn vti_key_087_a_level_2_service_refuses_the_attested_exchange_and_changes_nothing() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (h, _dir) = host_at(&[alice], false).await;
     let (k_b, k_a) = (did_key(13), did_key(14));
@@ -942,7 +962,7 @@ async fn vti_key_087_a_level_2_service_refuses_the_attested_exchange_and_changes
 /// exchange's for `authentication`.
 #[tokio::test]
 async fn at_level_1_each_exchange_signs_its_steps_as_its_version_requires() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let (h, _dir) = host_at(&[], true).await;
     let (k_b, k_a) = (did_key(15), did_key(16));
     let (_, s1, claim_id, _) = open_and_claim(&h, &k_b, &k_a, &t("claim")).await;
@@ -958,7 +978,7 @@ async fn at_level_1_each_exchange_signs_its_steps_as_its_version_requires() {
 /// the request's is a context mismatch (respond/0.4 item 3).
 #[tokio::test]
 async fn a_respond_carries_the_grant_version_step_2_was_offered_towards() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     for (claim_type, prove_type, identify_type, wrong_purpose) in [
         (t("claim"), t("prove"), t("identify"), false),
@@ -1080,7 +1100,7 @@ async fn claim_then_prove(
 /// refused and declines the request, so one request never mixes step proofs.
 #[tokio::test]
 async fn the_exchange_is_fixed_at_the_claim() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     for (seeds, claim_type, prove_type, identify_type) in [
         ((21, 22), t2("claim"), t("prove"), t("identify")),
@@ -1105,7 +1125,7 @@ async fn the_exchange_is_fixed_at_the_claim() {
 /// level 2, the operational exchange (VTI-KEY-087).
 #[tokio::test]
 async fn respond_0_3_is_refused_as_unsupported_after_prove_0_6_and_at_level_2() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     for (seeds, attested) in [((25, 26), true), ((27, 28), false)] {
         let (h, _dir) = host_at(&[alice], attested).await;
@@ -1188,7 +1208,7 @@ async fn respond_0_3_is_refused_as_unsupported_after_prove_0_6_and_at_level_2() 
 /// It fails closed and is never accepted: the wallet starts again.
 #[tokio::test]
 async fn an_attested_request_in_flight_across_an_upgrade_to_level_2_fails_closed() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let load = |h: &NetworkHost, id: &str| {
         let ks = h.ks.clone();
@@ -1364,7 +1384,7 @@ async fn an_unclaimed_cancel_is_signed_by_level() {
 /// prove/0.3 answer `internalError`, change nothing and audit nothing.
 #[tokio::test]
 async fn an_unreadable_level_refuses_the_attested_exchange_and_changes_nothing() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], true).await;
     h.level_unreadable = true;
@@ -1514,7 +1534,7 @@ const GRANT_0_5: &str = "https://trusttasks.org/spec/auth/oob/grant/0.5";
 /// and declines it.
 #[tokio::test]
 async fn vti_key_234_a_level_2_grant_0_5_is_accepted_only_under_its_operational_key() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.approver_documents
@@ -1596,7 +1616,7 @@ async fn vti_key_234_a_level_2_grant_0_5_is_accepted_only_under_its_operational_
 /// `respond/0.4` and `grant/0.4`.
 #[tokio::test]
 async fn respond_0_5_carries_only_a_grant_0_5_signed_for_authentication() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (h, _dir) = host_at(&[alice], false).await;
     let vm = format!("{alice}#key-0");
@@ -1668,7 +1688,7 @@ async fn respond_0_5_carries_only_a_grant_0_5_signed_for_authentication() {
 /// approver is refused, in every version, whatever its proof names.
 #[tokio::test]
 async fn vti_key_235_a_key_acting_for_an_approver_never_signs_a_grant() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let delegated = did_key(60);
     let (mut h, _dir) = host_at(&[delegated.as_str()], true).await;
     h.acting_keys.insert(delegated.clone());
@@ -1738,7 +1758,7 @@ async fn timed_prove(
 /// DID is in the service's records. A success is not held.
 #[tokio::test]
 async fn t15_every_refused_prove_is_held_to_the_floor_and_a_success_is_not() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let floor = std::time::Duration::from_millis(1500);
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
@@ -1778,7 +1798,7 @@ async fn t15_every_refused_prove_is_held_to_the_floor_and_a_success_is_not() {
 /// states.
 #[tokio::test]
 async fn a_carried_expires_at_only_shortens_the_window() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (h, _dir) = host_at(&[alice], false).await;
     let now = now_epoch();
@@ -1803,7 +1823,7 @@ async fn a_carried_expires_at_only_shortens_the_window() {
 #[tokio::test]
 async fn a_held_refusal_gives_back_the_transports_inbound_slot() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let floor = std::time::Duration::from_millis(1500);
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
@@ -1843,7 +1863,7 @@ async fn a_held_refusal_gives_back_the_transports_inbound_slot() {
 /// reason of its own.
 #[tokio::test]
 async fn a_resolution_slower_than_the_floor_still_signs_in_and_only_the_resource_bound_refuses() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let floor = std::time::Duration::from_millis(500);
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
@@ -1940,7 +1960,7 @@ async fn redeem_of(h: &NetworkHost, id: &str, seed: u8) -> Value {
 /// just past the deadline is not lost.
 #[tokio::test]
 async fn a_refusal_landing_past_the_deadline_is_still_audited() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.resolve_delay = std::time::Duration::from_secs(10);
@@ -1974,7 +1994,7 @@ async fn a_refusal_landing_past_the_deadline_is_still_audited() {
 /// `details` for `requestExpired` (framework §8.5).
 #[tokio::test]
 async fn a_told_refusal_at_prove_past_the_deadline_is_audited_and_tells_no_one() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.resolve_delay = std::time::Duration::from_secs(3);
@@ -2015,7 +2035,7 @@ async fn a_told_refusal_at_prove_past_the_deadline_is_audited_and_tells_no_one()
 /// `details`) nor the starter (`declined`, no `reason`) learns why.
 #[tokio::test]
 async fn vti_ops_035_a_refusal_at_prove_never_carries_a_reason() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.tell = Some((Gate::Proved, "notAdministrator".into()));
@@ -2064,7 +2084,7 @@ async fn vti_ops_035_a_refusal_at_prove_never_carries_a_reason() {
 /// host's message and no `details` (its code is generic by specification).
 #[tokio::test]
 async fn a_refusal_after_approval_is_told_to_the_starter_only() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.tell = Some((Gate::Decided, "notAdministrator".into()));
@@ -2093,7 +2113,7 @@ async fn a_refusal_after_approval_is_told_to_the_starter_only() {
 /// starter sees a plain decline.
 #[tokio::test]
 async fn a_declining_approver_reveals_nothing_to_the_starter() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.tell = Some((Gate::Decided, "notAdministrator".into()));
@@ -2121,7 +2141,7 @@ async fn a_declining_approver_reveals_nothing_to_the_starter() {
 /// resolves is still audited, naming the DID: cancelling cannot hide it.
 #[tokio::test]
 async fn a_forged_prove_cancelled_mid_resolution_is_still_audited() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.resolve_delay = std::time::Duration::from_millis(1500);
@@ -2233,7 +2253,7 @@ fn next_step_hint(answer: &Value) -> &Value {
 /// state before a wallet claims, then the number once it has — to `K_b` only.
 #[tokio::test]
 async fn redeem_0_7_answers_not_yet_with_a_next_step() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let (h, _dir) = host(&[]).await;
     let (k_b, k_a) = (did_key(71), did_key(72));
     let (r, _) = send(
@@ -2282,7 +2302,7 @@ async fn redeem_0_7_answers_not_yet_with_a_next_step() {
 /// consumed request is `requestExpired` (service item 3).
 #[tokio::test]
 async fn redeem_0_7_signs_in_and_a_re_poll_is_expired() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (h, _dir) = host_at(&[alice], false).await;
     let (id, rs, k_b) = respond_with(
@@ -2316,7 +2336,7 @@ async fn redeem_0_7_signs_in_and_a_re_poll_is_expired() {
 /// (service item 3b), and a re-poll answers the same.
 #[tokio::test]
 async fn redeem_0_7_a_decline_before_approval_has_no_reason() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.tell = Some((Gate::Proved, "notAdministrator".into()));
@@ -2344,7 +2364,7 @@ async fn redeem_0_7_a_decline_before_approval_has_no_reason() {
 /// with no reason (service item 3b: never for the person declining).
 #[tokio::test]
 async fn redeem_0_7_the_person_declining_has_no_reason() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.tell = Some((Gate::Decided, "notAdministrator".into()));
@@ -2375,7 +2395,7 @@ async fn redeem_0_7_the_person_declining_has_no_reason() {
 /// item 3a).
 #[tokio::test]
 async fn redeem_0_7_a_decline_after_approval_says_not_administrator() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.tell = Some((Gate::Decided, "notAdministrator".into()));
@@ -2406,7 +2426,7 @@ async fn redeem_0_7_a_decline_after_approval_says_not_administrator() {
 /// a re-poll is `requestExpired` (starter item 3a).
 #[tokio::test]
 async fn redeem_0_7_a_failed_re_check_is_declined_without_a_reason() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.complete_with = Some(Completion::NotAuthorized);
@@ -2436,7 +2456,7 @@ async fn redeem_0_7_a_failed_re_check_is_declined_without_a_reason() {
 /// request is `requestExpired` (starter item 3a).
 #[tokio::test]
 async fn redeem_0_7_a_told_re_check_says_why_once_then_expires() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.complete_with = Some(Completion::Declined {
@@ -2466,7 +2486,7 @@ async fn redeem_0_7_a_told_re_check_says_why_once_then_expires() {
 /// its `reason` is a closed list.
 #[tokio::test]
 async fn redeem_0_7_sends_only_a_declared_reason() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.complete_with = Some(Completion::Declined {
@@ -2494,7 +2514,7 @@ async fn redeem_0_7_sends_only_a_declared_reason() {
 /// one `requestExpired`.
 #[tokio::test]
 async fn redeem_0_7_cancelled_and_expired() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let (h, _dir) = host(&[]).await;
     let mut ids = Vec::new();
     for seed in [88u8, 89] {
@@ -2551,7 +2571,7 @@ async fn redeem_0_7_cancelled_and_expired() {
 /// `notAuthorized`, and a consumed request still `alreadyDecided`.
 #[tokio::test]
 async fn redeem_0_2_is_unchanged_beside_0_7() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.complete_with = Some(Completion::NotAuthorized);
@@ -2662,7 +2682,7 @@ async fn land_quietly(h: &NetworkHost, rec: &vti_oob_server::OobRequest<Only>) {
 /// (service item 3), never a next step: `PendingHint` has no `expired`.
 #[tokio::test]
 async fn redeem_0_7_a_poll_held_across_the_claim_deadline_is_expired() {
-    vti_oob_server::set_redeem_hold_for_tests(LONG_HOLD);
+    let _hold = redeem_hold(LONG_HOLD).await;
     let (h, _dir) = host(&[]).await;
     let k_b = did_key(101);
     let id = closing_request(&h, &k_b).await;
@@ -2674,7 +2694,7 @@ async fn redeem_0_7_a_poll_held_across_the_claim_deadline_is_expired() {
 /// `requestExpired`.
 #[tokio::test]
 async fn redeem_0_7_a_poll_held_across_the_decision_deadline_is_expired() {
-    vti_oob_server::set_redeem_hold_for_tests(LONG_HOLD);
+    let _hold = redeem_hold(LONG_HOLD).await;
     let (h, _dir) = host(&[]).await;
     let (id, k_b) = closing_claimed(&h, (102, 103)).await;
     let answer = redeem_0_7(&h, &k_b, &id).await;
@@ -2686,7 +2706,7 @@ async fn redeem_0_7_a_poll_held_across_the_decision_deadline_is_expired() {
 /// would leave the browser to drop `K_b`.
 #[tokio::test]
 async fn redeem_0_7_an_approval_landing_at_the_timeout_is_redeemed() {
-    vti_oob_server::set_redeem_hold_for_tests(LONG_HOLD);
+    let _hold = redeem_hold(LONG_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (h, _dir) = host_at(&[alice], false).await;
     let (id, k_b, approved) = approval_in_flight(&h, alice, (104, 105)).await;
@@ -2701,7 +2721,7 @@ async fn redeem_0_7_an_approval_landing_at_the_timeout_is_redeemed() {
 /// expiry as `requestExpired`, an approval as the session.
 #[tokio::test]
 async fn redeem_0_2_timeout_answers_are_unchanged() {
-    vti_oob_server::set_redeem_hold_for_tests(LONG_HOLD);
+    let _hold = redeem_hold(LONG_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (h, _dir) = host_at(&[alice], false).await;
     let poll = |k_b: &str, id: &str| {
@@ -2744,7 +2764,7 @@ async fn redeem_0_2_timeout_answers_are_unchanged() {
 /// `requestExpired`: the request is consumed and nothing can be issued.
 #[tokio::test]
 async fn redeem_0_7_a_lapsed_grant_is_expired() {
-    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let _hold = redeem_hold(SHORT_HOLD).await;
     let alice = "did:webvh:scidalice:alice.example.org";
     let (h, _dir) = host_at(&[alice], false).await;
     let (id, _, k_b) = respond_with(

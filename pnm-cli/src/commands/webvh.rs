@@ -141,7 +141,9 @@ pub(crate) async fn run(
             level,
             previous_keys,
             compromised_since,
+            layout,
             reason,
+            acknowledge_holder_break,
             no_confirm,
             approve,
         } => {
@@ -153,7 +155,9 @@ pub(crate) async fn run(
                 to_level,
                 &previous_keys,
                 compromised_since,
+                layout,
                 reason,
+                acknowledge_holder_break,
                 no_confirm,
                 approve,
             )
@@ -164,6 +168,7 @@ pub(crate) async fn run(
             posture,
             attestation_key_type,
             reason,
+            acknowledge_holder_break,
             no_confirm,
             approve,
         } => {
@@ -173,6 +178,7 @@ pub(crate) async fn run(
                 &posture,
                 attestation_key_type,
                 reason,
+                acknowledge_holder_break,
                 no_confirm,
                 approve,
             )
