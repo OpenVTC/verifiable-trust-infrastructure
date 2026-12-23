@@ -36,6 +36,17 @@ relationship alone. Not checked: replies that are not documents
 this check, do not use VTC admission over HTTPS for a real community. The DIDComm
 and TSP session transports were always verified.
 
+## Which key signs
+
+A `did:key` identity signs with itself. A secrets bundle signs with the key its
+own DID document names (`DidSecretsBundle::trust_task_signing_key_for`, the rule
+the session transports use): the key listed under `authentication` and, at key
+level 2 or 3, the one bound to `operational` (VTI-KEY-087). Never the key called
+`#key-0`, never "the first Ed25519 key". `SessionIdentity::holder_key` resolves
+the DID to read that; `holder_key_in` takes the document from the caller. A
+bundle that holds no such key is `VtcError::Signing`: the client refuses rather
+than guess. The persona's DID must therefore be resolvable by the process.
+
 Tests that fake a community sign its replies with `vtc_client::test_support`
 (feature `test-support`).
 
