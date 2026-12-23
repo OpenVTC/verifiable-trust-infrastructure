@@ -19,6 +19,8 @@ pub enum Operation {
     Renew,
     /// `hcp/entries/query`.
     Query,
+    /// `hcp/entries/create`.
+    CreateEntry,
     /// `hcp/entries/get`.
     GetEntry,
     /// `hcp/entries/revise`.
@@ -40,6 +42,7 @@ impl Operation {
             Self::Request => "hcp/grants/request/0.3",
             Self::Renew => "hcp/grants/renew/0.1",
             Self::Query => "hcp/entries/query/0.1",
+            Self::CreateEntry => "hcp/entries/create/0.2",
             Self::GetEntry => "hcp/entries/get/0.3",
             Self::ReviseEntry => "hcp/entries/revise/0.3",
             Self::WithdrawEntry => "hcp/entries/withdraw/0.3",
@@ -93,6 +96,9 @@ pub enum EndReason {
     /// [`HANDED_OVER_LIFETIME`](crate::one_scan::HANDED_OVER_LIFETIME): the
     /// person declined, or never decided. A decline pushes nothing.
     NoPush,
+    /// A grant kept across a restart could not be read back, or named another
+    /// VTA or grant, so nothing is presented under it.
+    Unreadable,
 }
 
 impl fmt::Display for EndReason {
@@ -106,6 +112,7 @@ impl fmt::Display for EndReason {
             Self::TokenRefused { code } => write!(f, "token refused ({code})"),
             Self::CodeExpired => f.write_str("the code expired before the VTA fetched the request"),
             Self::NoPush => f.write_str("no grant was pushed for the request handed over"),
+            Self::Unreadable => f.write_str("its kept record could not be read"),
         }
     }
 }
@@ -182,6 +189,10 @@ pub enum HcpError {
     /// a stored session for another VTA.
     #[error("the HCP client's identity: {0}")]
     Identity(String),
+    /// The visitor has not confirmed what arrived, so it is not used
+    /// ([`OpenOffer::confirm`](crate::open_scan::OpenOffer::confirm)).
+    #[error("the visitor has not confirmed what arrived")]
+    NotConfirmed,
     /// Building, signing or serialising a document failed.
     #[error("{0}")]
     Internal(String),

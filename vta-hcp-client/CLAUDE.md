@@ -68,13 +68,45 @@ Design: `docs/05-design-notes/hcp.md` (§4.2, §4.3, §5.2, §8, §9.4).
   (`prune_offers`): unfetched at the code's expiry (`CodeExpired`), handed
   over with no push within `HANDED_OVER_LIFETIME` (`NoPush`). The wait is
   bounded (`MAX_PUSH_WAIT`) and sends nothing.
+- **Open one-scan (R4, `open_scan`).** The code is made before the VTA is
+  known, on the site's own mediator; the offer binds to the first fetch that
+  passes `read_leg_b` with the VTA taken from the document's `issuer` (proof
+  verifies as it), the code's `requestId` alone, VTI-LNK-060 on the DID text
+  before any resolution and on the document, mediators and endpoints
+  (`check_vta_hosts`) before the site sends. A failing fetch does not count as
+  the first. After binding the offer *is* an `HcpClient` for that VTA
+  (`HcpClient::with_open_wire`): other senders' fetches and pushes are ignored.
+  `OpenOffer::confirmed` gives the client only after `confirm`. Do not hand the
+  client out earlier.
+  The host passes `OpenHost` (observer, notice log, grant-store builder called
+  once the VTA is known); without a store a restart loses the grant.
+- **Connect scan.** A site that knows no VTA (`connect_scan`): the code is
+  `ConnectScan::vta_ask_link` (a `did:peer` of the site, a lower-case v4 UUID as
+  request id and thread, the grant client's `did:key`); the VTA's answer is the
+  signed task `hcp/grants/vta-answer/0.1` read by `ConnectScan::accept`, in this
+  order: the task, the recipient, exactly `{ requestId }`, the window, the
+  issuer's DID against the host rules **on its text, before it is resolved**,
+  the `authentication` proof as the issuer, then the VTA's document, transport,
+  mediators and endpoints against the host rules (`host_rules`). The first answer
+  that passes wins under the scan's lock; every other, and every later one, is
+  ignored with no reply and changes nothing, and one that fails does not count as
+  the first. A decline sends nothing, so the wait ends at expiry. The request
+  goes only through `request_access_via`, which refuses a client that is not the
+  grant client of the code for the VTA that answered, on `urn:uuid:<request id>`.
+  The match number is a wallet convention (`match_number`); nothing here checks
+  a typed number. The task is not pinned (`uris::VTA_ANSWER` is a literal and
+  `the_vta_answer_task_is_not_yet_pinned` is the reminder). `MediatorInbox`
+  is not proven against a live mediator. Vectors:
+  `tests/vectors/connect-scan.json`, for other bindings too.
 - **One-scan is not proven live.** The code cannot settle three things, and no
   test here does: the mediator accepting a TSP sign-in from a `did:peer`; the
   TSP layer accepting the VTA's relationship invite to a `did:peer`; and the
   VTA's TSP and proof resolvers handling `did:peer:2`. Say so wherever it is
   offered, until an end-to-end run against a real VTA and mediator covers it.
-- `hcp/entries/create` is not offered: the VTA admits the agent client only for
-  the tasks `is_context_client_task` lists, and create is not one of them.
+- **Create is keyed.** `create_entry` (`hcp/entries/create/0.2`) takes the idempotency key as an argument and sends it as
+  the document's top-level, signed `idempotencyKey`; a key the VTA would ignore (blank, over 255) or one inside the
+  request is refused before sending. The client never resends: a caller with no answer asks again with the same key and
+  request. It does not pre-check the grant's `write` action: the VTA decides (`permissionDenied`).
 
 ## Tests
 
@@ -83,5 +115,5 @@ one-scan code and readers are tested in `src/one_scan/tests.rs`, against the
 vendored vector `tests/fixtures/hcp-fetch.json` too — do not edit that file;
 `tests/fixtures/README.md` says where it comes from. End to end over both
 transports against a real VTA and mediator:
-`cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e` (it does not cover
+`cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e` (it covers create, not
 one-scan).

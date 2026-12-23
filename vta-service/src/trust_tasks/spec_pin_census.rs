@@ -45,6 +45,10 @@ const NOT_PINNED: &[(&str, &str)] = &[
         "the `framework` label a projected right carries (git_ns::projection::FRAMEWORK), not a task this workspace sends or serves",
     ),
     (
+        "https://trusttasks.org/spec/hcp/grants/vta-answer/0.1",
+        "an unpublished draft (dtgwg-trust-tasks-tf, spec/vta-answer-task) that `vta-hcp-client` only reads, as the VTA's signed answer to a connect scan; this workspace never sends or serves it, and `the_vta_answer_task_is_not_yet_pinned` there fails once it is pinned",
+    ),
+    (
         "https://trusttasks.org/spec/vta/webvh/dids/update/1.2",
         "retired (its X-Wing key was derived from the X25519 secret); named only by `policy_gate::GATED_AS` so an approval rule written for it still gates 1.4 — never sent or served",
     ),

@@ -298,7 +298,7 @@ pub(crate) fn clean_label(label: &str) -> String {
 
 /// `_from` as the link carries it: only the characters that would end a member
 /// or the fragment are escaped.
-fn encode_from(did: &str) -> String {
+pub(crate) fn encode_from(did: &str) -> String {
     let mut out = String::with_capacity(did.len());
     for c in did.chars() {
         match c {
@@ -310,7 +310,7 @@ fn encode_from(did: &str) -> String {
 }
 
 /// Percent-encode everything but letters, digits, `-`, `.`, `_` and `~`.
-fn percent_encode(s: &str) -> String {
+pub(crate) fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -323,7 +323,7 @@ fn percent_encode(s: &str) -> String {
 }
 
 /// Undo percent-encoding; `None` for a broken escape or bytes that are not UTF-8.
-fn percent_decode(s: &str) -> Option<String> {
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -376,7 +376,7 @@ pub(crate) enum Push {
     Carries(Value),
 }
 
-fn issued_at(doc: &Value) -> Option<SystemTime> {
+pub(crate) fn issued_at(doc: &Value) -> Option<SystemTime> {
     doc.get("issuedAt")
         .and_then(Value::as_str)
         .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
@@ -389,17 +389,17 @@ pub(crate) fn rfc3339_secs(t: SystemTime) -> String {
 }
 
 /// `t + d`, or `None` past the clock's range.
-fn plus(t: SystemTime, d: Duration) -> Option<SystemTime> {
+pub(crate) fn plus(t: SystemTime, d: Duration) -> Option<SystemTime> {
     t.checked_add(d)
 }
 
 /// `t - d`, or `None` before the clock's range.
-fn minus(t: SystemTime, d: Duration) -> Option<SystemTime> {
+pub(crate) fn minus(t: SystemTime, d: Duration) -> Option<SystemTime> {
     t.checked_sub(d)
 }
 
 /// Whether `doc` carries an `authentication` proof that verifies as `signer`.
-async fn proven_by(doc: &Value, signer: &str, resolver: &TrustTaskVmResolver) -> bool {
+pub(crate) async fn proven_by(doc: &Value, signer: &str, resolver: &TrustTaskVmResolver) -> bool {
     if doc.pointer("/proof/proofPurpose").and_then(Value::as_str) != Some("authentication") {
         return false;
     }
