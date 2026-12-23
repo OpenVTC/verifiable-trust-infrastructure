@@ -476,6 +476,18 @@ pub(crate) fn validate_purposes_within_caller(
     )))
 }
 
+/// How strict an entry's step-up requirement is, for the VTI-ACL-053
+/// comparison. Absent and `none` require nothing; then, least to most strict,
+/// `self` < `delegated-any` < `delegated` (the order [`StepUpMode`] documents).
+fn step_up_strictness(m: Option<StepUpMode>) -> u8 {
+    match m {
+        None | Some(StepUpMode::None) => 0,
+        Some(StepUpMode::SelfApprove) => 1,
+        Some(StepUpMode::DelegatedAny) => 2,
+        Some(StepUpMode::Delegated) => 3,
+    }
+}
+
 fn validate_within_caller(
     auth: &AuthClaims,
     caller: &AclEntry,
@@ -598,6 +610,18 @@ fn validate_within_caller(
             }
             Some(_) => {}
         }
+    }
+
+    // Where the caller's entry carries a step-up requirement, the entry it
+    // writes carries one at least as strict (VTI-ACL-053): otherwise a writer
+    // held to step-up could mint a second identifier that is not.
+    let mine = step_up_strictness(caller.step_up_require);
+    if mine > 0 && step_up_strictness(target.step_up_require) < mine {
+        return Err(AppError::Forbidden(format!(
+            "your entry requires step-up ({}), so an entry you write must require step-up at \
+             least as strict — you cannot write one that drops or weakens it (VTI-ACL-053)",
+            step_up_require_to_wire(caller.step_up_require).unwrap_or_default()
+        )));
     }
 
     if let ApproveScope::Contexts(cs) = &target.approve_scope {
@@ -2391,6 +2415,31 @@ pub async fn revoke_from_params(
 mod tests {
     use super::*;
     use crate::acl::ContextDirection;
+
+    /// VTI-ACL-053: where the caller's entry carries a step-up requirement,
+    /// the entry it writes carries one at least as strict — it cannot drop it
+    /// or weaken it.
+    #[test]
+    fn vti_acl_053_a_writer_cannot_drop_or_weaken_step_up() {
+        let auth = crate::test_support::super_admin_claims();
+        let entry = |m: Option<StepUpMode>| {
+            AclEntry::new("did:key:zSubject", Role::Application, "did:key:zCaller")
+                .with_step_up_require(m)
+        };
+        let caller = AclEntry::new("did:key:zCaller", Role::Admin, "did:key:zRoot")
+            .with_step_up_require(Some(StepUpMode::DelegatedAny));
+        let ok = |target: &AclEntry| validate_within_caller(&auth, &caller, target).is_ok();
+
+        assert!(!ok(&entry(None)), "dropping step-up");
+        assert!(!ok(&entry(Some(StepUpMode::None))), "an explicit none");
+        assert!(!ok(&entry(Some(StepUpMode::SelfApprove))), "a weaker mode");
+        assert!(ok(&entry(Some(StepUpMode::DelegatedAny))), "the same mode");
+        assert!(ok(&entry(Some(StepUpMode::Delegated))), "a stricter mode");
+
+        // A caller with no step-up requirement is not constrained on this axis.
+        let free = AclEntry::new("did:key:zCaller", Role::Admin, "did:key:zRoot");
+        assert!(validate_within_caller(&auth, &free, &entry(None)).is_ok());
+    }
 
     /// VTI-ACL-053 over a room's end time and the leaf lifetime cap: where the
     /// caller's reach into a room ends at T, an entry it writes ends there at T
