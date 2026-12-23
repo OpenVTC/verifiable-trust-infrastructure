@@ -19,7 +19,6 @@
 //! diagnosis, and it says so in the error that recommends it.
 
 use vta_sdk::did_secrets::DidSecretsBundle;
-use vta_sdk::keys::KeyType;
 #[cfg(feature = "didcomm")]
 use vta_sdk::session::{TransportChoice, VtaEndpoint};
 
@@ -71,9 +70,18 @@ impl SessionIdentity {
     }
 
     /// The key that signs a document posted over HTTPS: the `did:key` itself,
-    /// or the bundle's Ed25519 verification method (`#key-0` by preference).
-    #[cfg_attr(not(feature = "didcomm"), allow(dead_code))]
-    fn holder_key(&self) -> Result<HolderKey, VtcError> {
+    /// or, for a bundle, the one Ed25519 key it holds that the identity's own
+    /// DID document lists under `authentication` and, at key level 2 or 3,
+    /// binds to `operational` (VTI-KEY-087). The document is resolved through
+    /// the process's shared DID resolver; [`Self::holder_key_in`] takes it
+    /// from the caller.
+    ///
+    /// # Errors
+    ///
+    /// [`VtcError::Signing`] when the identity's DID document cannot be read,
+    /// or the bundle holds no such key, or more than one: the choice is
+    /// refused, never guessed.
+    pub async fn holder_key(&self) -> Result<HolderKey, VtcError> {
         let signing =
             |e: vta_sdk::trust_task_sign::TrustTaskSignError| VtcError::Signing(e.to_string());
         match self {
@@ -82,26 +90,80 @@ impl SessionIdentity {
                 private_key_multibase,
             } => HolderKey::from_did_key(did, private_key_multibase.clone()).map_err(signing),
             Self::Bundle(bundle) => {
-                let ed25519 = bundle
-                    .secrets
-                    .iter()
-                    .filter(|s| matches!(s.key_type, KeyType::Ed25519))
-                    .collect::<Vec<_>>();
-                let entry = ed25519
-                    .iter()
-                    .find(|s| s.key_id.ends_with("#key-0"))
-                    .or_else(|| ed25519.first())
-                    .ok_or_else(|| {
-                        VtcError::Signing(format!(
-                            "the secrets bundle for {} holds no Ed25519 key to sign with",
-                            bundle.did
-                        ))
-                    })?;
-                HolderKey::new(entry.key_id.clone(), entry.private_key_multibase.clone())
-                    .map_err(signing)
+                let unresolved = |e: String| {
+                    VtcError::Signing(format!(
+                        "could not read the DID document of {} to choose its signing key: {e}",
+                        bundle.did
+                    ))
+                };
+                let resolver = vta_sdk::resolver::shared_did_resolver_from_env()
+                    .await
+                    .map_err(|e| unresolved(e.to_string()))?;
+                let resolved = resolver
+                    .resolve(&bundle.did)
+                    .await
+                    .map_err(|e| unresolved(e.to_string()))?;
+                let document =
+                    serde_json::to_value(&resolved.doc).map_err(|e| unresolved(e.to_string()))?;
+                select_holder_key(bundle, &document)
             }
         }
     }
+
+    /// [`Self::holder_key`] with the identity's DID `document` supplied by the
+    /// caller, which resolves nothing: for a deployment that runs its own
+    /// resolution, and for a test whose DID is not published. A `did:key`
+    /// identity ignores `document`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::holder_key`].
+    pub fn holder_key_in(&self, document: &serde_json::Value) -> Result<HolderKey, VtcError> {
+        match self {
+            Self::DidKey {
+                did,
+                private_key_multibase,
+            } => HolderKey::from_did_key(did, private_key_multibase.clone())
+                .map_err(|e| VtcError::Signing(e.to_string())),
+            Self::Bundle(bundle) => select_holder_key(bundle, document),
+        }
+    }
+}
+
+/// Choose the key a bundle signs documents with, from `document`, the current
+/// DID document of the bundle's DID.
+///
+/// The SDK owns the rule, so this client and the session transports sign with
+/// the same key ([`DidSecretsBundle::trust_task_signing_key_for`]): the key
+/// `document` lists under `authentication` (a signed request is an
+/// authentication, VTI-KEY-022) and, when the document separates its keys by
+/// role (key level 2 or 3), the one bound to `operational` (VTI-KEY-087). The
+/// key's fragment is never consulted: a persona whose keys are named by role,
+/// or by their multibase, is chosen the same as one whose signing key is
+/// `#key-0`, and a key the document lists under no relationship (an ID-token
+/// key) is never taken.
+///
+/// Refused, never guessed: a document that is not the bundle's DID's, no
+/// Ed25519 key of the bundle that the document lists for the purpose, and a
+/// `keyRoles` or `keyAssurance` that cannot be read.
+fn select_holder_key(
+    bundle: &DidSecretsBundle,
+    document: &serde_json::Value,
+) -> Result<HolderKey, VtcError> {
+    let refuse =
+        |why: &str| VtcError::Signing(format!("the secrets bundle for {}: {why}", bundle.did));
+    let named = document.get("id").and_then(serde_json::Value::as_str);
+    if named.map(vta_sdk::did_scid::strip_src) != Some(vta_sdk::did_scid::strip_src(&bundle.did)) {
+        return Err(refuse("its DID document is not the bundle's DID's"));
+    }
+    let entry = bundle.trust_task_signing_key_for(document).ok_or_else(|| {
+        refuse(
+            "holds no Ed25519 key that its DID document lists under `authentication` (and, at \
+             key level 2 or 3, binds to `operational`) to sign with",
+        )
+    })?;
+    HolderKey::new(entry.key_id.clone(), entry.private_key_multibase.clone())
+        .map_err(|e| VtcError::Signing(e.to_string()))
 }
 
 /// What a community's DID document advertises, by service type.
@@ -206,7 +268,7 @@ impl VtcClient {
         let rest = rest_url
             .map(|u| u.trim_end_matches('/').to_string())
             .or_else(|| advertised.rest.clone());
-        let signer = identity.holder_key()?;
+        let signer = identity.holder_key().await?;
         let https = |rest: &Option<String>| -> Result<Self, VtcError> {
             let base = rest.as_deref().ok_or_else(|| {
                 no_transport(
@@ -373,9 +435,10 @@ impl VtcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vta_sdk::keys::KeyType;
 
-    #[test]
-    fn a_did_key_identity_signs_as_itself() {
+    #[tokio::test]
+    async fn a_did_key_identity_signs_as_itself() {
         let signing = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         let did = format!(
             "did:key:{}",
@@ -389,37 +452,161 @@ mod tests {
             ),
         };
         assert_eq!(identity.did(), did);
-        let key = identity.holder_key().unwrap();
+        let key = identity.holder_key().await.unwrap();
         assert!(key.verification_method().starts_with(&did));
     }
 
-    #[test]
-    fn a_bundle_signs_with_its_key_0_and_refuses_without_an_ed25519_key() {
-        use vta_sdk::did_secrets::SecretEntry;
-        let did = "did:webvh:abc:example.com:agent";
-        let entry = |key_id: &str, key_type: KeyType| SecretEntry {
-            key_id: key_id.to_string(),
+    const DID: &str = "did:webvh:abc:example.com:agent";
+
+    fn entry(fragment: &str, key_type: KeyType) -> vta_sdk::did_secrets::SecretEntry {
+        vta_sdk::did_secrets::SecretEntry {
+            key_id: format!("{DID}#{fragment}"),
             key_type,
             private_key_multibase: "z3u2placeholder".to_string(),
-        };
-        let bundle = DidSecretsBundle {
-            did: did.to_string(),
-            secrets: vec![
-                entry(&format!("{did}#key-1"), KeyType::X25519),
-                entry(&format!("{did}#key-0"), KeyType::Ed25519),
-            ],
-        };
-        let key = SessionIdentity::Bundle(bundle).holder_key().unwrap();
-        assert_eq!(key.verification_method(), format!("{did}#key-0"));
+        }
+    }
 
-        let only_x = DidSecretsBundle {
-            did: did.to_string(),
-            secrets: vec![entry(&format!("{did}#key-1"), KeyType::X25519)],
-        };
+    fn bundle(entries: Vec<vta_sdk::did_secrets::SecretEntry>) -> DidSecretsBundle {
+        DidSecretsBundle {
+            did: DID.to_string(),
+            secrets: entries,
+        }
+    }
+
+    fn chosen(bundle: &DidSecretsBundle, document: &serde_json::Value) -> Result<String, VtcError> {
+        select_holder_key(bundle, document).map(|k| k.verification_method().to_string())
+    }
+
+    /// A level-1 persona: `#key-0` signs and is listed under `authentication`.
+    #[test]
+    fn a_level_1_bundle_signs_with_the_key_its_document_lists_for_authentication() {
+        let document = serde_json::json!({
+            "id": DID,
+            "authentication": ["#key-0"],
+            "assertionMethod": ["#key-0"],
+        });
+        let held = bundle(vec![
+            entry("key-1", KeyType::X25519),
+            entry("key-0", KeyType::Ed25519),
+        ]);
+        assert_eq!(chosen(&held, &document).unwrap(), format!("{DID}#key-0"));
+    }
+
+    /// The key is chosen by what the document says, not by what it is called:
+    /// `#key-0` is an attestation key here, and the first Ed25519 key too.
+    #[test]
+    fn the_authentication_key_is_chosen_even_when_key_0_is_an_attestation_key() {
+        let document = serde_json::json!({
+            "id": DID,
+            "keyAssurance": { "level": 2 },
+            "authentication": ["#z6MkOperational"],
+            "assertionMethod": ["#key-0"],
+            "keyRoles": {
+                "attestation": ["#key-0"],
+                "operational": ["#z6MkOperational"],
+            },
+        });
+        let held = bundle(vec![
+            entry("key-0", KeyType::Ed25519),
+            entry("z6MkOperational", KeyType::Ed25519),
+        ]);
+        assert_eq!(
+            chosen(&held, &document).unwrap(),
+            format!("{DID}#z6MkOperational")
+        );
+    }
+
+    /// A persona whose keys carry no `#key-0` at all, one of them an
+    /// ID-token key the document lists under no relationship.
+    #[test]
+    fn a_key_the_document_does_not_list_for_authentication_is_never_taken() {
+        let document = serde_json::json!({
+            "id": DID,
+            "authentication": [{ "id": format!("{DID}#sign-1"), "type": "Multikey" }],
+        });
+        let held = bundle(vec![
+            entry("id-token-eddsa", KeyType::Ed25519),
+            entry("sign-1", KeyType::Ed25519),
+        ]);
+        assert_eq!(chosen(&held, &document).unwrap(), format!("{DID}#sign-1"));
+    }
+
+    /// At level 2 a key listed under `authentication` that is not the
+    /// `operational` one does not sign (VTI-KEY-087).
+    #[test]
+    fn at_level_2_only_the_operational_key_signs() {
+        let document = serde_json::json!({
+            "id": DID,
+            "keyAssurance": { "level": 2 },
+            "authentication": ["#a", "#b"],
+            "keyRoles": { "attestation": ["#a"], "operational": ["#b"] },
+        });
+        let held = bundle(vec![
+            entry("a", KeyType::Ed25519),
+            entry("b", KeyType::Ed25519),
+        ]);
+        assert_eq!(chosen(&held, &document).unwrap(), format!("{DID}#b"));
+        let only_attestation = bundle(vec![entry("a", KeyType::Ed25519)]);
         assert!(matches!(
-            SessionIdentity::Bundle(only_x).holder_key(),
+            chosen(&only_attestation, &document),
             Err(VtcError::Signing(_))
         ));
+    }
+
+    /// Two held keys listed under `authentication`: the document's own order
+    /// decides, as it does for the session transports.
+    #[test]
+    fn two_listed_keys_are_chosen_by_the_documents_order() {
+        let document = serde_json::json!({ "id": DID, "authentication": ["#b", "#a"] });
+        let held = bundle(vec![
+            entry("a", KeyType::Ed25519),
+            entry("b", KeyType::Ed25519),
+        ]);
+        assert_eq!(chosen(&held, &document).unwrap(), format!("{DID}#b"));
+    }
+
+    /// Refused, not guessed: nothing listed, a document that is not the
+    /// bundle's, a role map that cannot be read, no Ed25519 key.
+    #[test]
+    fn an_absent_key_is_refused() {
+        let ed = |f: &str| entry(f, KeyType::Ed25519);
+        let none = serde_json::json!({ "id": DID, "authentication": ["#other"] });
+        assert!(chosen(&bundle(vec![ed("key-0")]), &none).is_err());
+
+        let unlisted = serde_json::json!({ "id": DID });
+        assert!(chosen(&bundle(vec![ed("key-0")]), &unlisted).is_err());
+
+        let elsewhere =
+            serde_json::json!({ "id": "did:web:other.test", "authentication": ["#key-0"] });
+        assert!(chosen(&bundle(vec![ed("key-0")]), &elsewhere).is_err());
+
+        let malformed = serde_json::json!({
+            "id": DID,
+            "authentication": ["#key-0"],
+            "keyRoles": ["#key-0"],
+        });
+        assert!(chosen(&bundle(vec![ed("key-0")]), &malformed).is_err());
+
+        let only_x = serde_json::json!({ "id": DID, "authentication": ["#key-1"] });
+        assert!(chosen(&bundle(vec![entry("key-1", KeyType::X25519)]), &only_x).is_err());
+    }
+
+    /// The document handed in by a caller is judged the same, through the
+    /// public method.
+    #[test]
+    fn holder_key_in_takes_the_callers_document() {
+        let document = serde_json::json!({ "id": DID, "authentication": ["#sign-1"] });
+        let identity = SessionIdentity::Bundle(bundle(vec![
+            entry("key-0", KeyType::Ed25519),
+            entry("sign-1", KeyType::Ed25519),
+        ]));
+        assert_eq!(
+            identity
+                .holder_key_in(&document)
+                .unwrap()
+                .verification_method(),
+            format!("{DID}#sign-1")
+        );
     }
 
     #[cfg(feature = "didcomm")]
