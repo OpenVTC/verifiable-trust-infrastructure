@@ -96,23 +96,28 @@ impl HcpClient {
         // A code too long to scan is refused before anything is opened.
         code.link()?;
         self.wire().await?;
+        let handle = self.adopt_offer(&code, payload).await;
+        Ok(Offer { handle, code })
+    }
+
+    /// Record `payload` as the offer behind `code`, on a fresh thread, and
+    /// answer its handle. Nothing is sent.
+    pub(crate) async fn adopt_offer(&self, code: &FetchCode, payload: Value) -> String {
         let thread = format!("urn:uuid:{}", uuid::Uuid::new_v4());
         let handle = format!("hcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        {
-            let mut state = self.state.lock().await;
-            state.threads.insert(thread.clone());
-            state.slots.insert(
-                handle.clone(),
-                Slot::Offered {
-                    thread,
-                    payload,
-                    request_id: code.request_id.clone(),
-                    expires_at: code.expires_at,
-                    handed_over: None,
-                },
-            );
-        }
-        Ok(Offer { handle, code })
+        let mut state = self.state.lock().await;
+        state.threads.insert(thread.clone());
+        state.slots.insert(
+            handle.clone(),
+            Slot::Offered {
+                thread,
+                payload,
+                request_id: code.request_id.clone(),
+                expires_at: code.expires_at,
+                handed_over: None,
+            },
+        );
+        handle
     }
 
     /// Wait, at most `max_wait` (capped at [`MAX_PUSH_WAIT`]), for the grant

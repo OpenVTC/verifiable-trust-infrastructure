@@ -11877,10 +11877,13 @@ dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
  "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "trust-tasks-rs",
+ "url",
  "uuid",
  "vta-sdk",
  "zeroize",
@@ -12050,6 +12053,7 @@ dependencies = [
 name = "vta-sdk"
 version = "0.117.0"
 dependencies = [
+ "aes-gcm 0.11.1",
  "affinidi-bbs",
  "affinidi-crypto",
  "affinidi-data-integrity",

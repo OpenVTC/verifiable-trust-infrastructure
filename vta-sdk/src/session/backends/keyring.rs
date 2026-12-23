@@ -40,6 +40,10 @@ impl SessionBackend for KeyringBackend {
         Ok(())
     }
 
+    fn protection(&self) -> crate::session::BackendProtection {
+        crate::session::BackendProtection::SecretStore
+    }
+
     fn clear(&self, key: &str) {
         match keyring_core::Entry::new(&self.service_name, key) {
             Ok(entry) => {
