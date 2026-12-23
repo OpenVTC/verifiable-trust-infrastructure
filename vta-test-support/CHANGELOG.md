@@ -2,6 +2,33 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.30.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.29.0...vta-test-support-v0.30.0) — 2026-12-23
+
+
+### Added
+
+- **vtc-service**: Watch the link to the community's VTA and say when it is down ([#3450](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3450))
+
+The VTC watches the link to its community's VTA and says when it is down
+  (slice 5, PR A). A prober checks that the VTA answers and serves
+  `vta/dids/attest/0.1` to this community; the link reads reachable, unreachable,
+  refusing or unknown, reported on the health diagnostics, the administrator action
+  list and the dashboard, with alerts on each change of reported state.
+
+  - Every exchange with a peer runs under one total deadline (VTI-TRN-050), owned by
+    `PeerTasks::exchange_by`: selection, signing and the send are bounded by it and
+    the reply wait gets the rest, so the reply-timeout path (abandon the waiter, and
+    over TSP reset the relationship) always runs. A cut-off send is may-have-signed;
+    a deadline spent before sending sends nothing.
+  - Only a refusal of `vta/dids/attest` or of the probe makes the link refusing; a
+    refusal is reported only on fresh evidence and reads unknown after 10 minutes
+    without it (R6.2). Recovery is raised only on positive evidence, and its hooks
+    wake the status-list publisher and the event and group-binding sweeps without
+    resetting their backoff history.
+  - A level-2 community whose level cannot be read is treated as level 2.
+
+
+
 ## [0.29.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.28.0...vta-test-support-v0.29.0) — 2026-12-20
 
 
