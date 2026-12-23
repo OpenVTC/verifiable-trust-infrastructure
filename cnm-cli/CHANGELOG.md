@@ -2,6 +2,41 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.85.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.84.0...cnm-cli-v0.85.0) — 2026-12-23
+
+
+### Added
+
+- **vtc-service**: Show administrators whether an election's ballot box is answering (vtc/elections/show/0.7, list/0.6, VTI-VOT-051) ([#3445](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3445))
+
+The community already watched each election's ballot box ([#3441](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3441)), but said so
+  only in its logs and the action list: the election itself read `registered` or
+  `voting` throughout. trust-tasks-tf #1649 adds the members that carry it, and
+  this serves them.
+
+  - Pins vtc/elections/show/0.7 and list/0.6; show/0.6 and list/0.5 stay served,
+    answered without them.
+  - show/0.7 carries `ballotBox` to a holder of vtc.elections.manage only
+    (`store::ballot_box_view`): when the box last answered, the outage it is in
+    (the registration's delivery while that is pending), when it said it holds
+    no such election, the last probe, and under `attention` the trouble
+    `store::box_trouble` finds — the same function the action list raises
+    `elections.ballotBox.review` from, so the two cannot disagree. Text members
+    are bounded to the schema.
+  - list/0.6 carries `ballotBoxAttention` per election, for the same callers.
+  - vtc-client moves to show/0.7 and list/0.6; cnm `elections show` prints the
+    ballot box and what to do, `elections list` flags the election; vtc-mcp's
+    workflow reads show/0.7.
+  - The console shows a Ballot box card on the election (with the remedy per
+    reason) and a warning in the list.
+
+
+
+### Fixed
+
+- **cnm**: --valid-until reads the time formats the other CLIs read ([#3481](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3481))
+
+
 ## [0.84.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.83.0...cnm-cli-v0.84.0) — 2026-12-20
 
 

@@ -2,6 +2,66 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.90.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.89.0...pnm-cli-v0.90.0) — 2026-12-23
+
+
+### Added
+
+- **pnm-cli**: Tidy pnm health output ([#3465](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3465))
+
+`pnm health` printed each fact up to three times: a Checks table repeating the
+  resolution and ping lines above it, one-line VTA DIDComm and VTA TSP sections,
+  an Authentication section restating Mode, and Crypto summary rows restating the
+  column table, with `raise:` hints inline that wrapped past the terminal.
+
+  The probes now record what they find and a pure renderer
+  (`pnm-cli/src/commands/health_render.rs`) prints it once: VTA (DID, transport,
+  reach, build), Mediator, Crypto (the table and one short line per leg used by
+  this run), and a numbered "To go post-quantum" or "Next steps" list whose every
+  command runs as printed. The checks table appears only as a "Failed" list, with
+  each failure's fix, when something failed. Long DIDs are abbreviated in the
+  middle for display (full with `--verbose` or `--full-display`), rules span the
+  terminal width, and a refused leg always shows its error. A progress note goes
+  to stderr on a terminal while probes run, never under `--json` or `--verbose`.
+
+  `--json` is unchanged byte for byte, pinned by a full-document golden test.
+
+- **vta-sdk**: Pnm's post-quantum client identity holds an ML-KEM-1024 key ([#3443](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3443))
+
+* build(deps): take affinidi-did-common 0.6.7 and affinidi-did-resolver-cache-sdk 0.11.4
+
+  affinidi-did-common 0.6.7 carries and resolves an ML-KEM-512/768/1024 or
+  X-Wing key under purpose E of a did:peer:2 (kept a Multikey on expansion),
+  keeps a resolved service's short-form a/r, and bounds service lists; it
+  requires affinidi-encoding 0.2.5. affinidi-did-resolver-cache-sdk 0.11.4
+  leaves one ML-KEM / X-Wing key per did:peer:2 uncounted by its size guard.
+  The floors are raised so both fixes are required, and the cache SDK's
+  ml-dsa feature is turned on (no new crate: affinidi-did-common/ml-dsa is
+  already on) so its one-ML-DSA-key allowance applies too: a post-quantum
+  client did:peer:2 resolves on the default 1,000-byte bound.
+
+  No VTI-side size override existed only for KEM keys. The
+  MAX_RESOLVABLE_DID_BYTES overrides stay: they cover DID URLs, did:webvh
+  and did:scid identifiers, did:peer:2s naming a did:peer mediator and DIDs
+  with more than one post-quantum key of a kind.
+
+
+
+### Fixed
+
+- **pnm**: A post-quantum identity carries a TSP key too ([#3474](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3474))
+
+* fix(pnm): a post-quantum identity carries a TSP key too
+
+  pnm auth upgrade-pq minted an identity with an ML-KEM-1024 key for DIDComm and only an X25519 key for TSP, so TSP to it, pnm's default, was sealed classically. It now also carries an MLKEM768-X25519 key. Running the command on an identity minted without it moves the session onto one that has it. Needs a mediator that resolves a DID with two key-encapsulation keys (0.71).
+
+- **pnm**: Auth upgrade-pq goes through the VTA's mediator ([#3471](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3471))
+
+* fix(pnm): auth upgrade-pq goes through the VTA's mediator
+
+- **pnm**: The messaging console releases pnm's own session before it opens ([#3470](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3470))
+
+
 ## [0.89.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.88.0...pnm-cli-v0.89.0) — 2026-12-20
 
 
