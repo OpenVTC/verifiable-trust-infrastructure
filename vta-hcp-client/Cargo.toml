@@ -36,6 +36,9 @@ base64 = { workspace = true }
 getrandom = { workspace = true }
 affinidi-time = { workspace = true }
 serde_json = { workspace = true }
+# The link members' digest (the match number) and the host rules' parse of a host.
+sha2 = { workspace = true }
+url = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -44,6 +47,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 vta-sdk = { path = "../vta-sdk", features = ["session", "tsp", "acl-setup", "test-support"] }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

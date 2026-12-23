@@ -1,0 +1,299 @@
+{
+  "version": 1,
+  "description": "Link and number vectors for the connect scan (links specification flows vta-ask and hcp-connect, VTI-LNK-140 to VTI-LNK-148). `numbers` and the hcpConnect cases come from Keyring (packages/core/src/modules/connected-agents/hcp/__tests__/vectors/match-number.json and connectLink.test.ts, OpenVTC/openvti-keyring at 0f1d9de45), the number computed again independently here; the hcp-connect refusals are Keyring's, with the reason names of the links specification added. The vta-ask cases follow the draft registration (a draft of the links specification, not yet published) and Keyring's reader of the flow (vtaAsk.ts). The HCP demo in dtgwg-trust-tasks-tf (examples/hcp-demo-ts) carries no link or number: it runs the HCP tasks, not the trigger links. Test values only; the keys named are not used anywhere. Meant to be reused by the developer kit's other bindings.",
+  "now": 1800000000,
+  "numbers": [
+    {
+      "threadId": "urn:uuid:7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+      "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+      "number": "2644"
+    },
+    {
+      "threadId": "urn:uuid:0f8c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
+      "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+      "number": "2828"
+    },
+    {
+      "threadId": "urn:uuid:7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+      "clientVid": "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8quG5GLVVQR3djdX3mDooWp",
+      "number": "2054"
+    },
+    {
+      "threadId": "urn:uuid:00000000-0000-4000-8000-000000000000",
+      "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+      "number": "0961"
+    },
+    {
+      "threadId": "urn:uuid:10000000-0000-4000-8000-000000000001",
+      "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+      "number": "0550"
+    }
+  ],
+  "hcpConnect": {
+    "accepted": [
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1",
+        "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "uuid": "7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "threadId": "urn:uuid:7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=0f8c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f&_type=/vti/flow/hcp-connect/0.1",
+        "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "uuid": "0f8c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
+        "threadId": "urn:uuid:0f8c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8quG5GLVVQR3djdX3mDooWp&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1",
+        "clientVid": "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8quG5GLVVQR3djdX3mDooWp",
+        "uuid": "7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "threadId": "urn:uuid:7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=00000000-0000-4000-8000-000000000000&_type=/vti/flow/hcp-connect/0.1",
+        "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "uuid": "00000000-0000-4000-8000-000000000000",
+        "threadId": "urn:uuid:00000000-0000-4000-8000-000000000000"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=10000000-0000-4000-8000-000000000001&_type=/vti/flow/hcp-connect/0.1",
+        "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "uuid": "10000000-0000-4000-8000-000000000001",
+        "threadId": "urn:uuid:10000000-0000-4000-8000-000000000001"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=https://link.trustoverip.org/vti/flow/hcp-connect/0.1",
+        "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "uuid": "7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "threadId": "urn:uuid:7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "note": "the absolute _type form"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_type=/vti/flow/hcp-connect/0.1&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "uuid": "7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "threadId": "urn:uuid:7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "note": "members in any order"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1&_c=site&_label=Test%20site",
+        "clientVid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "uuid": "7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "threadId": "urn:uuid:7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "note": "_c and _label are skipped by the reader of the link's three members"
+      }
+    ],
+    "refused": [
+      {
+        "name": "another host",
+        "link": "https://link.example.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1",
+        "reason": "not-ours"
+      },
+      {
+        "name": "a query instead of a fragment",
+        "link": "https://link.trustoverip.org/t?_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1",
+        "reason": "not-ours"
+      },
+      {
+        "name": "a missing _from",
+        "link": "https://link.trustoverip.org/t#_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1",
+        "reason": "missing-from"
+      },
+      {
+        "name": "a missing _id",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/hcp-connect/0.1",
+        "reason": "bad-id"
+      },
+      {
+        "name": "a missing _type",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "reason": "bad-type"
+      },
+      {
+        "name": "_id twice",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "reason": "repeated-param"
+      },
+      {
+        "name": "_from twice",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1",
+        "reason": "repeated-param"
+      },
+      {
+        "name": "a name that does not start with _",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1&vta=did:web:example.org",
+        "reason": "unknown-name"
+      },
+      {
+        "name": "another flow",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/agent-connect/0.1",
+        "reason": "unknown-flow"
+      },
+      {
+        "name": "another version of the flow",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.2",
+        "reason": "unsupported-version"
+      },
+      {
+        "name": "a did:key that is not Ed25519",
+        "link": "https://link.trustoverip.org/t#_from=did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1",
+        "reason": "from-not-allowed"
+      },
+      {
+        "name": "a did:web",
+        "link": "https://link.trustoverip.org/t#_from=did:web:example.org&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1",
+        "reason": "from-not-allowed"
+      },
+      {
+        "name": "an upper-case UUID",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7C2A9E41-5B3D-4F6A-8E1C-0A9B8D7C6E51&_type=/vti/flow/hcp-connect/0.1",
+        "reason": "bad-id"
+      },
+      {
+        "name": "a v1 UUID",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-1f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1",
+        "reason": "bad-id"
+      },
+      {
+        "name": "a urn:uuid _id",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=urn:uuid:7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1",
+        "reason": "bad-id"
+      },
+      {
+        "name": "a link over 251 bytes",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_type=/vti/flow/hcp-connect/0.1&_label=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "reason": "too-long"
+      }
+    ]
+  },
+  "vtaAsk": {
+    "accepted": [
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "siteDid": "did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+        "requestId": "7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "expiresAt": 1800000600,
+        "label": "Test site",
+        "fromSite": true,
+        "agent": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_type=/vti/flow/vta-ask/0.1",
+        "siteDid": "did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+        "requestId": "7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "expiresAt": 1800000600,
+        "label": "Test site",
+        "fromSite": true,
+        "agent": null,
+        "note": "_agent absent: the answer is sent and the reader goes no further"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:web:example.org&_type=/vti/flow/vta-ask/0.1",
+        "siteDid": "did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+        "requestId": "7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "expiresAt": 1800000600,
+        "label": "Test site",
+        "fromSite": true,
+        "agent": null,
+        "note": "_agent that is not an Ed25519 did:key is ignored"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=app&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "siteDid": "did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+        "requestId": "7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "expiresAt": 1800000600,
+        "label": "Test site",
+        "fromSite": false,
+        "agent": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "note": "_c with another value is ignored"
+      },
+      {
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1&_label=Other",
+        "siteDid": "did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+        "requestId": "7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "expiresAt": 1800000600,
+        "label": "",
+        "fromSite": true,
+        "agent": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "note": "_label twice reads as absent"
+      }
+    ],
+    "refused": [
+      {
+        "name": "_id a 22-character handle",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=u3Zq7Xb1Kc9VmT2pNw4Lr8&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "reason": "bad-id"
+      },
+      {
+        "name": "_id an upper-case UUID",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7C2A9E41-5B3D-4F6A-8E1C-0A9B8D7C6E51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "reason": "bad-id"
+      },
+      {
+        "name": "_exp absent",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "reason": "missing-exp"
+      },
+      {
+        "name": "_exp not a number",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=soon&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "reason": "bad-exp"
+      },
+      {
+        "name": "_exp more than ten minutes ahead",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800003600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "reason": "bad-exp"
+      },
+      {
+        "name": "_exp passed",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1799999880&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "reason": "expired"
+      },
+      {
+        "name": "_from a did:web",
+        "link": "https://link.trustoverip.org/t#_from=did:web:site.example.org&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "reason": "from-not-allowed"
+      },
+      {
+        "name": "_from a did:key",
+        "link": "https://link.trustoverip.org/t#_from=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "reason": "from-not-allowed"
+      },
+      {
+        "name": "_from absent",
+        "link": "https://link.trustoverip.org/t#_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "reason": "missing-from"
+      },
+      {
+        "name": "_id twice",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51",
+        "reason": "repeated-param"
+      },
+      {
+        "name": "_type absent",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "reason": "bad-type"
+      },
+      {
+        "name": "another flow",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/hcp-fetch/0.1",
+        "reason": "unknown-flow"
+      },
+      {
+        "name": "another version",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.2",
+        "reason": "unsupported-version"
+      },
+      {
+        "name": "another host",
+        "link": "https://link.example.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1",
+        "reason": "not-ours"
+      },
+      {
+        "name": "a link over 1000 bytes",
+        "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkf8TtQJcu4yRGkPeMGACtwMBPN2dbKgK48adQ2jWAE13B.Ez6LSjXk7cZuKujKSHp3KraSJCeUZAeyTKK6BfLK2ab5MnNCt.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=7c2a9e41-5b3d-4f6a-8e1c-0a9b8d7c6e51&_exp=1800000600&_label=Test%20site&_c=site&_agent=did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK&_type=/vti/flow/vta-ask/0.1&_x=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "reason": "too-long"
+      }
+    ]
+  }
+}

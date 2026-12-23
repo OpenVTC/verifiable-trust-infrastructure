@@ -27,7 +27,7 @@
 //!   received and parsed it from are the SDK's and are not.
 //! - The token never leaves for anywhere but the VTA: the only documents that
 //!   carry it are the requests under a grant this crate signs and sends
-//!   (`hcp/entries/{query,get,revise,withdraw}`, `hcp/shares/report`,
+//!   (`hcp/entries/{query,create,get,revise,withdraw}`, `hcp/shares/report`,
 //!   `hcp/grants/{read-own,relinquish}`). A request that names its own token
 //!   is refused before anything is sent.
 //!
@@ -63,6 +63,12 @@
 //! (HCP 13.6). A refused renewal ends the handle; every renewal refusal is
 //! final.
 //!
+//! A host asks for one with [`HcpClient::request_access_persistent`] (or
+//! [`asking_persistence`] on any request payload): `grantType: persistent`.
+//! The person's VTA offers persistence only after they approve, and the grant
+//! is persistent only if they elect it; one not elected is a temporary grant,
+//! kept and ended like any other ([`GrantInfo::persistent`] says which).
+//!
 //! # Revocation notices
 //!
 //! The VTA pushes a signed `hcp/grants/revoked` to the client when the person
@@ -70,6 +76,18 @@
 //! listener verifies it came from the VTA, forgets the grant's token once per
 //! `noticeId` ([`NoticeLog`]), answers every attempt with the empty
 //! `#response`, and then tells the host ([`HcpObserver`]).
+//!
+//! # Surviving a restart
+//!
+//! Given a [`GrantStore`] ([`HcpConfig::with_grant_store`]), the client keeps
+//! each grant in `vta-sdk`'s sealed-record store, written before the grant is
+//! reported as granted, and [`HcpClient::restore_grants`] takes them back in a
+//! new client: a temporary grant is used again until it expires, but only
+//! after the VTA has answered under it (`hcp/grants/read-own`), so a
+//! revocation made while the client was down ends the handle. A persistent
+//! grant's record holds no token; the client's key renews it. On a plaintext
+//! file backend nothing is written without a seal key, and after a restart
+//! the person connects again.
 //!
 //! # One-scan starts
 //!
@@ -98,22 +116,29 @@
 
 mod client;
 mod config;
+pub mod connect_scan;
 mod error;
+mod grants;
+pub mod host_rules;
 mod observe;
 pub mod one_scan;
+pub mod open_scan;
 mod token;
 pub mod uris;
 mod wire;
 
-pub use client::{Answer, GrantInfo, GrantStatus, HcpClient, Offer, QueryArgs};
+pub use client::{Answer, GrantInfo, GrantStatus, HcpClient, Offer, QueryArgs, asking_persistence};
 pub use config::{ClientSecrets, HcpConfig, session_key};
+pub use connect_scan::ConnectScan;
 pub use error::{EndReason, HcpError, Operation};
+pub use grants::{GrantRecord, GrantStore, GrantStoreError};
 pub use observe::{HcpEvent, HcpObserver, MemNoticeLog, NoticeLog};
 pub use one_scan::FetchCode;
+pub use open_scan::{GrantStoreFor, OpenHost, OpenOffer, OpenRequest, OpenStatus};
 pub use token::scrub;
 pub use uris::{
-    ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
-    GRANTS_RELINQUISH, ISSUED, QUERY, RENEW, REQUEST, REVOKED, SHARES_REPORT,
+    ENTRIES_CREATE, ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
+    GRANTS_RELINQUISH, ISSUED, QUERY, RENEW, REQUEST, REVOKED, SHARES_REPORT, VTA_ANSWER,
 };
 pub use wire::{HcpWire, Leg, choose_leg};
 
