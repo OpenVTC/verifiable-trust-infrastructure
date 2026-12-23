@@ -344,16 +344,33 @@ pub struct HcpConnectLink {
 
 /// Read an `hcp-connect` link (VTI-LNK-145, -146): `_from`, `_id` and `_type`
 /// once each; other `_`-names are skipped and counted toward the length; a
-/// name that does not begin with `_` is refused.
+/// name that does not begin with `_` is refused; `_exp` is refused with
+/// `bad-exp`, since the link carries no expiry.
+///
+/// The checks run in VTI-LNK-020's order, so a link that fails two of them is
+/// refused for the one the specification names first: the general rules, then
+/// the flow's resolution (step 8), then the flow's own field rules (step 9) —
+/// `from-not-allowed`, `too-long` at 251 bytes, a UUID `_id`, no `_exp`.
 pub fn read_hcp_connect(link: &str) -> Result<HcpConnectLink, LinkReason> {
-    if link.len() > HCP_CONNECT_MAX_LINK_BYTES {
+    // Step 1: the general bound on any trigger link.
+    if link.chars().count() > MAX_TRIGGER_LINK_CODE_POINTS {
         return Err(LinkReason::TooLong);
     }
+    // Steps 2–5.
     let fragment = fragment_of(link)?;
     let ms = members(fragment)?;
     if ms.iter().any(|(n, _)| !n.starts_with('_')) {
         return Err(LinkReason::UnknownName);
     }
+    // Step 6.
+    let client_vid = take(&ms, "_from").ok_or(LinkReason::MissingFrom)?;
+    // Step 7: `_id` present; `_exp`, if present, an epoch (VTI-LNK-036).
+    let uuid = take(&ms, "_id").ok_or(LinkReason::BadId)?;
+    let exp = take(&ms, "_exp");
+    if exp.as_deref().is_some_and(|e| !is_link_epoch(e)) {
+        return Err(LinkReason::BadExp);
+    }
+    // Step 8: the flow.
     let typ = take(&ms, "_type");
     let flow_ok = matches!(
         typ.as_deref(),
@@ -362,19 +379,36 @@ pub fn read_hcp_connect(link: &str) -> Result<HcpConnectLink, LinkReason> {
     if !flow_ok {
         flow_of(typ, HCP_CONNECT_FLOW)?;
     }
-    let client_vid = take(&ms, "_from").ok_or(LinkReason::MissingFrom)?;
+    // Step 9: the flow's own rules (VTI-LNK-145).
     if !is_ed25519_did_key(&client_vid) {
         return Err(LinkReason::FromNotAllowed);
     }
-    let uuid = take(&ms, "_id").ok_or(LinkReason::BadId)?;
+    if link.len() > HCP_CONNECT_MAX_LINK_BYTES {
+        return Err(LinkReason::TooLong);
+    }
     if !is_request_id(&uuid) {
         return Err(LinkReason::BadId);
+    }
+    if exp.is_some() {
+        return Err(LinkReason::BadExp);
     }
     Ok(HcpConnectLink {
         thread_id: format!("urn:uuid:{uuid}"),
         client_vid,
         uuid,
     })
+}
+
+/// VTI-LNK-020 step 1: no trigger link is longer than this, in code points.
+const MAX_TRIGGER_LINK_CODE_POINTS: usize = 1_536;
+
+/// VTI-LNK-036: UTC epoch seconds as a decimal integer — `0`, or with no
+/// leading zero — at most 2^53−1.
+fn is_link_epoch(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && (s == "0" || !s.starts_with('0'))
+        && s.parse::<u64>().is_ok_and(|v| v < (1u64 << 53))
 }
 
 // ─── The scan ─────────────────────────────────────────────────────────────
