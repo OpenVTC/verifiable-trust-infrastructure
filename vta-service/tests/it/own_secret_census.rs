@@ -226,7 +226,15 @@ fn the_store_loaders_refuse_the_material_refused() {
         );
     }
     let custody = read("vta-service/src/operations/key_custody.rs");
+    // `require_key_in_force` is `require_key_in_force_as` under
+    // `InForce::Strict`; the refusal lives in the latter, which every
+    // variant passes through.
     let gate = function_body(&custody, "require_key_in_force").expect("require_key_in_force");
+    assert!(
+        gate.contains("require_key_in_force_as(") && gate.contains("InForce::Strict"),
+        "require_key_in_force must be require_key_in_force_as under InForce::Strict"
+    );
+    let gate = function_body(&custody, "require_key_in_force_as").expect("require_key_in_force_as");
     assert!(
         gate.contains("own_refused_material("),
         "require_key_in_force must refuse the own material refused"
