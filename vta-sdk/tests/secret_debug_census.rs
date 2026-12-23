@@ -228,10 +228,22 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
         "the trust-context id the room's signing key lived in, checked against a repeat's \
          caller — an identifier, never key material",
     ),
+    (
+        "vti-oidc-provider/src/admission.rs",
+        "Decision",
+        "subject_key",
+        "the DID the pairwise `sub` is derived from (the person's oldest DID), a public identifier, not key material",
+    ),
+    (
+        "vti-oidc-provider/src/vtc/continuity.rs",
+        "Continuity",
+        "subject_key",
+        "the first DID seen for a person (the `sub` input), a public identifier, not key material",
+    ),
 ];
 
 /// The size of [`NOT_SECRET`], asserted so the list cannot grow quietly.
-const NOT_SECRET_COUNT: usize = 29;
+const NOT_SECRET_COUNT: usize = 31;
 
 /// Field names that are exactly one of these are record or index keys, not
 /// key material.
@@ -281,6 +293,10 @@ const NOT_SECRET_SUFFIXES: &[&str] = &[
     "_fingerprint",
     "_label",
     "_algorithm",
+    // OAuth/OIDC metadata naming a method or algorithm: `token_endpoint_auth_method`,
+    // `id_token_signed_response_alg`.
+    "_alg",
+    "_method",
     "_format",
     "_uri",
     "_kid",
@@ -608,6 +624,8 @@ fn the_name_test_reads_names_the_way_a_reviewer_would() {
         "key_agreement_public_x25519",
         "new_next_key_hashes",
         "token_origin",
+        "token_endpoint_auth_method",
+        "id_token_signed_response_alg",
     ] {
         assert!(!names_a_secret(not), "{not} does not name a secret");
     }

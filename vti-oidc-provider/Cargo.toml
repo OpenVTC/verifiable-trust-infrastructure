@@ -1,0 +1,104 @@
+[package]
+name = "vti-oidc-provider"
+description = "The optional OIDC provider: wallet sign-in (auth/oob) for existing web apps, admitting only the DIDs on an allow list"
+version = "0.1.0"
+edition.workspace = true
+# Not published, and not a default member of the workspace (decision G1 of
+# docs/05-design-notes/oidc-provider.md). `vti-oidc-provider` is a deployable
+# service binary, like `vtc-service`, `vti-witness` and `vti-voting-service`:
+# nothing depends on it as a library, so a crates.io artifact would carry an API
+# nobody consumes and a version line release-plz would have to keep moving for
+# no reader. A bare `cargo build` of the VTA/VTC need not compile it, and CI's
+# `--workspace` runs still do. Its library target exists so every core can be
+# tested without a socket.
+publish = false
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "vti-oidc-provider"
+path = "src/main.rs"
+
+[features]
+# The OS keyring is the default secret store, as it is for the VTA and VTC, and
+# every other backend is opt-in by the same feature names (as `vti-witness`).
+default = ["keyring"]
+keyring = ["vta-sdk/keyring", "vti-secrets/keyring"]
+aws-secrets = ["vti-secrets/aws-secrets"]
+gcp-secrets = ["vti-secrets/gcp-secrets"]
+azure-secrets = ["vti-secrets/azure-secrets"]
+vault-secrets = ["vti-secrets/vault-secrets"]
+k8s-secrets = ["vti-secrets/k8s-secrets"]
+
+[dependencies]
+# `Store` and its keyspaces, `seed_store::SeedStore`, `secure_file`.
+vti-common = { path = "../vti-common", version = "0.94", features = ["rate-limit"] }
+# The `[secrets]` table and `create_seed_store`: the provider keeps its key
+# material behind the same backends the VTA and VTC use, never in its config.
+vti-secrets = { path = "../vti-secrets", version = "0.67" }
+# `provision-client`: the two-phase, VTA-provisioned setup. `sealed_transfer`
+# (always on): the bootstrap request and the sealed bundle of `keys request` /
+# `keys import`. `did_secrets::DidSecretsBundle` holds the keys.
+vta-sdk = { path = "../vta-sdk", version = "0.118", features = [
+  "didcomm",
+  "provision-client",
+  "tsp",
+  "crypto-provider",
+] }
+# The VTC as a client, for admission from community membership (plan step 6; an
+# in-house crate, so by its workspace path, plan section 2.2). `tsp` implies
+# `didcomm`: TSP, then DIDComm, then HTTPS by what the VTC's DID advertises.
+vtc-client = { path = "../vtc-client", version = "0.73", features = ["tsp"] }
+# The public half of a delivered private key (retired keys keep only that).
+vta-signing = { path = "../vta-signing", version = "0.4" }
+# `OobHost` and the `auth/oob` handlers, `HttpContext`, `check_link_host`.
+vti-oob-server = { path = "../vti-oob-server", version = "0.37" }
+# The receive pipeline (`Spine`) the door is built on, and proof verification.
+vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.40" }
+# The `auth/oob` specifications' consumer policy (`schema_index::spec_policy_for`).
+vti-specs-core = { path = "../vti-specs-core", version = "0.18" }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+serde_ignored = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+multibase = { workspace = true }
+# The P-256 public key's coordinates for the JWKS (as `vta-signing`).
+p256 = { workspace = true }
+# The pairwise `sub`: HMAC-SHA256 under the subject secret (as `vtc-service`).
+hmac = { workspace = true }
+zeroize = { workspace = true }
+# Constant-time comparison of client-secret and PKCE digests (as `vti-common`'s bundle store).
+subtle = { workspace = true }
+axum = { workspace = true }
+affinidi-did-resolver-cache-sdk = { workspace = true }
+trust-tasks-rs = { workspace = true }
+# Named so the door can hold the per-address limiter `vti-common`'s `rate-limit`
+# feature attributes clients for, and the trusted-proxy networks.
+affinidi-rate-limit = { workspace = true }
+ipnetwork = { workspace = true }
+# The trigger link as an SVG QR code (`qr.rs`), as `vtc-service`'s `did_qr_svg`.
+qrcode = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+http-body-util = { workspace = true }
+ed25519-dalek = { workspace = true }
+# `store::test_fixture`: test stores copied from a pre-built template.
+vti-common = { path = "../vti-common", features = ["test-support"] }
+
+[lints]
+workspace = true

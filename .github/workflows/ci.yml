@@ -67,7 +67,7 @@ jobs:
   #           authorization-context types, scripts and workflows, `affects`: seconds to a minute
   #           each, little or no compile. Every tier-1 job `needs` all of them.
   #   tier 1  Clippy, Test (workspace), Test (VTC), Test (VTC, vetting-pcs),
-  #           Test (VTC admin UI), Mobile build (ios-device / ios-simulator / android).
+  #           Test (VTC admin UI), Test (OIDC provider page), Mobile build (ios-device / ios-simulator / android).
   #   tier 2  the Feature combos groups, Feature combos (all-features), Enclave
   #           build, Enclave proxy, MSRV. Each `needs` Clippy only, and runs
   #           unless it (or tier 0) FAILED.
@@ -167,6 +167,43 @@ jobs:
       - name: Doctests
         if: ${{ !cancelled() }}
         run: cargo test --workspace --exclude vtc-service --exclude vtc-client --doc --no-fail-fast
+
+      # The OIDC conformance harness (vti-oidc-provider/conformance) plays a
+      # wallet for generated DIDs, so no build of the provider may contain it.
+      # When the harness is not in the provider's dependency graph, cargo says
+      # "did not match any packages" (exit 101): that is the pass. A printed
+      # tree means the provider (or something it uses) now depends on the
+      # harness; any other error is a broken check. The manifest side is
+      # vti-oidc-provider/tests/no_test_wallet.rs.
+      - name: The OIDC provider does not depend on its test harness
+        if: ${{ !cancelled() }}
+        run: |
+          out="$(cargo tree -p vti-oidc-provider -e normal,build -i vti-oidc-provider-conformance 2>&1 || true)"
+          echo "$out"
+          if echo "$out" | grep -q 'did not match any packages'; then
+            exit 0
+          fi
+          echo "vti-oidc-provider must not depend on vti-oidc-provider-conformance (or the check is broken)" >&2
+          exit 1
+
+      # vti-oidc-provider/tests/browser.rs: a real Chrome signs in to the
+      # provider, so the request headers are the browser's and not a test's.
+      # It is `#[ignore]` for machines with no Chrome. The script that drives
+      # Chrome needs Node 22 (WebSocket) and has no packages; openssl and
+      # Chrome come with the runner image. Node is set up here, after the
+      # suite, so nothing above changes.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ !cancelled() }}
+        with:
+          node-version: "22"
+
+      # The package selection of the suite above, so nothing is rebuilt.
+      - name: The OIDC provider signs in a real Chrome
+        if: ${{ !cancelled() }}
+        run: |
+          google-chrome --version
+          cargo nextest run --profile ci --workspace --exclude vtc-service --exclude vtc-client \
+            --run-ignored only -E 'binary_id(vti-oidc-provider::browser)'
 
   test-vtc:
     name: Test (VTC)
@@ -444,6 +481,39 @@ jobs:
 
       - name: Unit tests
         run: npx vitest run
+
+  test-oidc-provider-page:
+    # The OIDC provider's sign-in page script (`vti-oidc-provider/web/`) is
+    # hand-written ES with no build step, so its tests run on Node's built-in
+    # runner: no `npm ci`, no package, no lockfile. Without this job
+    # `signin.test.js` (JCS against the Rust canonicaliser's vectors, the
+    # `auth/oob` request document, the redeem flow) only ever ran on a
+    # developer's machine.
+    #
+    # No Rust, no system packages, no secrets. Gated on the crate's own sources
+    # (`--own`): the page and its tests live there and nothing else changes
+    # them.
+    name: Test (OIDC provider page)
+    needs: [fmt, lockfile-self-pins, lockfile-resolves, deny, authz-context-types, tooling-lint, affects]
+    if: needs.affects.outputs.oidc_page != 'false'
+    runs-on: ubuntu-latest
+    # A sub-second suite; this bounds a test that waits on a promise that
+    # never settles.
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Node 22: WebCrypto Ed25519 (the page signs with it), and `node --test`
+      # taking a glob (a directory argument is read as a module path from
+      # Node 22 on). No `cache:`: there is no package manager.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Page tests
+        run: node --test "vti-oidc-provider/web/*.test.js"
 
   clippy:
     name: Clippy
@@ -1828,6 +1898,7 @@ jobs:
       enclave: ${{ steps.enclave.outputs.run }}
       vta_tests: ${{ steps.vta_tests.outputs.run }}
       vtc_tests: ${{ steps.vtc_tests.outputs.run }}
+      oidc_page: ${{ steps.oidc_page.outputs.run }}
       features_vta_service_builds: ${{ steps.features_vta_service_builds.outputs.run }}
       features_vta_service_tests: ${{ steps.features_vta_service_tests.outputs.run }}
       features_sdk_tee: ${{ steps.features_sdk_tee.outputs.run }}
@@ -1864,6 +1935,9 @@ jobs:
         run: bash scripts/ci-affects.sh --except vtc-service
       - id: vtc_tests
         run: bash scripts/ci-affects.sh vtc-service,vtc-client
+      # The page script lives in the provider crate's own directory.
+      - id: oidc_page
+        run: bash scripts/ci-affects.sh --own vti-oidc-provider
       # `Feature combos` was the longest job on the graph and was the only
       # expensive one with no filter at all, so a CLI-only or docs-only pull
       # request waited ~45 minutes for it.

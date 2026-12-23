@@ -213,6 +213,12 @@ type_uri = "https://trusttasks.org/spec/auth/oob/redeem/0.4"
 digest = "sha256:fa46ac984ffd56f8526827b03f0707607f97bc7e7bd0fd2b4beace77ea10e6ec"
 
 [[task]]
+slug = "auth/oob/redeem"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/auth/oob/redeem/0.7"
+digest = "sha256:b3f9df1840f60dba32996aaa6e8a09824cb7d1c2f9d8c86def61278e39cca699"
+
+[[task]]
 slug = "auth/oob/request"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/oob/request/0.2"

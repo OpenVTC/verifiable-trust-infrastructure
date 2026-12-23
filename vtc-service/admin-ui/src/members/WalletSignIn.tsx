@@ -283,8 +283,29 @@ export function WalletSignIn({
         const ctl = new AbortController();
         abortRef.current = ctl;
         try {
-          const result = await redeemOnce(cfg, requestId, ctl.signal);
+          const outcome = await redeemOnce(cfg, requestId, ctl.signal);
           if (runRef.current !== run) return;
+          if (outcome.kind === "pending") {
+            if (outcome.matchNumber !== undefined) {
+              claimed = true;
+              setPhase({ kind: "claimed", requestId, matchNumber: outcome.matchNumber });
+            }
+            continue;
+          }
+          if (outcome.kind === "declined" || outcome.kind === "cancelled") {
+            forgetSessionKey();
+            setPhase({
+              kind: "ended",
+              reason:
+                outcome.kind === "cancelled"
+                  ? "cancelled"
+                  : outcome.reason === NOT_ADMINISTRATOR
+                    ? "notAdministrator"
+                    : "declined",
+            });
+            return;
+          }
+          const result = outcome.result;
           if (result.audience !== audience) {
             // Never carry on with a session this page did not ask for.
             forgetSessionKey();
@@ -308,30 +329,10 @@ export function WalletSignIn({
             continue;
           }
           switch (e.code) {
-            case "pending": {
-              const n = e.details.matchNumber;
-              if (typeof n === "string") {
-                claimed = true;
-                setPhase({ kind: "claimed", requestId, matchNumber: n });
-              }
-              continue;
-            }
             case "rateLimited":
               // Wait out the limit, then poll the same request again.
               await sleep(retryAfterMs(e));
               continue;
-            case "declined":
-              forgetSessionKey();
-              setPhase({
-                kind: "ended",
-                reason:
-                  e.details.reason === NOT_ADMINISTRATOR
-                    ? "notAdministrator"
-                    : e.details.state === "cancelled"
-                      ? "cancelled"
-                      : "declined",
-              });
-              return;
             case "requestExpired":
             case "requestNotFound":
               if (!claimed) {

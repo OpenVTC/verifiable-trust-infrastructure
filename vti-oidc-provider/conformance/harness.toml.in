@@ -1,0 +1,27 @@
+# Rendered by scripts/run-suite.sh. Test values only.
+listen = "0.0.0.0:@PORT@"
+issuer = "https://@HOST@"
+
+# The suite's callbacks are https://<suite host>/test/a/<alias>/callback.
+# The Basic plan sends no PKCE, so both clients set require_pkce = false.
+[[clients]]
+client_id = "basic"
+client_secret = "@SECRET_BASIC@"
+redirect_uris = ["@SUITE@/test/a/tessero-basic/callback", "@SUITE@/test/a/tessero-config/callback"]
+require_pkce = false
+refresh_tokens = true
+
+[[clients]]
+client_id = "post"
+client_secret = "@SECRET_POST@"
+token_endpoint_auth_method = "client_secret_post"
+redirect_uris = ["@SUITE@/test/a/tessero-basic/callback"]
+require_pkce = false
+
+# The Basic plan's refresh-token test needs a second client (config key client2).
+[[clients]]
+client_id = "basic2"
+client_secret = "@SECRET_BASIC2@"
+redirect_uris = ["@SUITE@/test/a/tessero-basic/callback"]
+require_pkce = false
+refresh_tokens = true

@@ -12732,6 +12732,81 @@ dependencies = [
 ]
 
 [[package]]
+name = "vti-oidc-provider"
+version = "0.1.0"
+dependencies = [
+ "affinidi-did-resolver-cache-sdk",
+ "affinidi-rate-limit",
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "ed25519-dalek 3.0.0",
+ "hex",
+ "hmac 0.13.0",
+ "http-body-util",
+ "ipnetwork",
+ "multibase",
+ "p256 0.14.0",
+ "qrcode",
+ "rand 0.10.2",
+ "serde",
+ "serde_ignored",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "trust-tasks-rs",
+ "url",
+ "vta-sdk",
+ "vta-signing",
+ "vtc-client",
+ "vti-common",
+ "vti-oob-server",
+ "vti-secrets",
+ "vti-specs-core",
+ "vti-trust-task-server",
+ "zeroize",
+]
+
+[[package]]
+name = "vti-oidc-provider-conformance"
+version = "0.1.0"
+dependencies = [
+ "affinidi-rate-limit",
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "ed25519-dalek 3.0.0",
+ "http-body-util",
+ "multibase",
+ "rand 0.10.2",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "trust-tasks-rs",
+ "url",
+ "vta-sdk",
+ "vti-common",
+ "vti-oidc-provider",
+ "vti-oob-server",
+]
+
+[[package]]
 name = "vti-oob-server"
 version = "0.37.0"
 dependencies = [
@@ -12752,6 +12827,7 @@ dependencies = [
  "tracing",
  "trust-tasks-rs",
  "url",
+ "uuid",
  "vta-sdk",
  "vti-common",
  "vti-specs-core",

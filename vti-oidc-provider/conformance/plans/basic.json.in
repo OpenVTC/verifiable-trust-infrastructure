@@ -1,0 +1,149 @@
+{
+  "alias": "tessero-basic",
+  "description": "vti-oidc-provider conformance harness: Basic OP, static clients",
+  "server": {
+    "discoveryUrl": "https://@HOST@/.well-known/openid-configuration"
+  },
+  "client": {
+    "client_id": "basic",
+    "client_secret": "@SECRET_BASIC@"
+  },
+  "client_secret_post": {
+    "client_id": "post",
+    "client_secret": "@SECRET_POST@"
+  },
+  "browser": [
+    {
+      "comment": "The harness answers /authorize with a redirect to the callback, so the browser only follows redirects and waits for the suite's callback page.",
+      "match": "https://@HOST@/authorize*",
+      "tasks": [
+        {
+          "task": "Verify Complete",
+          "match": "*/test/*/callback*",
+          "commands": [
+            [
+              "wait",
+              "id",
+              "submission_complete",
+              10
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "client2": {
+    "client_id": "basic2",
+    "client_secret": "@SECRET_BASIC2@"
+  },
+  "override": {
+    "oidcc-ensure-registered-redirect-uri": {
+      "browser": [
+        {
+          "comment": "The provider shows its own error page for an unregistered redirect URI and never redirects (RFC 6749 4.1.2.1); the suite stores a snapshot of it.",
+          "match": "https://@HOST@/authorize*",
+          "tasks": [
+            {
+              "task": "Expect the redirect URI error page",
+              "match": "https://@HOST@/authorize*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "not registered for this application",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-ensure-request-object-with-redirect-uri": {
+      "browser": [
+        {
+          "comment": "The provider shows its own error page for an unregistered redirect URI and never redirects (RFC 6749 4.1.2.1); the suite stores a snapshot of it.",
+          "match": "https://@HOST@/authorize*",
+          "tasks": [
+            {
+              "task": "Expect the redirect URI error page",
+              "match": "https://@HOST@/authorize*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "not registered for this application",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-prompt-login": {
+      "browser": [
+        {
+          "comment": "These two tests ask for a screenshot of the login screen. The harness never shows one (it plays the page), so the snapshot the suite takes is of its own callback page: enough to let the unattended run finish, NOT certification evidence (the real page is covered by the lab run, task 1e).",
+          "match": "https://@HOST@/authorize*",
+          "tasks": [
+            {
+              "task": "Verify Complete",
+              "match": "*/test/*/callback*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  ".*",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "wait",
+                  "id",
+                  "submission_complete",
+                  10
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-max-age-1": {
+      "browser": [
+        {
+          "comment": "These two tests ask for a screenshot of the login screen. The harness never shows one (it plays the page), so the snapshot the suite takes is of its own callback page: enough to let the unattended run finish, NOT certification evidence (the real page is covered by the lab run, task 1e).",
+          "match": "https://@HOST@/authorize*",
+          "tasks": [
+            {
+              "task": "Verify Complete",
+              "match": "*/test/*/callback*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  ".*",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "wait",
+                  "id",
+                  "submission_complete",
+                  10
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
