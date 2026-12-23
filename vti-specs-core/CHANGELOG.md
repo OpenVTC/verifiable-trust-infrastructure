@@ -2,6 +2,32 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.18.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.18.0...vti-specs-core-v0.18.1) — 2026-12-23
+
+
+### Added
+
+- **vti-oob-server**: Serve auth/oob/redeem 0.7 ([#3482](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3482))
+
+The VTC serves `auth/oob/redeem` 0.7 beside 0.2, and the member portal and
+  admin console starter speaks 0.7.
+
+  Under 0.7 a request not yet decided is a 202 next step (`resubmit`, naming
+  `redeem/0.7`, with a `PendingHint`); a declined or cancelled request is the
+  `{state}` response; `reason` is sent only beside `declined`, only as the one
+  value 0.7 declares (`notAdministrator`), and only for a decline decided after
+  the approver approved. A failed membership re-check at redeem is `declined`
+  with no reason; an expired, consumed or lapsed request is `requestExpired`.
+  A long poll whose hold ends re-dispatches on what the request became, so a
+  deadline passing or an approval landing during the hold is answered by its
+  state, never as an internal error.
+
+  0.2's wire is unchanged. `vtc-client` (and so `vtc-mcp` sign-in) still sends
+  0.2 for communities that serve only 0.2; moving it needs a version fallback.
+  The F.2 register row for redeem stays open until 0.2 is retired.
+
+
+
 ## [0.18.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.17.0...vti-specs-core-v0.18.0) — 2026-12-23
 
 
