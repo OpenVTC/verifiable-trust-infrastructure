@@ -131,7 +131,7 @@ pub fn secrets_from_did_key(did: &str, seed: &[u8; 32]) -> Result<DidKeySecrets,
 /// open TSP a peer seals to the key its DID publishes.
 /// An entry declared ML-KEM-1024 must load as ML-KEM-1024, or the bundle
 /// is refused. ML-DSA entries are skipped: they sign Trust Task proofs, not
-/// messages.
+/// messages. So is an `mlkem1024p384` entry, which has no loader yet.
 #[cfg(feature = "didcomm")]
 pub fn secrets_from_bundle(
     bundle: &crate::did_secrets::DidSecretsBundle,
@@ -147,6 +147,15 @@ pub fn secrets_from_bundle(
                 | crate::keys::KeyType::MlDsa65
                 | crate::keys::KeyType::MlDsa87
         ) {
+            continue;
+        }
+        // No loader for MLKEM1024-P384 yet: skip it, as an unknown key type is
+        // skipped, so one such entry does not fail the whole bundle.
+        if entry.key_type == crate::keys::KeyType::MlKem1024P384 {
+            tracing::warn!(
+                key_id = %entry.key_id,
+                "skipping an mlkem1024p384 secret: no loader yet"
+            );
             continue;
         }
         secrets.push(secret_from_entry(entry)?);
@@ -188,6 +197,13 @@ pub fn secret_from_entry(
                 .ok_or(DidKeyError::InvalidSeedLength)?;
             Secret::from_mlkem768_x25519_seed(Some(&entry.key_id), seed.as_slice())
         }
+        // No secret loader for MLKEM1024-P384 yet: refuse, never guess a codec.
+        KeyType::MlKem1024P384 => {
+            return Err(DidKeyError::SecretConstruction(format!(
+                "{} is an mlkem1024p384 key, which this build cannot load as a secret",
+                entry.key_id
+            )));
+        }
         KeyType::MlKem1024 | KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => {
             Secret::from_multibase(&entry.private_key_multibase, Some(&entry.key_id))
         }
@@ -219,7 +235,7 @@ pub enum DidKeyError {
     InvalidDidKey,
     #[cfg(feature = "didcomm")]
     X25519Conversion(String),
-    #[cfg(feature = "didcomm")]
+    #[cfg(any(feature = "didcomm", feature = "client"))]
     SecretConstruction(String),
     /// The OS CSPRNG could not supply a seed.
     Csprng(String),
@@ -233,7 +249,7 @@ impl std::fmt::Display for DidKeyError {
             Self::InvalidDidKey => write!(f, "invalid did:key format"),
             #[cfg(feature = "didcomm")]
             Self::X25519Conversion(e) => write!(f, "X25519 conversion failed: {e}"),
-            #[cfg(feature = "didcomm")]
+            #[cfg(any(feature = "didcomm", feature = "client"))]
             Self::SecretConstruction(e) => write!(f, "failed to construct secret from bundle: {e}"),
             Self::Csprng(e) => write!(f, "the OS CSPRNG failed: {e}"),
         }
@@ -275,6 +291,12 @@ pub fn secret_from_key_response(
 ) -> Result<affinidi_tdk::secrets_resolver::secrets::Secret, DidKeyError> {
     use affinidi_tdk::secrets_resolver::secrets::Secret;
 
+    if resp.key_type == crate::keys::KeyType::MlKem1024P384 {
+        return Err(DidKeyError::SecretConstruction(format!(
+            "{} is an mlkem1024p384 key, which this build cannot load as a secret",
+            resp.key_id
+        )));
+    }
     if resp.key_type == crate::keys::KeyType::MlKem768X25519 {
         let entry = crate::did_secrets::SecretEntry {
             key_id: resp.key_id.clone(),
@@ -563,6 +585,46 @@ mod tests {
     /// 64-byte seed: both load under their entry ids, as the key the DID
     /// publishes, and the ML-DSA signing key is left out. Before, the 32-byte
     /// check refused both, so a host could not open hybrid TSP sealed to it.
+    /// One `mlkem1024p384` entry does not fail the bundle: the other keys
+    /// load and the new one is skipped. A direct caller of `secret_from_entry`
+    /// is refused.
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn a_mlkem1024p384_entry_is_skipped_by_the_bundle_and_refused_directly() {
+        use crate::did_secrets::{DidSecretsBundle, SecretEntry};
+        use crate::keys::KeyType;
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+
+        let did = "did:webvh:QmAbc:example.com:host";
+        let ed = Secret::generate_ed25519(None, Some(&[3u8; 32]));
+        let kem = SecretEntry {
+            key_id: format!("{did}#kem-0"),
+            key_type: KeyType::MlKem1024P384,
+            private_key_multibase: multibase::encode(
+                KeyType::MlKem1024P384.private_multibase_base(),
+                [6u8; 32],
+            ),
+        };
+        let bundle = DidSecretsBundle {
+            did: did.to_string(),
+            secrets: vec![
+                SecretEntry {
+                    key_id: format!("{did}#key-0"),
+                    key_type: KeyType::Ed25519,
+                    private_key_multibase: ed.get_private_keymultibase().unwrap(),
+                },
+                kem.clone(),
+            ],
+        };
+        let secrets = secrets_from_bundle(&bundle).expect("the bundle loads");
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].id, format!("{did}#key-0"));
+        assert!(matches!(
+            secret_from_entry(&kem),
+            Err(DidKeyError::SecretConstruction(_))
+        ));
+    }
+
     #[cfg(feature = "didcomm")]
     #[test]
     fn secrets_from_bundle_loads_the_xwing_tsp_key_and_ml_kem_1024() {

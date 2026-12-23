@@ -70,6 +70,21 @@ pub enum KeyType {
     /// Listed from `keys/_shared/0.5` on
     /// ([`KeyType::listed_before_keys_shared_0_5`]).
     MlKem768X25519,
+    /// The JOSE `HPKE-10-KE` hybrid KEM key (`MLKEM1024-P384`: ML-KEM-1024
+    /// with P-384), a post-quantum hybrid key-agreement key
+    /// (`keys/_shared/0.6` CONVENTIONS §11). The public key is 1,665 bytes;
+    /// the private key is a 32-byte seed from which both halves follow.
+    ///
+    /// No multicodec is registered for either half, so
+    /// [`Self::multicodec_public`] and [`Self::multicodec_private`] are empty:
+    /// the multibase forms are `u` plus unpadded base64url of the whole public
+    /// key, or of the seed. A reader selects the encoding by `keyType`, never
+    /// by prefix ([`KeyType::from_public_multibase`] never returns it). Key
+    /// agreement only; never signs.
+    ///
+    /// Listed from `keys/_shared/0.6` on
+    /// ([`KeyType::listed_before_keys_shared_0_6`]).
+    MlKem1024P384,
 }
 
 impl KeyType {
@@ -81,7 +96,10 @@ impl KeyType {
     pub fn listed_before_keys_shared_0_3(&self) -> bool {
         !matches!(
             self,
-            KeyType::MlDsa87 | KeyType::MlKem1024 | KeyType::MlKem768X25519
+            KeyType::MlDsa87
+                | KeyType::MlKem1024
+                | KeyType::MlKem768X25519
+                | KeyType::MlKem1024P384
         )
     }
 
@@ -89,28 +107,53 @@ impl KeyType {
     /// this key type. `mlkem1024` arrived with `keys/_shared/0.4`.
     #[must_use]
     pub fn listed_before_keys_shared_0_4(&self) -> bool {
-        !matches!(self, KeyType::MlKem1024 | KeyType::MlKem768X25519)
+        !matches!(
+            self,
+            KeyType::MlKem1024 | KeyType::MlKem768X25519 | KeyType::MlKem1024P384
+        )
     }
 
     /// Whether the `keyType` enumeration of `keys/_shared/0.1` – `0.4` lists
     /// this key type. `mlkem768x25519` arrived with `keys/_shared/0.5`.
     #[must_use]
     pub fn listed_before_keys_shared_0_5(&self) -> bool {
-        !matches!(self, KeyType::MlKem768X25519)
+        !matches!(self, KeyType::MlKem768X25519 | KeyType::MlKem1024P384)
+    }
+
+    /// Whether the `keyType` enumeration of `keys/_shared/0.1` – `0.5` lists
+    /// this key type. `mlkem1024p384` arrived with `keys/_shared/0.6`.
+    #[must_use]
+    pub fn listed_before_keys_shared_0_6(&self) -> bool {
+        !matches!(self, KeyType::MlKem1024P384)
+    }
+
+    /// The multibase base this key type's **public** half is encoded under.
+    ///
+    /// Base58BTC over the multicodec-prefixed bytes, except `MLKEM1024-P384`
+    /// (`keys/_shared/0.6` §11.4): no multicodec exists, so the whole public
+    /// key goes under base64url (`u`) with no prefix. `MLKEM768-X25519` keeps
+    /// its provisional prefix under Base58BTC.
+    #[must_use]
+    pub fn public_multibase_base(&self) -> multibase::Base {
+        match self {
+            KeyType::MlKem1024P384 => multibase::Base::Base64Url,
+            _ => multibase::Base::Base58Btc,
+        }
     }
 
     /// The multibase base this key type's **private** half is exported under.
     ///
     /// Base58BTC over multicodec-prefixed bytes for every key type with a
     /// private multicodec. `MLKEM768-X25519` has none (`keys/_shared/0.5`
-    /// §10.4), so its 32-byte seed is exported unprefixed under base64url
-    /// (`u`): a reader that decodes a `z` string by its prefix cannot mistake
-    /// it for another algorithm's key, and one that reads `keyType` (as it
-    /// must) knows what it holds.
+    /// §10.4), nor has `MLKEM1024-P384` (`keys/_shared/0.6` §11), so a 32-byte
+    /// seed is exported unprefixed under base64url (`u`): a reader that
+    /// decodes a `z` string by its prefix cannot mistake it for another
+    /// algorithm's key, and one that reads `keyType` (as it must) knows what
+    /// it holds.
     #[must_use]
     pub fn private_multibase_base(&self) -> multibase::Base {
         match self {
-            KeyType::MlKem768X25519 => multibase::Base::Base64Url,
+            KeyType::MlKem768X25519 | KeyType::MlKem1024P384 => multibase::Base::Base64Url,
             _ => multibase::Base::Base58Btc,
         }
     }
@@ -148,8 +191,8 @@ pub enum QuantumPosture {
     /// Agrees a shared secret, and Shor's algorithm breaks it.
     ClassicalKeyAgreement,
     /// Agrees a shared secret, and a cryptographically relevant quantum
-    /// computer does not break it (FIPS 203 ML-KEM). Published beside an
-    /// X25519 key, so the envelope it opens is hybrid.
+    /// computer does not break it (FIPS 203 ML-KEM, alone or as one half of a
+    /// hybrid KEM key).
     PostQuantumKeyAgreement,
 }
 
@@ -191,7 +234,9 @@ impl KeyType {
             KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => {
                 QuantumPosture::PostQuantumSigning
             }
-            KeyType::MlKem1024 | KeyType::MlKem768X25519 => QuantumPosture::PostQuantumKeyAgreement,
+            KeyType::MlKem1024 | KeyType::MlKem768X25519 | KeyType::MlKem1024P384 => {
+                QuantumPosture::PostQuantumKeyAgreement
+            }
         }
     }
 }
@@ -514,9 +559,14 @@ impl KeyType {
     /// this workspace and decodes as the wrong algorithm everywhere else.
     ///
     /// `#[non_exhaustive]` binds other crates, not this one, so the match below
-    /// is genuinely exhaustive and a new `KeyType` is a compile error here until
-    /// it is given a codec. That is the guarantee callers rely on to keep their
-    /// own encoders infallible.
+    /// is exhaustive and a new `KeyType` is a compile error here until it is
+    /// given an arm.
+    ///
+    /// A type with no registered codec (`mlkem1024p384`) returns an **empty**
+    /// prefix. An empty prefix is no evidence of anything: such a key is
+    /// selected by `keyType`, never by prefix, and an encoder must use
+    /// [`Self::public_multibase_base`] rather than assume a prefixed Base58BTC
+    /// form.
     ///
     /// Values verified against `multiformats/multicodec` `table.csv`; the
     /// post-quantum entries are `draft` upstream and pinned by
@@ -533,6 +583,9 @@ impl KeyType {
             // Provisional private-use code (keys/_shared/0.5 §10.1; TSP Rev 3
             // Appendix A). Not in the registry: moves when one is registered.
             KeyType::MlKem768X25519 => &[0x80, 0x80, 0xc0, 0x01], // 0x300000
+            // No code is registered (keys/_shared/0.6 §11): empty, so the
+            // key is never selected by prefix.
+            KeyType::MlKem1024P384 => &[],
         }
     }
 
@@ -560,15 +613,18 @@ impl KeyType {
             // No code names the seed (keys/_shared/0.5 §10.4): exported
             // unprefixed, under `private_multibase_base`.
             KeyType::MlKem768X25519 => &[],
+            // The 32-byte seed, unprefixed, under `private_multibase_base`.
+            KeyType::MlKem1024P384 => &[],
         }
     }
 
     /// The key type a multibase-encoded **public** key declares, by its
     /// multicodec prefix.
     ///
-    /// The inverse of [`Self::multicodec_public`], and built from the same
-    /// match so the two cannot drift: a new `KeyType` is a compile error in the
-    /// table above, and this follows automatically.
+    /// The inverse of [`Self::multicodec_public`] for the types that have a
+    /// codec. The candidate list below is written out, so a new `KeyType` with
+    /// a codec must be added to it by hand. A type with no codec
+    /// (`mlkem1024p384`) is never returned: its empty prefix is no evidence.
     ///
     /// **Use this only where the key type is genuinely not carried** — reading
     /// a wire format that predates carrying it, for instance. Where a producer
@@ -590,9 +646,15 @@ impl KeyType {
             KeyType::MlDsa87,
             KeyType::MlKem1024,
             KeyType::MlKem768X25519,
+            KeyType::MlKem1024P384,
         ]
         .into_iter()
-        .find(|k| bytes.starts_with(k.multicodec_public()))
+        // An empty prefix matches every input: a type without a multicodec is
+        // selected by `keyType`, never by prefix.
+        .find(|k| {
+            let prefix = k.multicodec_public();
+            !prefix.is_empty() && bytes.starts_with(prefix)
+        })
     }
 }
 
@@ -619,6 +681,7 @@ impl std::fmt::Display for KeyType {
             KeyType::MlDsa87 => write!(f, "mldsa87"),
             KeyType::MlKem1024 => write!(f, "mlkem1024"),
             KeyType::MlKem768X25519 => write!(f, "mlkem768x25519"),
+            KeyType::MlKem1024P384 => write!(f, "mlkem1024p384"),
         }
     }
 }
@@ -741,6 +804,7 @@ mod tests {
             KeyType::MlDsa87,
             KeyType::MlKem1024,
             KeyType::MlKem768X25519,
+            KeyType::MlKem1024P384,
         ] {
             let serde_spelling = serde_json::to_string(&kt).expect("serialises");
             assert_eq!(
@@ -769,6 +833,7 @@ mod tests {
             (KeyType::MlDsa87, "mldsa87"),
             (KeyType::MlKem1024, "mlkem1024"),
             (KeyType::MlKem768X25519, "mlkem768x25519"),
+            (KeyType::MlKem1024P384, "mlkem1024p384"),
         ] {
             assert_eq!(
                 serde_json::to_string(&kt).unwrap(),
@@ -830,6 +895,101 @@ mod tests {
         }
     }
 
+    /// `mlkem1024p384` has no multicodec: both halves are empty, the private
+    /// half is exported as base64url, and it is a hybrid key-agreement key.
+    #[test]
+    fn mlkem1024p384_has_no_multicodec_and_exports_base64url() {
+        assert!(KeyType::MlKem1024P384.multicodec_public().is_empty());
+        assert!(KeyType::MlKem1024P384.multicodec_private().is_empty());
+        assert_eq!(
+            KeyType::MlKem1024P384.private_multibase_base(),
+            multibase::Base::Base64Url
+        );
+        assert_eq!(
+            KeyType::MlKem1024.private_multibase_base(),
+            multibase::Base::Base58Btc
+        );
+    }
+
+    /// A type without a public multicodec is never chosen by prefix: an empty
+    /// prefix matches every input, so an Ed25519 multikey must stay Ed25519
+    /// and no input may classify as `mlkem1024p384`.
+    #[test]
+    fn from_public_multibase_never_selects_a_type_without_a_multicodec() {
+        let mut ed = KeyType::Ed25519.multicodec_public().to_vec();
+        ed.extend_from_slice(&[7u8; 32]);
+        let ed_mb = multibase::encode(multibase::Base::Base58Btc, &ed);
+        assert_eq!(
+            KeyType::from_public_multibase(&ed_mb),
+            Some(KeyType::Ed25519)
+        );
+
+        // A 1,665-byte key under `u`, as the spec encodes it.
+        let key = multibase::encode(multibase::Base::Base64Url, [0x5au8; 1665]);
+        assert!(key.starts_with('u'));
+        assert_ne!(
+            KeyType::from_public_multibase(&key),
+            Some(KeyType::MlKem1024P384)
+        );
+        for input in [
+            ed_mb.as_str(),
+            key.as_str(),
+            "zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme",
+            "",
+            "!",
+        ] {
+            assert_ne!(
+                KeyType::from_public_multibase(input),
+                Some(KeyType::MlKem1024P384),
+                "{input:?}"
+            );
+        }
+    }
+
+    /// The public half of `mlkem1024p384` is `u` + base64url of the whole key
+    /// with no prefix (§11.4); every other type stays Base58BTC.
+    #[test]
+    fn public_multibase_base_is_base64url_only_for_mlkem1024p384() {
+        assert_eq!(
+            KeyType::MlKem1024P384.public_multibase_base(),
+            multibase::Base::Base64Url
+        );
+        for k in [
+            KeyType::Ed25519,
+            KeyType::X25519,
+            KeyType::P256,
+            KeyType::MlDsa44,
+            KeyType::MlDsa65,
+            KeyType::MlDsa87,
+            KeyType::MlKem1024,
+            KeyType::MlKem768X25519,
+        ] {
+            assert_eq!(
+                k.public_multibase_base(),
+                multibase::Base::Base58Btc,
+                "{k:?}"
+            );
+        }
+    }
+
+    /// Older `keys/_shared` versions do not list `mlkem1024p384`; 0.6 does.
+    #[test]
+    fn mlkem1024p384_is_listed_from_keys_shared_0_6_only() {
+        let t = KeyType::MlKem1024P384;
+        assert!(!t.listed_before_keys_shared_0_3());
+        assert!(!t.listed_before_keys_shared_0_4());
+        assert!(!t.listed_before_keys_shared_0_5());
+        assert!(!t.listed_before_keys_shared_0_6());
+        // Earlier types are listed before 0.6.
+        for k in [
+            KeyType::MlKem768X25519,
+            KeyType::MlKem1024,
+            KeyType::Ed25519,
+        ] {
+            assert!(k.listed_before_keys_shared_0_6(), "{k:?}");
+        }
+    }
+
     /// ML-DSA-44 and ML-DSA-65 are both carried on purpose.
     ///
     /// Two specifications mandate different parameter sets — W3C
@@ -865,6 +1025,10 @@ mod posture_tests {
             (KeyType::MlKem1024, QuantumPosture::PostQuantumKeyAgreement),
             (
                 KeyType::MlKem768X25519,
+                QuantumPosture::PostQuantumKeyAgreement,
+            ),
+            (
+                KeyType::MlKem1024P384,
                 QuantumPosture::PostQuantumKeyAgreement,
             ),
         ] {
