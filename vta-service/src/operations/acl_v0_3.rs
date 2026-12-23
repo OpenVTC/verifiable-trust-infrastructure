@@ -2476,6 +2476,11 @@ mod tests {
             .with_writer(log.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
+        // With one subscriber alive, `tracing` takes a callsite's interest from
+        // the thread that reaches it first: a parallel test with no subscriber
+        // would switch the warning off for this one too. A second keeps
+        // `tracing` asking every live subscriber instead.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
 
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
         let (a, b, c) = (
