@@ -451,6 +451,9 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/attestation.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/seal.rs",
+            // `vta/contexts/secrets/2.0`: the single use of `sealingKey`, and
+            // the v3 seal's bundle id.
+            "vta-service/src/trust_tasks/context_secrets_v2.rs",
             "vta-service/src/trust_tasks/external.rs",
         ],
     ),

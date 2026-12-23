@@ -12111,7 +12111,7 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "did": "did:webvh:QmExample:example.com:rooms:host-1",
                     "bundleVersion": 1,
                     "bundleDigest": "0".repeat(64),
-                    "sealedSecrets": "-----BEGIN VTA SEALED TRANSFER-----\nAAAA\n-----END VTA SEALED TRANSFER-----\n",
+                    "sealedSecrets": "-----BEGIN VTA SEALED BUNDLE-----\nAAAA\n-----END VTA SEALED BUNDLE-----\n",
                 }),
                 parses::<ctx::secrets::v2_0::Response>,
             ),

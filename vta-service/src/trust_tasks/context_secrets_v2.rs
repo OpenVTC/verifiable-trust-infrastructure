@@ -40,7 +40,6 @@ use vti_specs::vta::contexts::secrets::v2_0 as t;
 
 use super::helpers::{TrustTaskOutcome, reject_declared, reject_with, success_response};
 use crate::auth::AuthClaims;
-use crate::operations;
 use crate::operations::context_secrets_release::{Refused, decide_v2, deliver};
 use crate::server::AppState;
 
@@ -111,17 +110,7 @@ pub(super) async fn handle_secrets(
         .vta_did
         .clone()
         .unwrap_or_default();
-    let deps = operations::export::ExportDeps {
-        keys_ks: &state.keys_ks,
-        contexts_ks: &state.contexts_ks,
-        imported_ks: &state.imported_ks,
-        audit: &state.audit_sink,
-        acl_ks: &state.acl_ks,
-        #[cfg(feature = "webvh")]
-        webvh_ks: &state.webvh_ks,
-        webs_ks: &state.webs_ks,
-        engine: &state.key_engine,
-    };
+    let deps = super::contexts::export_deps(state);
     let channel = super::keys::export_channel();
     let plan = match decide_v2(&deps, auth, req.id.as_str(), channel, &node_did).await {
         Ok(plan) => plan,
@@ -130,13 +119,13 @@ pub(super) async fn handle_secrets(
 
     // 7. The response fits, bounded before any key is loaded.
     let producer = producer_assertion(&node_did);
-    if let Err(why) = fits(&plan, &producer) {
+    let planned = plan
+        .keys()
+        .iter()
+        .map(|k| (k.kid(), &k.record().key_type, k.is_staged()));
+    if let Err(why) = fits(plan.did(), plan.bundle_version(), planned, &producer) {
         tracing::info!(context = %plan.context_id(), did = %plan.did(), "{why}");
-        return reject_declared(
-            &doc,
-            t::error_codes::RESPONSE_TOO_LARGE,
-            "the keys of this context's DID do not fit one vta/contexts/secrets/2.0 response",
-        );
+        return reject_too_large(&doc);
     }
 
     #[cfg(feature = "webvh")]
@@ -178,6 +167,15 @@ pub(super) async fn handle_secrets(
         let _ = (key, plan);
         reject_refused(&doc, Refused::Internal)
     }
+}
+
+/// Conformance item 7's refusal: nothing was loaded, so nothing is discarded.
+fn reject_too_large(doc: &TrustTask<Value>) -> TrustTaskOutcome {
+    reject_declared(
+        doc,
+        t::error_codes::RESPONSE_TOO_LARGE,
+        "the keys of this context's DID do not fit one vta/contexts/secrets/2.0 response",
+    )
 }
 
 /// A [`Refused`] as 2.0 declares it.
@@ -284,16 +282,17 @@ fn private_key_len(key_type: &vta_sdk::keys::KeyType) -> usize {
 /// [`vta_sdk::sealed_transfer::sealed_armor_len_bound_for`]. A release this
 /// passes never exceeds either bound; one it refuses could, at most, have just
 /// fitted.
-fn fits(
-    plan: &operations::context_secrets_release::ReleasePlan,
+fn fits<'a>(
+    did: &str,
+    bundle_version: u64,
+    planned: impl Iterator<Item = (&'a str, &'a vta_sdk::keys::KeyType, bool)>,
     producer: &vta_sdk::sealed_transfer::ProducerAssertion,
 ) -> Result<(), String> {
     use vta_sdk::sealed_transfer::{
         ContextSecretsSealed, SealedPayloadV1, VERSION_V3, sealed_armor_len_bound_for,
     };
     let mut entries = Vec::new();
-    for k in plan.keys() {
-        let key_type = &k.record().key_type;
+    for (kid, key_type, staged) in planned {
         let private = if *key_type == vta_sdk::keys::KeyType::MlKem768X25519 {
             multibase::encode(multibase::Base::Base64Url, [0xffu8; 32])
         } else {
@@ -302,16 +301,16 @@ fn fits(
             multibase::encode(multibase::Base::Base58Btc, bytes)
         };
         entries.push(serde_json::json!({
-            "keyId": k.kid(),
+            "keyId": kid,
             "keyType": key_type,
             "privateKeyMultibase": private,
-            "state": if k.is_staged() { "staged" } else { "active" },
+            "state": if staged { "staged" } else { "active" },
         }));
     }
     let stand_in: vta_sdk::sealed_transfer::ContextSecretsPayload =
         serde_json::from_value(serde_json::json!({
-            "did": plan.did(),
-            "bundleVersion": plan.bundle_version().max(1),
+            "did": did,
+            "bundleVersion": bundle_version.max(1),
             "secrets": entries,
         }))
         .map_err(|e| format!("the planned keys do not form a 2.0 bundle: {e}"))?;
@@ -329,7 +328,7 @@ fn fits(
     }
     // The payload's other members: the DID (JSON-escaped at its widest), a
     // 20-digit version, the 64-character digest, and the member names.
-    let document = armor + plan.did().len() * 6 + 20 + 64 + 128 + ENVELOPE_AND_PROOF_RESERVE;
+    let document = armor + did.len() * 6 + 20 + 64 + 128 + ENVELOPE_AND_PROOF_RESERVE;
     if document > MAX_RESPONSE_DOCUMENT {
         return Err(format!(
             "responseTooLarge: the signed response could reach {document} bytes, over \
@@ -363,4 +362,62 @@ async fn seal(
     )
     .await?;
     Ok(armor::encode(&bundle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vta_sdk::keys::KeyType;
+
+    const DID: &str = "did:webvh:QmExample:example.com:rooms:host-1";
+
+    fn kids(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{DID}#key-{i}")).collect()
+    }
+
+    /// Conformance item 7: a DID's two classical keys fit; forty ML-KEM-1024
+    /// decapsulation keys (3,168 bytes each) cannot fit `sealedSecrets`, and
+    /// the refusal is the declared `responseTooLarge`.
+    #[test]
+    fn a_bundle_too_large_for_one_response_is_response_too_large() {
+        let producer = producer_assertion("did:webvh:QmNode:node.example");
+        let small = kids(2);
+        assert!(
+            fits(
+                DID,
+                1,
+                small.iter().map(|k| (k.as_str(), &KeyType::Ed25519, false)),
+                &producer,
+            )
+            .is_ok()
+        );
+        let large = kids(40);
+        let why = fits(
+            DID,
+            1,
+            large
+                .iter()
+                .map(|k| (k.as_str(), &KeyType::MlKem1024, false)),
+            &producer,
+        )
+        .unwrap_err();
+        assert!(why.starts_with("responseTooLarge"), "{why}");
+
+        let doc: TrustTask<Value> = serde_json::from_value(serde_json::json!({
+            "id": "urn:uuid:5c1e4a52-8b1f-4d7c-9a51-0b0c2d3e4f50",
+            "type": "https://trusttasks.org/spec/vta/contexts/secrets/2.0",
+            "issuedAt": "2026-12-23T00:00:00Z",
+            "issuer": "did:key:z6MkCaller",
+            "recipient": "did:web:vta.example",
+            "payload": { "id": "rooms/host-1", "sealingKey": "z" },
+        }))
+        .unwrap();
+        let out = reject_too_large(&doc);
+        let body: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(
+            body.pointer("/payload/code").and_then(Value::as_str),
+            Some("vta/contexts/secrets:responseTooLarge"),
+            "{body}"
+        );
+    }
 }

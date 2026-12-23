@@ -1854,4 +1854,18 @@ async fn vti_ctx_034_v2_answers_the_declared_codes() {
     )
     .await;
     assert_eq!(code(&b), "vta/contexts/secrets:failedPrecondition", "{b}");
+
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    edit_key(&h, &vm(&did, "key-1"), |k| k.exportable = Some(false)).await;
+    let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "vta/contexts/secrets:notReleasable", "{b}");
 }
