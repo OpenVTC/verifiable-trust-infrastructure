@@ -282,7 +282,7 @@ can take it; setup warns, and does not refuse:
   (`vta/dids/attest`) as the VTA's own identity (VTI-VTA-009), which needs
   `sign-attestation` for that identity. A grant scoped to one context can
   never pass; the integration's setup DID needs the super-admin form,
-  `pnm acl create --did <did> --role admin --expires 1h --handoff`, with no
+  `pnm acl create --did <did> --role admin --claim-by 1h`, with no
   `--contexts`.
 - **The VTC does not support a level-2 VTA yet.**
 

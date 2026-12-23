@@ -52,7 +52,7 @@ vti-voting-service setup --setup-key-out /secrets/voting-setup-key.json   # --co
 
 ```sh
 pnm contexts create --id voting --name "Voting service" \
-  --admin-did did:key:z6Mk… --admin-expires 1h --admin-handoff
+  --admin-did did:key:z6Mk… --admin-expires 1h
 ```
 
 **3. Provision** the identity from a setup file:

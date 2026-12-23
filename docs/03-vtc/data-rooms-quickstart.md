@@ -147,7 +147,7 @@ Headless setup, provisioned from the community's VTA (C):
 mkdir -p /tmp/vdr/vtc && cd /tmp/vdr/vtc
 vtc setup --setup-key-out /tmp/vdr/vtc/setup-key.json --context vtc   # prints a did:key
 PNM_HOME=/tmp/vdr/pnm-community pnm acl create --did <that did:key> --role admin \
-    --contexts vtc --expires 1h --handoff
+    --contexts vtc --claim-by 1h
 ```
 
 ```toml

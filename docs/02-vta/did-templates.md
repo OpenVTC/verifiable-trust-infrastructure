@@ -643,8 +643,10 @@ is stricter than Appendix C.2, which asks only that the writer hold the
 capability: an `initiator` entry may create entries and may hold a grant, and
 this VTA does not let it pass its own seal on to an entry of its making. And
 every use checks again that the writing entry is live and still holds it. The
-writer is followed through its rotation and through a hand-off rollover to the
-successor (bounded by the authority recorded with the marker); once the
+writer is followed through its rotation (`acl/swap-key`, including a claim
+rotation). A grant written by the successor of a withdrawn hand-off rollover
+is settled as unbound when the VTA boots (`acl.attestation_grant.unbound`) and
+must be stated anew. Once the
 writing entry expires or is removed, the grant is never honoured again, even
 if the same DID is enrolled anew, until an administrator holding the
 capability states it anew. A write that states a grant the entry already

@@ -159,7 +159,7 @@ pnm collection list    --context personal [--collector none]
   cleaning up after a lost device — the claim becomes **unrenewable** and still ends at its end
   (`claimNotRenewable` on the next renewal); the VTA resumes only after the end plus its skew. A
   claim whose claimant loses standing (entry removed, expired, or narrowed) is unrenewable too. A
-  rollover of the claimant's entry or a key swap (`acl/swap-key`) carries the claim.
+  key swap of the claimant's entry (`acl/swap-key`) carries the claim.
 - **List** (VTI-NTF-091): every identifier above, with its collector, the claim's claimant, end
   and renewability, or why nobody collects for it. Nothing about another context.
 

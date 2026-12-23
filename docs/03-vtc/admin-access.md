@@ -1101,8 +1101,9 @@ requester is never the approver of their own request.
 - **Combined VTC and VTA key rotation.** A `cnm` community identity bound to a
   community VTA (`--vta-did`), or shared with another community, is not rotated
   (§1.5): rotating it needs the VTC's and the VTA's entries moved together.
-- **Hand-off marker rollover** (VTI-ACL-054 – 058). `acl/swap-key` is
-  self-rotation (VTI-CLT-025 – 032); hand-off markers are not implemented.
+- **Bootstrap claim deadlines** (`claimBy`, VTI-CLT-014, VTI-ACL-053).
+  `acl/swap-key` is self-rotation (VTI-CLT-025 – 032); the VTC's ACL does not
+  carry `claimBy`. (The one-time hand-off, VTI-ACL-054 – 058, is withdrawn.)
 - **Mobile approvers** are phase 2 of
   [`vtc-approver-step-up.md`](../05-design-notes/vtc-approver-step-up.md).
 - **A co-administrator named at install** has no install token of their own,
