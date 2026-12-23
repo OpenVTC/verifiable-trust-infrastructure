@@ -359,8 +359,9 @@ pub struct StepUp {
     /// own approver, when it holds a usable authenticator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver: Option<String>,
-    /// Minimum step-up mode: `self` or `delegated`. Absent → the system floor
-    /// applies unchanged.
+    /// The subject's step-up requirement: `self` (re-authenticate before
+    /// acting) or `delegated`. Absent → none. A VTA writes only `self` and
+    /// refuses an entry carrying `delegated` (VTI-APV-005).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require: Option<String>,
 }
