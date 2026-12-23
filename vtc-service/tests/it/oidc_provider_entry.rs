@@ -79,7 +79,8 @@ async fn the_provider_entry_reads_members_and_nothing_else() {
         &format!("{}/v1", mock.base_url()),
         TEST_VTC_DID,
         HolderKey::from_did_key(&did, &key).unwrap(),
-    );
+    )
+    .with_reply_resolver(mock.vtc.reply_resolver().await);
 
     // The two reads the provider needs.
     client
