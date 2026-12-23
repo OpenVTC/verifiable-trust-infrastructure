@@ -1,14 +1,17 @@
-//! Auto-bootstrap a super-admin credential on first TEE boot.
+//! First TEE boot: prepare for the first administrator's claim.
 //!
-//! Two paths:
+//! No entry is written here. The first administrator is enrolled only by the
+//! Mode B claim (`POST /bootstrap/request`) of the configured claim identifier
+//! — `tee.bootstrap_claim_did`, or `[tee.kms] admin_did` (VTI-ACL-059) — which
+//! writes it as a bootstrap entry with a claim deadline that the client then
+//! rotates onto a key it mints (VTI-CLT-014, VTI-CLT-025). The first
+//! successful claim closes the carve-out.
 //!
-//! 1. **`admin_did` configured** — create the ACL entry for the operator's
-//!    known DID and close the first-boot carve-out. The operator keeps the
-//!    corresponding private key off-enclave.
-//! 2. **No `admin_did` configured** — leave the first-boot carve-out OPEN.
-//!    The operator completes the swap via the sealed-bootstrap flow
-//!    (`POST /bootstrap/request` with attestation, Phase 3). The first
-//!    successful swap closes the carve-out.
+//! Before, a configured `admin_did` was written at boot as a standing
+//! super-admin entry. That is a grant of standing by configuration, which
+//! VTI-ACL-001 forbids and VTI-ACL-059 replaces with the claim: the DID is now
+//! the claim identifier, and a node that already enrolled it keeps its entry
+//! and its closed carve-out.
 //!
 //! Legacy behavior pre-Phase-3 was to auto-generate a random admin
 //! credential on first boot and store it under `tee:admin_credential` for
@@ -20,7 +23,6 @@ use tracing::{info, warn};
 
 use vta_config::AppConfig;
 use vta_support::contexts;
-use vti_common::acl::{AclEntry, Role, any_administrator_entry, store_acl_entry};
 use vti_common::error::AppError;
 use vti_common::store::{KeyspaceHandle, Store};
 
@@ -36,10 +38,9 @@ pub const LEGACY_ADMIN_CREDENTIAL_KEY: &str = "tee:admin_credential";
 
 /// A boot-time audit event queued for the server to record (VTI-AUD-001).
 ///
-/// [`maybe_bootstrap_admin`] runs before the audit sink exists, so it queues
-/// its event under [`BOOT_AUDIT_PENDING_KEY`] in the same store write as the
-/// change it records; the server records it once its sink is up and only then
-/// removes it, so a crash between the two leaves it queued, not lost.
+/// An earlier build's [`maybe_bootstrap_admin`] ran before the audit sink
+/// existed, so it queued its event under [`BOOT_AUDIT_PENDING_KEY`]; the server
+/// records any such event once its sink is up and only then removes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingBootAudit {
     /// The audit action.
@@ -57,18 +58,10 @@ pub struct PendingBootAudit {
 /// Where [`PendingBootAudit`] is queued, in the keys keyspace.
 pub const BOOT_AUDIT_PENDING_KEY: &str = "tee:boot-audit-pending";
 
-/// Audit action for the first administrator enrolled from `[tee.kms]
-/// admin_did`, and for its refusal.
+/// Audit action for the first administrator an earlier build enrolled from
+/// `[tee.kms] admin_did`, and for its refusal. No longer queued; kept so an
+/// event an earlier build queued is still recorded under its own name.
 pub const CONFIG_ADMIN_AUDIT_ACTION: &str = "bootstrap.config_admin";
-
-async fn queue_boot_audit(
-    keys_ks: &KeyspaceHandle,
-    event: &PendingBootAudit,
-) -> Result<(), AppError> {
-    let bytes = serde_json::to_vec(event)
-        .map_err(|e| AppError::Internal(format!("failed to encode boot audit event: {e}")))?;
-    keys_ks.insert_raw(BOOT_AUDIT_PENDING_KEY, bytes).await
-}
 
 /// The queued boot audit event, if any. The caller records it and then calls
 /// [`clear_pending_boot_audit`]. A row that does not decode is returned as a
@@ -95,14 +88,15 @@ pub async fn clear_pending_boot_audit(keys_ks: &KeyspaceHandle) -> Result<(), Ap
     keys_ks.remove(BOOT_AUDIT_PENDING_KEY).await
 }
 
-/// Bootstrap a super-admin credential on first boot.
+/// Prepare the first boot for the first administrator's claim.
 ///
-/// - If an admin credential already exists in the store, this is a no-op.
-/// - Otherwise: creates the admin context, generates a `did:key`, creates
-///   an ACL entry, encodes a `CredentialBundle`, and writes it to both
-///   the encrypted keys keyspace and the unencrypted bootstrap keyspace.
+/// - Retires the legacy pre-Phase-3 admin credential row, if present.
+/// - If the carve-out is closed, does nothing.
+/// - Otherwise creates the admin context and leaves the carve-out open for the
+///   configured claim identifier's Mode B claim (VTI-ACL-059). Writes no ACL
+///   entry.
 ///
-/// Returns `Ok(())` on success or if bootstrap is not needed.
+/// Returns `Ok(())` on success or if nothing is needed.
 pub async fn maybe_bootstrap_admin(
     config: &AppConfig,
     store: &Store,
@@ -124,7 +118,6 @@ pub async fn maybe_bootstrap_admin(
     };
     let keys_ks = apply_enc(store.keyspace(vta_keyspaces::KEYS)?);
     let contexts_ks = apply_enc(store.keyspace(vta_keyspaces::CONTEXTS)?);
-    let acl_ks = apply_enc(store.keyspace(vta_keyspaces::ACL)?);
 
     // One-time migration: if the legacy pre-Phase-3 credential row is still in
     // the store, the old endpoint retrieving it is gone. Move any operator
@@ -169,87 +162,22 @@ pub async fn maybe_bootstrap_admin(
             .map_err(|e| AppError::Internal(format!("failed to create admin context: {e}")))?,
     };
 
-    // Use the operator-provided admin DID if configured, otherwise generate one
-    if let Some(ref admin_did) = kms_config.admin_did {
-        // VTI-ACL-059 item 3: a first administrator from configuration is
-        // written only while the node has no administrator at all, whoever
-        // wrote it. The sentinel above is not enough on its own: a host that
-        // deletes it must not get the configured DID re-enrolled over an
-        // administrator the node already has.
-        if any_administrator_entry(&acl_ks).await? {
-            warn!(
-                security_alert = true,
-                did = %admin_did,
-                "config admin_did not enrolled: the node already has an administrator \
-                 entry but no carve-out sentinel (VTI-ACL-059 item 3)"
-            );
-            queue_boot_audit(
-                &keys_ks,
-                &PendingBootAudit {
-                    action: CONFIG_ADMIN_AUDIT_ACTION.into(),
-                    actor: admin_did.clone(),
-                    resource: admin_did.clone(),
-                    outcome: "denied".into(),
-                    detail: "config admin_did not enrolled: an administrator entry already \
-                             exists (VTI-ACL-059 item 3)"
-                        .into(),
-                },
-            )
-            .await?;
-            store.persist().await?;
-            return Ok(());
-        }
-
-        // Operator-provided DID — just create the ACL entry. Carve-out is
-        // closed immediately because the admin identity is already known.
-        info!(did = %admin_did, context_id, "bootstrapping super-admin from config admin_did");
-
-        let entry = AclEntry::new(admin_did.clone(), Role::Admin, "tee:bootstrap")
-            .with_label(Some("TEE bootstrap admin".to_string()));
-        store_acl_entry(&acl_ks, &entry).await?;
-
-        keys_ks
-            .insert_raw(BOOTSTRAP_CARVEOUT_CLOSED_KEY, admin_did.as_bytes().to_vec())
-            .await?;
-
-        // VTI-AUD-001: the entry is recorded in the audit trail. The audit
-        // sink does not exist yet at this point of boot, so the event is
-        // queued in the same store write and recorded by the server once its
-        // sink is up ([`take_pending_boot_audit`]).
-        queue_boot_audit(
-            &keys_ks,
-            &PendingBootAudit {
-                action: CONFIG_ADMIN_AUDIT_ACTION.into(),
-                actor: admin_did.clone(),
-                resource: admin_did.clone(),
-                outcome: "success".into(),
-                detail: format!(
-                    "first administrator {admin_did} enrolled from the attested configuration \
-                     ([tee.kms] admin_did)"
-                ),
-            },
-        )
-        .await?;
-
-        store.persist().await?;
-
-        info!(
-            did = %admin_did,
+    // VTI-ACL-059: the configured claim identifier is honoured by the Mode B
+    // claim, never written here. Leave the carve-out open for it.
+    match config.tee.configured_claim_did() {
+        Some(did) => info!(
+            claim_did = %did,
             context_id,
-            "super-admin ACL created — connect using the private key for this DID"
-        );
-    } else {
-        // No admin_did configured — leave the first-boot carve-out OPEN.
-        // The holder of `tee.bootstrap_claim_did` completes the swap with
-        // `pnm bootstrap connect --claim-did <did>`, which triggers the Mode B
-        // attestation branch and closes the carve-out.
-        info!(
+            "first-boot carve-out open for the configured claim identifier — claim it with \
+             `pnm bootstrap connect --claim-did {did}` (VTI-ACL-059)"
+        ),
+        None => warn!(
             context_id,
-            "no admin_did configured — first-boot carve-out remains open for \
-             sealed-bootstrap Mode B"
-        );
-        store.persist().await?;
+            "no claim identifier configured (tee.bootstrap_claim_did or tee.kms.admin_did) — \
+             no first-boot administrator claim will be accepted"
+        ),
     }
+    store.persist().await?;
 
     Ok(())
 }
@@ -257,7 +185,7 @@ pub async fn maybe_bootstrap_admin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vti_common::acl::get_acl_entry;
+    use vti_common::acl::{AclEntry, Role, get_acl_entry, store_acl_entry};
 
     const ADMIN: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
 
@@ -282,44 +210,54 @@ mod tests {
         (store, dir)
     }
 
-    /// VTI-AUD-001: the config enrolment is queued for the audit trail.
+    /// VTI-ACL-059, VTI-ACL-001: a configured `admin_did` is a claim
+    /// identifier, not a grant. First boot writes no entry for it, queues no
+    /// enrolment, and leaves the carve-out open for its claim.
     #[tokio::test]
-    async fn config_admin_enrolment_is_queued_for_audit() {
+    async fn vti_acl_059_config_admin_did_is_not_enrolled_at_boot() {
         let (store, _dir) = store();
         maybe_bootstrap_admin(&config(), &store, None)
             .await
             .unwrap();
 
         let acl = store.keyspace(vta_keyspaces::ACL).unwrap();
-        assert!(get_acl_entry(&acl, ADMIN).await.unwrap().is_some());
-        let keys = store.keyspace(vta_keyspaces::KEYS).unwrap();
-        let event = pending_boot_audit(&keys).await.unwrap().expect("queued");
-        assert_eq!(event.action, CONFIG_ADMIN_AUDIT_ACTION);
-        assert_eq!(event.outcome, "success");
-        assert_eq!(event.resource, ADMIN);
-        clear_pending_boot_audit(&keys).await.unwrap();
-        assert!(pending_boot_audit(&keys).await.unwrap().is_none());
-    }
-
-    /// VTI-ACL-059 item 3: with the sentinel gone, a node that already has an
-    /// administrator does not get the configured DID enrolled again, and the
-    /// refusal is queued for the audit trail.
-    #[tokio::test]
-    async fn vti_acl_059_config_admin_is_not_enrolled_once_an_administrator_exists() {
-        let (store, _dir) = store();
-        let acl = store.keyspace(vta_keyspaces::ACL).unwrap();
-        let other = "did:key:z6MkOtherAdministrator";
-        store_acl_entry(&acl, &AclEntry::new(other, Role::Admin, "offline"))
-            .await
-            .unwrap();
-
-        maybe_bootstrap_admin(&config(), &store, None)
-            .await
-            .unwrap();
-
         assert!(get_acl_entry(&acl, ADMIN).await.unwrap().is_none());
         let keys = store.keyspace(vta_keyspaces::KEYS).unwrap();
-        let event = pending_boot_audit(&keys).await.unwrap().expect("queued");
-        assert_eq!(event.outcome, "denied");
+        assert!(pending_boot_audit(&keys).await.unwrap().is_none());
+        assert!(
+            keys.get_raw(BOOTSTRAP_CARVEOUT_CLOSED_KEY)
+                .await
+                .unwrap()
+                .is_none(),
+            "the carve-out stays open for the claim"
+        );
+        assert_eq!(config().tee.configured_claim_did(), Some(ADMIN));
+    }
+
+    /// A node an earlier build enrolled from `admin_did` keeps its entry and
+    /// its closed carve-out: nothing here undoes it.
+    #[tokio::test]
+    async fn an_earlier_config_enrolment_is_left_alone() {
+        let (store, _dir) = store();
+        let acl = store.keyspace(vta_keyspaces::ACL).unwrap();
+        let keys = store.keyspace(vta_keyspaces::KEYS).unwrap();
+        store_acl_entry(&acl, &AclEntry::new(ADMIN, Role::Admin, "tee:bootstrap"))
+            .await
+            .unwrap();
+        keys.insert_raw(BOOTSTRAP_CARVEOUT_CLOSED_KEY, ADMIN.as_bytes().to_vec())
+            .await
+            .unwrap();
+
+        maybe_bootstrap_admin(&config(), &store, None)
+            .await
+            .unwrap();
+
+        assert!(get_acl_entry(&acl, ADMIN).await.unwrap().is_some());
+        assert!(
+            keys.get_raw(BOOTSTRAP_CARVEOUT_CLOSED_KEY)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }

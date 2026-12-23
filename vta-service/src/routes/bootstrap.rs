@@ -219,7 +219,9 @@ async fn enrol_mode_b(
     let _carve_out_guard = MODE_B_LOCK.lock().await;
 
     let cfg = state.config.read().await;
-    let configured_claim_did = cfg.tee.bootstrap_claim_did.clone();
+    // `tee.bootstrap_claim_did`, or `[tee.kms] admin_did`: the configured
+    // claim identifier (VTI-ACL-059 item 1).
+    let configured_claim_did = cfg.tee.configured_claim_did().map(str::to_string);
     let vta_did = cfg
         .vta_did
         .clone()
@@ -403,8 +405,8 @@ fn authorize_claimant(
 ) -> Result<(), AppError> {
     let configured = configured.ok_or_else(|| {
         AppError::Forbidden(
-            "this VTA has no tee.bootstrap_claim_did configured, so no first-boot admin claim \
-             is accepted"
+            "this VTA has no tee.bootstrap_claim_did (or tee.kms.admin_did) configured, so no \
+             first-boot admin claim is accepted"
                 .into(),
         )
     })?;
