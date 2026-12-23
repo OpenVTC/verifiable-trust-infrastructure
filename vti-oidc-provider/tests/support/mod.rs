@@ -248,7 +248,15 @@ impl<'a> Conn<'a> {
     }
 }
 
+/// Every `post` of the test process, at most as many at once as one address may
+/// have polls open. That cap is process-wide, `cargo test` runs a binary's tests
+/// in one process (nextest does not), and most of them poll from one address: a
+/// ninth poll would be refused as `rateLimited`.
+static POSTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(vti_oob_server::MAX_POLLS_PER_ADDRESS);
+
 pub async fn post(app: &Router, conn: &Conn<'_>, body: Vec<u8>) -> Reply {
+    let _permit = POSTS.acquire().await.unwrap();
     let mut builder = Request::builder()
         .method("POST")
         .uri(TRUST_TASKS_PATH)
