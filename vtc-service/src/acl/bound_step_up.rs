@@ -709,20 +709,38 @@ async fn mint_handoff(
     Ok(StepUpHandoff { handle, expires_at })
 }
 
-/// Read a hand-off and spend it, in one step: the first read of a live handle
-/// gets the step-up and its operation, and every later one `None`
-/// (`auth/step-up/requests/show/0.1`, consumer items 1 and 2). `None` too for
-/// a handle never minted, past its expiry, or whose step-up was already
+/// Read a hand-off and spend it, for the step-up's subject only: the first
+/// read of a live handle by `reader`, when `reader` is the subject, gets the
+/// step-up and its operation, and every later one `None`
+/// (`auth/step-up/requests/show/0.1`, consumer items 1 and 2; VTI-LNK-126). `None` too for a
+/// handle never minted, past its expiry, or whose step-up was already
 /// answered — one answer for all, so a handle tells nothing about which.
+///
+/// A reading by anyone but the subject is `None` as well, and **leaves the
+/// handle live** (VTI-LNK-126): someone who saw the link learns nothing, not
+/// even that the handle exists, and cannot spend it before the person's own
+/// wallet reads it. The record is looked at first and taken only once the
+/// reader is known to be the subject, so the take stays the one atomic spend
+/// two of the subject's own reads race for.
 pub async fn take_handoff(
     state: &AppState,
     handle: &str,
+    reader: &str,
 ) -> Result<Option<HandoffShown>, AppError> {
     let ks = &state.step_up_marks_ks;
-    let Some(record) = take::<HandoffRecord>(ks, handoff_key(handle)).await? else {
+    let key = handoff_key(handle);
+    let Some(peeked) = ks.get::<HandoffRecord>(key.clone()).await? else {
         return Ok(None);
     };
-    if now_epoch() >= record.expires_at {
+    if peeked.subject != reader {
+        return Ok(None);
+    }
+    let Some(record) = take::<HandoffRecord>(ks, key).await? else {
+        return Ok(None);
+    };
+    // The row a handle keys is written once and never rewritten, so the one
+    // taken is the one looked at; checked again rather than assumed.
+    if record.subject != reader || now_epoch() >= record.expires_at {
         return Ok(None);
     }
     // Still pending: an approve-response takes the pending mark, so a step-up

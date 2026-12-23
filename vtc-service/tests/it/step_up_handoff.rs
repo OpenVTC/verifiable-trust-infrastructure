@@ -3,10 +3,12 @@
 //!
 //! A key the subject delegated (an assistant's, here a console key) is refused
 //! a gated act with the step-up inline and a single-use handle beside it. The
-//! subject's wallet reads the handle with a fresh `did:key`, gets the request
-//! as a document this community signs to the subject plus the operation as
-//! received, answers as the subject, and the delegated key's identical resend
-//! goes through.
+//! subject's wallet reads the handle **as the subject** (VTI-LNK-129), gets the
+//! request as a document this community signs to the subject plus the
+//! operation as received, answers as the subject, and the delegated key's
+//! identical resend goes through. A reading by anyone else — a fresh key, the
+//! delegated key, the subject's key not signing for `authentication` — gets the
+//! `notFound` an unknown handle gets, and leaves the handle live (VTI-LNK-126).
 
 use serde_json::{Value, json};
 use std::time::SystemTime;
@@ -146,9 +148,8 @@ async fn vti_lnk_130_a_delegated_keys_step_up_is_answered_from_the_subjects_wall
     assert_eq!(handle.len(), 22, "a 16-byte handle (VTI-LNK-126)");
     assert!(handoff["expiresAt"].is_string());
 
-    // The wallet reads it with a key made for this exchange.
-    let reader = Party::new();
-    let shown = show(&vtc, &reader, &handle).await;
+    // The wallet reads it as the subject (VTI-LNK-129).
+    let shown = show(&vtc, &admin, &handle).await;
     assert!(error_code(&shown).is_none(), "{shown}");
     let request_doc = &payload(&shown)["request"];
     assert_eq!(request_doc["type"], APPROVE_REQUEST);
@@ -180,8 +181,8 @@ async fn vti_lnk_130_a_delegated_keys_step_up_is_answered_from_the_subjects_wall
     .unwrap();
     assert_eq!(json!(recomputed), inline["boundTo"]);
 
-    // Read once (consumer item 1).
-    let again = show(&vtc, &Party::new(), &handle).await;
+    // Read once (consumer item 2).
+    let again = show(&vtc, &admin, &handle).await;
     assert_eq!(error_code(&again), Some(NOT_FOUND), "{again}");
 
     // The subject answers; the delegated key's identical resend goes through.
@@ -219,7 +220,7 @@ async fn vti_lnk_126_every_handle_that_answers_nothing_gets_the_same_refusal() {
         .to_string();
     let ack = approve(&vtc, &admin, &approver, &inline).await;
     assert_eq!(payload(&ack)["status"], "recorded", "{ack}");
-    let settled = show(&vtc, &Party::new(), &handle).await;
+    let settled = show(&vtc, &admin, &handle).await;
     assert_eq!(error_code(&settled), Some(NOT_FOUND), "{settled}");
     assert_eq!(settled["payload"]["message"], unknown["payload"]["message"]);
 }
@@ -245,4 +246,90 @@ async fn no_hand_off_where_only_a_passkey_could_answer() {
         first["payload"]["details"].get("stepUpHandoff").is_none(),
         "{first}"
     );
+}
+
+/// A refused operation's hand-off handle, and the inline request beside it.
+async fn refused_with_handoff(vtc: &TestVtc, delegated: &Party) -> (String, Value) {
+    let member = party_with_role(vtc, VtcRole::Member, &[]).await;
+    let doc = signed_to(
+        delegated,
+        &vtc_did(vtc).await,
+        INVITE,
+        json!({ "subject": member.did }),
+    )
+    .await;
+    let (_, first) = post(vtc, &doc).await;
+    let details = &first["payload"]["details"];
+    let handle = details["stepUpHandoff"]["handle"]
+        .as_str()
+        .expect("a hand-off")
+        .to_string();
+    (handle, details["stepUpRequest"].clone())
+}
+
+#[tokio::test]
+async fn vti_lnk_126_a_reading_by_anyone_but_the_subject_is_refused_and_spends_nothing() {
+    let vtc = vtc().await;
+    let (admin, _approver, delegated) = delegated_admin(&vtc).await;
+    let (handle, inline) = refused_with_handoff(&vtc, &delegated).await;
+    let unknown = show(&vtc, &Party::new(), "AAAAAAAAAAAAAAAAAAAAAA").await;
+    assert_eq!(error_code(&unknown), Some(NOT_FOUND), "{unknown}");
+
+    // Someone who saw the link, with a key of their own.
+    let onlooker = show(&vtc, &Party::new(), &handle).await;
+    assert_eq!(error_code(&onlooker), Some(NOT_FOUND), "{onlooker}");
+    assert_eq!(
+        onlooker["payload"]["message"], unknown["payload"]["message"],
+        "the same refusal as an unknown handle"
+    );
+    assert!(onlooker["payload"].get("details").is_none(), "{onlooker}");
+    // The delegated key that made the link, which acts for the subject.
+    let assistant = show(&vtc, &delegated, &handle).await;
+    assert_eq!(error_code(&assistant), Some(NOT_FOUND), "{assistant}");
+    assert_eq!(
+        assistant["payload"]["message"],
+        unknown["payload"]["message"]
+    );
+
+    // None of them spent it: the subject still reads it, once.
+    let shown = show(&vtc, &admin, &handle).await;
+    assert!(error_code(&shown).is_none(), "{shown}");
+    assert_eq!(payload(&shown)["request"]["payload"], inline);
+    let again = show(&vtc, &admin, &handle).await;
+    assert_eq!(error_code(&again), Some(NOT_FOUND), "{again}");
+}
+
+#[tokio::test]
+async fn vti_lnk_126_the_subjects_proof_must_be_made_for_authentication() {
+    use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+    let vtc = vtc().await;
+    let (admin, _approver, delegated) = delegated_admin(&vtc).await;
+    let (handle, _) = refused_with_handoff(&vtc, &delegated).await;
+
+    // The subject's own key, but signing for `assertionMethod`.
+    let mut doc = serde_json::to_value(
+        vta_sdk::trust_task_sign::build_unsigned(
+            SHOW,
+            json!({ "handle": handle }),
+            &admin.did,
+            &vtc_did(&vtc).await,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    doc["parentThreadId"] = json!(handle);
+    let proof = DataIntegrityProof::sign(
+        &doc,
+        &admin.secret,
+        SignOptions::new().with_proof_purpose("assertionMethod"),
+    )
+    .await
+    .unwrap();
+    doc["proof"] = serde_json::to_value(proof).unwrap();
+    let (_, refused) = post(&vtc, &doc).await;
+    assert_eq!(error_code(&refused), Some(NOT_FOUND), "{refused}");
+
+    // Unspent: the subject's reading for `authentication` still gets it.
+    let shown = show(&vtc, &admin, &handle).await;
+    assert!(error_code(&shown).is_none(), "{shown}");
 }

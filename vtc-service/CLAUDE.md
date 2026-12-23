@@ -986,11 +986,15 @@ When adding a flow, add it here and a line to the root index.
   delegated key, `vtc-mcp`, or the console when it holds no factor the request
   accepts — `signed-act.ts`'s `handOffToWallet`, the link built byte for byte as
   `vtc_client::step_up::link`) shows the subject a `step-up` link; their wallet
-  reads it with a fresh `did:key` and gets the request as a document this
-  community signs to the subject, plus the operation. Keep: the read takes the
-  row atomically, is answered at most once, and every unanswerable handle
-  (never minted, read, expired, step-up already answered) is the one
-  `notFound`; reading is no part of an approval — the step-up is recorded
+  reads it **signed as the subject** (VTI-LNK-129) and gets the request as a
+  document this community signs to the subject, plus the operation. Keep: the handle is answered **only to a
+  reading signed by its step-up's subject** for `authentication`, never by a
+  key recorded as acting for someone (`acts_for_approver`); any other reading
+  is the same `notFound` and does **not** spend it — `take_handoff` looks the
+  row up, compares the subject, and only then takes it (VTI-LNK-126); the
+  subject's read takes the row atomically, is answered at most once, and
+  every unanswerable handle (never minted, read, expired, step-up already
+  answered, someone else's reading) is the one `notFound`; reading is no part of an approval — the step-up is recorded
   only from an approve-response as before; no hand-off on an enrolment
   step-up (it reaches only its requester) or a passkey-only subject.
 - **Code**: `vtc-service/src/acl/{bound_step_up,approver}.rs`,
