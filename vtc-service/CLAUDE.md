@@ -1725,7 +1725,10 @@ When adding a flow, add it here and a line to the root index.
   `minimumLengthMinutes`–`maximumLengthMinutes`, starting on `slotStepMinutes` after local
   midnight, is the resource's own (`resources::Offer`). `[events] resources` (default on,
   wherever events are) turns it off: changes answer `resourcesOff`, reads `notFound` / an
-  empty list.
+  empty list; `bookings/book` answers `resourcesOff` only to a manager. **Refusals reveal no
+  resource** (VTI-RES-014): to a party no tier admits who manages none of it, a retired
+  resource, resources off, a tier not offered and a partner the resource does not name are all
+  `notFound` (`bookable`, `booker_tier`); `resourceRetired` / `tierNotOffered` go to managers.
 - **Authority**: `vtc.resources.manage` (`Capability::ResourcesManage`) unqualified creates
   and manages every resource, qualified `resource:<id>` (`ResourceQualifier::Resource`) manages
   that one (`Viewer::manages_resource`). Managers' acts (`create`, `update`, `retire`,
@@ -1735,8 +1738,9 @@ When adding a flow, add it here and a line to the root index.
   else.
 - **Two kinds of booking** (`resources::Booking`): **for an event** — by a host of it
   (`Viewer::hosts`), taking the event's span or, for a series, one occurrence's
-  (`resources::span_of`; a series without `occurrence` is `occurrenceUnknown`); in the members'
-  tier, under its rule's approval. **Standalone** — by a booker the tiers admit; a member's is
+  (`resources::span_of`; a series without `occurrence` is `occurrenceUnknown`); in the tier
+  the resource admits the host by, under that tier's windows, notice, approval and limit
+  (VTI-RES-020; `bookerLimit` counts a booker's bookings of both kinds). **Standalone** — by a booker the tiers admit; a member's is
   an event of its own: `EventRecord::booking` set to the booking id, `created_by` the booker,
   audience `parties`, roster `hidden`, unlisted, `countsAttendance: false`, with the booker's
   `going` host registration — so it is run and seen by the booker alone and reaches their
