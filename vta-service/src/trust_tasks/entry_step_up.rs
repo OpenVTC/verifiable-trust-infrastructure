@@ -17,7 +17,10 @@
 //! only code that read the entry's override; the field was left on the entry,
 //! refused on new writes, and read by nothing. An entry that already carried it
 //! — written before #914, or restored from a backup that did — kept its
-//! requirement on every read and gated nothing.
+//! requirement on every read and gated nothing. With the requirement enforced
+//! here again, a write may set `self` once more
+//! (`operations::acl::parse_step_up_require`); `delegated` and `delegated-any`
+//! stay refused on every write.
 //!
 //! ## What satisfies it
 //!

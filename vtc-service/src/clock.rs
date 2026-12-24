@@ -386,27 +386,17 @@ pub fn add_days(day: jiff::civil::Date, n: i64) -> Option<jiff::civil::Date> {
     day.checked_add(jiff::Span::new().try_days(n).ok()?).ok()
 }
 
-/// A local time in `tz` as an instant (RFC 5545 §3.3.5): the first of two
-/// where the zone repeats it, and the first time that exists — trying a
-/// quarter hour later at a time, up to four hours — after a gap where the zone
-/// skips it. What chrono-tz's `from_local_datetime` gave this crate, stepped
-/// the same way.
+/// A local time in `tz` as an instant (RFC 5545 §3.3.5, VTI-EVT-005): the first of two where
+/// the zone repeats it, and — where the zone skips it — read with the offset in force before
+/// the gap, which moves it forward by the gap's length (02:30 on a spring-forward night in New
+/// York is 02:30 EST, 03:30 EDT). That is jiff's `compatible` disambiguation, the RFC 5545 and
+/// Temporal rule. `None` only past the representable range.
 #[must_use]
 pub fn resolve_local(tz: &jiff::tz::TimeZone, local: jiff::civil::DateTime) -> Option<SystemTime> {
-    use jiff::tz::AmbiguousOffset;
-    for step in 0..=16_i64 {
-        let candidate = local
-            .checked_add(jiff::Span::new().try_minutes(15 * step).ok()?)
-            .ok()?;
-        let ambiguous = tz.to_ambiguous_timestamp(candidate);
-        match ambiguous.offset() {
-            AmbiguousOffset::Unambiguous { .. } | AmbiguousOffset::Fold { .. } => {
-                return ambiguous.earlier().ok().map(from_timestamp);
-            }
-            AmbiguousOffset::Gap { .. } => {}
-        }
-    }
-    None
+    tz.to_ambiguous_timestamp(local)
+        .compatible()
+        .ok()
+        .map(from_timestamp)
 }
 
 /// `day` as `YYYY-MM-DD` (chrono's `NaiveDate` `Display`).
@@ -497,14 +487,22 @@ mod tests {
     }
 
     #[test]
-    fn resolves_local_times_as_chrono_tz_did() {
+    fn vti_evt_005_resolves_local_times_as_rfc_5545_does() {
         let ny = zone("America/New_York").unwrap();
-        // 2026-03-08 02:30 does not exist in New York: the first quarter hour
-        // that does is 03:00 EDT (07:00Z).
+        // 2026-03-08 02:30 does not exist in New York: it is read with the offset in force
+        // before the gap (EST, -05:00), so 07:30Z — 03:30 EDT, moved forward by the gap's hour
+        // (RFC 5545 §3.3.5).
         let gap = parse_local("2026-03-08T02:30:00").unwrap();
         assert_eq!(
             secs(resolve_local(&ny, gap).unwrap()),
-            "2026-03-08T07:00:00Z"
+            "2026-03-08T07:30:00Z"
+        );
+        // A gap of half an hour (Lord Howe Island: 02:00 → 02:30): 02:15 is 02:45 after it.
+        let lhi = zone("Australia/Lord_Howe").unwrap();
+        let gap = parse_local("2026-10-04T02:15:00").unwrap();
+        assert_eq!(
+            secs(resolve_local(&lhi, gap).unwrap()),
+            "2026-10-03T15:45:00Z"
         );
         // 2026-11-01 01:30 happens twice: the first is EDT (05:30Z).
         let fold = parse_local("2026-11-01T01:30:00").unwrap();

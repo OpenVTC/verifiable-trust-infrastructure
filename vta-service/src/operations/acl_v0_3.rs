@@ -258,11 +258,14 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
         .starts_with("did:")
         .then(|| e.created_by.clone());
     out.expires_at = e.expires_at.and_then(to_rfc3339);
+    // The requirement is stated as stored, so an operator reads back what
+    // gates the subject (`trust_tasks::entry_step_up`) — a `delegated` one
+    // included, which is how an entry this VTA refuses is found and cleared.
     let step_up = StepUp {
         approver: e.step_up_approver.clone().filter(|a| !a.is_empty()),
-        require: None,
+        require: v1::step_up_require_to_wire(e.step_up_require),
     };
-    out.step_up = step_up.approver.is_some().then_some(step_up);
+    out.step_up = (step_up.approver.is_some() || step_up.require.is_some()).then_some(step_up);
     if e.handoff.is_some() {
         out.ext = vta_sdk::protocols::acl_management::entry::handoff_into_ext(None, true);
     }
@@ -712,11 +715,13 @@ fn capabilities(role: &Role, scope: &CapabilityScope) -> Result<Vec<Capability>,
     Ok(caps)
 }
 
-fn step_up_require(s: Option<&str>) -> Result<Option<String>, V03Error> {
-    // The per-entry override is retired (see `parse_step_up_require`); a value
-    // is refused rather than stored and consulted by nothing.
+/// Validate a wire `stepUp.require` before anything is read or written:
+/// `self` and `none` pass, `delegated`/`delegated-any` and anything else are
+/// refused (see `parse_step_up_require`). The value itself is handed on as
+/// written and parsed again where it is stored.
+fn step_up_require(s: Option<&str>) -> Result<(), V03Error> {
     v1::parse_step_up_require(s)?;
-    Ok(None)
+    Ok(())
 }
 
 // ─── acl/grant/0.3 ───────────────────────────────────────────────────────
@@ -788,7 +793,7 @@ pub async fn grant(
             expires_at: (entry.expires_at != held.expires_at).then_some(entry.expires_at),
             step_up: entry.step_up.as_ref().map(|s| StepUpReplacement {
                 approver: s.approver.clone().map(Some),
-                require: None,
+                require: s.require.clone().map(Some),
             }),
             purposes: (purposes != existing.purposes).then_some(purposes),
             reason: None,
@@ -814,7 +819,7 @@ pub async fn grant(
             allowed_contexts,
             expires_at: entry.expires_at.map(to_epoch),
             step_up_approver: step_up.approver,
-            step_up_require: None,
+            step_up_require: step_up.require,
             approve_scope,
             allowed_keys: entry
                 .keys
@@ -1323,11 +1328,11 @@ pub async fn update(
         label: body.label.clone().map(|l| l.unwrap_or_default()),
         allowed_contexts,
         step_up_approver: step_up.approver.map(|a| a.unwrap_or_default()),
-        // `stepUp.require: null` clears a requirement the entry still carries
-        // (enforced again, `trust_tasks::entry_step_up`); a value was refused
-        // above. Dropping the clear left an administrator no remote way to
-        // remove a `delegated` requirement this VTA refuses to satisfy.
-        step_up_require: matches!(step_up.require, Some(None)).then(String::new),
+        // `stepUp.require`: absent leaves it, `null` (or `none`) clears it,
+        // `self` sets it (`trust_tasks::entry_step_up` enforces it); a
+        // delegated mode was refused above. The clear is how an administrator
+        // removes a `delegated` requirement this VTA refuses to satisfy.
+        step_up_require: step_up.require.map(Option::unwrap_or_default),
         approve_scope: approve,
         expires_at: body.expires_at.and_then(|e| e.map(to_epoch)),
         clear_expiry: matches!(body.expires_at, Some(None)),

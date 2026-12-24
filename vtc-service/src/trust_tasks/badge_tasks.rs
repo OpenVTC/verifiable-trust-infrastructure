@@ -3184,10 +3184,25 @@ async fn handle_holders_list(
         }
         Err(e) => return app_error_to_reject(&doc, &e),
     }
-    let holders = match badges::shown_holders(&state.badges_ks, &badge.badge_id).await {
+    let shown = match badges::shown_holders(&state.badges_ks, &badge.badge_id).await {
         Ok(h) => h,
         Err(e) => return app_error_to_reject(&doc, &e),
     };
+    let viewer = match crate::directory::read::viewer(state, &view.who.did).await {
+        Ok(v) => v,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    // VTI-BDG-033, 031: only holders whose own badge visibility admits this viewer, and whose
+    // card the directory shows them (VTI-DIR-020, 021) — the caller always sees their own — and
+    // the total is stated over those alone, so it says nothing of the holders left out.
+    let mut holders = Vec::with_capacity(shown.len());
+    for (entry_id, h) in shown {
+        match holder_visible_to(state, &view, &viewer, &entry_id).await {
+            Ok(true) => holders.push((entry_id, h)),
+            Ok(false) => {}
+            Err(e) => return app_error_to_reject(&doc, &e),
+        }
+    }
     let binding = format!("badges/holders/list|{}|{}", view.who.did, badge.badge_id);
     let key = match super::offset_cursor::key(state).await {
         Ok(k) => k,
@@ -3205,10 +3220,6 @@ async fn handle_holders_list(
     };
     let total = holders.len();
     let (items, next) = page(&holders, offset, limit_of(&p), &key, &binding);
-    let viewer = match crate::directory::read::viewer(state, &view.who.did).await {
-        Ok(v) => v,
-        Err(e) => return app_error_to_reject(&doc, &e),
-    };
     let mut out = Vec::with_capacity(items.len());
     for (entry_id, h) in &items {
         let mut item = json!({
@@ -3227,6 +3238,30 @@ async fn handle_holders_list(
         body["nextCursor"] = json!(n);
     }
     success_response(&doc, body)
+}
+
+/// Whether `viewer` may see that the member of directory entry `entry_id` holds a badge
+/// (VTI-BDG-031): their own entry always; anyone else only where the directory shows them the
+/// member's card (VTI-DIR-020, 021) and the member's badge visibility admits active members —
+/// the same test `wall/show` applies to the member's whole wall.
+async fn holder_visible_to(
+    state: &AppState,
+    view: &View,
+    viewer: &crate::directory::project::Viewer,
+    entry_id: &str,
+) -> Result<bool, AppError> {
+    if view.entry_id.as_deref() == Some(entry_id) {
+        return Ok(true);
+    }
+    if badges::prefs(&state.badges_ks, entry_id).await?.visibility != "members" {
+        return Ok(false);
+    }
+    use crate::directory::read::{ShowBy, ShowError, show};
+    match show(state, viewer, &ShowBy::Entry(entry_id.to_string())).await {
+        Ok(_) => Ok(true),
+        Err(ShowError::Internal(e)) => Err(e),
+        Err(ShowError::NotFound | ShowError::PermissionDenied) => Ok(false),
+    }
 }
 
 /// `wall/show/0.1` (VTI-BDG-031).

@@ -1129,7 +1129,7 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     };
     let key = tri!(&doc, booker_id_of(state, &who).await);
     let offer = match Offer::new(&placed.page, mt, rule, Some(&key), None, SystemTime::now()) {
-        Ok(o) => o,
+        Ok(o) => o.for_tier(tier),
         Err((_, why)) => return app_error_to_reject(&doc, &AppError::Internal(why)),
     };
     // VTI-BKG-062: each bookable host free by their own time; never an invitee.
@@ -1209,11 +1209,47 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     let key = tri!(&doc, booker_id_of(state, &who).await);
     let now = SystemTime::now();
     let offer = match Offer::new(page, mt, rule, Some(&key), None, now) {
-        Ok(o) => o,
+        Ok(o) => o.for_tier(tier),
         Err((_, why)) => return app_error_to_reject(&doc, &AppError::Internal(why)),
     };
     let hosts = tri!(&doc, bk::clearings(state, page).await);
     let mode = bk::mode_of(page);
+    let pending = bk::needs_approval(rule, tier);
+    // VTI-BKG-051: the pending bookings one booker holds on a page, and the guests' pending
+    // bookings a page holds, are bounded at the limits `booking` states.
+    if pending {
+        let ks = &state.events_ks;
+        let on_page = tri!(
+            &doc,
+            bk::held_all(ks, tri!(&doc, bk::bookings_on(ks, &page.page_id).await)).await
+        );
+        let waiting = |h: &&Held| {
+            h.live()
+                && h.registration
+                    .as_ref()
+                    .is_some_and(|r| r.status == RegStatus::Pending)
+        };
+        let mine = on_page
+            .iter()
+            .filter(waiting)
+            .filter(|h| h.booking.booker_id == key)
+            .count();
+        let guests = on_page
+            .iter()
+            .filter(waiting)
+            .filter(|h| h.booking.tier == Tier::Guests)
+            .count();
+        if mine >= bk::MAX_PENDING_PER_BOOKER
+            || (tier == Tier::Guests && guests >= bk::MAX_GUEST_PENDING_PER_PAGE)
+        {
+            return declared(
+                &doc,
+                BOOK_ERR_LIMIT_REACHED,
+                "Too many bookings on this page are waiting for the host; try again once they \
+                 are decided.",
+            );
+        }
+    }
     let (verdict, free) = offer.team_judge(start, &hosts, mode);
     match verdict {
         Verdict::Offered => {}
@@ -1245,9 +1281,16 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     let ks = &state.events_ks;
     let upcoming = tri!(&doc, bk::upcoming_by_host(ks, page, now).await);
     let booked = bk::hosts_to_book(page, &free, &upcoming, None);
+    // VTI-BKG-051: a guest's pending booking the slot would collide with, on the time of a host
+    // this booking takes, yields to a booker in the `members` tier.
+    let mut displaced = std::collections::BTreeSet::new();
+    for c in hosts.iter().filter(|c| booked.contains(&c.entry)) {
+        for t in offer.displaced(start, &c.clear) {
+            displaced.insert(t.booking_id.clone());
+        }
+    }
     // Item 3: the booking is an event in the community's calendar (VTI-BKG-050).
     let cal = tri!(&doc, ce::community_calendar(ks).await);
-    let pending = bk::needs_approval(rule, tier);
     let minutes = mt
         .get("lengthMinutes")
         .and_then(Value::as_u64)
@@ -1362,9 +1405,21 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     }
     tri!(&doc, ce::put_registration(ks, &booker_reg).await);
     tri!(&doc, bk::put_booking(ks, &booking).await);
+    let mut declined = Vec::new();
+    for id in &displaced {
+        if let Some(h) = tri!(&doc, bk::decline_displaced(ks, id, now).await) {
+            declined.push(h);
+        }
+    }
     let regs = tri!(&doc, ce::registrations_of(ks, &ev.event_id).await);
     drop(_guard);
     ce::kick();
+    for h in &declined {
+        tri!(
+            &doc,
+            audit(state, &who.did, booking_change(h, "declinedDisplaced")).await
+        );
+    }
     let h = Held {
         booking,
         event: ev,
