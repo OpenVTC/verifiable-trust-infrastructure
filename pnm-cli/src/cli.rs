@@ -5976,8 +5976,9 @@ pub(crate) enum AclCommands {
         /// when policy `mode: delegated` applies (e.g. the holder's phone).
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Per-entry step-up override (`self` | `delegated`) raising the system
-        /// floor for this subject (`stepUp.require`). Omit for none.
+        /// Require the subject to re-authenticate (step up) before it acts
+        /// (`stepUp.require`): `self`. Omit, or `none`, for no requirement.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts: this DID may *approve*
@@ -6080,8 +6081,10 @@ pub(crate) enum AclCommands {
         /// empty string to clear it; omit to leave it unchanged.
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Set the per-entry step-up override (`self` | `delegated`). Pass an
-        /// empty string to clear it; omit to leave it unchanged.
+        /// Set the entry's step-up requirement (`stepUp.require`): `self`
+        /// requires the subject to re-authenticate before it acts. Pass an
+        /// empty string (or `none`) to clear it; omit to leave it unchanged.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts. Super-admin only.

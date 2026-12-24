@@ -730,6 +730,8 @@ async fn vti_evt_304_rooms_and_attachments() {
         .as_str()
         .unwrap()
         .to_string();
+    // VTI-RES-020: the host books in a tier the room admits them by — the members'.
+    crate::resources::make_member(&tv, &host).await;
     let (status, doc) = call(
         &tv,
         &host,

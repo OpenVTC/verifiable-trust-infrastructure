@@ -1596,7 +1596,8 @@ enum AclCommands {
         /// Delegated step-up approver VID (`stepUp.approver`).
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Per-entry step-up override (`self` | `delegated`).
+        /// Entry step-up requirement (`stepUp.require`): `self`, or `none`.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts.
@@ -1655,8 +1656,9 @@ enum AclCommands {
         /// write, no wire auth.
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Set the per-entry step-up override (`self` | `delegated`;
-        /// `stepUp.require`). Empty string clears it; omit to keep unchanged.
+        /// Set the entry's step-up requirement (`stepUp.require`): `self`.
+        /// Empty string (or `none`) clears it; omit to keep unchanged.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts.

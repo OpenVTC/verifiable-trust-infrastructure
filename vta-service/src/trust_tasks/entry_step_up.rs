@@ -17,7 +17,10 @@
 //! only code that read the entry's override; the field was left on the entry,
 //! refused on new writes, and read by nothing. An entry that already carried it
 //! — written before #914, or restored from a backup that did — kept its
-//! requirement on every read and gated nothing.
+//! requirement on every read and gated nothing. With the requirement enforced
+//! here again, a write may set `self` once more
+//! (`operations::acl::parse_step_up_require`); `delegated` and `delegated-any`
+//! stay refused on every write.
 //!
 //! ## What satisfies it
 //!
@@ -369,6 +372,49 @@ mod tests {
                 Err(AppError::Forbidden(_))
             ));
         }
+    }
+
+    /// VTI-ACL-002 / VTI-CLT-029: a bootstrap entry carrying `self` is claimed,
+    /// and the long-term entry it becomes is gated by the same requirement.
+    #[tokio::test]
+    async fn vti_acl_002_a_claimed_entry_keeps_its_step_up_and_is_gated() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let eph = did_for_seed(47).0;
+        let long_term = did_for_seed(48).0;
+        let bootstrap = AclEntry::new(&eph, Role::Admin, "did:key:zRoot")
+            .with_step_up_require(Some(StepUpMode::SelfApprove))
+            .with_claim_by(Some(now_epoch() + 600));
+        store_acl_entry(&state.acl_ks, &bootstrap).await.unwrap();
+
+        crate::operations::acl::rotate_claim_onto(
+            &state.acl_ks,
+            &state.audit_sink,
+            &state.keys_ks,
+            &state.contexts_ks,
+            &claims(&eph, "sess-47"),
+            crate::operations::acl::ClaimSuccessor {
+                did: long_term.clone(),
+                role: Role::Admin,
+                label: None,
+                allowed_contexts: Vec::new(),
+                capabilities: Vec::new(),
+            },
+            "test",
+            None,
+        )
+        .await
+        .expect("the claim");
+        assert_eq!(
+            requirement(&state, &long_term).await.unwrap(),
+            EntryStepUp::Reauth
+        );
+
+        bearer_session(&state, &long_term, "sess-48", "aal1", None).await;
+        let auth = claims(&long_term, "sess-48");
+        let refused = check(&state, &auth, TASK, &Value::Null)
+            .await
+            .expect("refused");
+        assert_eq!(reason_code(&refused), STEP_UP_REQUIRED);
     }
 
     /// No requirement, or an explicit `none`, gates nothing.

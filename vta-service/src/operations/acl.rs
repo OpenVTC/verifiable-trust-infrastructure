@@ -179,31 +179,40 @@ pub fn validate_presentation_lifetime(secs: Option<u64>) -> Result<(), AppError>
     }
 }
 
-/// Refuse a wire `stepUp.require` value.
+/// Parse a wire `stepUp.require` value for a write (create or update).
 ///
-/// This used to parse `self` / `delegated` into a per-entry override that
-/// raised the system floor for that subject. #914 retired the floors and with
-/// them the only reader of the override, and new writes were refused rather
-/// than stored and consulted by nothing.
+/// An entry may carry a step-up requirement (VTI-ACL-002) and a node applies
+/// it (VTI-CTX-036; `trust_tasks::entry_step_up`). This VTA satisfies one mode:
 ///
-/// An entry that already carries one — written before #914, or restored from
-/// a backup — is enforced again (`trust_tasks::entry_step_up`, VTI-ACL-002,
-/// VTI-CTX-036): `self` as a re-authentication, `delegated` and
-/// `delegated-any` refused outright (VTI-APV-005). Whether a new write may set
-/// `self` again is a separate decision; until it is made, a write is still
-/// refused, and told where the requirement belongs.
+/// - `self` — the subject re-authenticates its own session (VTI-APV-003) for a
+///   bounded window before it acts. Accepted and stored.
+/// - `none`, empty, or absent — no requirement. `None`: on an update the
+///   caller maps this to clearing the field.
+/// - `delegated`, `delegated-any` — a third party ratifies the subject's
+///   elevation, which VTI-APV-005 forbids. Refused on every write, with the
+///   rule that replaces them: a stored one would be refused on every request
+///   (`entry_step_up::check`), so accepting it would lock the subject out.
+/// - anything else — not a mode; refused.
 ///
-/// `None`/empty is still fine: that is the overwhelmingly common case (no
-/// override requested), and refusing it would break every unrelated ACL write.
+/// History: the override used to raise an `[auth.step_up]` floor; #914
+/// retired the floors and every write was refused until the requirement was
+/// enforced on its own again (#3504).
 pub fn parse_step_up_require(s: Option<&str>) -> Result<Option<StepUpMode>, AppError> {
     match s.map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(other) => Err(AppError::Validation(format!(
+        None | Some("" | "none") => Ok(None),
+        Some("self") => Ok(Some(StepUpMode::SelfApprove)),
+        Some(other @ ("delegated" | "delegated-any")) => Err(AppError::Validation(format!(
             "stepUp.require ('{other}') is not accepted on a new write: this VTA will \
-             not store a per-entry step-up override. Gating is expressed as a rule: \
-             `pnm approvals require <task-uri> --reauth` (or `--consent`), which \
+             not store a step-up another party ratifies (VTI-APV-005). Gating on \
+             another party's approval is expressed as a rule: \
+             `pnm approvals require <task-uri> --consent` (or `--reauth`), which \
              `pnm approvals list` can show you. Re-send this request without the \
-             field."
+             field, or with `self` to require the subject's own re-authentication."
+        ))),
+        Some(other) => Err(AppError::Validation(format!(
+            "stepUp.require ('{other}') is not a step-up mode: use `self` to require the \
+             subject's own re-authentication, or `none` (or an empty value) for no \
+             requirement"
         ))),
     }
 }
@@ -242,17 +251,18 @@ pub fn approve_scope_from_wire(all: bool, contexts: Vec<String>) -> ApproveScope
     }
 }
 
-/// Render a stored [`StepUpMode`] override as its wire token for echo in
-/// responses (`self` / `delegated`).
-fn step_up_require_to_wire(m: Option<StepUpMode>) -> Option<String> {
-    m.map(|m| {
+/// Render a stored [`StepUpMode`] requirement as its wire token for echo in
+/// responses (`self` / `delegated` / `delegated-any`). A stored
+/// [`StepUpMode::None`] is no requirement, and renders as absent.
+pub(crate) fn step_up_require_to_wire(m: Option<StepUpMode>) -> Option<String> {
+    m.and_then(|m| {
         match m {
-            StepUpMode::SelfApprove => "self",
-            StepUpMode::Delegated => "delegated",
-            StepUpMode::DelegatedAny => "delegated-any",
-            StepUpMode::None => "none",
+            StepUpMode::SelfApprove => Some("self"),
+            StepUpMode::Delegated => Some("delegated"),
+            StepUpMode::DelegatedAny => Some("delegated-any"),
+            StepUpMode::None => None,
         }
-        .to_string()
+        .map(str::to_string)
     })
 }
 
@@ -950,6 +960,10 @@ async fn prepare_claim_rotation(
     }
     require_contexts_exist(contexts_ks, &successor.allowed_contexts).await?;
 
+    // The long-term entry is the bootstrap entry renamed, so it keeps every
+    // axis not narrowed below — its `stepUp.require` included: a claim
+    // continues the subject and must not shed a `self` requirement its
+    // granter set (VTI-ACL-002, VTI-ACL-053).
     let mut entry = me.clone();
     entry.did = successor.did.clone();
     if successor.label.is_some() {
@@ -1587,12 +1601,9 @@ async fn update_acl_as(
             entry.step_up_approver = (!approver.is_empty()).then_some(approver);
         }
         if let Some(require) = params.step_up_require {
-            // Empty string clears the override; otherwise parse + validate.
-            entry.step_up_require = if require.trim().is_empty() {
-                None
-            } else {
-                parse_step_up_require(Some(&require))?
-            };
+            // Empty or `none` clears the requirement; `self` sets it;
+            // `delegated`/`delegated-any` and anything else are refused.
+            entry.step_up_require = parse_step_up_require(Some(&require))?;
         }
         if let Some(allowed_contexts) = params.allowed_contexts {
             // Validate the *symmetric difference* of (old, new), not just
@@ -2886,28 +2897,40 @@ mod tests {
         );
     }
 
-    /// The override is refused, not accepted-and-ignored.
-    ///
-    /// `self` and `delegated` used to parse. They no longer mean anything —
-    /// there is no floor for a per-entry override to raise — and storing one
-    /// would echo back on every read as a gate that does not exist. A caller
-    /// asking for it gets told so.
+    /// `self` is written; `none`/empty is no requirement; `delegated` and
+    /// `delegated-any` are refused on every write (VTI-APV-005), naming the
+    /// rule that replaces them; anything else is not a mode.
     #[test]
-    fn parse_step_up_require_refuses_every_override() {
-        // Absence is still the ordinary case and must not break an ACL write.
-        assert_eq!(parse_step_up_require(None).unwrap(), None);
-        assert_eq!(parse_step_up_require(Some("")).unwrap(), None);
-        assert_eq!(parse_step_up_require(Some("  ")).unwrap(), None);
+    fn parse_step_up_require_accepts_self_and_refuses_delegation() {
+        // Absence is the ordinary case and must not break an ACL write.
+        for v in [None, Some(""), Some("  "), Some("none"), Some(" none ")] {
+            assert_eq!(parse_step_up_require(v).unwrap(), None, "{v:?}");
+        }
+        assert_eq!(
+            parse_step_up_require(Some("self")).unwrap(),
+            Some(StepUpMode::SelfApprove)
+        );
+        assert_eq!(
+            parse_step_up_require(Some(" self ")).unwrap(),
+            Some(StepUpMode::SelfApprove)
+        );
 
-        // Every value — including the two that used to be valid.
-        for v in ["self", "delegated", "delegated-any", "none", "nope"] {
-            let err = parse_step_up_require(Some(v))
-                .expect_err("an override must be refused, never silently dropped");
-            let msg = err.to_string();
+        for v in ["delegated", "delegated-any"] {
+            let msg = parse_step_up_require(Some(v))
+                .expect_err("a delegated step-up must be refused on write")
+                .to_string();
+            assert!(msg.contains("not accepted on a new write"), "{msg}");
             assert!(
                 msg.contains("pnm approvals require"),
                 "the refusal must name what replaces it, got: {msg}"
             );
+        }
+
+        for v in ["nope", "SELF", "aal2"] {
+            let msg = parse_step_up_require(Some(v))
+                .expect_err("an unknown mode must be refused, never silently dropped")
+                .to_string();
+            assert!(msg.contains("not a step-up mode"), "{msg}");
         }
     }
 
@@ -2922,6 +2945,8 @@ mod tests {
             step_up_require_to_wire(Some(StepUpMode::Delegated)).as_deref(),
             Some("delegated")
         );
+        // A stored `none` is no requirement: absent, never a `"none"` token.
+        assert_eq!(step_up_require_to_wire(Some(StepUpMode::None)), None);
     }
 
     #[test]
@@ -5353,6 +5378,38 @@ mod tests {
         .await
         .expect("the granter enrols the bootstrap ephemeral");
         ctx_admin(EPHEMERAL, &["ctx-h"])
+    }
+
+    /// A claim continues the subject, so the long-term entry keeps the
+    /// bootstrap entry's `self` step-up requirement rather than shedding it,
+    /// and the narrowing check passes it (VTI-ACL-002, VTI-ACL-053).
+    #[tokio::test]
+    async fn vti_acl_002_a_claim_rotation_keeps_the_step_up_requirement() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-h"]).await;
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&store), &contexts_ks).await;
+        let mut marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
+        marked.step_up_require = Some(StepUpMode::SelfApprove);
+        store_acl_entry(&acl_ks, &marked).await.unwrap();
+
+        rotate_claim_onto(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&store),
+            &contexts_ks,
+            &eph,
+            successor("did:key:zSuccessorStepUp", &["ctx-h"]),
+            "test",
+            Some("ctx-h"),
+        )
+        .await
+        .expect("the claim");
+        let succ = get_acl_entry(&acl_ks, "did:key:zSuccessorStepUp")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(succ.step_up_require, Some(StepUpMode::SelfApprove));
+        assert_eq!(succ.claim_by, None);
     }
 
     /// VTI-CLT-029: the bootstrap entry is claimed onto the successor once.

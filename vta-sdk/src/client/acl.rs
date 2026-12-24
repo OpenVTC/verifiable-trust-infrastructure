@@ -312,7 +312,8 @@ impl VtaClient {
             );
         }
         if req.step_up_approver.is_some() || req.step_up_require.is_some() {
-            // An empty string clears, as the builder documents.
+            // An empty string clears, as the builder documents; so does a
+            // `none` requirement, which the wire states as `null`.
             let clear_or =
                 |v: &Option<String>| v.as_ref().map(|s| (!s.is_empty()).then(|| s.clone()));
             put(
@@ -320,7 +321,10 @@ impl VtaClient {
                 "stepUp",
                 serde_json::to_value(StepUpReplacement {
                     approver: clear_or(&req.step_up_approver),
-                    require: clear_or(&req.step_up_require),
+                    require: req
+                        .step_up_require
+                        .as_deref()
+                        .map(super::types::step_up_require_on_wire),
                 })?,
             );
         }
