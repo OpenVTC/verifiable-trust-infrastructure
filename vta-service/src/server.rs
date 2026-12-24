@@ -2125,6 +2125,28 @@ pub async fn run_with(
                 ),
             }
 
+            // A row whose module an earlier release synthesized would go on
+            // deciding by the old guards (scoped rules matching their named
+            // contexts exactly, VTI-APV-001): re-derive it from its rules.
+            match vta_policy::approvals::resynthesize_stale_module(
+                &app_state.policy_ks,
+                &vta_sdk::tt_time::now_rfc3339_offset(),
+            )
+            .await
+            {
+                Ok(true) => tracing::warn!(
+                    "approval rules' module re-derived from the stored rules: scoped rules now \
+                     cover descendant contexts and yield to deeper scopes (VTI-APV-001)"
+                ),
+                Ok(false) => {}
+                Err(e) => tracing::error!(
+                    error = %e,
+                    security_alert = true,
+                    "the approval rules' module could not be re-derived; it decides by the guards \
+                     an earlier release generated until the rules are edited"
+                ),
+            }
+
             // Enforcement is opt-in and stays off by default (flipping it would
             // turn every written-but-unintended policy into a gate on upgrade).
             // The cost is that a rule written with `pnm approvals` is stored,
