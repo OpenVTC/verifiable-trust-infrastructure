@@ -715,21 +715,26 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_MEMBER_ATTEST_0_2, Keyed),
     // A repeat finds no request in flight; keyed so it gets the original answer.
     (trust_tasks::TASK_VTA_PCS_VOTER_ACCEPT_0_1, Keyed),
-    // Each execution is a new cast, signed by a new one-time key: keyed so a
-    // retry is answered with the same document, which is what the client must
-    // resend to the ballot box (a second cast would be a second board entry).
-    (trust_tasks::TASK_VTA_PCS_VOTE_0_2, Keyed),
-    (trust_tasks::TASK_VTA_PCS_VOTE_0_3, Keyed),
-    (trust_tasks::TASK_VTA_PCS_VOTE_0_4, Keyed),
+    // Not `Keyed`, though each execution is a new cast under a new one-time key:
+    // answering a retry from a record means keeping the response, and with it the
+    // ballot, beside the caller. Nothing is lost by it. A client whose response was
+    // lost never held the first cast, so never sent it, and every cast under one
+    // ticket carries the same tag, of which the ballot box counts one ballot
+    // (VTI-VOT-031, VTI-VOT-041). What a repeat leaves is one more cast's hash in the
+    // voter's own record, which admits no cast. A client that holds a cast resends
+    // that document and never calls again for the same ballot.
+    (trust_tasks::TASK_VTA_PCS_VOTE_0_2, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_0_3, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_0_4, RetrySafe),
     // Keeping a receipt already kept stores nothing new.
     (trust_tasks::TASK_VTA_PCS_VOTER_RECEIPT_0_1, RetrySafe),
     // A read of what is kept: a repeat is the same answer.
     (trust_tasks::TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1, RetrySafe),
-    // As vote: a new encrypted cast under a new one-time key each time; keyed so a
-    // retry is answered with the same document.
-    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_3, Keyed),
-    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_4, Keyed),
-    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_5, Keyed),
+    // As vote: a new encrypted cast each time, and its response, kept, would tie the
+    // caller to the cast's tag.
+    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_3, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_4, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_5, RetrySafe),
     // The trustee role: the transport key and the dealing are fixed on first use and
     // derived again after, so a repeat is the same enrolment or dealing re-signed —
     // which the ballot box answers as the first. keys keeps a share that is a

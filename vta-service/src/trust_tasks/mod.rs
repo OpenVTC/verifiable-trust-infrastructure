@@ -869,7 +869,12 @@ async fn validate_payload(
                     },
                 ));
             }
-            if carries_personal_state(type_uri) || carries_token(type_uri) {
+            // Nor a ballot: the quoted value can be the voter's choice or written answer
+            // (VTI-VOT-100).
+            if carries_personal_state(type_uri)
+                || carries_token(type_uri)
+                || carries_ballot(type_uri)
+            {
                 tracing::info!(type_uri, "payload failed schema validation");
             } else {
                 tracing::info!(type_uri, error = %e, "payload failed schema validation");
@@ -910,6 +915,23 @@ fn carries_personal_state(type_uri: &str) -> bool {
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LIST_0_4
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2
+}
+
+/// Whether a task's request carries a voter's ballot and its response the cast built from it:
+/// `vta/pcs/vote` and `vta/pcs/vote-encrypted`. The engine keeps a cast's hashes and never the
+/// ballot (`vta/pcs/vote` *Retention*), so such a response is never kept for redelivery — it
+/// would hold the ballot, or the tag that finds it on the board, beside the caller — and a
+/// schema error, which quotes the offending value, is not logged. A client whose response was
+/// lost asks again in a new document; the ballot box counts one ballot per tag whatever it is
+/// sent (VTI-VOT-041).
+///
+/// By family rather than by version, so a version served later is covered from its first day.
+fn carries_ballot(type_uri: &str) -> bool {
+    const FAMILIES: [&str; 2] = [
+        "https://trusttasks.org/spec/vta/pcs/vote/",
+        "https://trusttasks.org/spec/vta/pcs/vote-encrypted/",
+    ];
+    FAMILIES.iter().any(|family| type_uri.starts_with(family))
 }
 
 /// Responses that carry a bearer artefact whose task is not classed as
@@ -997,8 +1019,9 @@ pub(crate) fn is_unconditioned(type_uri: &str) -> bool {
 
 /// Whether a successful response to `type_uri` is kept in the
 /// duplicate-execution record for a redelivery: not when its task discloses a
-/// secret (its class), carries a bearer credential ([`BEARER_RESPONSES`]) or
-/// carries personal state ([`carries_personal_state`]). The census in
+/// secret (its class), carries a bearer credential ([`BEARER_RESPONSES`]),
+/// carries personal state ([`carries_personal_state`]) or carries a ballot
+/// ([`carries_ballot`]). The census in
 /// `trust_tasks::response_record_census` holds every dispatched response schema
 /// with a token, secret or code member to this.
 ///
@@ -1018,6 +1041,7 @@ fn records_response(type_uri: &str) -> bool {
     !(discloses_secret
         || BEARER_RESPONSES.contains(&bare)
         || carries_personal_state(bare)
+        || carries_ballot(bare)
         || response_carries_token(bare))
 }
 
@@ -2614,7 +2638,7 @@ async fn dispatch_trust_task_validated(
         // same document again. A duplicate of such a task is absorbed with no
         // body instead. The effect still happened once and the claim still
         // stands, so §7.2 item 11 holds. A member's personal label is not kept
-        // either ([`carries_personal_state`]).
+        // either ([`carries_personal_state`]), nor a ballot ([`carries_ballot`]).
         let recorded = if !records_response(&type_uri) {
             None
         } else {
