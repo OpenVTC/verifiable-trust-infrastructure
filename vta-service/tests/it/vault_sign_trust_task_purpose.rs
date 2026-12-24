@@ -456,10 +456,13 @@ async fn a_case_variant_of_a_sign_in_type_is_refused() {
         envelope["payload"] = json!({ "decision": "deny" });
         let (status, body) = sign(&router, &token, envelope).await;
         let text = body.to_string();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{t}: {text}");
+        assert_eq!(body["payload"]["code"], "permissionDenied", "{t}: {text}");
+        assert!(!text.contains("signedEnvelope"), "{t} was signed: {text}");
+        let message = body["payload"]["message"].as_str().unwrap_or_default();
         assert!(
-            status != StatusCode::OK || !text.contains("signedEnvelope"),
-            "{t} was signed: {text}"
+            message.contains("not signed: vault/sign-trust-task does not sign"),
+            "{t} refused for another reason: {text}"
         );
-        assert!(!text.contains("signedEnvelope"), "{t}: {text}");
     }
 }

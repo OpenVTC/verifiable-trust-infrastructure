@@ -145,9 +145,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The approval documents `vta_sdk`'s proof-purpose rule knows are gated.
     /// A case variant of the registry's authority never reaches the sign-in
-    /// gate, nor signs as a declining approval: the vault refuses it.
+    /// gate, nor signs as a declining approval: the vault refuses it. The
+    /// member's own-device slugs (and `auth/signing-key/authorize`, which
+    /// this release's vault never signs) are refused in every spelling.
     #[test]
     fn a_case_variant_of_a_gated_type_is_refused_by_the_vault() {
         for (slug, version) in [
@@ -156,12 +157,15 @@ mod tests {
             ("auth/signing-key/authorize", "0.1"),
             ("auth/step-up/approve-response", "0.7"),
             ("task-consent/decision", "0.2"),
+            ("auth/step-up/approver/attest", "0.1"),
+            ("consent/decision", "1.0"),
+            ("confirm/response", "0.1"),
+            ("git-ns/right/ratify", "0.2"),
         ] {
             for authority in ["HTTPS://TRUSTTASKS.ORG", "https://TrustTasks.org"] {
                 let t = format!("{authority}/spec/{slug}/{version}");
-                if t.parse::<TypeUri>().is_err() {
-                    continue;
-                }
+                t.parse::<TypeUri>()
+                    .expect("a case variant of the authority parses as a Type URI");
                 for decision in ["deny", "denied"] {
                     let envelope = json!({ "type": t, "payload": { "decision": decision } });
                     assert!(vault_refusal(&envelope).is_some(), "{t} must be refused");
@@ -177,8 +181,22 @@ mod tests {
             None,
             "the exact spelling goes to the gate"
         );
+        for slug in [
+            "auth/signing-key/authorize",
+            "auth/step-up/approver/attest",
+            "consent/decision",
+            "confirm/response",
+            "git-ns/right/ratify",
+        ] {
+            let exact = json!({
+                "type": format!("https://trusttasks.org/spec/{slug}/0.1"),
+                "payload": {},
+            });
+            assert!(vault_refusal(&exact).is_some(), "{slug} must be refused");
+        }
     }
 
+    /// The approval documents `vta_sdk`'s proof-purpose rule knows are gated.
     #[test]
     fn every_vta_sdk_approval_slug_is_gated() {
         for slug in vta_sdk::trust_task_proof::ATTESTATION_SLUGS {
