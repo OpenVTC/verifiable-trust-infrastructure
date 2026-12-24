@@ -171,6 +171,34 @@ fn encode_digest_multibase(digest: &[u8]) -> String {
     multibase::encode(multibase::Base::Base58Btc, &buf)
 }
 
+/// Where an operation awaiting consent reaches, and so what approve authority
+/// a party satisfying the requirement must hold (VTI-APV-006).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalReach {
+    /// The contexts the operation reaches: an approver's approve authority
+    /// must cover each of them.
+    #[serde(default)]
+    pub contexts: Vec<String>,
+    /// The operation reaches every context of the node or none, or creates or
+    /// widens unrestricted scope (VTI-APV-014): only approve scope `all`
+    /// satisfies it, whatever `contexts` lists.
+    #[serde(default)]
+    pub all: bool,
+}
+
+impl ApprovalReach {
+    /// The reach that demands approve scope `all` — what a request recorded
+    /// without one is held to, so a record from before VTI-APV-006 was
+    /// enforced fails closed.
+    pub fn everything() -> Self {
+        Self {
+            contexts: Vec::new(),
+            all: true,
+        }
+    }
+}
+
 /// An in-flight consent request accumulating approver signatures.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingTaskConsent {
@@ -247,6 +275,13 @@ pub struct PendingTaskConsent {
     /// reads as an ordinary set-resolved request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_approver: Option<String>,
+    /// Where the operation reaches (VTI-APV-006): every approver of a request
+    /// raised for a policy's approver set must hold approve authority covering
+    /// it. `None` on a bound request, which a policy did not raise, and on a
+    /// request written before this field existed — held to
+    /// [`ApprovalReach::everything`] unless bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_reach: Option<ApprovalReach>,
     pub created_at: u64,
     pub expires_at: u64,
 }
@@ -277,6 +312,11 @@ pub struct TaskConsentGrant {
     /// `AuthClaims::with_delegated_contexts`, never persisted.
     #[serde(default)]
     pub delegated_contexts: Vec<String>,
+    /// Carried from the pending request: the reach the approvers' approve
+    /// authority is re-checked against when the grant is consumed
+    /// (VTI-APV-006).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_reach: Option<ApprovalReach>,
     pub granted_at: u64,
     pub expires_at: u64,
 }
@@ -1065,6 +1105,7 @@ mod tests {
     fn bound(digest: &str) -> PendingTaskConsent {
         PendingTaskConsent {
             bound_approver: Some("did:key:zPhone".into()),
+            approval_reach: None,
             min_approvals: 1,
             ..pending(digest, 1)
         }
@@ -1287,6 +1328,7 @@ mod tests {
             subject_context: None,
             requester_authorized: true,
             bound_approver: None,
+            approval_reach: None,
             created_at: 100,
             expires_at: 1000,
         }
@@ -1370,6 +1412,7 @@ mod tests {
             type_uri: T_UPDATE.into(),
             approvers: vec!["did:key:zA".into()],
             delegated_contexts: vec![],
+            approval_reach: None,
             granted_at: 100,
             expires_at,
         }

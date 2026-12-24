@@ -204,6 +204,9 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/findtime.rs",
             "vta-service/src/trust_tasks/hcp.rs",
             "vta-service/src/trust_tasks/keys.rs",
+            // Lists the node's contexts to decide an operation that reaches
+            // every context in each of them (VTI-APV-001, VTI-APV-006).
+            "vta-service/src/trust_tasks/policy_gate.rs",
             "vta-service/src/trust_tasks/vault.rs",
             "vta-service/src/trust_tasks/webs.rs",
         ],
