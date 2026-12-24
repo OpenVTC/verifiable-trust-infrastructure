@@ -529,6 +529,23 @@ impl CustodyContexts {
     pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0.iter().map(|c| (c.id.as_str(), c.base_path.as_str()))
     }
+
+    /// The base of the context `id`, when it is in the set.
+    pub(crate) fn base_of(&self, id: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.base_path.as_str())
+    }
+
+    /// `true` when every context's base parses. `owning_context` skips a base
+    /// it cannot parse, so a caller that must *establish* attribution
+    /// (VTI-CTX-033 item 3) checks this first and refuses otherwise.
+    pub(crate) fn every_base_parses(&self) -> bool {
+        self.0
+            .iter()
+            .all(|c| vta_keys::custody::parse_path(&c.base_path).is_ok())
+    }
 }
 
 /// Read [`CustodyContexts`], refusing (audited, `security_alert`) when any

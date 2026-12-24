@@ -618,7 +618,7 @@ async fn vti_ctx_031_a_write_that_would_widen_the_holder_is_refused() {
     .expect("the capability goes with the widening");
 }
 
-/// VTI-CTX-031 item 3: a hand-off rollover never carries the capability.
+/// VTI-CTX-031 item 4: a hand-off rollover never carries the capability.
 #[test]
 fn vti_ctx_031_a_hand_off_never_carries_the_capability() {
     assert!(vti_common::acl::is_additive(
@@ -720,16 +720,45 @@ async fn vti_ctx_034_a_context_without_a_did_is_failed_precondition() {
     .await;
 }
 
-/// A DID with no key in force (none held for it here): `failedPrecondition`,
-/// said before any condition of the capability.
+/// A DID whose every held key is withdrawn: `failedPrecondition`, said before
+/// any condition of the capability (2.0 Conformance item 4).
 #[tokio::test]
-async fn vti_ctx_034_a_did_with_no_key_held_is_failed_precondition() {
+async fn vti_ctx_034_a_did_whose_every_key_is_withdrawn_is_failed_precondition() {
     let h = H::new().await;
-    let holder = holder_of(&h, "did:peer:2.Vz6Mkabc").await;
+    // Without pre-rotation the node holds exactly `#key-0` and `#key-1` for it
+    // (a pre-rotation commitment would be a further held key, not withdrawn).
+    let did = level1(&h, 0).await;
+    let holder = holder_of(&h, &did).await;
+    for fragment in ["key-0", "key-1"] {
+        edit_key(&h, &vm(&did, fragment), |k| {
+            k.status = vta_sdk::keys::KeyStatus::Revoked
+        })
+        .await;
+    }
     assert_task(fetch(&h, &holder).await, "every-key-withdrawn", |e| {
         matches!(e, AppError::Validation(_))
     })
     .await;
+}
+
+/// A DID for which the node holds no key material at all is not a failure:
+/// 2.0 answers it with an empty `secrets` array, never `failedPrecondition`,
+/// which would tell a holder to destroy its keys.
+#[tokio::test]
+async fn vti_ctx_034_a_did_with_no_key_held_is_an_empty_answer() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    for fragment in ["key-0", "key-1"] {
+        h.state
+            .keys_ks
+            .remove(crate::keys::store_key(&vm(&did, fragment)))
+            .await
+            .unwrap();
+    }
+    let (out, rows) = fetch(&h, &holder).await;
+    assert_eq!(out.unwrap(), Vec::<String>::new());
+    assert!(rows.released().await.is_empty());
 }
 
 /// Item 5: a key marked non-exportable is `notReleasable`, refusing the whole
@@ -1013,6 +1042,96 @@ async fn vti_ctx_033_a_record_naming_a_path_outside_the_contexts_own_base_is_ref
         )
         .await;
     }
+}
+
+/// VTI-CTX-037: a deleted child's base stays attributed to it. Child bases are
+/// `{base}/<n>'` from the context's per-parent counter, so a record naming a
+/// path under a base the counter has handed out is refused even though no
+/// context record holds that base any more; a path under an index the counter
+/// has not reached is the context's own, and goes on to the material check.
+#[tokio::test]
+async fn vti_ctx_037_a_path_under_a_deleted_childs_base_is_refused() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    let own = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap()
+        .base_path;
+    // A child was created at `{own}/0'` and has since been deleted: the
+    // counter moved on, the record is gone.
+    let n = vti_common::store::counter::allocate_u32(
+        &h.state.contexts_ks,
+        &format!("ctx_counter:{CONTEXT}"),
+    )
+    .await
+    .unwrap();
+    edit_key(&h, &vm(&did, "key-1"), |k| {
+        k.derivation_path = format!("{own}/{n}'/0'")
+    })
+    .await;
+    assert_refused(
+        &h,
+        &holder,
+        fetch(&h, &holder).await,
+        "path-under-child-base",
+    )
+    .await;
+}
+
+/// VTI-CTX-033 item 2: the material derived from a record's path must be the
+/// public key the record holds. A record whose path is the context's own but
+/// names other material releases nothing.
+#[tokio::test]
+async fn vti_ctx_033_material_that_does_not_match_its_record_is_refused() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    let own = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap()
+        .base_path;
+    edit_key(&h, &vm(&did, "key-1"), |k| {
+        k.derivation_path = format!("{own}/4242'")
+    })
+    .await;
+    let (out, rows) = fetch(&h, &holder).await;
+    assert!(
+        matches!(out, Err(AppError::Forbidden(_))),
+        "the uniform refusal, got {out:?}"
+    );
+    assert_eq!(rows.condition().await, "material-does-not-match-record");
+}
+
+/// VTI-CTX-033: a context base this build cannot parse leaves attribution
+/// unestablished, so the release is refused rather than decided without it.
+#[tokio::test]
+async fn vti_ctx_033_an_unparseable_context_base_refuses() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    let mut odd = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap();
+    odd.id = "odd".into();
+    odd.parent = None;
+    odd.did = None;
+    odd.base_path = "not a path".into();
+    assert!(
+        crate::contexts::store_new_context(&h.state.contexts_ks, &odd)
+            .await
+            .unwrap()
+    );
+    assert_refused(
+        &h,
+        &holder,
+        fetch(&h, &holder).await,
+        "context-base-unreadable",
+    )
+    .await;
 }
 
 /// VTI-CTX-037: a context row this build cannot read refuses the release: the

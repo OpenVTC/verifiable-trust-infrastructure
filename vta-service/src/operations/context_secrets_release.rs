@@ -1,6 +1,6 @@
 //! Releasing a context's secrets without administrative authority:
 //! `vta/contexts/secrets` 2.0 under the additive capability
-//! `context-secrets-release` (VTI-CTX-030 – VTI-CTX-037).
+//! `context-secrets-release` (VTI-CTX-030 – VTI-CTX-038).
 //!
 //! A service that operates as a context's DID needs that DID's private keys at
 //! every start. The provisioner fetching them on its behalf should be neither an
@@ -43,19 +43,21 @@
 //!    carried end to end, TSP or DIDComm (VTI-CTX-035). Then the entry's
 //!    `stepUp` (VTI-CTX-036).
 //! 3. **The task's own refusals**, to an entitled entry: `notFound`;
-//!    `failedPrecondition` (no DID recorded, the DID deactivated, or every key
-//!    held for it withdrawn); `notReleasable` (a key that ought to be in the
-//!    answer fails VTI-CTX-033 item 5: never-exportable, internal, marked
-//!    non-exportable, or — under the capability — the DID's update
-//!    authority).
+//!    `failedPrecondition` (no DID recorded, the DID deactivated, or key
+//!    material held for it and every such key withdrawn; a DID with none held
+//!    is an empty answer, not a refusal); `notReleasable` (a key that ought to
+//!    be in the answer fails VTI-CTX-033 item 5: never-exportable, internal,
+//!    marked non-exportable, out of force, or — under the capability — the
+//!    DID's update authority).
 //! 4. **This section's conditions** (VTI-CTX-033 items 1, 2, 3, 6, 7), each the
 //!    same `permissionDenied`: the DID is a durable identity whose log this
 //!    node holds and not one the node presents as itself; every key backs a
 //!    verification method by the node's own records with the published key,
 //!    is derived strictly under a base whose owning context (the deepest base
-//!    strictly above, VTI-CTX-037) is this one, is in force, is within the
-//!    entry's key narrowing, and no identifier of the DID or the key is an ACL
-//!    subject.
+//!    strictly above, VTI-CTX-037, a deleted child's base included) is this
+//!    one, is within the entry's key narrowing, and no identifier of the DID
+//!    or the key is an ACL subject. At delivery, the material derived from
+//!    each record must be the public key the record holds (item 2).
 //!
 //! The keys that ought to be in the answer are the DID's keys less those the
 //! task leaves out (revoked and retired keys, retiring keys, and staged keys
@@ -286,7 +288,7 @@ pub struct ReleasePlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Authority {
-    /// `context-secrets-release` (VTI-CTX-030 – VTI-CTX-037).
+    /// `context-secrets-release` (VTI-CTX-030 – VTI-CTX-038).
     ContextSecretsRelease,
     /// `key-export` (VTI-VTA-003).
     KeyExport,
@@ -340,6 +342,63 @@ impl ReleasePlan {
     /// Under which authority it is answered.
     pub fn authority(&self) -> Authority {
         self.authority
+    }
+
+    /// What a refusal after the decision is audited with: the plan is
+    /// consumed by [`deliver`], so the handler keeps this note.
+    pub fn refusal_note(&self) -> RefusalNote {
+        RefusalNote {
+            context_id: self.context_id.clone(),
+            did: self.did.clone(),
+            entry_id: self.entry_id.clone(),
+            binding: self.binding.clone(),
+            authority: self.authority,
+        }
+    }
+}
+
+/// A refusal after the release was decided — the response too large, the seal
+/// failing, an internal fault — still audited as every refusal is
+/// (VTI-CTX-036), with the authority, entry, context, DID and binding the
+/// decision fixed.
+#[derive(Debug, Clone)]
+pub struct RefusalNote {
+    context_id: String,
+    did: String,
+    entry_id: String,
+    binding: String,
+    authority: Authority,
+}
+
+impl RefusalNote {
+    /// Audit (and log) `condition`. Best effort, as every refusal row here is.
+    pub async fn record(&self, deps: &ExportDeps<'_>, auth: &AuthClaims, condition: &str) {
+        let detail = format!(
+            "authority={}; entry={}; did={}; binding={}; condition={condition}",
+            self.authority.as_str(),
+            self.entry_id,
+            self.did,
+            self.binding,
+        );
+        tracing::warn!(
+            caller = %auth.did,
+            context = %self.context_id,
+            did = %self.did,
+            authority = self.authority.as_str(),
+            condition,
+            "vta/contexts/secrets/2.0 refused after the release was decided"
+        );
+        vta_audit::record_with_detail_best_effort(
+            deps.audit,
+            "key.secret_export",
+            &auth.did,
+            Some(&self.did),
+            "denied",
+            Some(&self.binding),
+            Some(&self.context_id),
+            Some(&detail),
+        )
+        .await;
     }
 }
 
@@ -477,10 +536,18 @@ pub async fn decide_v2(
     channel: ExportChannel<'_>,
     node_did: &str,
 ) -> Result<ReleasePlan, Refused> {
+    // `key-export` takes the request only where the entry holds it *for the
+    // context* (VTI-CTX-030 item 3): `key-export` held for other contexts
+    // leaves this one to the capability, whose refusal then carries the
+    // `key-export` holder's own refusal for this context.
     let answer =
         match super::keys::ensure_may_export(deps.acl_ks, auth, "vta/contexts/secrets").await {
             Err(AppError::Forbidden(answer)) => answer,
-            Ok(()) => return authorize_key_export(deps, auth, context_id, channel).await,
+            Ok(()) => match auth.require_context(context_id) {
+                Ok(()) => return authorize_key_export(deps, auth, context_id, channel).await,
+                Err(AppError::Forbidden(answer)) => answer,
+                Err(_) => return Err(Refused::Internal),
+            },
             Err(_) => return Err(Refused::Internal),
         };
     authorize(
@@ -1068,6 +1135,10 @@ async fn scan_keys(
 ) -> Result<(Vec<Candidate>, String, bool), (&'static str, String)> {
     use vta_sdk::did_secrets::select_secret_kid;
     use vta_sdk::keys::{KeyPurpose, KeyStatus};
+    // `failedPrecondition` needs key material held for the DID with every such
+    // key withdrawn (2.0 Conformance item 4); a DID with none is answered with
+    // an empty `secrets` array (2.0 Response), never refused.
+    let mut held_any = false;
     let mut withdrawn_only = true;
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut fingerprint: Vec<String> = Vec::new();
@@ -1078,6 +1149,7 @@ async fn scan_keys(
         let Some(kid) = select_secret_kid(did, &record.key_id, None) else {
             continue;
         };
+        held_any = true;
         if record.status != KeyStatus::Active {
             fingerprint.push(format!("{kid}|{:?}", record.status));
             continue;
@@ -1100,9 +1172,13 @@ async fn scan_keys(
             fingerprint.push(format!("{kid}|retired"));
             continue;
         }
-        // A retiring key is not withdrawn until its `holdUntil`, which this
-        // node does not record: it keeps the DID from `failedPrecondition`,
-        // and is withheld (conservatively) rather than released.
+        // A retiring key is withdrawn only once its `holdUntil` has passed,
+        // which this node does not record. Neither side can be established:
+        // not that the hold continues (so it is withheld, never released,
+        // VTI-CTX-033 item 4), nor that it has passed (so it is not counted
+        // withdrawn, and no holder is told by `failedPrecondition` to destroy
+        // its keys on an assumption). VTI-CTX-033: what cannot be established
+        // is not acted on.
         withdrawn_only = false;
         if scheduled == Some(ScheduledState::Retiring) {
             fingerprint.push(format!("{kid}|retiring|{}", record.public_key));
@@ -1123,9 +1199,10 @@ async fn scan_keys(
                 Ok(b) => b,
                 Err(_) => return Err(("binding-unreadable", record.key_id.clone())),
             };
-        // An `attestation` or `update` key is left out, and so is a level-1
-        // identity's committed (pre-rotation) update key, which the task
-        // leaves out for every caller (VTI-CTX-034, VTI-KEY-021).
+        // An `attestation` or `update` key is left out without refusing
+        // (VTI-CTX-034), and so is a level-1 identity's committed
+        // (pre-rotation) update key: it backs no verification method of the
+        // DID, so it is not one of the DID's keys this task releases.
         if role_binding
             .as_ref()
             .is_some_and(|b| b.role == "attestation" || b.role == "update")
@@ -1160,7 +1237,11 @@ async fn scan_keys(
             staged,
         });
     }
-    Ok((candidates, fingerprint.join("\n"), withdrawn_only))
+    Ok((
+        candidates,
+        fingerprint.join("\n"),
+        held_any && withdrawn_only,
+    ))
 }
 
 /// The DID's key state as [`scan_keys`] reads it, read again from the live
@@ -1298,6 +1379,33 @@ async fn read_did_keys(
         if c.record.exportable == Some(false) {
             return Err(refusal
                 .task("non-exportable", Some(key_id), Refused::NotReleasable)
+                .await);
+        }
+        // In force: not held by a rotation, a retirement or a room's end, nor
+        // with a schedule that cannot be read. `keys/export-secret` refuses
+        // such a key to every caller, so it is VTI-CTX-033 item 5's, answered
+        // `notReleasable` here in the task's order (VTI-CTX-034 item 3), not
+        // the capability's `permissionDenied`. A planned rotation's `staged`
+        // successor is in force for its holder of record alone (CONVENTIONS
+        // §10.2, §22.3), which is the only requester a staged candidate
+        // reaches.
+        if crate::operations::key_custody::require_key_in_force_as(
+            deps.keys_ks,
+            deps.audit,
+            &auth.did,
+            key_id,
+            binding,
+            if c.staged {
+                crate::operations::key_custody::InForce::StagedSuccessorToHolder
+            } else {
+                crate::operations::key_custody::InForce::Strict
+            },
+        )
+        .await
+        .is_err()
+        {
+            return Err(refusal
+                .task("key-not-in-force", Some(key_id), Refused::NotReleasable)
                 .await);
         }
     }
@@ -1509,32 +1617,47 @@ async fn plan_held_log(
         let Ok(path) = vta_keys::custody::parse_path(&c.record.derivation_path) else {
             return Err(refusal.deny("path-unreadable", Some(key_id)).await);
         };
+        // `owning_context` skips a base it cannot parse; attribution that
+        // rests on a skipped base is not established, so refuse (VTI-CTX-033:
+        // "MUST refuse when it cannot establish one").
+        if !contexts.every_base_parses() {
+            return Err(refusal.deny("context-base-unreadable", Some(key_id)).await);
+        }
         let owner = vta_keys::custody::owning_context(&path, contexts.pairs());
         if owner != Some(context_id) {
             return Err(refusal
                 .deny("path-outside-context-base", Some(key_id))
                 .await);
         }
-        // Item 4: in force — not held by a rotation, a retirement or a
-        // room's end. A planned rotation's `staged` successor is in force for
-        // its holder of record alone (CONVENTIONS §10.2, §22.3), which is the
-        // only requester a staged candidate reaches.
-        if crate::operations::key_custody::require_key_in_force_as(
-            deps.keys_ks,
-            deps.audit,
-            &auth.did,
-            key_id,
-            binding,
-            if c.staged {
-                crate::operations::key_custody::InForce::StagedSuccessorToHolder
-            } else {
-                crate::operations::key_custody::InForce::Strict
-            },
-        )
-        .await
-        .is_err()
-        {
-            return Err(refusal.deny("key-not-in-force", Some(key_id)).await);
+        // A deleted child's base stays reserved to it and paths under it stay
+        // attributed to it (VTI-CTX-037), but a deleted child has no record in
+        // the live set `owning_context` reads. Child bases are
+        // `{base}/<n>'` from this context's per-parent counter, which never
+        // reuses a value, so every `n` below the counter's next value is, or
+        // was, a child's base. A path strictly under such a base — two or more
+        // indexes below this context's base — is that child's, live or
+        // deleted, never this context's. This context's own keys sit one index
+        // below its base (`allocate_path`), so they never reach this test.
+        let Some(own_base) = contexts
+            .base_of(context_id)
+            .and_then(|b| vta_keys::custody::parse_path(b).ok())
+        else {
+            return Err(refusal.deny("context-base-unreadable", Some(key_id)).await);
+        };
+        let below = &path.path()[own_base.path().len()..];
+        if below.len() >= 2 && below[0].is_hardened() {
+            let next_child = match vti_common::store::counter::peek_u32(
+                deps.contexts_ks,
+                &format!("ctx_counter:{context_id}"),
+            )
+            .await
+            {
+                Ok(n) => n,
+                Err(_) => return Err(refusal.deny("contexts-unreadable", Some(key_id)).await),
+            };
+            if below[0].to_u32() < next_child {
+                return Err(refusal.deny("path-under-child-base", Some(key_id)).await);
+            }
         }
         // Item 7: within the entry's key narrowing.
         if !scope.allows(key_id) {
@@ -1794,6 +1917,19 @@ pub async fn deliver(
             }
         };
         match released {
+            // VTI-CTX-033 item 2: the material's own public half is the public
+            // key the node's record holds for the method. The record was
+            // matched to the published method when the release was decided;
+            // this matches the material derived from the record's path to it,
+            // so a record whose path names other material releases nothing.
+            Ok(mut secret) if secret.public_key_multibase != key.record.public_key => {
+                use zeroize::Zeroize;
+                secret.private_key_multibase.zeroize();
+                zeroize_all(&mut secrets);
+                return Err(refusal
+                    .deny("material-does-not-match-record", Some(&key.record.key_id))
+                    .await);
+            }
             Ok(secret) => {
                 states.push(if key.staged { "staged" } else { "active" });
                 secrets.push(SecretEntry {

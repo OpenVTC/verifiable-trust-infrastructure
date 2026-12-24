@@ -84,7 +84,7 @@ pub struct ExportDeps<'a> {
 ///
 /// # Without `key-export`: `context-secrets-release`
 ///
-/// The additive capability `context-secrets-release` (VTI-CTX-030 – VTI-CTX-037)
+/// The additive capability `context-secrets-release` (VTI-CTX-030 – VTI-CTX-038)
 /// releases a context DID's keys only through `vta/contexts/secrets` 2.0, which
 /// seals them ([`super::context_secrets_release`]). This is 1.x, which carries
 /// keys in the clear, so a caller `key-export` does not entitle is always refused

@@ -3246,7 +3246,7 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_1_0 => contexts::handle_secrets
         [ None Secret false ],
     // 2.0: sealed v3 to the request's `sealingKey`, under
-    // `context-secrets-release` (VTI-CTX-030 – 037).
+    // `context-secrets-release` (VTI-CTX-030 – 038).
     vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0 => context_secrets_v2::handle_secrets
         [ None Secret false ],
     // 1.1 lets `did` be `null` (clear it).

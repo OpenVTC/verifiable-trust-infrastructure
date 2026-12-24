@@ -984,7 +984,7 @@ async fn prepare_handoff(
     validate_within_caller(auth, &me_unexpiring, &entry)?;
     // A rollover writes a different entry, and `context-secrets-release` is
     // bound to the entry that holds it: never carried to a successor, whatever
-    // the granter recorded (VTI-CTX-031 item 3). The successor asks for a grant
+    // the granter recorded (VTI-CTX-031 item 4). The successor asks for a grant
     // of its own.
     if let Some(c) = entry
         .capabilities

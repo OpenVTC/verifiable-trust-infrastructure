@@ -135,6 +135,7 @@ pub(super) async fn handle_secrets(
     };
 
     // 7. The response fits, bounded before any key is loaded.
+    let note = plan.refusal_note();
     let producer = producer_assertion(&node_did);
     let planned = plan
         .keys()
@@ -144,10 +145,12 @@ pub(super) async fn handle_secrets(
         Ok(()) => {}
         Err(Unfit::TooLarge(why)) => {
             tracing::info!(context = %plan.context_id(), did = %plan.did(), "{why}");
+            note.record(&deps, auth, "response-too-large").await;
             return reject_too_large(&doc);
         }
         Err(Unfit::Internal(why)) => {
             tracing::warn!(context = %plan.context_id(), did = %plan.did(), "{why}");
+            note.record(&deps, auth, "size-unmeasurable").await;
             return reject_refused(&doc, Refused::Internal);
         }
     }
@@ -170,6 +173,7 @@ pub(super) async fn handle_secrets(
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(%did, "sealing the released keys failed: {e}");
+                note.record(&deps, auth, "seal-failed").await;
                 return reject_with(
                     &doc,
                     RejectReason::InternalError {

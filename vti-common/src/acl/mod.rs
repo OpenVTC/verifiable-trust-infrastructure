@@ -595,7 +595,7 @@ pub fn is_additive(cap: Capability) -> bool {
 /// entry to its successor: the additive capabilities, which no role re-derives,
 /// except [`Capability::ContextSecretsRelease`].
 ///
-/// A rollover writes a different entry, and VTI-CTX-031 item 3 binds that
+/// A rollover writes a different entry, and VTI-CTX-031 item 4 binds that
 /// capability to the entry that holds it: it is never carried to a successor,
 /// whatever the granter's recorded authority. The successor that needs it asks
 /// for a grant of its own.
