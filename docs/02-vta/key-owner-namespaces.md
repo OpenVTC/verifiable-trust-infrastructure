@@ -21,7 +21,7 @@ and the refusal of a taken name showed which names other callers held.
 - A key the VTA mints on its own account belongs to the **VTA's own DID**:
   setup, templates, provisioning, pre-rotation, and every operation that
   creates a key other than those two tasks.
-- When an owner's DID changes, through `acl/swap-key` or a hand-off rollover,
+- When an owner's DID changes, through `acl/swap-key` (including a claim rotation),
   the owner's namespace moves to the new DID. The old DID no longer names it.
 
 ## Naming a key in a request

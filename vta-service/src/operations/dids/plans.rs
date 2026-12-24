@@ -25,7 +25,7 @@
 //!   (`did_webvh::key_roles::create_provisioned_identity`, which reads and
 //!   writes it, and `sweep_sealed_provisions`; nothing here iterates it).
 //! - `rollover:<holder>\0<request id>` — a key-role provisioning's admin
-//!   rollover still owed once its answer is recorded: the hand-off or the
+//!   rollover still owed once its answer is recorded: the claim rotation or the
 //!   holder's retirement (`operations::provision_integration::rollover`, which
 //!   reads and writes it; nothing here iterates it).
 //!

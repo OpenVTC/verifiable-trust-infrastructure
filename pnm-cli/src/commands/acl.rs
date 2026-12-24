@@ -21,6 +21,7 @@ pub(crate) async fn run(
             label,
             contexts,
             expires,
+            claim_by,
             handoff,
             step_up_approver,
             step_up_require,
@@ -30,8 +31,13 @@ pub(crate) async fn run(
             capabilities,
             purposes,
             attestation_grants,
-        } => match resolve_expires_at(expires.as_deref()) {
-            Ok(expires_at) => {
+        } => match vta_cli_common::duration::claim_window(
+            expires.as_deref(),
+            claim_by.as_deref(),
+            handoff,
+            ("--expires", "--claim-by", "--handoff"),
+        ) {
+            Ok((expires_at, claim_by)) => {
                 let purposes = match acl::purposes_from_flags(purposes, false) {
                     Ok(p) => p,
                     Err(e) => return Err(e),
@@ -49,13 +55,13 @@ pub(crate) async fn run(
                     approve_contexts,
                     allowed_keys,
                     capabilities,
-                    handoff,
+                    claim_by,
                     purposes,
                     attestation_grants,
                 )
                 .await
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         },
         AclCommands::Update {
             did,
@@ -157,19 +163,5 @@ pub(crate) async fn run(
         AclCommands::Delete { did, reason, yes } => {
             acl::cmd_acl_delete(client, &did, reason.as_deref(), yes).await
         }
-    }
-}
-
-/// Resolve an optional `--expires` duration string (e.g. `24h`, `7d`)
-/// to an absolute unix-epoch `expires_at`. Matches the error-prefix
-/// style used by `contexts::resolve_admin_acl_options` so CLI messages
-/// read consistently.
-fn resolve_expires_at(expires: Option<&str>) -> Result<Option<u64>, Box<dyn std::error::Error>> {
-    match expires {
-        Some(s) => Ok(Some(
-            vta_cli_common::duration::duration_to_expires_at(s)
-                .map_err(|e| format!("--expires: {e}"))?,
-        )),
-        None => Ok(None),
     }
 }

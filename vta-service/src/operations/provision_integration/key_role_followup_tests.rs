@@ -602,7 +602,7 @@ async fn s2_the_operator_discard_judges_creations_by_what_can_have_been_publishe
 
 // ---------------------------------------------------------------------------
 // The #3387 review: positive evidence of absence before a creation's keys go
-// (M1, L2), the hand-off after the recorded answer (S1), a failed rollover
+// (M1, L2), the claim rotation after the recorded answer (S1), a failed rollover
 // retried (L1), and the nonce spent before an expired answer goes (L3).
 // ---------------------------------------------------------------------------
 
@@ -964,9 +964,9 @@ async fn l3_the_sweep_spends_the_nonce_before_dropping_the_answer() {
 }
 
 /// The holder as an operator grants it for a level-2 provisioning: admin of
-/// `community`, expiring in an hour, marked as a hand-off (`--expires 1h
-/// --handoff`).
-async fn handoff_holder(deps: &ProvisionIntegrationDeps) -> AuthClaims {
+/// `community`, a bootstrap entry whose claim window closes in an hour
+/// (`--claim-by 1h`).
+async fn bootstrap_holder(deps: &ProvisionIntegrationDeps) -> AuthClaims {
     let holder = affinidi_crypto::did_key::ed25519_pub_to_did_key(
         &SigningKey::from_bytes(&SEED).verifying_key().to_bytes(),
     );
@@ -981,14 +981,13 @@ async fn handoff_holder(deps: &ProvisionIntegrationDeps) -> AuthClaims {
             did: holder.clone(),
             role: crate::acl::Role::Admin,
             allowed_contexts: vec!["community".into()],
-            expires_at: Some(vti_common::auth::session::now_epoch() + 3600),
-            handoff: true,
+            claim_by: Some(vti_common::auth::session::now_epoch() + 3600),
             ..Default::default()
         },
         "test",
     )
     .await
-    .expect("the operator marks the holder");
+    .expect("the operator enrols the bootstrap holder");
     AuthClaims {
         did: holder,
         allowed_contexts: vec!["community".into()],
@@ -996,8 +995,8 @@ async fn handoff_holder(deps: &ProvisionIntegrationDeps) -> AuthClaims {
     }
 }
 
-/// The hand-off's audit rows with `outcome`.
-async fn handoff_rows(ts: &crate::test_support::TestStore, outcome: &str) -> usize {
+/// The claim rotation's audit rows (`acl.swap`) with `outcome`.
+async fn claim_rows(ts: &crate::test_support::TestStore, outcome: &str) -> usize {
     use vta_sdk::protocols::audit_management::list::AuditLogEntry;
     ts.audit_ks
         .prefix_iter_raw("log:")
@@ -1005,7 +1004,7 @@ async fn handoff_rows(ts: &crate::test_support::TestStore, outcome: &str) -> usi
         .unwrap()
         .iter()
         .filter_map(|(_, v)| serde_json::from_slice::<AuditLogEntry>(v).ok())
-        .filter(|e| e.action == "acl.handoff" && e.outcome == outcome)
+        .filter(|e| e.action == "acl.swap" && e.outcome == outcome)
         .count()
 }
 
@@ -1028,16 +1027,16 @@ async fn submit_rollover(
     .await
 }
 
-/// S1: a real `--expires 1h --handoff` holder. Its response lost after the
-/// answer is recorded (the process dying before the hand-off), it still
+/// S1: a real `--claim-by 1h` holder. Its response lost after the answer is
+/// recorded (the process dying before the claim rotation), it still
 /// authenticates, sends the same request again, gets the same bundle, and the
-/// hand-off completes then, once.
+/// rotation completes then, once.
 #[tokio::test]
-async fn s1_a_handoff_holder_whose_response_was_lost_is_answered_and_handed_off_once() {
+async fn s1_a_bootstrap_holder_whose_response_was_lost_is_answered_and_handed_off_once() {
     let ts = open_test_store().await;
     let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
     community(&ts).await;
-    let holder = handoff_holder(&deps).await;
+    let holder = bootstrap_holder(&deps).await;
 
     CRASH_AT
         .scope(Stage::AnswerRecorded, submit_rollover(&deps, &holder))
@@ -1048,14 +1047,14 @@ async fn s1_a_handoff_holder_whose_response_was_lost_is_answered_and_handed_off_
         .await
         .unwrap()
         .expect("the holder keeps its entry until its answer is handed over");
-    assert!(entry.handoff.is_some(), "its marker unexercised");
-    assert_eq!(rollover_rows(&ts).await.len(), 1, "the hand-off is owed");
+    assert!(entry.is_unclaimed(), "its bootstrap entry unclaimed");
+    assert_eq!(rollover_rows(&ts).await.len(), 1, "the claim is owed");
     let (_, _, row) = provision_row(&ts).await;
     let armored = row["sealed"]["answer"]["armored"]
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(handoff_rows(&ts, "success").await, 0);
+    assert_eq!(claim_rows(&ts, "success").await, 0);
 
     let output = submit_rollover(&deps, &holder).await.expect("answered");
     assert_eq!(output.armored, armored, "the recorded bundle");
@@ -1064,7 +1063,7 @@ async fn s1_a_handoff_holder_whose_response_was_lost_is_answered_and_handed_off_
         .await
         .unwrap()
         .expect("the successor is written");
-    assert!(successor.handoff.is_none());
+    assert_eq!(successor.claim_by, None);
     assert!(
         crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
             .await
@@ -1073,7 +1072,7 @@ async fn s1_a_handoff_holder_whose_response_was_lost_is_answered_and_handed_off_
         "the holder's entry is consumed"
     );
     assert!(rollover_rows(&ts).await.is_empty());
-    assert_eq!(handoff_rows(&ts, "success").await, 1);
+    assert_eq!(claim_rows(&ts, "success").await, 1);
 
     // Nothing is owed any more: the reconciler changes nothing.
     let later = crate::clock::now_secs() + 10 * super::rollover::ROLLOVER_GRACE_SECS;
@@ -1081,19 +1080,19 @@ async fn s1_a_handoff_holder_whose_response_was_lost_is_answered_and_handed_off_
         super::rollover::settle_pending(&deps, later).await.unwrap(),
         0
     );
-    assert_eq!(handoff_rows(&ts, "success").await, 1, "once");
+    assert_eq!(claim_rows(&ts, "success").await, 1, "once");
     assert_eq!(webvh_dids(&ts).await.len(), 1);
 }
 
 /// S1: dying between the admin's registration and the seal leaves the
-/// hand-off holder its entry (nothing was written for the successor), so the
-/// same request is answered and hands off then.
+/// bootstrap holder its entry (nothing was written for the successor), so the
+/// same request is answered and claimed then.
 #[tokio::test]
-async fn s1_a_handoff_holder_keeps_its_entry_until_the_answer_is_recorded() {
+async fn s1_a_bootstrap_holder_keeps_its_entry_until_the_answer_is_recorded() {
     let ts = open_test_store().await;
     let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
     community(&ts).await;
-    let holder = handoff_holder(&deps).await;
+    let holder = bootstrap_holder(&deps).await;
 
     CRASH_AT
         .scope(Stage::Sealed, submit_rollover(&deps, &holder))
@@ -1104,7 +1103,7 @@ async fn s1_a_handoff_holder_keeps_its_entry_until_the_answer_is_recorded() {
         crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
             .await
             .unwrap()
-            .is_some_and(|e| e.handoff.is_some())
+            .is_some_and(|e| e.is_unclaimed())
     );
     assert!(
         rollover_rows(&ts).await.is_empty(),
@@ -1124,7 +1123,7 @@ async fn s1_a_handoff_holder_keeps_its_entry_until_the_answer_is_recorded() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(handoff_rows(&ts, "success").await, 1);
+    assert_eq!(claim_rows(&ts, "success").await, 1);
 }
 
 /// L1: a rollover owed after the answer is retried by the reconciler from
@@ -1135,7 +1134,7 @@ async fn l1_a_failed_rollover_is_retried_from_its_record() {
     let ts = open_test_store().await;
     let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
     community(&ts).await;
-    let holder = handoff_holder(&deps).await;
+    let holder = bootstrap_holder(&deps).await;
 
     CRASH_AT
         .scope(Stage::AnswerRecorded, submit_rollover(&deps, &holder))
@@ -1156,7 +1155,7 @@ async fn l1_a_failed_rollover_is_retried_from_its_record() {
         0
     );
 
-    // A successor the marker does not admit: the attempt fails, is alerted
+    // A successor the bootstrap entry does not admit: the attempt fails, is alerted
     // and recorded, and the holder keeps its entry.
     let mut bad = good.clone();
     bad["handoff"]["capabilities"] = json!(["persona-holder"]);
@@ -1207,10 +1206,10 @@ async fn l1_a_failed_rollover_is_retried_from_its_record() {
             .unwrap()
             .is_some()
     );
-    assert_eq!(handoff_rows(&ts, "success").await, 1);
+    assert_eq!(claim_rows(&ts, "success").await, 1);
 }
 
-/// L1: a non-hand-off rollover (a holder entry without expiry) left owed by
+/// L1: a retirement rollover (a holder entry without a claim window) left owed by
 /// a process that died after the answer is performed by the reconciler after
 /// its grace: the holder is retired.
 #[tokio::test]
@@ -1230,7 +1229,7 @@ async fn l1_an_owed_retirement_is_performed_after_its_grace() {
     let owed: Value = serde_json::from_slice(&rows[0].1).unwrap();
     assert!(
         owed.get("handoff").is_none(),
-        "a retirement, not a hand-off"
+        "a retirement, not a claim rotation"
     );
     let recorded_at = owed["recordedAt"].as_i64().unwrap();
     assert!(
@@ -1258,8 +1257,8 @@ async fn l1_an_owed_retirement_is_performed_after_its_grace() {
 // ---------------------------------------------------------------------------
 // The #3388 review: the creation lock keyed per holder and context (S1),
 // absence read at the DID's own resolution URL too (L1), a rollover that can
-// never succeed dropped once (L2), and a rollover bound to the marker it was
-// checked against (L3).
+// never succeed dropped once (L2), and a rollover bound to the bootstrap entry
+// it was checked against (L3).
 // ---------------------------------------------------------------------------
 
 /// S1: a provisioning waiting on its host holds the creation lock of its own
@@ -1364,15 +1363,15 @@ fn l1_3388_the_resolution_url_is_derived_from_the_did() {
     assert!(crate::webvh_host::did_log_url("did:key:z6Mk").is_err());
 }
 
-/// L2: a hand-off whose entry has expired can never be exercised. The
+/// L2: a claim whose bootstrap entry has lapsed can never be made. The
 /// reconciler alerts and audits it once, drops the row, and writes nothing:
 /// no successor, no second attempt.
 #[tokio::test]
-async fn l2_3388_an_expired_handoff_is_dropped_once_not_retried() {
+async fn l2_3388_a_lapsed_claim_is_dropped_once_not_retried() {
     let ts = open_test_store().await;
     let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
     community(&ts).await;
-    let holder = handoff_holder(&deps).await;
+    let holder = bootstrap_holder(&deps).await;
 
     CRASH_AT
         .scope(Stage::AnswerRecorded, submit_rollover(&deps, &holder))
@@ -1388,7 +1387,7 @@ async fn l2_3388_an_expired_handoff_is_dropped_once_not_retried() {
         .await
         .unwrap()
         .unwrap();
-    entry.expires_at = Some(1);
+    entry.claim_by = Some(1);
     vti_common::acl::store_acl_entry(&ts.acl_ks, &entry)
         .await
         .unwrap();
@@ -1399,7 +1398,7 @@ async fn l2_3388_an_expired_handoff_is_dropped_once_not_retried() {
         0
     );
     assert!(rollover_rows(&ts).await.is_empty(), "dropped, not retried");
-    assert_eq!(handoff_rows(&ts, "failure").await, 1, "audited once");
+    assert_eq!(claim_rows(&ts, "failure").await, 1, "audited once");
     assert!(
         crate::acl::get_acl_entry(&ts.acl_ks, &admin_did)
             .await
@@ -1413,41 +1412,44 @@ async fn l2_3388_an_expired_handoff_is_dropped_once_not_retried() {
             .unwrap(),
         0
     );
-    assert_eq!(handoff_rows(&ts, "failure").await, 1, "no second alert");
+    assert_eq!(claim_rows(&ts, "failure").await, 1, "no second alert");
 }
 
-/// L2: the granter's recorded authority lapsing is terminal too, and so is
-/// it for the pure rule; a live marker is not.
+/// L2: for the pure rule, a claim window past its deadline is terminal; a
+/// live one is not, and an entry with none is not a claim at all.
 #[tokio::test]
-async fn l2_3388_a_lapsed_granter_bound_is_never_exercisable() {
+async fn l2_3388_a_lapsed_claim_window_is_never_exercisable() {
     let ts = open_test_store().await;
     let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
     community(&ts).await;
-    let holder = handoff_holder(&deps).await;
+    let holder = bootstrap_holder(&deps).await;
     let mut entry = crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
         .await
         .unwrap()
         .unwrap();
-    let binding = super::rollover::HandOffBinding::of(&entry).expect("marked");
+    let binding = super::rollover::ClaimBinding::of(&entry).expect("unclaimed");
     let now = vti_common::auth::session::now_epoch();
     assert!(super::rollover::never_exercisable(&entry, Some(&binding), now).is_none());
-    entry.handoff.as_mut().unwrap().bound.expires_at = Some(now - 1);
+    entry.claim_by = Some(now - 1);
     assert!(
         super::rollover::never_exercisable(&entry, Some(&binding), now)
             .unwrap()
-            .contains("granter")
+            .contains("lapsed")
     );
+    entry.claim_by = None;
+    assert!(super::rollover::ClaimBinding::of(&entry).is_none());
+    assert!(super::rollover::never_exercisable(&entry, Some(&binding), now).is_none());
 }
 
-/// L3: the rollover row names the marker it was checked against, and a row
-/// whose holder now carries another marker — a later re-grant of the same
-/// DID — never exercises it: dropped, the new grant left alone.
+/// L3: the rollover row names the bootstrap entry it was checked against, and
+/// a row whose holder now holds another — a later re-grant of the same DID —
+/// never claims it: dropped, the new grant left alone.
 #[tokio::test]
 async fn l3_3388_a_rollover_never_exercises_a_later_regrant() {
     let ts = open_test_store().await;
     let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
     community(&ts).await;
-    let holder = handoff_holder(&deps).await;
+    let holder = bootstrap_holder(&deps).await;
 
     CRASH_AT
         .scope(Stage::AnswerRecorded, submit_rollover(&deps, &holder))
@@ -1461,21 +1463,19 @@ async fn l3_3388_a_rollover_never_exercises_a_later_regrant() {
         .await
         .unwrap()
         .unwrap();
-    let marker = entry.handoff.clone().unwrap();
     assert_eq!(
         owed["marker"],
         json!({
-            "grantedBy": marker.granted_by,
-            "grantedAt": marker.granted_at,
+            "grantedBy": entry.created_by,
+            "grantedAt": entry.created_at,
             "entryCreatedAt": entry.created_at,
         }),
-        "bound to the marker checked before the seal"
+        "bound to the bootstrap entry checked before the seal"
     );
 
-    // The holder DID re-granted since, under a marker set later.
+    // The holder DID re-granted since, as a bootstrap entry written later.
     let mut regrant = entry.clone();
     regrant.created_at += 30;
-    regrant.handoff.as_mut().unwrap().granted_at += 30;
     vti_common::acl::store_acl_entry(&ts.acl_ks, &regrant)
         .await
         .unwrap();
@@ -1490,7 +1490,7 @@ async fn l3_3388_a_rollover_never_exercises_a_later_regrant() {
         .await
         .unwrap()
         .expect("the later grant is untouched");
-    assert_eq!(kept.handoff, regrant.handoff);
+    assert_eq!(kept.claim_by, regrant.claim_by);
     assert_eq!(kept.created_at, regrant.created_at);
     assert!(
         crate::acl::get_acl_entry(&ts.acl_ks, &admin_did)
@@ -1498,5 +1498,5 @@ async fn l3_3388_a_rollover_never_exercises_a_later_regrant() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(handoff_rows(&ts, "success").await, 0);
+    assert_eq!(claim_rows(&ts, "success").await, 0);
 }

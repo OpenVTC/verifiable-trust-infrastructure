@@ -1181,7 +1181,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::acl::grant::v0_2::Payload,
                 specs::acl::grant::v0_2::Response,
-                v0_2::grant_payload(&acl_entry_v0_2(), Some("onboarding"), false),
+                v0_2::grant_payload(&acl_entry_v0_2(), Some("onboarding")),
                 json!({ "entry": acl_entry_v0_2() })
             ),
         ),

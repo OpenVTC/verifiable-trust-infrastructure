@@ -1135,6 +1135,18 @@ pub async fn delete_context(
         webs_ks: ks.webs,
     };
     let contents = collect_subtree_resources(stores, acl_ks, did_templates_ks, &to_delete).await?;
+    // Deleting a context removes or narrows the entries acting in it: an
+    // unclaimed bootstrap entry does that to no other subject (VTI-ACL-053).
+    super::acl::refuse_if_unclaimed_for_others(
+        acl_ks,
+        auth,
+        contents
+            .acl_entries_removed
+            .iter()
+            .chain(&contents.acl_entries_updated)
+            .map(String::as_str),
+    )
+    .await?;
     let holds = NotEmpty {
         sub_contexts: to_delete.len() - 1,
         keys: contents.keys.len(),
@@ -3371,11 +3383,10 @@ mod tests {
             presentation_rooms: None,
             presentation_room_until: Default::default(),
             presentation_lifetime_secs: None,
-            handoff: None,
+            claim_by: None,
             purposes: Default::default(),
             attestation_grants: Vec::new(),
             entry_id: Some(vti_common::acl::new_entry_id()),
-            handoff_bounds: Vec::new(),
         };
         vti_common::acl::store_acl_entry(acl_ks, &entry)
             .await

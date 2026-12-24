@@ -103,7 +103,7 @@ pnm acl list --context vtc --direction any     # check
 
 The grant lasts only while the administrator entry that wrote it is live and still holds
 `sign-attestation` for the community's identity (VTI-ACL-112): it follows that entry
-through a key rotation or a hand-off rollover, but once that entry expires or is removed
+through a key rotation, but once that entry expires or is removed
 the grant is no longer honoured — even if the same DID is enrolled again — until an
 administrator holding the capability states it anew. Stating a grant the entry still
 carries keeps it unchanged, so restoring one takes two writes:

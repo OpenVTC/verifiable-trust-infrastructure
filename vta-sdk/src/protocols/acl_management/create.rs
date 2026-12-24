@@ -59,18 +59,14 @@ impl CreateAclBody {
     }
 }
 
-/// The member of the `org.openvtc` namespace in an `acl/grant/0.1`
+/// The member of the `org.openvtc` namespace in an `acl/grant`
 /// **payload's** `ext` (not its entry's) — `ext["org.openvtc"].handoffRollover`
-/// — that asks the maintainer to treat the grant as the caller's hand-off rollover
-/// (VTI-ACL-054 – VTI-ACL-057, VTI-CLT-017): write the entry as the caller's
-/// one successor, bounded by the marker rather than by the caller's own
-/// expiry, and remove the caller's marked entry in the same step.
-///
-/// Explicit rather than inferred from the marker (VTI-ACL-058): a marked
-/// caller's ordinary grant stays an ordinary grant, and a rollover asked of an
-/// unmarked caller is refused rather than quietly run as a grant. The
-/// successor's expiry is the granter's recorded one, so the entry must not
-/// carry its own `expiresAt`.
+/// — that asked the maintainer to run the one-time hand-off rollover. The
+/// hand-off is withdrawn (VTI-ACL-054 – VTI-ACL-058, VTI-CLT-017): a bootstrap
+/// entry carries a claim deadline (`claimBy`, VTI-CLT-014) and its subject
+/// rotates it with `acl/swap-key` (VTI-CLT-025). Kept only so the maintainer
+/// can recognise an old client's request and refuse it by name, rather than
+/// run it as an ordinary grant.
 pub const HANDOFF_ROLLOVER_EXT_MEMBER: &str = "handoffRollover";
 
 /// The `ext` namespace [`HANDOFF_ROLLOVER_EXT_MEMBER`] lives in. Payload `ext`
@@ -78,8 +74,8 @@ pub const HANDOFF_ROLLOVER_EXT_MEMBER: &str = "handoffRollover";
 /// the member sits inside the namespace object, as `replaceIdentity` does.
 pub const OPENVTC_EXT_NAMESPACE: &str = "org.openvtc";
 
-/// Whether a grant payload's `ext` asks for the hand-off rollover. Anything but
-/// a boolean is an error: this member removes the caller's own entry.
+/// Whether a grant payload's `ext` asks for the withdrawn hand-off rollover, for
+/// the maintainer to refuse it. Anything but a boolean is an error.
 pub fn handoff_rollover_from_ext(ext: Option<&Value>) -> Result<bool, String> {
     match ext
         .and_then(|e| e.get(OPENVTC_EXT_NAMESPACE))
@@ -91,19 +87,6 @@ pub fn handoff_rollover_from_ext(ext: Option<&Value>) -> Result<bool, String> {
             "`ext[\"{OPENVTC_EXT_NAMESPACE}\"].{HANDOFF_ROLLOVER_EXT_MEMBER}` must be a \
              boolean, found {v}"
         )),
-    }
-}
-
-impl CreateAclBody {
-    /// A grant that exercises the caller's hand-off marker onto `entry`'s
-    /// subject ([`HANDOFF_ROLLOVER_EXT_MEMBER`]).
-    pub fn handoff_rollover(entry: AclEntry) -> Self {
-        Self {
-            ext: Some(serde_json::json!({
-                OPENVTC_EXT_NAMESPACE: { HANDOFF_ROLLOVER_EXT_MEMBER: true }
-            })),
-            ..Self::new(entry)
-        }
     }
 }
 
@@ -190,23 +173,22 @@ pub struct CreateAclResultBody {
     /// one nobody can verify.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
-    /// The entry carries an unexercised one-time hand-off marker
-    /// (VTI-ACL-054).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub handoff: bool,
+    /// The entry's bootstrap claim deadline (`claimBy`, VTI-CLT-014), Unix-epoch
+    /// seconds, while its subject has not yet rotated it with `acl/swap-key`.
+    #[serde(default, rename = "claimBy", skip_serializing_if = "Option::is_none")]
+    pub claim_by: Option<u64>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The rollover request conforms to the published `acl/grant/0.1` schema
-    /// (whose `ext` keys must be reverse-domain names) and reads back as one.
+    /// An old client's rollover request is still recognised, so the maintainer
+    /// can refuse it by name (VTI-ACL-054 – 058 withdrawn).
     #[test]
     fn handoff_rollover_flag_is_recognised() {
-        let entry = AclEntry::new("did:key:z6MkSuccessor".into(), "admin".into(), Vec::new());
-        let body = serde_json::to_value(CreateAclBody::handoff_rollover(entry)).unwrap();
-        assert_eq!(handoff_rollover_from_ext(body.get("ext")), Ok(true));
+        let ext = serde_json::json!({ "org.openvtc": { "handoffRollover": true } });
+        assert_eq!(handoff_rollover_from_ext(Some(&ext)), Ok(true));
         assert_eq!(handoff_rollover_from_ext(None), Ok(false));
         assert!(
             handoff_rollover_from_ext(Some(&serde_json::json!({
