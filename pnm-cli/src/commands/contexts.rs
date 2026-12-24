@@ -21,12 +21,14 @@ pub(crate) async fn run(
             admin_label,
             admin_expires,
             admin_holder,
+            admin_claim_by,
             admin_handoff,
         } => match resolve_admin_acl_options(
             admin_did,
             admin_label,
             admin_expires.as_deref(),
             admin_holder,
+            admin_claim_by.as_deref(),
             admin_handoff,
         ) {
             Ok(admin) => contexts::cmd_context_create(client, &id, &name, description, admin).await,
@@ -190,21 +192,32 @@ fn resolve_admin_acl_options(
     admin_label: Option<String>,
     admin_expires: Option<&str>,
     admin_holder: bool,
+    admin_claim_by: Option<&str>,
     admin_handoff: bool,
 ) -> Result<contexts::AdminAclOptions, Box<dyn std::error::Error>> {
-    let expires_at = match admin_expires {
-        Some(s) => Some(
-            vta_cli_common::duration::duration_to_expires_at(s)
-                .map_err(|e| format!("--admin-expires: {e}"))?,
-        ),
-        None => None,
+    let (expires_at, claim_by) = vta_cli_common::duration::claim_window(
+        admin_expires,
+        admin_claim_by,
+        admin_handoff,
+        ("--admin-expires", "--admin-claim-by", "--admin-handoff"),
+    )?;
+    // The deprecated `--admin-handoff` moves `--admin-expires` onto the claim
+    // deadline, so the raw duration is the claim's, not the expiry's.
+    let (expires_duration, claim_by_duration) = if admin_handoff {
+        (None, admin_expires.map(str::to_string))
+    } else {
+        (
+            admin_expires.map(str::to_string),
+            admin_claim_by.map(str::to_string),
+        )
     };
     Ok(contexts::AdminAclOptions {
         did: admin_did,
         label: admin_label,
         expires_at,
-        expires_duration: admin_expires.map(str::to_string),
+        expires_duration,
         holder: admin_holder,
-        handoff: admin_handoff,
+        claim_by,
+        claim_by_duration,
     })
 }

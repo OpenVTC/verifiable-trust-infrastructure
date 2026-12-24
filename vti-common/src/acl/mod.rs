@@ -495,7 +495,7 @@ pub enum Capability {
 /// still reach the context the identity belongs to. It is delegated authority
 /// bounded by its **writer** (VTI-ACL-112): the *entry* that wrote it, named by
 /// [`AclEntry::entry_id`] in [`Self::writer_entry`] and followed through that
-/// entry's rotation and hand-off rollover — never the writer's subject. Each use
+/// entry's rotation — never the writer's subject. Each use
 /// re-reads the writing entry and honours the grant only while it is live and
 /// still holds `sign-attestation` for the identity. A grant with no writing
 /// entry ([`Self::writer_entry`] `None`) is never honoured.
@@ -1161,6 +1161,26 @@ pub struct AclEntry {
     /// this default).
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// Bootstrap claim deadline (`claimBy`, VTI-ACL-002, VTI-CLT-014), in
+    /// Unix-epoch seconds: the instant by which the subject must rotate the
+    /// entry onto an identifier its client minted (`acl/swap-key`,
+    /// VTI-CLT-025). Distinct from [`Self::expires_at`], the grant's
+    /// steady-state life, which the rotation preserves; the rotation clears
+    /// this (VTI-CLT-029).
+    ///
+    /// While it is set the entry writes no entry for any other subject
+    /// (VTI-ACL-053), and past it, uncleared, the entry confers nothing
+    /// (VTI-ACL-004) — a lapse, not a revocation (VTI-ACL-083). Set only by the
+    /// writer at creation; no update moves or clears it. `None` on an entry
+    /// with no claim window: one already rotated, one written before this
+    /// field existed, or one its writer decided will not rotate.
+    #[serde(
+        default,
+        rename = "claimBy",
+        alias = "claim_by",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub claim_by: Option<u64>,
     /// Consumer kind: Companion (user-driven) vs Service (headless). New in
     /// M1 (vault-credential-manager design). `#[serde(default)]` ⇒ pre-M1
     /// rows deserialise as `Service { Daemon }`.
@@ -1237,14 +1257,6 @@ pub struct AclEntry {
     /// `acl/_shared/0.1/acl-entry#allowedKeys`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_keys: Option<BTreeSet<String>>,
-    /// One-time hand-off marker (VTI-ACL-054). `Some` lets this entry's
-    /// subject roll over, once and while the entry is live, to a successor
-    /// bounded by [`HandOff::bound`] instead of by this entry's own expiry.
-    ///
-    /// Set only by the granter at creation; no update or rotation writes or
-    /// carries it. Rows written before this field existed have no marker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<HandOff>,
     /// What this entry's subject may use the content it reads **for**
     /// (VTI-ACL-100 – 110): `any`, or a non-empty list. Checked on every
     /// purpose-bound operation (VTI-ACL-102), through [`PurposeScope::admit`].
@@ -1291,8 +1303,7 @@ pub struct AclEntry {
     pub attestation_grants: Vec<AttestationGrant>,
     /// This entry's identity as a **writer** (VTI-ACL-112): assigned when the
     /// entry is created, carried unchanged through its rotation (VTI-ACL-052
-    /// item 1) and to the successor a hand-off rollover writes (VTI-ACL-054 –
-    /// 056), and never given to any other entry. A grant names its writer by
+    /// item 1), and never given to any other entry. A grant names its writer by
     /// this, never by subject, so an entry removed and its subject enrolled
     /// again is a different writer, and the removed entry's grants stay dead.
     /// An entry renewed after it expired takes a new one for the same reason.
@@ -1301,55 +1312,11 @@ pub struct AclEntry {
     /// until the boot migration ([`bind_attestation_grant_writers`]) assigns it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
-    /// The authority recorded with each hand-off marker this entry's line has
-    /// rolled over through (VTI-ACL-055), oldest first. A rollover's successor
-    /// carries its predecessor's bounds and the marker's own; a rotation
-    /// carries them unchanged. A grant this entry wrote, or its predecessor
-    /// wrote, is honoured only while every bound would itself hold
-    /// `sign-attestation` for the identity (VTI-ACL-112): the successor never
-    /// confers more than the authority that wrote the grant. Empty on an entry
-    /// no rollover wrote.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub handoff_bounds: Vec<HandOffBound>,
 }
 
 /// A fresh, never-reused [`AclEntry::entry_id`].
 pub fn new_entry_id() -> String {
     uuid::Uuid::new_v4().to_string()
-}
-
-/// A granter's one-time hand-off decision, recorded on the entry it marks
-/// (VTI-ACL-054).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HandOff {
-    /// The granter that set the marker.
-    pub granted_by: String,
-    /// Unix-epoch seconds at which the marker was set.
-    pub granted_at: u64,
-    /// The granter's authority when the marker was set. A successor may not
-    /// exceed it on any axis (VTI-ACL-055).
-    pub bound: HandOffBound,
-}
-
-/// The granter's authority as it stood when a hand-off was marked: the role and
-/// act scope it acted with, and its stored entry's narrowing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HandOffBound {
-    pub role: Role,
-    /// Read like [`AclEntry::allowed_contexts`]: empty is unrestricted for an
-    /// admin.
-    #[serde(default)]
-    pub allowed_contexts: Vec<String>,
-    #[serde(default)]
-    pub capabilities: Vec<Capability>,
-    #[serde(default)]
-    pub approve_scope: ApproveScope,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_keys: Option<BTreeSet<String>>,
-    /// The granter's expiry. `None` only when the granter's entry was
-    /// permanent.
-    #[serde(default)]
-    pub expires_at: Option<u64>,
 }
 
 impl AclEntry {
@@ -1370,6 +1337,7 @@ impl AclEntry {
             created_at: crate::auth::session::now_epoch(),
             created_by: created_by.into(),
             expires_at: None,
+            claim_by: None,
             kind: ConsumerKind::default(),
             capabilities: Vec::new(),
             device: None,
@@ -1378,14 +1346,12 @@ impl AclEntry {
             step_up_require: None,
             approve_scope: ApproveScope::None,
             allowed_keys: None,
-            handoff: None,
             purposes: PurposeScope::Any,
             presentation_rooms: None,
             presentation_room_until: BTreeMap::new(),
             presentation_lifetime_secs: None,
             attestation_grants: Vec::new(),
             entry_id: Some(new_entry_id()),
-            handoff_bounds: Vec::new(),
         }
     }
 
@@ -1450,16 +1416,32 @@ impl AclEntry {
         self
     }
 
-    /// Set the one-time hand-off marker (VTI-ACL-054).
-    pub fn with_handoff(mut self, handoff: Option<HandOff>) -> Self {
-        self.handoff = handoff;
-        self
-    }
-
     /// Set the optional expiry (unix seconds). `None` is permanent.
     pub fn with_expires_at(mut self, expires_at: Option<u64>) -> Self {
         self.expires_at = expires_at;
         self
+    }
+
+    /// Set the bootstrap claim deadline (`claimBy`, VTI-CLT-014), unix
+    /// seconds. `None` is an entry with no claim window.
+    pub fn with_claim_by(mut self, claim_by: Option<u64>) -> Self {
+        self.claim_by = claim_by;
+        self
+    }
+
+    /// Whether this entry is an unclaimed bootstrap entry: it still carries a
+    /// `claimBy` deadline its subject has not cleared by rotation
+    /// (VTI-CLT-014, VTI-CLT-025). Such an entry writes no entry for any
+    /// subject but its own (VTI-ACL-053).
+    pub fn is_unclaimed(&self) -> bool {
+        self.claim_by.is_some()
+    }
+
+    /// Whether this entry has lapsed at its `claimBy` deadline without being
+    /// rotated (VTI-ACL-004). A lapse is a removal, not a revocation
+    /// (VTI-ACL-083): it leaves no revocation record.
+    pub fn is_past_claim_by(&self, now_unix: u64) -> bool {
+        self.claim_by.is_some_and(|deadline| now_unix >= deadline)
     }
 
     /// Set the consumer kind (Companion vs Service).
@@ -1543,13 +1525,19 @@ impl AclEntry {
         self
     }
 
-    /// Returns true if this entry has passed its configured `expires_at`.
-    /// Permanent entries (no `expires_at`) never expire.
+    /// Returns true if this entry confers no authority at `now_unix` because
+    /// of its time bounds (VTI-ACL-004): it has passed its `expires_at`, or it
+    /// is an unrotated bootstrap entry past its `claimBy` deadline. Permanent
+    /// entries (no `expires_at`, no `claimBy`) never expire.
+    ///
+    /// Every authorization decision reads this, so the claim deadline is
+    /// evaluated at each decision and not only when a session is established.
     pub fn is_expired(&self, now_unix: u64) -> bool {
-        match self.expires_at {
+        let past_expiry = match self.expires_at {
             Some(deadline) => now_unix >= deadline,
             None => false,
-        }
+        };
+        past_expiry || self.is_past_claim_by(now_unix)
     }
 
     /// Strong validator string suitable for the `ETag` response
@@ -1608,7 +1596,7 @@ pub async fn get_acl_entry_with_bytes(
 
 /// Replace the entry for `old_did` with `successor` in one atomic step, only if
 /// `old_did`'s row still holds exactly `expected` and `successor.did` has no
-/// entry — a rotation (VTI-CLT-025) or a hand-off rollover (VTI-ACL-056).
+/// entry — a rotation (VTI-CLT-025).
 ///
 /// Refused with [`AppError::SubjectRevoked`] where `successor.did` holds a
 /// revocation record its entry would reach (VTI-ACL-086); the record is
@@ -2122,6 +2110,135 @@ pub async fn state_purposes_on_every_entry(acl: &KeyspaceHandle) -> Result<usize
     Ok(rewritten)
 }
 
+/// What [`migrate_handoff_entries`] changed, for the boot log and audit trail.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HandOffMigration {
+    /// Entries that carried an unexercised hand-off marker, now bootstrap
+    /// entries: `(subject, claimBy, expiresAt)` as written.
+    pub claimed: Vec<(String, Option<u64>, Option<u64>)>,
+    /// Entries a hand-off rollover wrote, whose recorded hand-off bounds were
+    /// dropped (their subjects).
+    pub bounds_dropped: Vec<String>,
+    /// `sign-attestation` grants written by such an entry, settled as having
+    /// no writing entry: never honoured until stated anew (VTI-ACL-112).
+    pub grants_unbound: Vec<UnboundGrant>,
+}
+
+/// Move stored entries off the withdrawn hand-off (VTI-ACL-054 – 058) onto
+/// the bootstrap claim deadline that replaced it (`claimBy`, VTI-CLT-014), at
+/// boot, before the node serves anything. Idempotent: a row with neither
+/// legacy member is left alone, and a rewritten row has neither.
+///
+/// 1. **An unexercised hand-off marker** (`handoff`) becomes a claim window.
+///    The marked entry's own expiry was its hand-off deadline, so it becomes
+///    `claimBy`; and the expiry the marker allowed the successor — the
+///    granter's, recorded with the marker, `None` for a permanent granter —
+///    becomes the entry's `expiresAt`, which the rotation keeps. Rotating
+///    with `acl/swap-key` before the deadline therefore leaves what the
+///    rollover would have: the same subject's authority, for the granter's
+///    life, on a key the client minted. Where the granter's recorded expiry
+///    falls at or before the deadline the entry keeps its own expiry and
+///    takes no claim window, so nothing outlives the granter. An entry with
+///    no expiry of its own (none was ever written) is left without a window.
+///    The entry is no wider than before: until it rotates it writes for
+///    nobody else (VTI-ACL-053), and unrotated it lapses where it would have
+///    expired.
+/// 2. **A rollover successor's recorded bounds** (`handoff_bounds`) are
+///    dropped. They capped the `sign-attestation` grants the line wrote at the
+///    marker's authority; rather than keep honouring them under a rule that no
+///    longer exists, every grant written by such an entry is settled as
+///    having no writing entry, never honoured until a party holding the
+///    capability states it anew — the safe direction (VTI-ACL-112).
+///
+/// Each write is conditional on the row being exactly what was read.
+pub async fn migrate_handoff_entries(acl: &KeyspaceHandle) -> Result<HandOffMigration, AppError> {
+    let mut report = HandOffMigration::default();
+    let rows = acl.prefix_iter_raw("acl:").await?;
+
+    // The writer ids of entries a rollover wrote: grants they wrote are
+    // settled as unbound wherever they are stored.
+    let mut bounded_writers: BTreeSet<String> = BTreeSet::new();
+    for (_, raw) in &rows {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) else {
+            continue;
+        };
+        let has_bounds = value
+            .get("handoff_bounds")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|b| !b.is_empty());
+        if has_bounds && let Some(id) = value.get("entry_id").and_then(serde_json::Value::as_str) {
+            bounded_writers.insert(id.to_string());
+        }
+    }
+
+    let mut rewritten = false;
+    for (key, raw) in rows {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue; // `list_acl_entries` warns about an unreadable row
+        };
+        let marker = value.get("handoff").filter(|m| !m.is_null()).cloned();
+        let had_bounds = value
+            .get("handoff_bounds")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|b| !b.is_empty());
+        let legacy_member = value.get("handoff").is_some() || value.get("handoff_bounds").is_some();
+        let Ok(mut entry) = serde_json::from_value::<AclEntry>(value) else {
+            continue;
+        };
+        let mut unbound = Vec::new();
+        for grant in entry.attestation_grants.iter_mut() {
+            if let Some(writer) = grant.writer_entry.as_deref()
+                && bounded_writers.contains(writer)
+            {
+                grant.writer_entry = None;
+                grant.writer_unbound = true;
+                unbound.push(UnboundGrant {
+                    grantee: entry.did.clone(),
+                    did: grant.did.clone(),
+                    granted_by: grant.granted_by.clone(),
+                    reason: "its writer was written by a withdrawn hand-off rollover, whose \
+                             bounds no longer apply",
+                });
+            }
+        }
+        let mut claimed = None;
+        if let Some(marker) = marker
+            && entry.claim_by.is_none()
+            && let Some(deadline) = entry.expires_at
+        {
+            let granter_expiry = marker
+                .get("bound")
+                .and_then(|b| b.get("expires_at"))
+                .and_then(serde_json::Value::as_u64);
+            if granter_expiry.is_none_or(|g| g > deadline) {
+                entry.claim_by = Some(deadline);
+                entry.expires_at = granter_expiry;
+            }
+            claimed = Some((entry.did.clone(), entry.claim_by, entry.expires_at));
+        }
+        if !legacy_member && unbound.is_empty() {
+            continue;
+        }
+        // Re-serialising drops both legacy members: the type no longer has them.
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key, &entry)?;
+        if acl.apply_batch(batch).await?.is_applied() {
+            rewritten = true;
+            report.claimed.extend(claimed);
+            if had_bounds {
+                report.bounds_dropped.push(entry.did.clone());
+            }
+            report.grants_unbound.extend(unbound);
+        }
+    }
+    if rewritten {
+        crate::integrity::reseal_if_active().await?;
+    }
+    Ok(report)
+}
+
 /// A legacy `sign-attestation` grant the boot migration could not bind to a
 /// writing entry: never honoured until a party holding the capability states
 /// it anew (VTI-ACL-112).
@@ -2159,7 +2276,7 @@ pub struct GrantWriterMigration {
 ///    the entry stored under that subject only when that entry can be the one
 ///    that wrote it: it is live, it is not the grantee itself, and it was
 ///    created strictly before the grant was written. Anything else — no entry
-///    under that subject (a writer since removed, rotated, rolled over, or an
+///    under that subject (a writer since removed, rotated, or an
 ///    offline writer), an expired one, or one created at or after the grant
 ///    (the subject removed and enrolled again, a different entry) — settles the
 ///    grant as having **no writing entry**, and it is never honoured until a
@@ -4988,6 +5105,182 @@ mod tests {
         let entry: AclEntry = serde_json::from_str(legacy).expect("legacy shape must deserialize");
         assert_eq!(entry.did, "did:key:zLegacy");
         assert!(entry.expires_at.is_none(), "default to permanent");
+    }
+
+    /// VTI-ACL-002: a row written before `claimBy` existed reads with none,
+    /// and the member round-trips under exactly the name `claimBy`.
+    #[test]
+    fn vti_acl_002_claim_by_defaults_to_none_and_round_trips_as_claim_by() {
+        let legacy = r#"{
+            "did": "did:key:zLegacy", "role": "admin", "allowed_contexts": [],
+            "created_at": 1700000000, "created_by": "did:key:zSetup"
+        }"#;
+        let entry: AclEntry = serde_json::from_str(legacy).unwrap();
+        assert!(entry.claim_by.is_none() && !entry.is_unclaimed());
+        let v = serde_json::to_value(&entry).unwrap();
+        assert!(v.get("claimBy").is_none(), "absent stays absent: {v}");
+
+        let entry = entry.with_claim_by(Some(1_800_000_000));
+        let v = serde_json::to_value(&entry).unwrap();
+        assert_eq!(v["claimBy"], 1_800_000_000);
+        assert!(v.get("claim_by").is_none(), "one spelling only: {v}");
+        let back: AclEntry = serde_json::from_value(v).unwrap();
+        assert_eq!(back.claim_by, Some(1_800_000_000));
+    }
+
+    /// VTI-ACL-004, VTI-CLT-014: an unrotated bootstrap entry past `claimBy`
+    /// confers nothing, though its `expiresAt` is later or absent; before the
+    /// deadline it is live, and an entry with no `claimBy` is unaffected.
+    #[test]
+    fn vti_acl_004_an_unrotated_entry_past_claim_by_has_lapsed() {
+        let entry = sample_entry("did:key:zBoot", Role::Admin)
+            .with_claim_by(Some(100))
+            .with_expires_at(Some(10_000));
+        assert!(!entry.is_expired(99), "live before the claim deadline");
+        assert!(entry.is_expired(100), "lapsed at the claim deadline");
+        assert!(entry.is_past_claim_by(100));
+
+        let permanent = sample_entry("did:key:zBoot", Role::Admin).with_claim_by(Some(100));
+        assert!(
+            permanent.is_expired(100),
+            "a permanent bootstrap entry lapses at claimBy too"
+        );
+
+        let rotated = sample_entry("did:key:zLong", Role::Admin).with_expires_at(Some(10_000));
+        assert!(!rotated.is_expired(100), "no claimBy, no lapse");
+        assert!(rotated.is_expired(10_000), "expiresAt still holds");
+    }
+
+    /// A stored row with an unexercised hand-off marker (VTI-ACL-054, withdrawn)
+    /// becomes a bootstrap entry: its own expiry, the hand-off deadline, is
+    /// its `claimBy`, and the expiry the marker allowed its successor is its
+    /// `expiresAt`. A rollover successor's bounds are dropped, and the grants
+    /// it wrote are never honoured again until stated anew. Idempotent.
+    #[tokio::test]
+    async fn vti_clt_014_stored_hand_off_entries_migrate_to_claim_by() {
+        let (store, _dir) = temp_store();
+        let acl = store.keyspace("acl").unwrap();
+        let raw = |v: serde_json::Value| serde_json::to_vec(&v).unwrap();
+        let row = |did: &str, extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "did": did, "role": "admin", "allowed_contexts": ["ctx"],
+                "created_at": 1_700_000_000u64, "created_by": "did:key:zGranter",
+                "entry_id": format!("id-{did}"),
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let bound = |expires: serde_json::Value| {
+            serde_json::json!({ "granted_by": "did:key:zGranter", "granted_at": 1, "bound": {
+                "role": "admin", "allowed_contexts": [], "capabilities": [],
+                "approve_scope": "none", "expires_at": expires } })
+        };
+        // A marked entry whose granter is permanent.
+        acl.insert_raw(
+            "acl:did:key:zMarked",
+            raw(row(
+                "did:key:zMarked",
+                serde_json::json!({"expires_at": 2_000_000_000u64, "handoff": bound(serde_json::Value::Null)}),
+            )),
+        )
+        .await
+        .unwrap();
+        // A marked entry whose granter expires before the deadline.
+        acl.insert_raw(
+            "acl:did:key:zShort",
+            raw(row(
+                "did:key:zShort",
+                serde_json::json!({"expires_at": 2_000_000_000u64, "handoff": bound(serde_json::json!(1_900_000_000u64))}),
+            )),
+        )
+        .await
+        .unwrap();
+        // A rollover successor, and a grantee holding a grant it wrote.
+        acl.insert_raw(
+            "acl:did:key:zSuccessor",
+            raw(row(
+                "did:key:zSuccessor",
+                serde_json::json!({"handoff_bounds": [bound(serde_json::Value::Null)["bound"].clone()]}),
+            )),
+        )
+        .await
+        .unwrap();
+        let mut grantee = AclEntry::new("did:key:zApp", Role::Initiator, "did:key:zSuccessor");
+        let mut grant = AttestationGrant::new("did:webvh:Qm:a.example", "did:key:zSuccessor");
+        grant.writer_entry = Some("id-did:key:zSuccessor".into());
+        grant.writer_unbound = false;
+        grantee.attestation_grants = vec![grant];
+        store_acl_entry(&acl, &grantee).await.unwrap();
+        // An ordinary row, untouched.
+        let plain = AclEntry::new("did:key:zPlain", Role::Admin, "x");
+        store_acl_entry(&acl, &plain).await.unwrap();
+        let plain_bytes = acl.get_raw("acl:did:key:zPlain").await.unwrap();
+
+        let report = migrate_handoff_entries(&acl).await.unwrap();
+
+        let marked = get_acl_entry(&acl, "did:key:zMarked")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            marked.claim_by,
+            Some(2_000_000_000),
+            "deadline becomes claimBy"
+        );
+        assert_eq!(marked.expires_at, None, "the granter's life, permanent");
+        let short = get_acl_entry(&acl, "did:key:zShort")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(short.claim_by, None, "nothing outlives the granter");
+        assert_eq!(short.expires_at, Some(2_000_000_000));
+        for did in ["did:key:zMarked", "did:key:zShort", "did:key:zSuccessor"] {
+            let v: serde_json::Value =
+                serde_json::from_slice(&acl.get_raw(acl_key(did)).await.unwrap().unwrap()).unwrap();
+            assert!(
+                v.get("handoff").is_none() && v.get("handoff_bounds").is_none(),
+                "{v}"
+            );
+        }
+        let app = get_acl_entry(&acl, "did:key:zApp").await.unwrap().unwrap();
+        assert!(app.attestation_grants[0].writer_entry.is_none());
+        assert!(app.attestation_grants[0].writer_unbound);
+        assert_eq!(report.claimed.len(), 2);
+        assert_eq!(
+            report.bounds_dropped,
+            vec!["did:key:zSuccessor".to_string()]
+        );
+        assert_eq!(report.grants_unbound.len(), 1);
+        assert_eq!(
+            acl.get_raw("acl:did:key:zPlain").await.unwrap(),
+            plain_bytes,
+            "a row with no legacy member is not rewritten"
+        );
+
+        let again = migrate_handoff_entries(&acl).await.unwrap();
+        assert_eq!(again, HandOffMigration::default(), "idempotent");
+    }
+
+    /// VTI-ACL-004: `check_acl` refuses an entry past its claim deadline at
+    /// every decision, not only when a session is established.
+    #[tokio::test]
+    async fn vti_acl_004_check_acl_refuses_an_entry_past_claim_by() {
+        let (store, _dir) = temp_store();
+        let acl = store.keyspace("acl").unwrap();
+        let lapsed = sample_entry("did:key:zLapsed", Role::Admin).with_claim_by(Some(1));
+        store_acl_entry(&acl, &lapsed).await.unwrap();
+        assert!(check_acl(&acl, "did:key:zLapsed").await.is_err());
+        assert!(check_acl_entry(&acl, "did:key:zLapsed").await.is_err());
+
+        let pending =
+            sample_entry("did:key:zPending", Role::Admin).with_claim_by(Some(now_epoch() + 3600));
+        store_acl_entry(&acl, &pending).await.unwrap();
+        assert_eq!(
+            check_acl(&acl, "did:key:zPending").await.unwrap(),
+            Role::Admin
+        );
     }
 
     #[test]

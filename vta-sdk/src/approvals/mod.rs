@@ -116,12 +116,16 @@ pub struct ApprovalRule {
     /// forcing a genuinely second party. Defaults to false; consent only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_requester: Option<bool>,
-    /// Contexts this rule applies in. Empty ⇒ every context.
+    /// Contexts this rule applies in, each with every descendant of it (the
+    /// segment-wise ancestry of [`crate::context_path::is_ancestor_or_self`]).
+    /// Empty ⇒ unscoped.
     ///
-    /// Two rules may name the same `taskType` only if both scope to contexts
-    /// and those scopes are disjoint — otherwise the generated Rego would have
-    /// two complete rules with overlapping guards, which is an evaluation
-    /// error, not a precedence rule. [`validate`] enforces it.
+    /// Several rules may name one `taskType`: at most one unscoped, and no
+    /// context named by two of them. Which one applies in a context is the
+    /// precedence of VTI-APV-001 ([`applicable_rule`]): the rule naming the
+    /// deepest context that is the context itself or an ancestor of it, and
+    /// the unscoped rule only where no scoped rule does. [`validate`] enforces
+    /// the uniqueness that makes that choice unambiguous.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contexts: Vec<String>,
 }
@@ -223,11 +227,32 @@ pub enum ApprovalsError {
         members: usize,
     },
 
+    /// Two unscoped rules for one task type (VTI-APV-009).
     #[error(
-        "two rules name `{task_type}` with overlapping scope: rules for one task type must \
-         either be a single unscoped rule or carry disjoint `contexts`"
+        "two unscoped rules name `{task_type}`: a task type may have one unscoped rule, \
+         beside any number of context-scoped ones"
     )]
     OverlappingRules { task_type: String },
+
+    /// Two rules for one task type both name one context (VTI-APV-009).
+    #[error(
+        "two rules for `{task_type}` both name context `{context}`: a context may be named by \
+         one rule per task type (rules naming nested contexts do not conflict — the deepest \
+         applies)"
+    )]
+    ContextNamedTwice { task_type: String, context: String },
+
+    /// A rule that would hold a revocation for compromise for more than one
+    /// approval (VTI-APV-009, VTI-KEY-182).
+    #[error(
+        "rule for `{task_type}` requires {min_approvals} approvals, but `{task_type}` is a \
+         revocation for compromise, which must never wait on more than one approval \
+         (VTI-KEY-182): use minApprovals = 1 or a reauth rule"
+    )]
+    QuorumOnCompromiseRevocation {
+        task_type: String,
+        min_approvals: u32,
+    },
 
     #[error(
         "`{field}` is a consent-only field and cannot be set on the reauth rule for `{task_type}`"
@@ -264,6 +289,78 @@ fn is_task_type_uri(uri: &str) -> bool {
         && !minor.is_empty()
         && major.bytes().all(|b| b.is_ascii_digit())
         && minor.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Type URI prefix of the revocation for compromise (`vta/dids/keys/revoke`,
+/// every version).
+const COMPROMISE_REVOCATION_PREFIX: &str = "https://trusttasks.org/spec/vta/dids/keys/revoke/";
+
+/// Whether `task_type` is a revocation for compromise, which no rule may hold
+/// for more than one approval (VTI-KEY-182, VTI-APV-009).
+///
+/// Every version of `vta/dids/keys/revoke`, including ones this SDK does not
+/// name yet: a rule written against a newer version is held to the same limit.
+pub fn is_compromise_revocation(task_type: &str) -> bool {
+    task_type
+        .split('#')
+        .next()
+        .is_some_and(|bare| bare.starts_with(COMPROMISE_REVOCATION_PREFIX))
+}
+
+/// The rule that applies to `task_type` in `context` (VTI-APV-001).
+///
+/// A scoped rule applies in each context it names and in every descendant of
+/// one; among the scoped rules that apply, the one naming the **deepest**
+/// context that is `context` itself or an ancestor of it wins. The unscoped
+/// rule applies only where no scoped rule does. A model that passed
+/// [`validate`] makes this unambiguous; on one that did not, the first rule in
+/// order wins a tie.
+///
+/// This is the precedence [`synthesize_rego`] encodes, so it answers what the
+/// node decides (VTI-APV-010).
+pub fn applicable_rule<'a>(
+    rules: &'a [ApprovalRule],
+    task_type: &str,
+    context: &str,
+) -> Option<&'a ApprovalRule> {
+    let mut unscoped = None;
+    let mut deepest: Option<(usize, &ApprovalRule)> = None;
+    for rule in rules.iter().filter(|r| r.task_type == task_type) {
+        if rule.contexts.is_empty() {
+            unscoped = unscoped.or(Some(rule));
+            continue;
+        }
+        let depth = rule
+            .contexts
+            .iter()
+            .filter(|c| crate::context_path::is_ancestor_or_self(c, context))
+            .map(|c| crate::context_path::depth(c))
+            .max();
+        if let Some(depth) = depth
+            && deepest.is_none_or(|(d, _)| depth > d)
+        {
+            deepest = Some((depth, rule));
+        }
+    }
+    deepest.map(|(_, r)| r).or(unscoped)
+}
+
+/// The distinct rules an operation reaching every context in `contexts` must
+/// satisfy: the one [`applicable_rule`] picks in each (VTI-APV-001).
+pub fn applicable_rules<'a>(
+    rules: &'a [ApprovalRule],
+    task_type: &str,
+    contexts: &[&str],
+) -> Vec<&'a ApprovalRule> {
+    let mut out: Vec<&ApprovalRule> = Vec::new();
+    for c in contexts {
+        if let Some(rule) = applicable_rule(rules, task_type, c)
+            && !out.iter().any(|r| std::ptr::eq(*r, rule))
+        {
+            out.push(rule);
+        }
+    }
+    out
 }
 
 /// Validate a complete declarative model.
@@ -326,28 +423,35 @@ pub fn validate(rules: &[ApprovalRule], sets: &ApproverSets) -> Result<(), Appro
                         members: members.len(),
                     });
                 }
+                if min > 1 && is_compromise_revocation(&rule.task_type) {
+                    return Err(ApprovalsError::QuorumOnCompromiseRevocation {
+                        task_type: rule.task_type.clone(),
+                        min_approvals: min,
+                    });
+                }
             }
         }
     }
 
-    // Guards must be mutually exclusive: the generated module uses complete
-    // rules, and two that fire on the same input is an evaluation error rather
-    // than a precedence decision.
+    // VTI-APV-009: one unscoped rule per task type, and no context named by two
+    // rules for it. Nothing else conflicts: an unscoped rule beside scoped ones,
+    // and scoped rules naming nested contexts, are resolved by the precedence of
+    // VTI-APV-001 ([`applicable_rule`]), which these two conditions keep
+    // unambiguous — and which keeps the synthesized guards mutually exclusive.
     for (i, rule) in rules.iter().enumerate() {
         for other in &rules[i + 1..] {
             if other.task_type != rule.task_type {
                 continue;
             }
-            let disjoint = !rule.contexts.is_empty()
-                && !other.contexts.is_empty()
-                && rule
-                    .contexts
-                    .iter()
-                    .collect::<BTreeSet<_>>()
-                    .is_disjoint(&other.contexts.iter().collect::<BTreeSet<_>>());
-            if !disjoint {
+            if rule.contexts.is_empty() && other.contexts.is_empty() {
                 return Err(ApprovalsError::OverlappingRules {
                     task_type: rule.task_type.clone(),
+                });
+            }
+            if let Some(context) = rule.contexts.iter().find(|c| other.contexts.contains(c)) {
+                return Err(ApprovalsError::ContextNamedTwice {
+                    task_type: rule.task_type.clone(),
+                    context: context.clone(),
                 });
             }
         }
@@ -391,12 +495,38 @@ const GENERATED_HEADER: &str = "\
 # change behaviour: change the rules instead.
 ";
 
+/// Name of the helper the generated module defines when a rule is scoped:
+/// whether `input.contextId` is the given context or a descendant of it.
+const IN_CONTEXT: &str = "vti_in_context";
+
+/// The helper's definition: segment-aware ancestry (`acme` covers `acme/eng`,
+/// never `acme-evil`), as [`crate::context_path::is_ancestor_or_self`] decides
+/// it.
+const IN_CONTEXT_DEF: &str = "\
+vti_in_context(c) if input.contextId == c
+
+vti_in_context(c) if startswith(input.contextId, concat(\"\", [c, \"/\"]))
+";
+
 /// Render `rules` as a `vta.policy` Rego module.
 ///
-/// One complete `decision` rule per entry, each guarded on
-/// `input.request.typeUri` (and `input.contextId` when the rule is scoped), so
-/// the module is *undefined* — it abstains — for every task it does not name,
-/// letting the permissive baseline underneath decide.
+/// One complete `decision` rule per entry — one body per context a scoped
+/// entry names — each guarded on `input.request.typeUri`, so the module is
+/// *undefined* — it abstains — for every task it does not name, letting the
+/// permissive baseline underneath decide.
+///
+/// The guards encode VTI-APV-001, the precedence [`applicable_rule`] states: a
+/// scoped body fires in its context and every descendant, except where a
+/// deeper context named by another rule for the task also contains the input's;
+/// the unscoped rule fires only outside every context a scoped rule names. On a
+/// model that passed [`validate`] at most one body fires for any input, so the
+/// complete rules never conflict.
+///
+/// A module whose rules are all unscoped is byte-identical to the one earlier
+/// releases generated; one with a scoped rule is not (it once matched the named
+/// contexts exactly), so a client older than this one has its row refused until
+/// it is regenerated, and a stored row is re-derived at boot
+/// (`vta_policy::approvals::resynthesize_stale_module`).
 ///
 /// **Deterministic**: same rules in, byte-identical module out. That is what
 /// makes the server's re-derive-and-compare check meaningful.
@@ -404,18 +534,16 @@ pub fn synthesize_rego(rules: &[ApprovalRule]) -> String {
     let mut out = String::from("package vta.policy\n\nimport rego.v1\n\n");
     out.push_str(GENERATED_HEADER);
 
+    if rules.iter().any(|r| !r.contexts.is_empty()) {
+        out.push('\n');
+        out.push_str(IN_CONTEXT_DEF);
+    }
+
+    let in_context = |c: &str| format!("{IN_CONTEXT}({})", rego_string(c));
+
     for rule in rules {
         out.push('\n');
         let guard_type = format!("input.request.typeUri == {}", rego_string(&rule.task_type));
-        let guard_ctx = (!rule.contexts.is_empty()).then(|| {
-            let set = rule
-                .contexts
-                .iter()
-                .map(|c| rego_string(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("input.contextId in {{{set}}}")
-        });
 
         let head = match rule.requires {
             Requires::Reauth => "decision := {\n\t\"decision\": \"requireStepUp\",\n}".to_string(),
@@ -429,9 +557,42 @@ pub fn synthesize_rego(rules: &[ApprovalRule]) -> String {
             ),
         };
 
-        match guard_ctx {
-            None => out.push_str(&format!("{head} if {guard_type}\n")),
-            Some(ctx) => out.push_str(&format!("{head} if {{\n\t{guard_type}\n\t{ctx}\n}}\n")),
+        // Contexts named by the *other* rules for this task type, ordered so
+        // the output is deterministic.
+        let others: BTreeSet<&str> = rules
+            .iter()
+            .filter(|r| r.task_type == rule.task_type && !std::ptr::eq(*r, rule))
+            .flat_map(|r| r.contexts.iter().map(String::as_str))
+            .collect();
+
+        if rule.contexts.is_empty() {
+            if others.is_empty() {
+                out.push_str(&format!("{head} if {guard_type}\n"));
+            } else {
+                let mut body = format!("{head} if {{\n\t{guard_type}\n");
+                for c in &others {
+                    body.push_str(&format!("\tnot {}\n", in_context(c)));
+                }
+                body.push_str("}\n");
+                out.push_str(&body);
+            }
+            continue;
+        }
+
+        let own: BTreeSet<&str> = rule.contexts.iter().map(String::as_str).collect();
+        for (i, c) in own.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let mut body = format!("{head} if {{\n\t{guard_type}\n\t{}\n", in_context(c));
+            for deeper in others
+                .iter()
+                .filter(|d| **d != *c && crate::context_path::is_ancestor_or_self(c, d))
+            {
+                body.push_str(&format!("\tnot {}\n", in_context(deeper)));
+            }
+            body.push_str("}\n");
+            out.push_str(&body);
         }
     }
 
@@ -481,7 +642,39 @@ mod tests {
             "\t\"requireConsent\": {\"approverSet\": \"webvh-approvers\", \"minApprovals\": 1, \
              \"excludeRequester\": true},\n"
         ));
-        assert!(rego.contains("\tinput.contextId in {\"openvtc\"}\n}"));
+        assert!(rego.contains(
+            "\tinput.request.typeUri == \"https://trusttasks.org/spec/vta/webvh/dids/update/1.0\"\n\
+             \tvti_in_context(\"openvtc\")\n}"
+        ));
+        assert!(rego.contains(IN_CONTEXT_DEF));
+    }
+
+    /// A module of unscoped rules alone is what earlier releases generated, so
+    /// a row written by an older client still byte-compares.
+    #[test]
+    fn an_unscoped_only_module_is_unchanged_from_earlier_releases() {
+        let rego = synthesize_rego(&[ApprovalRule::reauth(ACL_GRANT)]);
+        assert!(!rego.contains(IN_CONTEXT));
+        assert!(rego.ends_with(
+            "\ndecision := {\n\t\"decision\": \"requireStepUp\",\n} if input.request.typeUri == \
+             \"https://trusttasks.org/spec/acl/grant/0.3\"\n"
+        ));
+    }
+
+    /// VTI-APV-001: the unscoped rule abstains inside every scoped context, and
+    /// a scoped rule abstains inside a deeper context another rule names.
+    #[test]
+    fn vti_apv_001_guards_encode_the_deepest_scope() {
+        let mut outer = ApprovalRule::reauth(ACL_GRANT);
+        outer.contexts = vec!["acme".into()];
+        let mut inner = ApprovalRule::consent(ACL_GRANT, "ops");
+        inner.contexts = vec!["acme/eng".into()];
+        let rego = synthesize_rego(&[ApprovalRule::reauth(ACL_GRANT), outer, inner]);
+        assert!(
+            rego.contains("\tnot vti_in_context(\"acme\")\n\tnot vti_in_context(\"acme/eng\")\n}")
+        );
+        assert!(rego.contains("\tvti_in_context(\"acme\")\n\tnot vti_in_context(\"acme/eng\")\n}"));
+        assert!(rego.contains("\tvti_in_context(\"acme/eng\")\n}"));
     }
 
     /// An approver-set name is operator-supplied text that lands inside a Rego
@@ -572,15 +765,102 @@ mod tests {
             Err(ApprovalsError::OverlappingRules { .. })
         ));
 
-        // Scoped but overlapping.
+        // Two rules naming one context (VTI-APV-009).
         let mut a = ApprovalRule::reauth(ACL_GRANT);
         a.contexts = vec!["x".into(), "y".into()];
         let mut b = ApprovalRule::reauth(ACL_GRANT);
         b.contexts = vec!["y".into()];
-        assert!(matches!(
+        assert_eq!(
             validate(&[a, b], &ApproverSets::new()),
-            Err(ApprovalsError::OverlappingRules { .. })
-        ));
+            Err(ApprovalsError::ContextNamedTwice {
+                task_type: ACL_GRANT.into(),
+                context: "y".into(),
+            })
+        );
+    }
+
+    /// VTI-APV-009: an unscoped rule beside a scoped one, and scoped rules
+    /// naming nested contexts, do not conflict — VTI-APV-001 decides.
+    #[test]
+    fn vti_apv_009_unscoped_beside_scoped_and_nested_scopes_are_allowed() {
+        let mut scoped = ApprovalRule::consent(ACL_GRANT, "ops");
+        scoped.contexts = vec!["acme".into()];
+        let mut nested = ApprovalRule::reauth(ACL_GRANT);
+        nested.contexts = vec!["acme/eng".into()];
+        assert_eq!(
+            validate(
+                &[ApprovalRule::reauth(ACL_GRANT), scoped, nested],
+                &sets("ops", &["did:key:a"])
+            ),
+            Ok(())
+        );
+    }
+
+    /// VTI-APV-009, VTI-KEY-182: a rule holding a revocation for compromise for
+    /// a second approval is refused when written; one approval is not.
+    #[test]
+    fn vti_key_182_a_quorum_on_a_compromise_revocation_is_refused() {
+        let ops = sets("ops", &["did:key:a", "did:key:b"]);
+        for version in ["1.3", "1.5", "9.0"] {
+            let uri = format!("https://trusttasks.org/spec/vta/dids/keys/revoke/{version}");
+            let mut rule = ApprovalRule::consent(&uri, "ops");
+            rule.min_approvals = Some(2);
+            rule.contexts = vec!["acme".into()];
+            assert_eq!(
+                validate(&[rule.clone()], &ops),
+                Err(ApprovalsError::QuorumOnCompromiseRevocation {
+                    task_type: uri.clone(),
+                    min_approvals: 2,
+                })
+            );
+            rule.min_approvals = Some(1);
+            assert_eq!(validate(&[rule], &ops), Ok(()));
+            assert_eq!(validate(&[ApprovalRule::reauth(&uri)], &ops), Ok(()));
+        }
+        // Retire is not a revocation for compromise.
+        let mut retire = ApprovalRule::consent(
+            "https://trusttasks.org/spec/vta/dids/keys/retire/1.5",
+            "ops",
+        );
+        retire.min_approvals = Some(2);
+        assert_eq!(validate(&[retire], &ops), Ok(()));
+    }
+
+    /// VTI-APV-001: descendants are covered, segment-wise; the deepest scope
+    /// wins; the unscoped rule applies only where no scoped one does.
+    #[test]
+    fn vti_apv_001_the_deepest_applicable_scope_wins() {
+        let unscoped = ApprovalRule::reauth(ACL_GRANT);
+        let mut outer = ApprovalRule::consent(ACL_GRANT, "outer");
+        outer.contexts = vec!["acme".into(), "globex".into()];
+        let mut inner = ApprovalRule::consent(ACL_GRANT, "inner");
+        inner.contexts = vec!["acme/eng".into()];
+        let rules = [unscoped.clone(), outer.clone(), inner.clone()];
+        let set_of =
+            |ctx: &str| applicable_rule(&rules, ACL_GRANT, ctx).map(|r| r.approver_set.clone());
+        assert_eq!(set_of("acme"), Some(Some("outer".into())));
+        assert_eq!(set_of("acme/ops"), Some(Some("outer".into())));
+        assert_eq!(set_of("globex/a/b"), Some(Some("outer".into())));
+        assert_eq!(set_of("acme/eng"), Some(Some("inner".into())));
+        assert_eq!(set_of("acme/eng/team-a"), Some(Some("inner".into())));
+        // Segment-aware: `acme` does not cover `acme-evil`.
+        assert_eq!(set_of("acme-evil"), Some(None));
+        assert_eq!(set_of("default"), Some(None));
+        assert!(applicable_rule(&rules, WEBVH_UPDATE, "acme").is_none());
+        // Order of the rules does not matter.
+        let reversed = [inner, outer, unscoped];
+        assert_eq!(
+            applicable_rule(&reversed, ACL_GRANT, "acme/eng/x")
+                .and_then(|r| r.approver_set.clone()),
+            Some("inner".into())
+        );
+        // An operation reaching several contexts meets the rule of each.
+        let each = applicable_rules(&rules, ACL_GRANT, &["acme/eng", "acme/ops", "other"]);
+        assert_eq!(each.len(), 3);
+        assert_eq!(
+            applicable_rules(&rules, ACL_GRANT, &["acme", "acme/x"]).len(),
+            1
+        );
     }
 
     #[test]

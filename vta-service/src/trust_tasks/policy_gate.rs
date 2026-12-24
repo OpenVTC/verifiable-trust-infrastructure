@@ -364,29 +364,145 @@ async fn evaluate(
         policy::build_policy_input(type_uri, payload, &auth.did, &auth.acr, &auth.amr, class);
     input.request.subject = task_subject(state, auth, type_uri, payload).await;
 
-    // Compiled once per change to the policy keyspace, not per task (#2623).
-    let policies = match state
-        .policy_cache
-        .active_for_context(&state.policy_ks, &input.context_id)
-        .await
-    {
-        Ok(p) => p,
+    // VTI-APV-001: an operation that reaches several contexts must satisfy the
+    // rule that applies in each, so it is decided once per context it reaches
+    // and the answers combined ([`combine_per_context`]). One that reaches
+    // every context or none (VTI-APV-006) is decided in every context: never as
+    // `default` alone, which only the unscoped rule governs.
+    let reached = match contexts_to_decide(state, &policy::input::reach_of(payload), &input).await {
+        Ok(r) => r,
         Err(e) => {
-            tracing::error!(error = %e, type_uri, "policy load failed — denying (fail-closed)");
+            tracing::error!(error = %e, type_uri, "context listing failed — denying (fail-closed)");
             return Evaluated::Unavailable;
         }
     };
 
+    let mut evaluations = Vec::with_capacity(reached.len());
+    for context in reached {
+        let mut input = input.clone();
+        input.context_id = context;
+        // Compiled once per change to the policy keyspace, not per task (#2623).
+        let policies = match state
+            .policy_cache
+            .active_for_context(&state.policy_ks, &input.context_id)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(error = %e, type_uri, "policy load failed — denying (fail-closed)");
+                return Evaluated::Unavailable;
+            }
+        };
+        evaluations.push((policies, input));
+    }
+
     // On the blocking pool: evaluation is synchronous, CPU-bound and allowed up
     // to `POLICY_EVAL_TIME_LIMIT` per policy (twice for a `GATED_AS` URI), and on
     // an executor thread one slow policy stalled unrelated requests (#2623).
-    match tokio::task::spawn_blocking(move || decide_with_extended(&policies, &input)).await {
+    match tokio::task::spawn_blocking(move || {
+        combine_per_context(
+            evaluations
+                .iter()
+                .map(|(policies, input)| decide_with_extended(policies, input))
+                .collect(),
+        )
+    })
+    .await
+    {
         Ok(decision) => Evaluated::Decided(decision),
         Err(e) => {
             tracing::error!(error = %e, type_uri, "policy evaluation panicked — denying (fail-closed)");
             Evaluated::Unavailable
         }
     }
+}
+
+/// The contexts an operation reaching `reach` is decided in (VTI-APV-001).
+///
+/// Each context it names. Where it reaches every context or none
+/// ([`policy::input::OperationReach::node_wide`]), every context of the node,
+/// every context an approval rule names, any it names itself, and the input's
+/// own (`default` when it names none) — so a scoped rule that would apply in
+/// any context applies to it, as does the unscoped rule.
+async fn contexts_to_decide(
+    state: &AppState,
+    reach: &policy::input::OperationReach,
+    input: &policy::PolicyInput,
+) -> Result<Vec<String>, AppError> {
+    if !reach.node_wide() {
+        return Ok(reach.contexts.clone());
+    }
+    let mut out = vec![input.context_id.clone()];
+    let mut push = |c: String| {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    };
+    for c in &reach.contexts {
+        push(c.clone());
+    }
+    for record in crate::contexts::list_contexts(&state.contexts_ks).await? {
+        push(record.id);
+    }
+    for rule in crate::policy::approvals::load(&state.policy_ks)
+        .await?
+        .rules
+    {
+        for c in rule.contexts {
+            push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// One decision for an operation decided once per context it reaches
+/// (VTI-APV-001: it must satisfy the rule that applies in each).
+///
+/// A `deny` anywhere denies. Otherwise the strictest answer wins — a step-up
+/// satisfies every context asking for one, and a consent requirement asked for
+/// by every context that asks for consent satisfies them all. Two contexts
+/// asking for **different** consent (another approver set, threshold or
+/// exclusion) cannot both be met by the one grant a consent ceremony yields, so
+/// the operation is denied with an explanation rather than held for one of
+/// them: an approval of the one would carry it through the other's rule.
+/// `decisions` is never empty; an empty list is denied (fail closed).
+pub(crate) fn combine_per_context(
+    decisions: Vec<policy::PolicyDecision>,
+) -> policy::PolicyDecision {
+    if let Some(denied) = decisions.iter().find(|d| d.decision == Disposition::Deny) {
+        return denied.clone();
+    }
+    let key = |rc: &Option<RequireConsent>| {
+        rc.as_ref().map(|rc| {
+            (
+                rc.approver_set.clone(),
+                rc.min_approvals,
+                rc.exclude_requester,
+            )
+        })
+    };
+    let mut consents = decisions
+        .iter()
+        .filter(|d| d.decision == Disposition::RequireConsent)
+        .map(|d| key(&d.require_consent));
+    if let Some(first) = consents.next()
+        && consents.any(|k| k != first)
+    {
+        return policy::PolicyDecision::default_deny(
+            "the operation reaches contexts whose approval rules require different consent, \
+             which one approval cannot satisfy (VTI-APV-001); submit it once per context",
+        );
+    }
+    decisions
+        .into_iter()
+        .reduce(|a, b| {
+            if strictness(b.decision) > strictness(a.decision) {
+                b
+            } else {
+                a
+            }
+        })
+        .unwrap_or_else(|| policy::PolicyDecision::default_deny("no policy decision was reached"))
 }
 
 /// The gate proper: one decision, no transport.
@@ -628,11 +744,42 @@ async fn consent_gate(
     //   3. **Data.** The state the effects were computed against, and the
     //      executor's own preconditions.
     match consent::consume_grant(&state.task_consent_ks, &auth.did, type_uri, &digest, now).await {
-        Ok(Some(grant)) => {
+        Ok(Some(mut grant)) => {
             // The grant is consumed by now — single-use is single-use, even when
             // we go on to refuse. Re-submitting mints a fresh request, and the
             // approver is asked again against the world as it now is.
+            //
+            // VTI-APV-006: an approval counts only from a party whose approve
+            // authority, as it stands now, covers where the operation reaches.
+            // Approvals from any other are dropped here, so the threshold check
+            // below names them as no longer permitted.
+            let reach = grant
+                .approval_reach
+                .clone()
+                .unwrap_or_else(consent::ApprovalReach::everything);
+            let mut with_authority = Vec::with_capacity(grant.approvers.len());
+            for approver in &grant.approvers {
+                if holds_approve_authority(state, approver, &reach, now).await {
+                    with_authority.push(approver.clone());
+                }
+            }
+            let without: Vec<String> = grant
+                .approvers
+                .iter()
+                .filter(|a| !with_authority.contains(a))
+                .cloned()
+                .collect();
+            grant.approvers = with_authority;
             if let Err(why) = approvals_still_authorize(&require, &members, &grant, &auth.did) {
+                let why = if without.is_empty() {
+                    why
+                } else {
+                    format!(
+                        "{why} Approve authority no longer covers where the operation reaches \
+                         for: {} (VTI-APV-006).",
+                        without.join(", ")
+                    )
+                };
                 crate::audit::record_consent(
                     &state.audit_sink,
                     "consent.consumed",
@@ -776,6 +923,15 @@ async fn consent_gate(
 
     let min_approvals = require.min_approvals.max(1);
 
+    // VTI-APV-006: where the operation reaches — the contexts its payload names
+    // and the context its plan acts under — and so the approve authority each
+    // approver must hold. One that reaches every context or none, or creates or
+    // widens unrestricted scope, needs approve scope `all`.
+    let reach = approval_reach(
+        &policy::input::reach_of(payload),
+        subject_context.as_deref(),
+    );
+
     // Fail fast on an *unsatisfiable* elevation. When the requester can't
     // self-authorize the subject context, the only way this task ever executes
     // is for enough approvers to CONFER that context. If fewer than
@@ -822,6 +978,44 @@ async fn consent_gate(
         }
     }
 
+    // Fail fast where too few members of the set hold that authority: no
+    // number of approvals could carry the task, so asking would only waste
+    // the approvers' attention (VTI-APV-009's reasoning, at request time).
+    let mut able = 0u32;
+    for member in &members {
+        if !(require.exclude_requester && member == &auth.did)
+            && holds_approve_authority(state, member, &reach, now).await
+        {
+            able += 1;
+        }
+    }
+    if able < min_approvals {
+        crate::audit::record_consent(
+            &state.audit_sink,
+            "consent.required",
+            &auth.did,
+            type_uri,
+            "denied:approve_scope_insufficient",
+            Some(&format!(
+                "reach={}; approverSet={}; able={able}/{min_approvals}",
+                describe_reach(&reach),
+                require.approver_set
+            )),
+        )
+        .await;
+        return Some(GateReject::Reason(RejectReason::PermissionDenied {
+            reason: format!(
+                "this task reaches {}, and only {able} of the required {min_approvals} member(s) \
+                 of approver set `{}` can approve it: a member must hold approve authority \
+                 covering it (VTI-APV-006), and must not be a requester the rule excludes. \
+                 Grant the approvers an approve scope covering it{}.",
+                describe_reach(&reach),
+                require.approver_set,
+                if reach.all { " (`all`)" } else { "" },
+            ),
+        }));
+    }
+
     // Reuse the pending request — and so the challenge, and so the digest the
     // approver is being asked to sign — but only while it still describes the
     // world. If the state moved under it, the effects it was minted with are no
@@ -835,7 +1029,11 @@ async fn consent_gate(
     // already outstanding. Only a new question is pushed — see below.
     let mut newly_raised = true;
     let pending = match existing {
-        Some(p) if p.state_pin == state_pin && p.guards == guards => {
+        Some(p)
+            if p.state_pin == state_pin
+                && p.guards == guards
+                && p.approval_reach.as_ref() == Some(&reach) =>
+        {
             newly_raised = false;
             tracing::info!(
                 consent_diag = true,
@@ -876,6 +1074,7 @@ async fn consent_gate(
                 &guards,
                 &subject_context,
                 requester_authorized,
+                &reach,
             )
             .await
             {
@@ -896,6 +1095,7 @@ async fn consent_gate(
                 &guards,
                 &subject_context,
                 requester_authorized,
+                &reach,
             )
             .await
             {
@@ -1000,6 +1200,49 @@ async fn consent_gate(
     }))
 }
 
+/// The approve authority an operation reaching `reach` — and acting under
+/// `subject_context`, where its plan names one — asks of its approvers
+/// (VTI-APV-006).
+pub(crate) fn approval_reach(
+    reach: &policy::input::OperationReach,
+    subject_context: Option<&str>,
+) -> consent::ApprovalReach {
+    let mut contexts = reach.contexts.clone();
+    if let Some(c) = subject_context
+        && !contexts.iter().any(|x| x == c)
+    {
+        contexts.push(c.to_string());
+    }
+    let all = reach.unrestricted || contexts.is_empty();
+    consent::ApprovalReach { contexts, all }
+}
+
+/// How an approval reach reads in a refusal or an audit row.
+fn describe_reach(reach: &consent::ApprovalReach) -> String {
+    if reach.all {
+        "every context of the node".to_string()
+    } else {
+        format!("context(s) {}", reach.contexts.join(", "))
+    }
+}
+
+/// Whether `approver` holds, now, approve authority covering `reach`
+/// (VTI-APV-006), by its live, unexpired ACL entry. A DID without one holds
+/// none.
+pub(crate) async fn holds_approve_authority(
+    state: &AppState,
+    approver: &str,
+    reach: &consent::ApprovalReach,
+    now: u64,
+) -> bool {
+    match crate::acl::get_acl_entry(&state.acl_ks, approver).await {
+        Ok(Some(entry)) if !entry.is_expired(now) => {
+            crate::operations::acl::acl_entry_can_approve(&entry, reach)
+        }
+        _ => false,
+    }
+}
+
 /// Do the approvals on this grant *still* authorize the task?
 ///
 /// A grant records who approved. It does not record that they are still allowed
@@ -1069,6 +1312,7 @@ async fn mint_pending(
     guards: &super::planner::Guards,
     subject_context: &Option<String>,
     requester_authorized: bool,
+    reach: &consent::ApprovalReach,
 ) -> Result<consent::PendingTaskConsent, vti_common::error::AppError> {
     // 256 bits of entropy. It is both the replay nonce and the digest salt, so
     // guessing it would both replay a decision and unmask the payload.
@@ -1096,6 +1340,7 @@ async fn mint_pending(
         subject_context: subject_context.clone(),
         requester_authorized,
         bound_approver: None,
+        approval_reach: Some(reach.clone()),
         created_at: now,
         expires_at: now + CONSENT_PENDING_TTL_SECS,
     };
@@ -1411,6 +1656,7 @@ mod tests {
     async fn consent_reject_carries_vta_signed_requests() {
         use crate::policy::consent;
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        enrol_approver(&state, "did:key:zApprover").await;
         let auth = crate::test_support::super_admin_claims();
         let d = doc(UNGATED_URI);
 
@@ -1514,6 +1760,7 @@ mod tests {
     #[tokio::test]
     async fn the_consent_request_names_the_origin_that_proposed_the_task() {
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        enrol_approver(&state, "did:key:zApprover").await;
         let auth = crate::test_support::super_admin_claims();
 
         let mut d = doc(UNGATED_URI);
@@ -1552,6 +1799,7 @@ mod tests {
     #[tokio::test]
     async fn a_task_with_no_page_behind_it_carries_no_origin() {
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        enrol_approver(&state, "did:key:zApprover").await;
         let auth = crate::test_support::super_admin_claims();
         let d = doc(UNGATED_URI);
 
@@ -1600,18 +1848,17 @@ mod tests {
         .await
         .unwrap();
 
+        // The only member of the set is the requester, and the policy excludes
+        // them — so there is nobody to ask, and we must not pretend otherwise:
+        // the request is refused as unsatisfiable rather than raised to nobody.
         let outcome = policy_gate(&state, &auth, UNGATED_URI, &d, &mut Vec::new())
             .await
             .unwrap();
-        let body: Value = serde_json::from_slice(&outcome.body).unwrap();
-        let requests = body
-            .pointer("/payload/details/consentRequests")
-            .and_then(Value::as_array)
-            .expect("consentRequests present");
+        let body = String::from_utf8_lossy(&outcome.body).into_owned();
+        assert!(!body.contains("consentRequests"), "{body}");
         assert!(
-            requests.is_empty(),
-            "the only member of the set is the requester, and the policy excludes them — \
-             so there is nobody to ask, and we must not pretend otherwise"
+            body.contains("must not be a requester the rule excludes"),
+            "{body}"
         );
     }
 
@@ -1635,6 +1882,7 @@ mod tests {
         const APPROVER: &str = "did:key:zApprover";
 
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        enrol_approver(&state, "did:key:zApprover").await;
         let auth = crate::test_support::super_admin_claims();
         let d = doc(UNGATED_URI);
 
@@ -1749,6 +1997,7 @@ mod tests {
             state_pin: None,
             guards: Default::default(),
             delegated_contexts: vec![],
+            approval_reach: None,
             granted_at: now,
             expires_at: now + 600,
         };
@@ -1778,6 +2027,7 @@ mod tests {
     async fn a_still_enrolled_approver_carries_the_grant_through() {
         use crate::policy::consent;
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        enrol_approver(&state, "did:key:zApprover").await;
         let auth = crate::test_support::super_admin_claims();
         let d = doc(UNGATED_URI);
 
@@ -1807,6 +2057,7 @@ mod tests {
                 state_pin: None,
                 guards: Default::default(),
                 delegated_contexts: vec![],
+                approval_reach: None,
                 granted_at: now,
                 expires_at: now + 600,
             },
@@ -1853,7 +2104,8 @@ mod tests {
             )
             .await
             .unwrap();
-            // The approver's live ACL entry: demoted to reader, or still admin.
+            // The approver's live ACL entry: demoted to reader, or still admin —
+            // with approve authority over `default`, where the task reaches.
             seed_acl_entry(
                 &state.acl_ks,
                 APPROVER,
@@ -1861,6 +2113,14 @@ mod tests {
                 vec![CTX.into()],
             )
             .await;
+            let mut entry = crate::acl::get_acl_entry(&state.acl_ks, APPROVER)
+                .await
+                .unwrap()
+                .unwrap();
+            entry.approve_scope = vta_sdk::acl::ApproveScope::Contexts(vec!["default".into()]);
+            crate::acl::store_acl_entry(&state.acl_ks, &entry)
+                .await
+                .unwrap();
 
             let now = super::gate_now_secs();
             let digest = consent::payload_digest(UNGATED_URI, &d.payload).unwrap();
@@ -1874,6 +2134,10 @@ mod tests {
                     state_pin: None,
                     guards: Default::default(),
                     delegated_contexts: vec![CTX.into()],
+                    approval_reach: Some(consent::ApprovalReach {
+                        contexts: vec!["default".into()],
+                        all: false,
+                    }),
                     granted_at: now,
                     expires_at: now + 600,
                 },
@@ -1932,6 +2196,7 @@ mod tests {
                 state_pin: None,
                 guards: Default::default(),
                 delegated_contexts: vec![],
+                approval_reach: None,
                 granted_at: now,
                 expires_at: now + 600,
             },
@@ -2005,6 +2270,7 @@ mod tests {
     async fn grant_for_one_task_uri_does_not_authorize_another() {
         use crate::policy::consent;
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        enrol_approver(&state, "did:key:zApprover").await;
         let auth = crate::test_support::super_admin_claims();
 
         let approved = doc(UNGATED_URI);
@@ -2041,6 +2307,7 @@ mod tests {
                 type_uri: UNGATED_URI.into(),
                 approvers: vec!["did:key:zApprover".into()],
                 delegated_contexts: vec![],
+                approval_reach: None,
                 granted_at: now,
                 expires_at: now + 600,
             },
@@ -2075,6 +2342,7 @@ mod tests {
     async fn require_consent_records_pending_then_grant_lets_resubmit_through() {
         use crate::policy::consent;
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        enrol_approver(&state, "did:key:zApprover").await;
         let auth = crate::test_support::super_admin_claims();
         let d = doc(UNGATED_URI);
 
@@ -2120,6 +2388,7 @@ mod tests {
                 type_uri: UNGATED_URI.into(),
                 approvers: vec!["did:key:zApprover".into()],
                 delegated_contexts: vec![],
+                approval_reach: None,
                 granted_at: now,
                 expires_at: now + 600,
             },
@@ -2241,6 +2510,132 @@ mod tests {
 
     /// A `requires: reauth` rule written for 1.0 sends an un-elevated 1.1
     /// request to step-up, and lets an elevated one through.
+    /// VTI-APV-001 at the gate: a rule scoped to `acme` holds a task in a
+    /// descendant of `acme`, and in any one of several contexts a task reaches.
+    #[tokio::test]
+    async fn vti_apv_001_a_scoped_rule_holds_descendants_and_every_context_reached() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let mut rule = vta_sdk::approvals::ApprovalRule::reauth(UNGATED_URI);
+        rule.contexts = vec!["acme".into()];
+        gate_with_rules(&state, &[rule]).await;
+        let mut auth = crate::test_support::super_admin_claims();
+        auth.acr = "aal1".into();
+        let with = |payload: Value| -> TrustTask<Value> {
+            let mut d = doc(UNGATED_URI);
+            d.payload = payload;
+            d
+        };
+        for (payload, held) in [
+            (json!({ "contextId": "acme" }), true),
+            (json!({ "contextId": "acme/eng/team-a" }), true),
+            (json!({ "contexts": ["other", "acme/eng"] }), true),
+            (json!({ "contextId": "other", "contexts": ["acme"] }), true),
+            (json!({ "contextId": "acme-evil" }), false),
+            // VTI-APV-006: naming no context reaches every context, so the rule
+            // scoped to `acme` applies — it is not decided as `default` alone.
+            (json!({}), true),
+            (json!({ "contexts": [] }), true),
+            (
+                json!({ "contextId": "other", "act": { "scope": "all" } }),
+                true,
+            ),
+            (json!({ "contexts": ["other", "default"] }), false),
+        ] {
+            let got = policy_gate(
+                &state,
+                &auth,
+                UNGATED_URI,
+                &with(payload.clone()),
+                &mut Vec::new(),
+            )
+            .await
+            .is_some();
+            assert_eq!(got, held, "{payload}");
+        }
+    }
+
+    /// VTI-APV-006 at the gate: a consent request is raised only where enough
+    /// members hold approve authority covering where the task reaches — approve
+    /// scope `all` where it reaches every context or widens to unrestricted act
+    /// scope — and refused as unsatisfiable otherwise.
+    #[tokio::test]
+    async fn vti_apv_006_approvers_need_approve_authority_over_the_reach() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let auth = crate::test_support::super_admin_claims();
+        {
+            let mut cfg = state.config.write().await;
+            cfg.policy.enforcement = true;
+            cfg.policy
+                .approver_sets
+                .insert("ops".into(), vec!["did:key:zAcmeApprover".into()]);
+        }
+        crate::policy::storage::store_policy(
+            &state.policy_ks,
+            &module("consent", 0, REQUIRE_CONSENT),
+        )
+        .await
+        .unwrap();
+        let mut entry =
+            crate::acl::AclEntry::new("did:key:zAcmeApprover", crate::acl::Role::Monitor, "test");
+        entry.approve_scope = vta_sdk::acl::ApproveScope::Contexts(vec!["acme".into()]);
+        crate::acl::store_acl_entry(&state.acl_ks, &entry)
+            .await
+            .unwrap();
+
+        let outcome_for = |payload: Value| {
+            let state = &state;
+            let auth = &auth;
+            async move {
+                let mut d = doc(UNGATED_URI);
+                d.payload = payload;
+                let o = policy_gate(state, auth, UNGATED_URI, &d, &mut Vec::new())
+                    .await
+                    .expect("held");
+                String::from_utf8_lossy(&o.body).into_owned()
+            }
+        };
+        let raised = outcome_for(json!({ "contextId": "acme/eng" })).await;
+        assert!(raised.contains("consentRequests"), "{raised}");
+        for payload in [
+            json!({ "contextId": "globex" }),
+            json!({ "contexts": ["acme", "globex"] }),
+            json!({}),
+            json!({ "contextId": "acme", "act": { "scope": "all" } }),
+        ] {
+            let refused = outcome_for(payload.clone()).await;
+            assert!(refused.contains("VTI-APV-006"), "{payload}: {refused}");
+            assert!(!refused.contains("consentRequests"), "{payload}: {refused}");
+        }
+    }
+
+    /// VTI-APV-006: the reach recorded for the approvers.
+    #[test]
+    fn vti_apv_006_the_approval_reach() {
+        let reach = |p: Value, subject: Option<&str>| {
+            approval_reach(&crate::policy::input::reach_of(&p), subject)
+        };
+        let r = reach(json!({ "contextId": "a" }), Some("b"));
+        assert_eq!(
+            (r.contexts, r.all),
+            (vec!["a".to_string(), "b".to_string()], false)
+        );
+        let r = reach(json!({ "did": "did:webvh:x" }), Some("b"));
+        assert_eq!((r.contexts, r.all), (vec!["b".to_string()], false));
+        assert!(reach(json!({ "did": "did:webvh:x" }), None).all);
+        assert!(reach(json!({ "contextId": "a", "act": { "scope": "all" } }), None).all);
+    }
+
+    /// Give `did` an ACL entry with no act authority and approve scope `all`:
+    /// a least-privilege approver (VTI-ACL-041) able to approve anywhere
+    /// (VTI-APV-006).
+    async fn enrol_approver(state: &AppState, did: &str) {
+        let mut entry = crate::acl::AclEntry::new(did, crate::acl::Role::Monitor, "test");
+        entry.approve_scope = vta_sdk::acl::ApproveScope::All;
+        crate::acl::store_acl_entry(&state.acl_ks, &entry)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn a_reauth_rule_for_1_0_holds_1_1() {
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
@@ -2360,6 +2755,53 @@ mod tests {
     }
 
     /// The stricter of the two decisions wins, whichever URI produced it.
+    #[test]
+    fn vti_apv_001_each_context_s_rule_must_be_met() {
+        let at = |d: Disposition, set: Option<(&str, u32)>| crate::policy::PolicyDecision {
+            decision: d,
+            mode: None,
+            step_up: None,
+            require_consent: set.map(|(s, n)| RequireConsent {
+                approver_set: s.into(),
+                exclude_requester: false,
+                min_approvals: n,
+            }),
+            ttl_seconds_cap: None,
+            explanation: None,
+        };
+        use Disposition::{Allow, Deny, RequireStepUp};
+        let consent = Disposition::RequireConsent;
+        // The strictest requirement among the contexts.
+        let d = combine_per_context(vec![
+            at(Allow, None),
+            at(RequireStepUp, None),
+            at(consent, Some(("ops", 1))),
+        ]);
+        assert_eq!(d.decision, consent);
+        assert_eq!(d.require_consent.unwrap().approver_set, "ops");
+        // The same consent in two contexts is met by one approval.
+        let d = combine_per_context(vec![
+            at(consent, Some(("ops", 2))),
+            at(consent, Some(("ops", 2))),
+        ]);
+        assert_eq!(d.decision, consent);
+        // Different consent cannot be met by one grant: denied, not held for
+        // one of them.
+        for other in [("eng", 2), ("ops", 1)] {
+            let d = combine_per_context(vec![
+                at(consent, Some(("ops", 2))),
+                at(Allow, None),
+                at(consent, Some(other)),
+            ]);
+            assert_eq!(d.decision, Deny, "{other:?}");
+        }
+        // A deny anywhere denies.
+        let d = combine_per_context(vec![at(RequireStepUp, None), at(Deny, None)]);
+        assert_eq!(d.decision, Deny);
+        assert_eq!(combine_per_context(vec![]).decision, Deny);
+        assert_eq!(combine_per_context(vec![at(Allow, None)]).decision, Allow);
+    }
+
     #[test]
     fn the_stricter_decision_wins() {
         let deny_1_0 = format!(

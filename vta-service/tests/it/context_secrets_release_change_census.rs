@@ -141,9 +141,9 @@ const WRITERS: &[(&str, &str, Rule)] = &[
     ),
     (
         "vta-service/src/operations/acl.rs",
-        "exercise_handoff",
+        "rotate_claim_onto",
         Exempt(
-            "a hand-off never carries the capability (is_carried_by_handoff; prepare_handoff refuses a successor holding it), so no holder's entry is written",
+            "a claim never carries the capability (is_carried_by_handoff; prepare_claim_rotation refuses a successor holding it), so no holder's entry is written",
         ),
     ),
     (
@@ -223,11 +223,6 @@ const WRITERS: &[(&str, &str, Rule)] = &[
         "vta-sweepers/src/acl_sweeper.rs",
         "sweep_expired",
         Exempt("removes expired entries: a removal, and the holder rows go in its batch"),
-    ),
-    (
-        "vta-tee/src/admin_bootstrap.rs",
-        "maybe_bootstrap_admin",
-        Exempt("TEE boot: writes the configured admin, unrestricted, no capability list"),
     ),
 ];
 

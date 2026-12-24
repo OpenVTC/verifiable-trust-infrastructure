@@ -871,7 +871,12 @@ async fn validate_payload(
                     },
                 ));
             }
-            if carries_personal_state(type_uri) || carries_token(type_uri) {
+            // Nor a ballot: the quoted value can be the voter's choice or written answer
+            // (VTI-VOT-100).
+            if carries_personal_state(type_uri)
+                || carries_token(type_uri)
+                || carries_ballot(type_uri)
+            {
                 tracing::info!(type_uri, "payload failed schema validation");
             } else {
                 tracing::info!(type_uri, error = %e, "payload failed schema validation");
@@ -912,6 +917,23 @@ fn carries_personal_state(type_uri: &str) -> bool {
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LIST_0_4
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2
+}
+
+/// Whether a task's request carries a voter's ballot and its response the cast built from it:
+/// `vta/pcs/vote` and `vta/pcs/vote-encrypted`. The engine keeps a cast's hashes and never the
+/// ballot (`vta/pcs/vote` *Retention*), so such a response is never kept for redelivery — it
+/// would hold the ballot, or the tag that finds it on the board, beside the caller — and a
+/// schema error, which quotes the offending value, is not logged. A client whose response was
+/// lost asks again in a new document; the ballot box counts one ballot per tag whatever it is
+/// sent (VTI-VOT-041).
+///
+/// By family rather than by version, so a version served later is covered from its first day.
+fn carries_ballot(type_uri: &str) -> bool {
+    const FAMILIES: [&str; 2] = [
+        "https://trusttasks.org/spec/vta/pcs/vote/",
+        "https://trusttasks.org/spec/vta/pcs/vote-encrypted/",
+    ];
+    FAMILIES.iter().any(|family| type_uri.starts_with(family))
 }
 
 /// Responses that carry a bearer artefact whose task is not classed as
@@ -999,8 +1021,9 @@ pub(crate) fn is_unconditioned(type_uri: &str) -> bool {
 
 /// Whether a successful response to `type_uri` is kept in the
 /// duplicate-execution record for a redelivery: not when its task discloses a
-/// secret (its class), carries a bearer credential ([`BEARER_RESPONSES`]) or
-/// carries personal state ([`carries_personal_state`]). The census in
+/// secret (its class), carries a bearer credential ([`BEARER_RESPONSES`]),
+/// carries personal state ([`carries_personal_state`]) or carries a ballot
+/// ([`carries_ballot`]). The census in
 /// `trust_tasks::response_record_census` holds every dispatched response schema
 /// with a token, secret or code member to this.
 ///
@@ -1020,6 +1043,7 @@ fn records_response(type_uri: &str) -> bool {
     !(discloses_secret
         || BEARER_RESPONSES.contains(&bare)
         || carries_personal_state(bare)
+        || carries_ballot(bare)
         || response_carries_token(bare))
 }
 
@@ -2621,7 +2645,7 @@ async fn dispatch_trust_task_validated(
         // same document again. A duplicate of such a task is absorbed with no
         // body instead. The effect still happened once and the claim still
         // stands, so §7.2 item 11 holds. A member's personal label is not kept
-        // either ([`carries_personal_state`]).
+        // either ([`carries_personal_state`]), nor a ballot ([`carries_ballot`]).
         let recorded = if !records_response(&type_uri) {
             None
         } else {
@@ -7721,64 +7745,73 @@ mod response_coverage {
         assert_eq!(answer["previousSubject"], claims.did.as_str(), "{answer}");
     }
 
-    /// `acl/grant` with `ext["org.openvtc"].handoffRollover` — a hand-off
-    /// marked caller writes its own long-term successor (VTI-CLT-017), which
-    /// outlives the caller's expiring entry and replaces it. This is the step
-    /// `pnm bootstrap connect` takes as the TEE claim DID (#2066).
+    /// `acl/grant` with `ext["org.openvtc.claim-by"]` writes a bootstrap entry
+    /// whose claim deadline reads back on the rendered entry (VTI-CLT-014); a
+    /// grant still asking for the withdrawn hand-off marker, or the withdrawn
+    /// rollover, is refused and writes nothing (VTI-ACL-054 – 058).
     #[tokio::test]
-    async fn acl_grant_handoff_rollover_replaces_the_marked_caller() {
+    async fn acl_grant_writes_claim_by_and_refuses_the_withdrawn_hand_off() {
         let (state, _dir) = build_signing_test_app_state().await;
-        let claims = crate::test_support::super_admin_claims();
-        let now = crate::auth::session::now_epoch();
-        let marked = crate::acl::AclEntry::new(&claims.did, crate::acl::Role::Admin, "test")
-            .with_expires_at(Some(now + 3600))
-            .with_handoff(Some(crate::acl::HandOff {
-                granted_by: "did:key:z6MkFirstBootAuthority".into(),
-                granted_at: now,
-                bound: crate::acl::HandOffBound {
-                    role: crate::acl::Role::Admin,
-                    allowed_contexts: Vec::new(),
-                    capabilities: Vec::new(),
-                    approve_scope: crate::acl::ApproveScope::None,
-                    allowed_keys: None,
-                    expires_at: None,
-                },
-            }));
-        crate::acl::store_acl_entry(&state.acl_ks, &marked)
-            .await
-            .unwrap();
-        let (successor, _vm) = crate::test_support::did_for_seed(0xD2);
+        let vta_did = state.config.read().await.vta_did.clone().expect("vta_did");
+        let claim_by = vta_sdk::tt_time::stamp_secs(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+        );
+        let entry = |subject: &str, ext: Value| {
+            json!({
+                "purposes": {"scope": "any"},
+                "subject": subject, "role": "admin",
+                "act": {"scope": "all"}, "keys": {"scope": "all"},
+                "capabilities": {"scope": "ceiling"},
+                "ext": ext,
+            })
+        };
 
-        ok(
+        let (boot, _vm) = crate::test_support::did_for_seed(0xD3);
+        let answer = ok(
             &state,
             t::TASK_ACL_GRANT_0_3,
-            json!({
-                "entry": {
-                    "purposes": {"scope": "any"},
-                    "subject": successor, "role": "admin",
-                    "act": {"scope": "all"}, "keys": {"scope": "all"},
-                    "capabilities": {"scope": "ceiling"},
-                },
-                "ext": { "org.openvtc": { "handoffRollover": true } },
-            }),
+            json!({ "entry": entry(&boot, json!({ "org.openvtc.claim-by": claim_by })) }),
         )
         .await;
-
-        let written = crate::acl::get_acl_entry(&state.acl_ks, &successor)
+        assert_eq!(
+            answer["entry"]["ext"]["org.openvtc.claim-by"], claim_by,
+            "{answer}"
+        );
+        let stored = crate::acl::get_acl_entry(&state.acl_ks, &boot)
             .await
             .unwrap()
-            .expect("successor written");
-        assert_eq!(
-            written.expires_at, None,
-            "bounded by the marker, not the caller"
-        );
-        assert!(
-            crate::acl::get_acl_entry(&state.acl_ks, &claims.did)
-                .await
-                .unwrap()
-                .is_none(),
-            "the marked entry is removed in the same step"
-        );
+            .expect("written");
+        assert!(stored.is_unclaimed());
+
+        let (marked, _vm) = crate::test_support::did_for_seed(0xD4);
+        for payload in [
+            json!({ "entry": entry(&marked, json!({ "org.openvtc.handoff": true })) }),
+            json!({
+                "entry": entry(&marked, json!({})),
+                "ext": { "org.openvtc": { "handoffRollover": true } },
+            }),
+        ] {
+            let body = signed_body(t::TASK_ACL_GRANT_0_3, &vta_did, payload);
+            let outcome = super::dispatch_trust_task_core(
+                &state,
+                &crate::test_support::super_admin_claims(),
+                &body,
+                transport::TransportConfidentiality::HopByHop,
+            )
+            .await;
+            let doc: Value = serde_json::from_slice(&outcome.body).unwrap();
+            assert_ne!(
+                doc["type"],
+                format!("{}#response", t::TASK_ACL_GRANT_0_3),
+                "refused: {doc}"
+            );
+            assert!(
+                crate::acl::get_acl_entry(&state.acl_ks, &marked)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     /// `services/drain/cancel` — call off a drain before its deadline.

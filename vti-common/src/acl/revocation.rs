@@ -1,8 +1,7 @@
 //! Revocation records (VTI-ACL-083 – VTI-ACL-089).
 //!
 //! Revoking an entry used to delete it and keep nothing, so a revoked key
-//! could be enrolled again — by a grant, a rotation, or as a hand-off's
-//! successor — and the node could not tell it from a key minted a moment
+//! could be enrolled again — by a grant or a rotation — and the node could not tell it from a key minted a moment
 //! earlier (#3248). A revocation now writes a record in the same store batch
 //! that removes the entry, and every write that would give the subject an
 //! entry reaching the revoked scope is refused with
@@ -23,9 +22,11 @@
 //! # Which removals are revocations
 //!
 //! Only the revoke operation's (the online `acl` delete and the offline
-//! `vta acl delete`). A rollover or rotation moves the grant to an identifier
+//! `vta acl delete`). A rotation moves the grant to an identifier
 //! the holder chose; an expiry, a context deletion, or a writer undoing its
-//! own incomplete write withdraws nothing anyone decided to withdraw. Those
+//! own incomplete write withdraws nothing anyone decided to withdraw, and
+//! neither does the lapse of an unrotated bootstrap entry at its `claimBy`
+//! deadline (VTI-ACL-083). Those
 //! keep calling [`super::delete_acl_entry_if_unchanged`] and write no record.
 //!
 //! # Storage
@@ -621,7 +622,7 @@ mod tests {
         );
     }
 
-    /// VTI-ACL-086, move: a rotation or a hand-off onto a revoked subject is
+    /// VTI-ACL-086, move: a rotation onto a revoked subject is
     /// refused and the source entry stays authoritative.
     #[tokio::test]
     async fn vti_acl_086_a_move_onto_a_revoked_subject_is_refused() {

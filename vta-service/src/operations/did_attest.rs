@@ -24,7 +24,7 @@
 //!    role within its act scope — for the VTA's own identity only by
 //!    unrestricted act scope — or, for an `initiator` or `application` entry,
 //!    by a grant qualified by `did` (VTI-ACL-111) whose writing entry, followed
-//!    through its rotation and hand-off rollover, is live and still holds
+//!    through its rotation, is live and still holds
 //!    `sign-attestation` for `did` — for the VTA's own identity, with
 //!    unrestricted act authority — checked here at every use, for every
 //!    identity (VTI-ACL-112, `operations::attestation_grants`). Otherwise

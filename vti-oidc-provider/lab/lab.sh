@@ -117,7 +117,7 @@ PY
   "$BIN" setup --setup-key-out "$P/setup-key.json" 2> "$P/phase1.txt" || { cat "$P/phase1.txt" >&2; exit 1; }
   cat "$P/phase1.txt" >&2
   SETUP_DID="$(grep -o 'did:key:[A-Za-z0-9]*' "$P/phase1.txt" | head -1)"
-  pnm contexts create --id oidc-provider --name "OIDC provider" --admin-did "$SETUP_DID" --admin-expires 1h --admin-handoff >&2
+  pnm contexts create --id oidc-provider --name "OIDC provider" --admin-did "$SETUP_DID" --admin-expires 1h >&2
   cat > "$P/setup.toml" <<TOML
 config_path    = "$P/provider.toml"
 data_dir       = "$P/data"

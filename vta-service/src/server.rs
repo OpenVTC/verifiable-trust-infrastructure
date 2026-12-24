@@ -939,6 +939,78 @@ pub async fn build_app_state(
         Err(e) => warn!(error = %e, "ACL entries not rewritten with their purposes"),
     }
 
+    // The one-time hand-off is withdrawn (VTI-ACL-054 – 058): an unexercised
+    // marker becomes a bootstrap claim window (`claimBy`, VTI-CLT-014), and a
+    // rollover successor's recorded bounds are dropped, settling the grants
+    // its line wrote as unbound (VTI-ACL-112) — the safe direction. Runs
+    // before grant writers are bound, so a settled grant stays settled. A
+    // failure leaves the legacy members in place, which no code reads any
+    // more: a marked entry then just expires where it always would have, and
+    // a line's grants are honoured as any other — logged, not fatal.
+    match vti_common::acl::migrate_handoff_entries(&acl_ks).await {
+        Ok(report) => {
+            for (did, claim_by, expires_at) in &report.claimed {
+                let detail = format!(
+                    "withdrawn hand-off marker migrated: claimBy {claim_by:?}, expiresAt \
+                     {expires_at:?} (VTI-ACL-054, VTI-CLT-014). Rotate with acl/swap-key \
+                     before claimBy."
+                );
+                info!(subject = %did, ?claim_by, ?expires_at, "{detail}");
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.handoff.migrated",
+                    "vta",
+                    Some(did),
+                    "success",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
+            }
+            for did in &report.bounds_dropped {
+                info!(
+                    subject = %did,
+                    "withdrawn hand-off bounds dropped from a rollover successor (VTI-ACL-058)"
+                );
+            }
+            for u in &report.grants_unbound {
+                let restore =
+                    crate::operations::attestation_grants::restate_advice(&u.grantee, &u.did);
+                warn!(
+                    security_alert = true,
+                    grantee = %u.grantee,
+                    identity = %u.did,
+                    granted_by = %u.granted_by,
+                    reason = u.reason,
+                    restore = %restore,
+                    "sign-attestation grant written under a withdrawn hand-off is no longer \
+                     honoured (VTI-ACL-112)"
+                );
+                let detail = format!(
+                    "grant for {} written by {} not honoured: {} (VTI-ACL-112). {restore}",
+                    u.did, u.granted_by, u.reason
+                );
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.attestation_grant.unbound",
+                    "vta",
+                    Some(&u.grantee),
+                    "denied",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
+            }
+        }
+        Err(e) => warn!(
+            security_alert = true,
+            error = %e,
+            "stored hand-off entries not migrated to claimBy; retried at the next boot"
+        ),
+    }
+
     // Every entry carries an entry id, and every sign-attestation grant names
     // its writer as an entry, before anything is served (VTI-ACL-112). A
     // legacy grant whose writer cannot be shown to be a live entry is settled
@@ -2122,6 +2194,28 @@ pub async fn run_with(
                     security_alert = true,
                     "approval rules name a retired task version and could not be moved; the \
                      task they gate runs ungated until the rules are edited"
+                ),
+            }
+
+            // A row whose module an earlier release synthesized would go on
+            // deciding by the old guards (scoped rules matching their named
+            // contexts exactly, VTI-APV-001): re-derive it from its rules.
+            match vta_policy::approvals::resynthesize_stale_module(
+                &app_state.policy_ks,
+                &vta_sdk::tt_time::now_rfc3339_offset(),
+            )
+            .await
+            {
+                Ok(true) => tracing::warn!(
+                    "approval rules' module re-derived from the stored rules: scoped rules now \
+                     cover descendant contexts and yield to deeper scopes (VTI-APV-001)"
+                ),
+                Ok(false) => {}
+                Err(e) => tracing::error!(
+                    error = %e,
+                    security_alert = true,
+                    "the approval rules' module could not be re-derived; it decides by the guards \
+                     an earlier release generated until the rules are edited"
                 ),
             }
 

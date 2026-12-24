@@ -48,6 +48,76 @@ pub fn origin_of(payload: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Payload field carrying the list of contexts a task acts in (`acl/grant`
+/// 0.1, `acl/update` 0.1, …).
+const CONTEXTS_FIELD: &str = "contexts";
+
+/// The authority-scope members an ACL write sets (`acl/grant` 0.3 under
+/// `entry`, `acl/update` 0.3 at the top level): `{"scope": "all" | "none" |
+/// "contexts", "contexts": [...]}`.
+const SCOPE_FIELDS: &[&str] = &["act", "approve"];
+
+/// Where a task reaches, as its payload says (VTI-APV-001, VTI-APV-006).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperationReach {
+    /// Every context the payload names, in order, without repeats: its
+    /// `contextId`, each entry of its `contexts` list, and each context an act
+    /// or approve scope it sets names.
+    pub contexts: Vec<String>,
+    /// The payload sets an act or approve scope of `all`: it creates or widens
+    /// unrestricted scope (VTI-APV-014), which reaches every context.
+    pub unrestricted: bool,
+}
+
+impl OperationReach {
+    /// Whether the task reaches every context of the node or none: it names
+    /// no context, or sets an unrestricted scope (VTI-APV-006).
+    pub fn node_wide(&self) -> bool {
+        self.unrestricted || self.contexts.is_empty()
+    }
+}
+
+/// Where the task whose payload is `payload` reaches ([`OperationReach`]).
+///
+/// An operation that reaches several contexts must satisfy the approval rule
+/// that applies in each (VTI-APV-001), and its approvers must hold approve
+/// authority covering each (VTI-APV-006); one that reaches every context or
+/// none needs every applicable rule and approve scope `all`.
+pub fn reach_of(payload: &Value) -> OperationReach {
+    let mut reach = OperationReach::default();
+    let mut push = |c: &str| {
+        if !c.is_empty() && !reach.contexts.iter().any(|o| o == c) {
+            reach.contexts.push(c.to_string());
+        }
+    };
+    if let Some(c) = first_string(payload, CONTEXT_FIELDS) {
+        push(c);
+    }
+    if let Some(list) = payload.get(CONTEXTS_FIELD).and_then(Value::as_array) {
+        for c in list.iter().filter_map(Value::as_str) {
+            push(c);
+        }
+    }
+    let mut unrestricted = false;
+    for holder in [Some(payload), payload.get("entry")].into_iter().flatten() {
+        for field in SCOPE_FIELDS {
+            let Some(scope) = holder.get(*field) else {
+                continue;
+            };
+            if scope.get("scope").and_then(Value::as_str) == Some("all") {
+                unrestricted = true;
+            }
+            if let Some(list) = scope.get(CONTEXTS_FIELD).and_then(Value::as_array) {
+                for c in list.iter().filter_map(Value::as_str) {
+                    push(c);
+                }
+            }
+        }
+    }
+    reach.unrestricted = unrestricted;
+    reach
+}
+
 fn first_string<'a>(payload: &'a Value, fields: &[&str]) -> Option<&'a str> {
     fields
         .iter()
@@ -120,6 +190,31 @@ mod tests {
     use super::*;
     use crate::types::{Discloses, SideEffectLevel};
     use serde_json::json;
+
+    /// VTI-APV-001, VTI-APV-006: every context a task names is one it
+    /// reaches; naming none, or setting an `all` scope, reaches every context.
+    #[test]
+    fn vti_apv_006_reach_lists_every_named_context_once() {
+        let r = reach_of(&json!({ "contextId": "a", "contexts": ["b", "a", "", 3, "c"] }));
+        assert_eq!(r.contexts, vec!["a", "b", "c"]);
+        assert!(!r.node_wide());
+        assert_eq!(reach_of(&json!({ "contexts": ["x"] })).contexts, vec!["x"]);
+        assert!(reach_of(&json!({ "did": "did:key:z" })).node_wide());
+        assert!(reach_of(&json!({ "contexts": [] })).node_wide());
+
+        // acl/grant 0.3: the entry's act and approve scopes.
+        let grant = reach_of(&json!({ "entry": {
+            "act": { "scope": "contexts", "contexts": ["acme/eng"] },
+            "approve": { "scope": "contexts", "contexts": ["acme/ops"] },
+        }}));
+        assert_eq!(grant.contexts, vec!["acme/eng", "acme/ops"]);
+        assert!(!grant.node_wide());
+        // acl/update 0.3 widening to unrestricted act scope (VTI-APV-014).
+        let widen = reach_of(&json!({ "subject": "did:key:z", "act": { "scope": "all" } }));
+        assert!(widen.unrestricted && widen.node_wide());
+        let none = reach_of(&json!({ "contextId": "a", "act": { "scope": "none" } }));
+        assert!(!none.node_wide());
+    }
 
     #[test]
     fn uses_supplied_class_and_extracts_subject_and_context() {

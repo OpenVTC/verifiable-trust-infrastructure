@@ -324,16 +324,18 @@ and commit. No wire member changes; `DID_METHOD=webs`, `DID_METHOD=scid` and
   whose nonce is spent and whose answer is gone is refused before anything is
   minted. Copies of one request racing are serialised from reading the record
   to the claim, so the second resumes the first's plan rather than
-  superseding it. An admin rollover — the holder's hand-off to its successor
-  (VTI-ACL-054), or its retirement — happens only once the answer is
-  recorded (#3387 review, S1; L-D): the hand-off is checked in full before the
-  seal (`acl::check_handoff`) and written after the record
+  superseding it. An admin rollover — the claim rotation of the holder's
+  bootstrap entry (`claimBy`, VTI-CLT-014) onto its successor
+  (`acl::rotate_claim_onto`, VTI-CLT-029), or the holder's retirement —
+  happens only once the answer is recorded (#3387 review, S1; L-D): the
+  rotation is checked in full before the seal (`acl::check_claim_rotation`)
+  and written after the record
   (`provision_integration::rollover`), from a `rollover:<holder>\0<request
   id>` row written in the same batch as the answer. So a lost response is
   fetched again by the holder, which still authenticates, and the
   resubmission performs the owed rollover once. The limit: a response lost
-  *after* the hand-off cannot be fetched again, since the holder's entry is
-  consumed in one atomic step (VTI-ACL-056). A rollover that fails is alerted,
+  *after* the rotation cannot be fetched again, since the holder's entry
+  moves off its key in one atomic step (VTI-CLT-025). A rollover that fails is alerted,
   audited and recorded (`attemptedAt`), and the reconciler retries it each
   pass (`rollover::settle_pending`); one never attempted (the process died) is
   performed after `ROLLOVER_GRACE_SECS`, leaving the holder that long to fetch

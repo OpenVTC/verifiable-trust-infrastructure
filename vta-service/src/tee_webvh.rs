@@ -161,7 +161,7 @@ const LEVEL_TWO_PEER_WARNING: &str = "this VTA's credentials and attestations ca
     (#3328), and its mediator must run such an SDK too. Leaving `[tee.kms] \
     key_assurance_level` out (level 1) keeps the single-key layout every peer verifies. \
     Provisioning an integration from a level-2 VTA needs a super-admin (pnm acl create \
-    --did <did> --role admin --expires 1h --handoff, with no --contexts), and the VTC does \
+    --did <did> --role admin --claim-by 1h, with no --contexts), and the VTC does \
     not support a level-2 VTA yet.";
 
 /// Mint this enclave's own `did:webvh` at key assurance level 2 on first boot

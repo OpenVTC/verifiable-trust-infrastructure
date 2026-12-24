@@ -1146,7 +1146,7 @@ interleaved because D4 pulls them forward.
    (`AclEntry::attestation_grants`, `acl/grant|update/0.3`, `pnm acl ...
    --capabilities sign-attestation@<did>`), refused unqualified or on any other
    role; every grant counts only while its writing entry, followed through
-   rotation and hand-off rollover, is live and holds `sign-attestation` for
+   rotation, is live and holds `sign-attestation` for
    its identity — for the VTA's own identity, as an unrestricted
    administrator (`attestation_grants::holds_sign_attestation`, VTI-ACL-112) —
    checked when written and again at each use; a writer with no stored entry
@@ -1275,7 +1275,7 @@ interleaved because D4 pulls them forward.
    refusals beside it. Existing level-2 VTAs and their raise marker are
    untouched: only the default for new installs changed. `vtc setup`'s hint
    now prints the super-admin grant (`pnm acl create --did <did> --role admin
-   --expires 1h --handoff`, no `--contexts`) when the VTA's own DID is a
+   --claim-by 1h`, no `--contexts`) when the VTA's own DID is a
    key-role identity, and on the VTA's refusal. This holds until peers ship
    vta-sdk 0.112.0 or later and the VTC can run against a level-2 VTA
    (services slices 3–4).

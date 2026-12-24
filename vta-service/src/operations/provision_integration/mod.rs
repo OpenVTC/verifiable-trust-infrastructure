@@ -1261,9 +1261,10 @@ async fn provision_integration_inner<W: WebsHostSource>(
             .unwrap_or_else(|_| "integration".to_string());
 
     // A key-role provisioning keeps its answer for a resubmission, so its
-    // holder hands off only once that answer is recorded (#3387 review, S1):
-    // here the hand-off is checked in full and nothing is written.
-    let deferred_handoff = register_admin(
+    // holder's bootstrap entry is claimed only once that answer is recorded
+    // (#3387 review, S1): here the claim is checked in full and nothing is
+    // written.
+    let deferred_claim = register_admin(
         state,
         auth,
         &client_did,
@@ -1485,7 +1486,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
         let now = crate::clock::now_secs();
         let sealed = answered::record(&output, fingerprint, now)?;
         // The admin rollover still owed, recorded with the answer (#3387
-        // review, S1, L1): the hand-off checked above, or the holder's
+        // review, S1, L1): the claim rotation checked above, or the holder's
         // retirement.
         let owed = (admin_did != client_did)
             .then(|| {
@@ -1493,10 +1494,10 @@ async fn provision_integration_inner<W: WebsHostSource>(
                     holder: client_did.clone(),
                     admin_did: admin_did.clone(),
                     context: context.clone(),
-                    handoff: deferred_handoff
+                    handoff: deferred_claim
                         .as_ref()
-                        .map(|d| rollover::HandOffSpec::of(&d.successor)),
-                    marker: deferred_handoff.as_ref().and_then(|d| d.binding.clone()),
+                        .map(|d| rollover::ClaimSpec::of(&d.successor)),
+                    marker: deferred_claim.as_ref().and_then(|d| d.binding.clone()),
                     recorded_at: now,
                     attempted_at: None,
                 })
@@ -1554,7 +1555,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
     // `client_did` only existed to open the bundle. Its ACL row
     // (granted by the operator before this call) is now stale —
     // delete it and emit an `acl.swap` audit so the ephemeral →
-    // long-term hand-off is recorded the same shape as
+    // long-term rotation is recorded the same shape as
     // `operations::acl::swap_acl`. No-op when `admin_did == client_did`
     // (no rollover requested) or when client_did has no ACL row
     // (relayer ≠ holder flow — the ephemeral was never granted on
@@ -1564,12 +1565,13 @@ async fn provision_integration_inner<W: WebsHostSource>(
     // the seal leaves the holder its grant, so the same request can be sent
     // again — to resume a key-role creation, or simply to retry — and the
     // failure audit's "resubmit the same request" is true. Remote-First
-    // (R2.1) holds: the hand-off is the local half that follows the bundle;
+    // (R2.1) holds: the rotation is the local half that follows the bundle;
     // dying before it leaves the ephemeral its operator-granted row until
     // that row's own expiry, and a key-role resubmission retires it then.
     //
     // A key-role provisioning settles the rollover recorded with its answer
-    // (#3387 review, S1): the hand-off, or the retirement, after the record.
+    // (#3387 review, S1): the claim rotation, or the retirement, after the
+    // record.
     // A failure is left recorded for the reconciler to retry (L1).
     if use_key_roles {
         settle_recorded_rollover(
@@ -1720,7 +1722,8 @@ fn key_role_create_error(e: super::did_webvh::key_roles::KeyRoleCreateError) -> 
 /// kind keeps what its role implies, unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdminGrant {
-    /// What the role implies (or, on a hand-off, what the ephemeral held).
+    /// What the role implies (or, on a claim rotation, what the ephemeral
+    /// held).
     AsRole,
     /// The role's ceiling (or the ephemeral's list) without persona signing.
     WithoutPersonaSigning,
@@ -1739,7 +1742,7 @@ impl AdminGrant {
     }
 
     /// The capability list to store for an admin entry, from `held` (the
-    /// ephemeral's on a hand-off, else empty). Refuses rather than store an
+    /// ephemeral's on a claim rotation, else empty). Refuses rather than store an
     /// empty list, which would mean the whole role.
     fn narrow(self, held: Vec<Capability>) -> Result<Vec<Capability>, AppError> {
         match self {
@@ -1757,33 +1760,33 @@ impl AdminGrant {
     }
 }
 
-/// A key-role provisioning's hand-off, checked before the seal and exercised
-/// once the answer is recorded ([`rollover`]): the successor, and the marker
-/// it was checked against.
-struct DeferredHandOff {
-    successor: super::acl::HandOffSuccessor,
-    binding: Option<rollover::HandOffBinding>,
+/// A key-role provisioning's claim rotation, checked before the seal and
+/// committed once the answer is recorded ([`rollover`]): the successor, and
+/// the bootstrap entry it was checked against.
+struct DeferredClaim {
+    successor: super::acl::ClaimSuccessor,
+    binding: Option<rollover::ClaimBinding>,
 }
 
 /// Write the long-term admin's ACL row.
 ///
 /// Two ways, chosen by who is asking:
 ///
-/// - **The ephemeral itself, rolling over to a new DID, under a hand-off
-///   marker** (VTI-ACL-054): the successor is written and the ephemeral's row
-///   removed in one atomic step, bounded by the granter's recorded authority
-///   rather than by the ephemeral's own expiry
-///   ([`super::acl::exercise_handoff`]). It carries the ephemeral's capability
-///   narrowing, additive capabilities included.
+/// - **The ephemeral itself, rolling over to a new DID, from a bootstrap
+///   entry** (one with `claimBy`, VTI-CLT-014): the entry is rotated onto the
+///   VTA-minted admin and its `claimBy` cleared in one atomic step, keeping
+///   its expiry, provenance and every narrowing
+///   ([`super::acl::rotate_claim_onto`], VTI-CLT-029). It carries the
+///   ephemeral's capability narrowing, additive capabilities included.
 /// - **Anyone else** (an operator, a relayer, or an ephemeral with no marker):
 ///   an ordinary grant, bounded by the caller's own entry (VTI-ACL-053). An
-///   expiring ephemeral without a marker is refused here (VTI-ACL-058), and
-///   the ephemeral is retired afterwards by
+///   expiring ephemeral without a claim window is refused here with the
+///   re-grant that fixes it, and the ephemeral is retired afterwards by
 ///   [`retire_ephemeral_after_rollover`].
 ///
-/// `defer_handoff` (a key-role provisioning, which keeps its answer for a
-/// resubmission): the hand-off is checked in full and returned, not
-/// exercised, for [`rollover`] to exercise once the answer is recorded — the
+/// `defer_claim` (a key-role provisioning, which keeps its answer for a
+/// resubmission): the claim rotation is checked in full and returned, not
+/// committed, for [`rollover`] to commit once the answer is recorded — the
 /// holder keeps its entry until then, so it can still send the request again
 /// (#3387 review, S1).
 #[allow(clippy::too_many_arguments)]
@@ -1796,28 +1799,28 @@ async fn register_admin(
     allowed_contexts: Vec<String>,
     context: &str,
     grant: AdminGrant,
-    defer_handoff: bool,
-) -> Result<Option<DeferredHandOff>, AppError> {
+    defer_claim: bool,
+) -> Result<Option<DeferredClaim>, AppError> {
     let rolling_over_itself = admin_did != client_did && auth.did == client_did;
-    if rolling_over_itself && super::acl::holds_handoff(&state.acl_ks, client_did).await? {
+    if rolling_over_itself && super::acl::holds_claim_window(&state.acl_ks, client_did).await? {
         let holder_entry = get_acl_entry(&state.acl_ks, client_did).await?;
-        // The marker checked below, bound into the rollover recorded with the
-        // answer, so only it is ever exercised (#3388 review, L3).
-        let binding = holder_entry.as_ref().and_then(rollover::HandOffBinding::of);
+        // The bootstrap entry checked below, bound into the rollover recorded
+        // with the answer, so only it is ever claimed (#3388 review, L3).
+        let binding = holder_entry.as_ref().and_then(rollover::ClaimBinding::of);
         let capabilities = holder_entry.map(|e| e.capabilities).unwrap_or_default();
         let capabilities = grant.narrow(capabilities)?;
-        let successor = super::acl::HandOffSuccessor {
+        let successor = super::acl::ClaimSuccessor {
             did: admin_did.to_string(),
             role: Role::Admin,
             label,
             allowed_contexts,
             capabilities,
         };
-        if defer_handoff {
+        if defer_claim {
             // Checked in full, written after the answer is recorded
             // (`rollover`; #3387 review, S1): refused here, before the seal,
             // exactly as the commit would refuse it.
-            super::acl::check_handoff(
+            super::acl::check_claim_rotation(
                 &state.acl_ks,
                 &state.audit,
                 &state.keys_ks,
@@ -1827,9 +1830,9 @@ async fn register_admin(
                 "provision-integration",
             )
             .await?;
-            return Ok(Some(DeferredHandOff { successor, binding }));
+            return Ok(Some(DeferredClaim { successor, binding }));
         }
-        super::acl::exercise_handoff(
+        super::acl::rotate_claim_onto(
             &state.acl_ks,
             &state.audit,
             &state.keys_ks,
@@ -1883,7 +1886,7 @@ async fn register_admin(
         Ok(_) => Ok(None),
         // Re-running provision-integration against the same admin_did while
         // its row already exists is a retry or an operator-driven refresh:
-        // carry on without bumping the row. Only here — a hand-off that lost a
+        // carry on without bumping the row. Only here — a claim that lost a
         // race is not a retry, and its successor was never written.
         // A conflict is a reuse only when the row is there: the create also
         // answers `Conflict` when the caller's own entry changed under it, and
@@ -1904,14 +1907,15 @@ async fn register_admin(
 }
 
 /// Refuse an ephemeral that rolls itself over with an expiring entry and no
-/// hand-off marker, with an error that names the fix.
+/// claim window, with an error that names the fix.
 ///
 /// The long-term row is permanent, so an ordinary grant from an expiring caller
 /// is refused by VTI-ACL-053 anyway, but its generic text ("give it an expiry
-/// no later than yours") points the operator at the wrong remedy: the
-/// successor must be permanent, and what is missing is the granter's one-time
-/// hand-off (VTI-ACL-054). The marker is set only at creation (VTI-ACL-055),
-/// so the fix is a re-grant, and the message prints it.
+/// no later than yours") points the operator at the wrong remedy: what is
+/// missing is a bootstrap entry — a short `claimBy` beside the grant's real
+/// life (VTI-CLT-014) — which the provisioning rotates onto the long-term
+/// admin. `claimBy` is set only at creation, so the fix is a re-grant, and the
+/// message prints it.
 async fn refuse_unmarked_expiring_rollover(
     state: &ProvisionIntegrationDeps,
     client_did: &str,
@@ -1950,11 +1954,11 @@ async fn refuse_unmarked_expiring_rollover(
     // `pnm acl delete` takes the DID positionally; `pnm acl create` takes it
     // as `--did`.
     Err(AppError::Forbidden(format!(
-        "{client_did}'s entry expires at {expires_at} and carries no one-time hand-off, so \
-         it cannot roll over to the permanent long-term admin (VTI-ACL-053, VTI-ACL-054). \
-         The hand-off is set only when the entry is created — re-grant it, then retry: \
-         `pnm acl delete {client_did}` then `pnm acl create --did {client_did} \
-         --role admin{contexts} --expires 1h --handoff{capabilities}`"
+        "{client_did}'s entry expires at {expires_at} and carries no claim window \
+         (claimBy), so it cannot be rotated onto the permanent long-term admin \
+         (VTI-ACL-053, VTI-CLT-014). The claim window is set only when the entry is created \
+         — re-grant it, then retry: `pnm acl delete {client_did}` then `pnm acl create \
+         --did {client_did} --role admin{contexts} --claim-by 1h{capabilities}`"
     )))
 }
 
@@ -1962,7 +1966,7 @@ async fn refuse_unmarked_expiring_rollover(
 /// the long-term admin over to a freshly-minted `admin_did`. Emits an
 /// `acl.swap` audit entry — same action tag + shape as
 /// [`super::acl::swap_acl`] — so audit consumers see a single uniform
-/// "ephemeral → long-term hand-off" trail regardless of which path
+/// "ephemeral → long-term rotation" trail regardless of which path
 /// performed the swap.
 ///
 /// No-ops when:
@@ -2034,7 +2038,7 @@ fn additive_to_carry(ephemeral: &[Capability], successor: &[Capability]) -> Vec<
 
 /// Move the ephemeral's **additive** capabilities onto its successor.
 ///
-/// A rollover is a hand-off: the same authority, on a new DID, with the old row
+/// A rollover is a rotation: the same authority, on a new DID, with the old row
 /// deleted in the same breath — which is why it audits as `acl.swap`. The
 /// self-service rotation that shares that event name already carries the whole
 /// capability list across ([`super::acl::swap_acl`]). This path did not, and
@@ -2181,10 +2185,10 @@ async fn provision_admin_rotation(
         allowed_contexts_for(admin_scope, context),
         context,
         // An admin rotation names no integration template, so its kind is not
-        // known here; a hand-off still carries the ephemeral's narrowing.
+        // known here; a claim rotation still carries the ephemeral's narrowing.
         AdminGrant::AsRole,
         // No answer is kept for an admin rotation, so nothing could be
-        // fetched after a deferred hand-off: it hands off here, as before.
+        // fetched after a deferred claim: it is claimed here, as before.
         false,
     )
     .await?;
@@ -4150,8 +4154,8 @@ mod tests {
     /// An ephemeral granted a time-boxed row (`pnm contexts create
     /// --admin-expires 1h`) that is itself the authenticated caller cannot
     /// roll over to a permanent successor: nothing it writes may outlive it
-    /// (VTI-ACL-053). The row carries no marker that tells a bootstrap
-    /// hand-off apart from any other time-boxed admin, and exempting the
+    /// (VTI-ACL-053). The row carries no claim window (`claimBy`) that tells a
+    /// bootstrap entry apart from any other time-boxed admin, and exempting the
     /// rollover would let every time-boxed admin make itself permanent. The
     /// grant is refused before anything is minted, and the ephemeral keeps its
     /// row. Grant the ephemeral without an expiry (the rollover retires it), or
@@ -4201,12 +4205,12 @@ mod tests {
             matches!(&err, AppError::Forbidden(m) if m.contains("VTI-ACL-053")),
             "{err:?}"
         );
-        // The refusal names the fix — the missing one-time hand-off, re-granted
-        // at creation — not the generic "give it an expiry" (#1738's bound).
+        // The refusal names the fix — the missing claim window, re-granted at
+        // creation — not the generic "give it an expiry" (#1738's bound).
         let AppError::Forbidden(msg) = &err else {
             unreachable!()
         };
-        assert!(msg.contains("VTI-ACL-054"), "{msg}");
+        assert!(msg.contains("VTI-CLT-014"), "{msg}");
         // `did` is positional on `pnm acl delete`; a `--did` there is
         // rejected by clap before it reaches the VTA.
         assert!(
@@ -4215,7 +4219,7 @@ mod tests {
         );
         assert!(
             msg.contains(&format!(
-                "pnm acl create --did {client_did} --role admin --contexts ctx-eph --expires 1h --handoff`"
+                "pnm acl create --did {client_did} --role admin --contexts ctx-eph --claim-by 1h`"
             )),
             "an entry with no capabilities is not told to take any: {msg}"
         );
@@ -4279,18 +4283,19 @@ mod tests {
         };
         assert!(
             msg.contains(&format!(
-                "pnm acl create --did {client_did} --role admin --contexts ctx-eph --expires 1h \
-                 --handoff --capabilities persona-holder`"
+                "pnm acl create --did {client_did} --role admin --contexts ctx-eph --claim-by 1h \
+                 --capabilities persona-holder`"
             )),
             "{msg}"
         );
     }
 
-    /// The same flow with the granter's hand-off marker (VTI-ACL-054): the
-    /// ephemeral rolls over once to a permanent successor, and its own row is
-    /// consumed in the same step.
+    /// The same flow from a bootstrap entry (`claimBy`, VTI-CLT-014) with no
+    /// expiry of its own: the ephemeral's entry is rotated once onto a
+    /// permanent successor, `claimBy` cleared, its own row consumed in the same
+    /// step (VTI-CLT-029).
     #[tokio::test]
-    async fn a_marked_ephemeral_rolls_over_once() {
+    async fn a_bootstrap_ephemeral_is_claimed_once() {
         let ts = open_test_store().await;
         let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
         crate::contexts::create_context(&ts.contexts_ks, "ctx-eph", "Ephemeral ctx")
@@ -4310,14 +4315,13 @@ mod tests {
                 did: client_did.clone(),
                 role: crate::acl::Role::Admin,
                 allowed_contexts: vec!["ctx-eph".into()],
-                expires_at: Some(vti_common::auth::session::now_epoch() + 3600),
-                handoff: true,
+                claim_by: Some(vti_common::auth::session::now_epoch() + 3600),
                 ..Default::default()
             },
             "test",
         )
         .await
-        .expect("the operator marks the ephemeral");
+        .expect("the operator enrols the bootstrap ephemeral");
 
         let auth = AuthClaims {
             did: client_did.clone(),
@@ -4336,14 +4340,14 @@ mod tests {
         let output = provision_integration(&deps, &auth, params())
             .await
             .map_err(|e| format!("{e:?}"))
-            .expect("the hand-off");
+            .expect("the claim");
 
         let successor = crate::acl::get_acl_entry(&deps.acl_ks, &output.summary.admin_did)
             .await
             .expect("acl get")
             .expect("successor row");
-        assert_eq!(successor.expires_at, None, "the operator's expiry");
-        assert!(successor.handoff.is_none());
+        assert_eq!(successor.expires_at, None, "the bootstrap entry's own life");
+        assert_eq!(successor.claim_by, None, "claimBy is cleared");
         assert!(
             crate::acl::get_acl_entry(&deps.acl_ks, &client_did)
                 .await

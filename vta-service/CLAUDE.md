@@ -434,21 +434,25 @@ When adding a flow, add it here and a line to the root index.
   in the attested config digest — a `403` at the real operator's `connect` is
   the substitution signal (VTI-CLT-016).
 - **What is written**: an ACL entry for the claim DID itself — `Admin`,
-  unrestricted, expiring after 24h (VTI-CLT-014), marked as a **hand-off**
-  (VTI-ACL-054) whose granter is the VTA DID as first-boot authority and whose
-  bound is an unrestricted permanent admin. The answer (`FirstBootAck`) is the
+  unrestricted, **no expiry**, a bootstrap entry with `claimBy` = now + 24h
+  (VTI-CLT-014, VTI-ACL-059), written by the first-boot authority
+  (`createdBy` `tee:mode-b`). The answer (`FirstBootAck`) is the
   attested acknowledgement: no key, no bundle.
 - **Then**: `pnm` mints the long-term `did:key` locally, persists it staged
   under the claim (`bootstrap-handover:<claim DID>`, never the slug), and as the
-  claim DID exercises the hand-off with `acl/grant` +
-  `ext["org.openvtc"].handoffRollover` (VTI-CLT-017). It confirms by
+  claim DID rotates the entry onto it with `acl/swap-key` (VTI-CLT-025 – 030),
+  which clears `claimBy` and keeps everything else. It confirms by
   authenticating as the new key **and** reading its entry back — an admin entry
-  `createdBy` the claim DID — then installs it as the slug's session and
-  destroys the claim key (VTI-CLT-034). Only a resumed run reuses a staged key;
-  a fresh acknowledgement always mints (VTI-CLT-036, the #3248 class). **Not `acl/swap-key`**: a rotation
-  preserves expiry exactly (VTI-CLT-029), which would leave the VTA's only admin
-  expiring. An interrupted run is resumed by re-running `connect` (410 + the slug
-  already registered after a verified ack) before the entry expires.
+  `createdBy` the first-boot authority (or, from before the withdrawal, the
+  claim DID) — then installs it as the slug's session and
+  destroys the claim key (VTI-CLT-033 – 036). Only a resumed run reuses a staged key;
+  a fresh acknowledgement always mints (VTI-CLT-036, the #3248 class). The short
+  window is `claimBy`, **never `expiresAt`**: a rotation preserves expiry exactly
+  (VTI-CLT-029), so an expiring bootstrap entry would leave the VTA's only admin
+  expiring. Until claimed the entry writes for no other subject
+  (`writerUnclaimed`, VTI-ACL-053). An interrupted run is resumed by re-running
+  `connect` (410 + the slug already registered after a verified ack) before
+  `claimBy`, when the entry lapses.
 - **Trust anchor**: Nitro attestation quote committing to the client's
   Ed25519 pubkey + nonce + producer's Ed25519 pubkey via SHA-256 (unchanged),
   plus the claim signature's binding of the VTA DID. `--expect-pcr0` pins the
@@ -461,7 +465,7 @@ When adding a flow, add it here and a line to the root index.
   syntax-checked before the POST — a malformed `--expect-pcr0/8` caught at
   `check_pcrs` is caught after the VTA's one and only first boot has been spent.
 - **Code**: `vta-service/src/routes/bootstrap.rs`, `vta-sdk/src/tee_bootstrap.rs`,
-  `vta-service/src/operations/acl.rs` (`rollover_from_entry`),
+  `vta-service/src/operations/acl.rs` (`swap_acl`, `rotate_claim_onto`),
   `pnm-cli/src/bootstrap.rs` (`run_connect`, `hand_over_claim`), `vta-tee/src/`.
 - **Docs**: `docs/05-design-notes/sealed-bootstrap.md` (*Mode B since #2066*),
   `docs/02-vta/tee-architecture.md`.
@@ -583,6 +587,20 @@ When adding a flow, add it here and a line to the root index.
   admin credential.
 - **Derivation**: `m/26'/2'/<ctx_idx>'/<key_idx>'` — the context's BIP-32
   base path is allocated at creation and is immutable.
+- **Bootstrap entries (`claimBy`)**: a setup/ephemeral admin is granted with a
+  claim deadline, not a short expiry (`pnm acl create --claim-by 1h`,
+  `pnm|cnm|vta contexts create --admin-claim-by 1h`; VTI-CLT-014,
+  VTI-ACL-002/004). Carried as `ext["org.openvtc.claim-by"]` on the acl 0.3
+  wire, set only by the writer at grant time, earlier than any `expiresAt`.
+  Until its subject rotates it with `acl/swap-key` (which clears `claimBy` and
+  keeps everything else, VTI-CLT-025 – 030) it writes for no other subject
+  (`writerUnclaimed`, VTI-ACL-053) and lapses at `claimBy` — a removal, not a
+  revocation (VTI-ACL-083). The one-time hand-off (VTI-ACL-054 – 058,
+  VTI-CLT-017) is withdrawn: `--handoff` / `--admin-handoff` are hidden
+  deprecated aliases (claim-by = the `--expires` value, no expiry), a grant
+  asking for the marker or the rollover is refused, and stored markers are
+  migrated at boot (`acl::migrate_handoff_entries`, audited
+  `acl.handoff.migrated` / `acl.attestation_grant.unbound`).
 - **Code**: `vta-service/src/trust_tasks/contexts.rs`,
   `vta-service/src/operations/contexts.rs`.
 
@@ -644,7 +662,7 @@ When adding a flow, add it here and a line to the root index.
   `vta/dids/attest` as the caller, who must hold `sign-attestation` for the
   VTA's own identity (a super-admin, in practice); refused before minting,
   with the super-admin grant for a setup DID (`pnm acl delete <did>` then
-  `pnm acl create --did <did> --role admin --expires 1h --handoff`, no
+  `pnm acl create --did <did> --role admin --claim-by 1h`, no
   `--contexts`) and `pnm acl update <did> --capabilities-all` in the error.
   The SDK's provision runners recognise that refusal and print the same fix
   (`vta_sdk::provision_client::grant`), and `vtc setup` reads the VTA's
@@ -672,15 +690,17 @@ When adding a flow, add it here and a line to the root index.
   copy gets that same bundle; never re-seal a recorded answer, and never spend
   the nonce before the record. A spent nonce with no answer kept is refused
   before the mint; the sweep spends an expired answer's nonce before dropping
-  it. An admin rollover (the hand-off, or the holder's retirement) happens
-  only after the answer is recorded: checked before the seal
-  (`acl::check_handoff`), written from the `rollover:` row recorded with the
-  answer (`provision_integration::rollover`), settled by the resubmission or
-  retried by the reconciler — never exercise a key-role hand-off before the
-  record. The row names the marker it was checked against
-  (`rollover::HandOffBinding`) and exercises only that one; an entry carrying
-  another marker, or a marked entry or granter bound that has expired, is
-  terminal — alerted and audited once, the row dropped, never retried (#3388
+  it. An admin rollover (the claim rotation of the holder's bootstrap entry
+  onto the minted admin, audited `acl.swap`, or the holder's retirement)
+  happens only after the answer is recorded: checked before the seal
+  (`acl::check_claim_rotation`), written from the `rollover:` row recorded
+  with the answer (`provision_integration::rollover`,
+  `acl::rotate_claim_onto`), settled by the resubmission or retried by the
+  reconciler — never rotate a key-role holder before the record. The claim
+  rotation keeps the entry's expiry and may only narrow it. The row names the
+  bootstrap entry it was checked against (`rollover::ClaimBinding`) and
+  rotates only that one; a lapsed bootstrap entry, or one that is no longer
+  the entry checked, is terminal — alerted and audited once, the row dropped, never retried (#3388
   review, L2, L3). The creation's preview, record and claim run under a lock
   keyed per holder and context (`provision_lock_key`, the scope a creation
   plan supersedes within), never a process-wide one: the preview may wait on
@@ -951,8 +971,9 @@ When adding a flow, add it here and a line to the root index.
   within its act scope (the VTA's own identity: unrestricted only), or from a
   DID-qualified grant on an `initiator` or `application` entry
   (`AclEntry::attestation_grants`, VTI-ACL-111). Every grant names its writer
-  by **entry** (`AclEntry::entry_id`, carried by rotation and handed to a
-  rollover's successor with the marker's bound in `handoff_bounds`), never by
+  by **entry** (`AclEntry::entry_id`, carried by rotation; a withdrawn hand-off
+  rollover's successor had its `handoff_bounds` dropped at boot and its grants
+  settled unbound, `acl.attestation_grant.unbound`), never by
   subject, and counts only while that entry is live and holds
   `sign-attestation` for the identity (`operations::attestation_grants`,
   VTI-ACL-112), re-checked at every use for every identity; a renewed expired
@@ -1870,8 +1891,8 @@ When adding a flow, add it here and a line to the root index.
   (persona issuer and proof) with the same receipt; everything else is `unsupportedType` as the
   persona — never dispatched to the spine, never naming the VTA. Budget: no standing → the
   unauthenticated bound; never per identifier. Conflicts: 5 short-lived connections in 15 min →
-  stop, `conflict:` record, `collection.conflict` audit, cleared by a claim. Rollover / swap-key
-  carry claims (`carry_claims`); context deletion purges them and the context's setting; sweeps
+  stop, `conflict:` record, `collection.conflict` audit, cleared by a claim. Swap-key
+  carries claims (`carry_claims`); context deletion purges them and the context's setting; sweeps
   drop claims on DIDs no longer collectable. Keyspace `collection` is backed up (settings included).
   An identifier is resolved before its keys are loaded (each load is a `key.internal_use` row); one
   that does not resolve loads nothing, and after `UNRESOLVED_PARK_AFTER` failures in a row is

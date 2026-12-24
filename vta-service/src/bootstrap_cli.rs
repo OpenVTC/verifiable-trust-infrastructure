@@ -929,6 +929,7 @@ pub async fn run_context_create(
     admin_did: Option<String>,
     admin_label: Option<String>,
     admin_expires: Option<String>,
+    admin_claim_by: Option<String>,
     admin_handoff: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::auth::AuthClaims;
@@ -954,9 +955,31 @@ pub async fn run_context_create(
         Some(raw) => Some(vta_cli_common::duration::duration_to_expires_at(raw)?),
         None => None,
     };
-    if admin_handoff && admin_expires_at.is_none() {
-        return Err("--admin-handoff requires --admin-expires (VTI-ACL-054)".into());
+    let admin_claim_by = match admin_claim_by.as_deref() {
+        Some(raw) => Some(vta_cli_common::duration::duration_to_expires_at(raw)?),
+        None => None,
+    };
+    // `--admin-handoff --admin-expires D` (withdrawn, VTI-ACL-054 – 058) meant a
+    // bootstrap window of D and a permanent long-term admin: that is now a
+    // claim deadline of D and no expiry of its own.
+    let (admin_claim_by, admin_expires_at) = if admin_handoff {
+        eprintln!(
+            "warning: --admin-handoff is deprecated (the one-time hand-off is withdrawn); read \
+             as --admin-claim-by {} with no expiry. Use --admin-claim-by.",
+            admin_expires.as_deref().unwrap_or_default()
+        );
+        (admin_expires_at, None)
+    } else {
+        (admin_claim_by, admin_expires_at)
+    };
+    if admin_handoff && admin_claim_by.is_none() {
+        return Err("--admin-handoff requires --admin-expires".into());
     }
+    crate::operations::acl::validate_claim_by(
+        admin_claim_by,
+        admin_expires_at,
+        crate::auth::session::now_epoch(),
+    )?;
 
     let record = crate::operations::contexts::create_context(
         &contexts_ks,
@@ -991,25 +1014,8 @@ pub async fn run_context_create(
         .with_label(admin_label)
         // Scope to the full path the operation assigned (`<parent>/<id>` nested).
         .with_contexts(vec![record.id.clone()])
-        .with_expires_at(admin_expires_at);
-        // The granter here is the local operator acting as super-admin, so
-        // the bound is unrestricted and permanent (VTI-ACL-054).
-        let entry = if admin_handoff {
-            entry.with_handoff(Some(crate::acl::HandOff {
-                granted_by: auth.did.clone(),
-                granted_at: crate::auth::session::now_epoch(),
-                bound: crate::acl::HandOffBound {
-                    role: crate::acl::Role::Admin,
-                    allowed_contexts: Vec::new(),
-                    capabilities: Vec::new(),
-                    approve_scope: crate::acl::ApproveScope::None,
-                    allowed_keys: None,
-                    expires_at: None,
-                },
-            }))
-        } else {
-            entry
-        };
+        .with_expires_at(admin_expires_at)
+        .with_claim_by(admin_claim_by);
         // The bytes written, so an undo removes only this entry, never one
         // changed after it.
         let written = serde_json::to_vec(&entry)?;
@@ -1363,11 +1369,11 @@ pub async fn run_context_delete(
 /// the request declares it can take a grant up, else the second:
 ///
 /// - **The recipient's own request key** (`--grant`): its `did:key` gets an
-///   admin entry in exactly this context, expiring after 24 hours (or
-///   `--admin-expires`; VTI-CLT-014) and marked as a hand-off (VTI-ACL-054),
-///   and the bundle is a `ContextAdminGrant` carrying no admin private key
-///   (VTI-CLT-001/002). The recipient rolls it over to a long-term key with
-///   `pnm bootstrap open --out` (VTI-CLT-017).
+///   admin entry in exactly this context whose claim deadline (`claimBy`)
+///   is 24 hours away (or `--admin-expires`; VTI-CLT-014), and the bundle is
+///   a `ContextAdminGrant` carrying no admin private key (VTI-CLT-001/002).
+///   The recipient rotates it onto a long-term key with `pnm bootstrap open
+///   --out` (`acl/swap-key`, VTI-CLT-025).
 /// - **`--mint-admin-key`**: a key minted in this process, never in the
 ///   keystore, its secret sealed into the bundle.
 /// - **`--admin-key <id>`**: an existing keystore entry, exported. Refused
@@ -1506,27 +1512,15 @@ pub async fn run_context_reprovision(
             let sealed =
                 vta_cli_common::sealed_producer::seal_context_admin_grant(bundle, &recipient)
                     .await?;
-            // Provisional (VTI-CLT-014) and a hand-off (VTI-ACL-054), granted
-            // by this break-glass authority: an administrator of every
-            // context, permanently, so the successor is bounded by the
-            // provisional entry itself — this context, admin.
-            let handoff = crate::acl::HandOff {
-                granted_by: auth.did.clone(),
-                granted_at: crate::auth::session::now_epoch(),
-                bound: crate::acl::HandOffBound {
-                    role: Role::Admin,
-                    allowed_contexts: Vec::new(),
-                    capabilities: Vec::new(),
-                    approve_scope: crate::acl::ApproveScope::None,
-                    allowed_keys: None,
-                    expires_at: None,
-                },
-            };
+            // A bootstrap entry (VTI-CLT-014), granted by this break-glass
+            // authority: an administrator of this context whose claim window
+            // closes at `expires_at`, and which — once the recipient rotates
+            // it onto its own long-term key with `acl/swap-key` — stands with
+            // no expiry, as the withdrawn hand-off's successor did.
             let entry = AclEntry::new(admin_did.clone(), Role::Admin, auth.did.clone())
                 .with_contexts(vec![id.clone()])
                 .with_label(Some(label.clone()))
-                .with_expires_at(Some(expires_at))
-                .with_handoff(Some(handoff));
+                .with_claim_by(Some(expires_at));
             (sealed, admin_did, Some(entry))
         }
         ReprovisionAdmin::MintLocally => {

@@ -41,6 +41,9 @@ fn version(id: &str, document: Value, nkh: &[&str], witness: WitnessFact) -> Ver
         next_key_hashes: Some(nkh.iter().map(|s| s.to_string()).collect()),
         witness,
         authorizing_commitments: Vec::new(),
+        witness_set: None,
+        witness_approvals: None,
+        quorum_evidence: false,
     }
 }
 
@@ -338,6 +341,207 @@ fn vti_key_199_item_3_an_unchanged_commitment_needs_no_authorization() {
         ),
     ]);
     assert_eq!(levels(&h), vec![L3, L3]);
+}
+
+// ── VTI-KEY-199 item 3 (witness set), item 5 ────────────────────────────
+
+const W1: &str = "did:key:zWitnessOne";
+const W2: &str = "did:key:zWitnessTwo";
+const EVIL: &str = "did:key:zAttackerWitness";
+
+fn set(threshold: u64, ws: &[&str]) -> Option<WitnessSet> {
+    Some(WitnessSet {
+        threshold,
+        witnesses: ws.iter().map(|w| w.to_string()).collect(),
+    })
+}
+
+/// A witnessed level-3 version with witness set `ws`, approved by `approvers`
+/// against `threshold`, and authorized by `by`.
+fn witnessed_l3(
+    id: &str,
+    ws: Option<WitnessSet>,
+    approvers: &[&str],
+    threshold: u64,
+    by: &[&str],
+) -> VersionFacts {
+    VersionFacts {
+        authorizing_commitments: by.iter().map(|s| s.to_string()).collect(),
+        witness_set: ws,
+        witness_approvals: Some(WitnessApprovals {
+            threshold,
+            witnesses: approvers.iter().map(|s| s.to_string()).collect(),
+        }),
+        ..version(id, level3_doc(json!(K)), &[R1, K], WitnessFact::Witnessed)
+    }
+}
+
+/// Item 3, last condition: a compromised VTA swapping in a witness of its own
+/// (or lowering the threshold) under routine authority does not keep level 3,
+/// unless the previous recovery key or the VTI-KEY-181 quorum authorized it.
+#[test]
+fn vti_key_199_item_3_an_altered_witness_set_needs_the_recovery_key_or_a_quorum() {
+    let genesis = witnessed_l3("1-a", set(1, &[W1]), &[W1], 1, &[]);
+    let cases: Vec<(&str, VersionFacts, KeyAssuranceLevel)> = vec![
+        (
+            "a witness swapped in under routine authority",
+            witnessed_l3("2-b", set(1, &[EVIL]), &[W1], 1, &[R1]),
+            L2,
+        ),
+        (
+            "a witness added",
+            witnessed_l3("2-b", set(1, &[W1, EVIL]), &[W1], 1, &[R1]),
+            L2,
+        ),
+        (
+            "every witness removed",
+            witnessed_l3("2-b", None, &[W1], 1, &[R1]),
+            L2,
+        ),
+        (
+            "authorized by the previous recovery key",
+            witnessed_l3("2-b", set(1, &[EVIL]), &[W1], 1, &[K]),
+            L3,
+        ),
+        (
+            "accompanied by quorum evidence",
+            VersionFacts {
+                quorum_evidence: true,
+                ..witnessed_l3("2-b", set(1, &[EVIL]), &[W1], 1, &[R1])
+            },
+            L3,
+        ),
+        (
+            "the set unchanged",
+            witnessed_l3("2-b", set(1, &[W1]), &[W1], 1, &[R1]),
+            L3,
+        ),
+    ];
+    for (name, second, want) in cases {
+        let est = establish_levels(&history(vec![genesis.clone(), second]));
+        assert_eq!(est[1].level(), want, "{name}");
+        assert_eq!(
+            est[1].caps().contains(&Cap::WitnessChangeUnauthorized),
+            want == L2,
+            "{name}: {:?}",
+            est[1].caps()
+        );
+    }
+
+    // The threshold: lowered is a weakening, raised is not.
+    let two = witnessed_l3("1-a", set(2, &[W1, W2]), &[W1, W2], 2, &[]);
+    let lowered = witnessed_l3("2-b", set(1, &[W1, W2]), &[W1, W2], 2, &[R1]);
+    assert_eq!(levels(&history(vec![two.clone(), lowered])), vec![L3, L2]);
+    let one = witnessed_l3("1-a", set(1, &[W1, W2]), &[W1], 1, &[]);
+    let raised = witnessed_l3("2-b", set(2, &[W1, W2]), &[W1], 1, &[R1]);
+    assert_eq!(levels(&history(vec![one, raised])), vec![L3, L3]);
+}
+
+/// Item 5: after an unauthorized witness change every later version stays at
+/// most level 2, and the witness it admitted does not count as witnessing,
+/// until a version the recovery key authorizes restores the set.
+#[test]
+fn vti_key_199_item_5_an_unauthorized_witness_change_caps_every_later_version() {
+    let genesis = witnessed_l3("1-a", set(1, &[W1]), &[W1], 1, &[]);
+    let swapped = witnessed_l3("2-b", set(1, &[EVIL]), &[W1], 1, &[R1]);
+    // Later versions witnessed only by the admitted witness, and otherwise
+    // flawless: still level 2.
+    let by_evil = |id| witnessed_l3(id, set(1, &[EVIL]), &[EVIL], 1, &[R1]);
+    let h = history(vec![
+        genesis.clone(),
+        swapped.clone(),
+        by_evil("3-c"),
+        by_evil("4-d"),
+    ]);
+    let est = establish_levels(&h);
+    assert_eq!(
+        est.iter().map(EstablishedLevel::level).collect::<Vec<_>>(),
+        vec![L3, L2, L2, L2]
+    );
+    for e in &est[2..] {
+        assert!(
+            e.caps().contains(&Cap::WitnessChangeUnrestored),
+            "{:?}",
+            e.caps()
+        );
+        // The admitted witness does not witness it.
+        assert!(e.caps().contains(&Cap::NotWitnessed), "{:?}", e.caps());
+    }
+
+    // The recovery key restores the set: that version, approved by a witness
+    // the change did not admit, and every later one are level 3 again.
+    let restored = witnessed_l3("3-c", set(1, &[W1]), &[W1], 1, &[K]);
+    let after = witnessed_l3("4-d", set(1, &[W1]), &[W1], 1, &[R1]);
+    let h = history(vec![genesis.clone(), swapped.clone(), restored, after]);
+    assert_eq!(levels(&h), vec![L3, L2, L3, L3]);
+
+    // A restoring version approved only by the admitted witness is not
+    // witnessed (item 5 still disregards it when judging that version).
+    let restored_by_evil = witnessed_l3("3-c", set(1, &[W1]), &[EVIL], 1, &[K]);
+    let est = establish_levels(&history(vec![
+        genesis.clone(),
+        swapped.clone(),
+        restored_by_evil,
+    ]));
+    assert_eq!(est[2].level(), L2);
+    assert!(est[2].caps().contains(&Cap::NotWitnessed));
+    assert!(!est[2].caps().contains(&Cap::WitnessChangeUnrestored));
+
+    // A method that cannot attribute approvals cannot show the disregarded
+    // witness was not the one that witnessed: not witnessed.
+    let unattributed = VersionFacts {
+        witness_approvals: None,
+        ..witnessed_l3("3-c", set(1, &[W1]), &[W1], 1, &[K])
+    };
+    let est = establish_levels(&history(vec![
+        genesis.clone(),
+        swapped.clone(),
+        unattributed,
+    ]));
+    assert!(est[2].caps().contains(&Cap::NotWitnessed));
+
+    // Only the recovery key in force before the change restores: a new one the
+    // admitted witness let through does not.
+    const K_EVIL: &str = "QmAttackerRecovery";
+    let new_rc = VersionFacts {
+        document: level3_doc(json!(K_EVIL)),
+        next_key_hashes: Some(vec!["QmR3".into(), K_EVIL.into()]),
+        ..witnessed_l3("3-c", set(1, &[EVIL]), &[EVIL], 1, &[R1])
+    };
+    let by_new_key = VersionFacts {
+        document: level3_doc(json!(K_EVIL)),
+        next_key_hashes: Some(vec!["QmR4".into(), K_EVIL.into()]),
+        ..witnessed_l3("4-d", set(1, &[EVIL]), &[EVIL], 1, &[K_EVIL])
+    };
+    let est = establish_levels(&history(vec![genesis, swapped, new_rc, by_new_key]));
+    assert!(
+        est[2].caps().contains(&Cap::CommitmentChangedUnauthorized),
+        "{:?}",
+        est[2].caps()
+    );
+    assert_eq!(est[3].level(), L2);
+    assert!(est[3].caps().contains(&Cap::WitnessChangeUnrestored));
+}
+
+/// VTI-KEY-201 with item 5: an attestation key bound across an unauthorized
+/// witness change is judged at the lowest level among those versions.
+#[test]
+fn vti_key_201_an_unrestored_witness_change_lowers_an_artefact_s_level() {
+    let genesis = witnessed_l3("1-a", set(1, &[W1]), &[W1], 1, &[]);
+    let swapped = witnessed_l3("2-b", set(1, &[EVIL]), &[W1], 1, &[R1]);
+    let h = history(vec![genesis.clone(), swapped]);
+    let est = establish_levels(&h);
+    let key = SigningKey {
+        method_id: format!("{DID}#att"),
+        public_key_multibase: ATT_KEY.into(),
+    };
+    assert_eq!(artefact_level(&h, &est, &key).unwrap().level(), L2);
+    let only_genesis = history(vec![genesis]);
+    let est = establish_levels(&only_genesis);
+    assert_eq!(
+        artefact_level(&only_genesis, &est, &key).unwrap().level(),
+        L3
+    );
 }
 
 // ── VTI-KEY-199 item 4 ──────────────────────────────────────────────────

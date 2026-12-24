@@ -266,9 +266,8 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
         require: v1::step_up_require_to_wire(e.step_up_require),
     };
     out.step_up = (step_up.approver.is_some() || step_up.require.is_some()).then_some(step_up);
-    if e.handoff.is_some() {
-        out.ext = vta_sdk::protocols::acl_management::entry::handoff_into_ext(None, true);
-    }
+    out.ext =
+        vta_sdk::protocols::acl_management::entry::claim_by_into_ext(out.ext.take(), e.claim_by);
     out.ext = rooms_into_ext(out.ext.take(), stored_rooms(e).as_ref());
     out.ext = presentation_lifetime_into_ext(out.ext.take(), e.presentation_lifetime_secs);
     // A grant with no writing entry is never honoured (VTI-ACL-112); the pinned
@@ -745,7 +744,21 @@ pub async fn grant(
     let (capabilities, attestation_dids) =
         capabilities_and_attestation(&role, &entry.capabilities)?;
     let approve_scope = approve_scope(entry.approve.as_ref(), entry.approve_capabilities.as_ref())?;
-    let handoff = vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
+    // The one-time hand-off marker is withdrawn (VTI-ACL-054 – 058). A grant
+    // still asking for one is refused, not quietly written without it: the
+    // writer meant a short bootstrap window, which is now `claimBy`.
+    if vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
+        .map_err(|r| V03Error::App(AppError::Validation(r)))?
+    {
+        return Err(V03Error::App(AppError::Validation(format!(
+            "the one-time hand-off (`{}`) is withdrawn (VTI-ACL-054 – 058): give the entry a \
+             bootstrap claim deadline instead (`{}`, VTI-CLT-014) — e.g. `pnm acl create \
+             --claim-by 1h` — and have its client rotate it with acl/swap-key",
+            vta_sdk::protocols::acl_management::entry::HANDOFF_EXT_MEMBER,
+            vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER,
+        ))));
+    }
+    let claim_by = vta_sdk::protocols::acl_management::entry::claim_by_from_ext(entry.ext.as_ref())
         .map_err(|r| V03Error::App(AppError::Validation(r)))?;
     let rooms =
         rooms_from_ext(entry.ext.as_ref()).map_err(|r| V03Error::App(AppError::Validation(r)))?;
@@ -765,10 +778,12 @@ pub async fn grant(
                 entry.subject, existing.role
             ))));
         }
-        if handoff {
+        // `claimBy` is set once, by the writer, when the entry is created;
+        // only `acl/swap-key` clears it (acl/_shared/0.5 CONVENTIONS §14).
+        if claim_by.is_some() {
             return Err(V03Error::App(AppError::Conflict(format!(
-                "{} already has an entry; a hand-off marker is set only when an entry is created \
-                 (VTI-ACL-054)",
+                "{} already has an entry; a claim deadline (claimBy) is set only when an entry \
+                 is created (VTI-CLT-014)",
                 entry.subject
             ))));
         }
@@ -829,97 +844,10 @@ pub async fn grant(
             presentation_rooms: rooms.room_ids(),
             presentation_lifetime_secs: presentation_lifetime.flatten(),
             capabilities,
-            handoff,
+            claim_by,
             purposes,
         },
         channel,
-    )
-    .await?;
-    Ok(serde_json::json!({ "entry": render_stored(acl_ks, &stored.did).await? }))
-}
-
-/// `acl/grant/0.3` carrying the hand-off rollover flag →
-/// [`v1::exercise_handoff`]. The successor carries only subject, role, label,
-/// act and capabilities; everything else is refused rather than dropped, and
-/// `keys` must be `all` because the successor inherits the marked entry's key
-/// filter.
-#[allow(clippy::too_many_arguments)]
-pub async fn rollover(
-    acl_ks: &KeyspaceHandle,
-    audit: &vta_audit::SharedAuditSink,
-    keys_ks: &KeyspaceHandle,
-    contexts_ks: &KeyspaceHandle,
-    auth: &AuthClaims,
-    entry: WireEntry,
-    purposes: PurposeScope,
-    channel: &str,
-) -> Result<Value, V03Error> {
-    let role = parse_role(&entry.role)?;
-    // The successor holds the marked entry's purposes, as it holds its key
-    // filter; a request stating others is refused rather than reinterpreted.
-    let marked = get_acl_entry(acl_ks, &auth.did).await?;
-    if let Some(marked) = &marked
-        && marked.purposes != purposes
-    {
-        return Err(V03Error::App(AppError::Validation(format!(
-            "a hand-off successor holds the marked entry's purposes ({}); state those",
-            marked.purposes
-        ))));
-    }
-    if !entry.subject.starts_with("did:") {
-        return Err(V03Error::App(AppError::Validation(format!(
-            "a hand-off successor must be a DID, found {}",
-            entry.subject
-        ))));
-    }
-    if entry.expires_at.is_some() {
-        return Err(V03Error::App(AppError::Validation(
-            "a hand-off successor takes the expiry the granter recorded with the marker \
-             (VTI-ACL-055); omit `expiresAt`"
-                .into(),
-        )));
-    }
-    let approves = !matches!(entry.approve, None | Some(AuthorityScope::None))
-        && !matches!(
-            entry.approve_capabilities,
-            None | Some(ApproveCapabilityScope::None)
-        );
-    if entry.step_up.is_some() || approves || entry.keys != KeyScope::All {
-        return Err(V03Error::App(AppError::Validation(
-            "a hand-off successor carries the marked entry's key filter and no step-up or \
-             approve authority of its own; omit `stepUp` and `approve`, and state \
-             keys {\"scope\":\"all\"}"
-                .into(),
-        )));
-    }
-    if vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
-        .map_err(|r| V03Error::App(AppError::Validation(r)))?
-    {
-        return Err(V03Error::App(AppError::Forbidden(
-            "a hand-off successor cannot itself be marked as a hand-off (VTI-ACL-054)".into(),
-        )));
-    }
-    let allowed_contexts = act_contexts(&role, &entry.act)?;
-    // A successor carries the marked entry's authority and writes none of its
-    // own, so no sign-attestation grant either.
-    let (capabilities, attestation_dids) =
-        capabilities_and_attestation(&role, &entry.capabilities)?;
-    attestation_grants_to_write(None, acl_ks, auth, &attestation_dids, None).await?;
-    let stored = v1::exercise_handoff(
-        acl_ks,
-        audit,
-        keys_ks,
-        contexts_ks,
-        auth,
-        v1::HandOffSuccessor {
-            did: entry.subject.clone(),
-            role,
-            label: entry.label.clone(),
-            allowed_contexts,
-            capabilities,
-        },
-        channel,
-        None,
     )
     .await?;
     Ok(serde_json::json!({ "entry": render_stored(acl_ks, &stored.did).await? }))
@@ -1219,6 +1147,21 @@ impl UpdateBody {
     /// Read the amendment out of a payload the dispatcher has already held to
     /// the published schema.
     pub fn from_payload(p: &Value) -> Result<Self, V03Error> {
+        // `claimBy` is set once, by the writer, at creation; no update sets,
+        // moves or clears it — only `acl/swap-key` does (acl/_shared/0.5
+        // CONVENTIONS §14 item 1). Named, even to clear it, is refused rather
+        // than ignored, so the caller learns that it cannot.
+        if p.get("ext")
+            .and_then(|e| e.get(vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER))
+            .is_some()
+        {
+            return Err(V03Error::App(AppError::Validation(format!(
+                "`{}` is set only when an entry is created; an update cannot set, move or clear \
+                 it — the subject clears it by rotating with acl/swap-key (VTI-CLT-014, \
+                 VTI-CLT-029)",
+                vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER
+            ))));
+        }
         /// `expiresAt` as chrono's serde read it: an RFC 3339 string, or `null`.
         #[derive(serde::Deserialize)]
         #[serde(transparent)]
