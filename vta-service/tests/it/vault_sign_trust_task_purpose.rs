@@ -38,16 +38,20 @@ fn now() -> String {
 }
 
 fn signed_doc(type_uri: &str, payload: Value) -> Value {
+    signed_doc_by(CALLER_SEED, type_uri, payload)
+}
+
+fn signed_doc_by(seed: u8, type_uri: &str, payload: Value) -> Value {
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
         "issuedAt": now(),
-        "issuer": did_for_seed(CALLER_SEED).0,
+        "issuer": did_for_seed(seed).0,
         "recipient": VTA,
         "payload": payload,
     }))
     .expect("envelope deserialises");
-    sign_as(CALLER_SEED, &mut typed);
+    sign_as(seed, &mut typed);
     serde_json::to_value(&typed).expect("envelope serialises")
 }
 
@@ -72,6 +76,18 @@ async fn post(router: &axum::Router, token: &str, doc: &Value) -> (StatusCode, V
 /// `did-self-issued` entry whose principal is that key's `did:key`.
 /// Returns the router, a token, the principal DID and its raw public key.
 async fn app() -> (axum::Router, String, String, Vec<u8>) {
+    let (router, token, principal, public_key, _) = app_with_ctx().await;
+    (router, token, principal, public_key)
+}
+
+/// [`app`], with the test context, to mint other callers' tokens.
+async fn app_with_ctx() -> (
+    axum::Router,
+    String,
+    String,
+    Vec<u8>,
+    vta_service::test_support::TestAppContext,
+) {
     let (router, ctx) = build_test_app().await;
     vta_service::contexts::create_context(&ctx.contexts_ks, CONTEXT, "Wallet personas")
         .await
@@ -137,7 +153,7 @@ async fn app() -> (axum::Router, String, String, Vec<u8>) {
     put_stored_vault_entry(&ctx.vault_ks, &entry)
         .await
         .expect("seed the signing entry");
-    (router, token, principal, multicodec[2..].to_vec())
+    (router, token, principal, multicodec[2..].to_vec(), ctx)
 }
 
 fn unsigned(type_uri: &str, principal: &str) -> Value {
@@ -166,8 +182,14 @@ async fn sign(router: &axum::Router, token: &str, envelope: Value) -> (StatusCod
 /// Sign `type_uri`, assert the proof names `purpose`, and verify it over the
 /// envelope under the principal's key.
 async fn assert_signed_for(type_uri: &str, purpose: &str) {
+    assert_signed_with(type_uri, json!({}), purpose).await;
+}
+
+/// [`assert_signed_for`], with `payload` in the envelope.
+async fn assert_signed_with(type_uri: &str, payload: Value, purpose: &str) {
     let (router, token, principal, public_key) = app().await;
-    let envelope = unsigned(type_uri, &principal);
+    let mut envelope = unsigned(type_uri, &principal);
+    envelope["payload"] = payload;
     let (status, body) = sign(&router, &token, envelope.clone()).await;
     assert_eq!(status, StatusCode::OK, "{type_uri}: {body}");
 
@@ -220,23 +242,150 @@ async fn operational_documents_are_signed_for_authentication() {
         "https://trusttasks.org/spec/acl/grant/0.1",
         "https://trusttasks.org/spec/did-management/did/list/0.2",
         "https://trusttasks.org/spec/auth/step-up/approve-request/0.5",
-        // The executor's reply to a decision is an operational message too.
-        "https://trusttasks.org/spec/task-consent/decision/0.2#response",
-        // A private registry does not inherit the registry's attestation slugs.
-        "https://registry.example/spec/auth/step-up/approve-response/0.7",
     ] {
         assert_signed_for(type_uri, "authentication").await;
     }
 }
 
+/// The approver/attestation versions are still signed for `assertionMethod`
+/// — when they decline. One that approves needs the principal's user
+/// verification (VTI-KEY-089), which this release's vault cannot carry: see
+/// `approvals_that_do_not_decline_are_not_signed`.
 #[tokio::test]
 async fn approver_decisions_are_signed_for_assertion_method() {
-    for type_uri in [
-        "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-        "https://trusttasks.org/spec/task-consent/decision/0.2",
-        "https://trusttasks.org/spec/confirm/response/0.1",
+    for (type_uri, declining) in [
+        (
+            "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
+            "denied",
+        ),
+        (
+            "https://trusttasks.org/spec/task-consent/decision/0.2",
+            "deny",
+        ),
     ] {
-        assert_signed_for(type_uri, "assertionMethod").await;
+        assert_signed_with(
+            type_uri,
+            json!({ "decision": declining }),
+            "assertionMethod",
+        )
+        .await;
+    }
+}
+
+/// VTI-KEY-089: an approval that does not decline, a gated slug outside the
+/// registry's own request type, and a document the member signs only on their
+/// own device are not signed by the vault.
+#[tokio::test]
+async fn approvals_that_do_not_decline_are_not_signed() {
+    let (router, token, principal, _) = app().await;
+    for (type_uri, payload) in [
+        (
+            "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
+            json!({ "decision": "approved" }),
+        ),
+        (
+            "https://trusttasks.org/spec/task-consent/decision/0.2",
+            json!({ "decision": "approve" }),
+        ),
+        (
+            "https://trusttasks.org/spec/task-consent/decision/0.2",
+            json!({}),
+        ),
+        (
+            "https://trusttasks.org/spec/task-consent/decision/0.2#response",
+            json!({}),
+        ),
+        (
+            "https://registry.example/spec/auth/step-up/approve-response/0.7",
+            json!({}),
+        ),
+        (
+            "https://trusttasks.org/spec/confirm/response/0.1",
+            json!({}),
+        ),
+        (
+            "https://trusttasks.org/spec/auth/step-up/approver/attest/0.1",
+            json!({}),
+        ),
+        (
+            "https://trusttasks.org/spec/consent/decision/1.0",
+            json!({}),
+        ),
+        (
+            "https://trusttasks.org/spec/auth/signing-key/authorize/0.1",
+            json!({}),
+        ),
+    ] {
+        let mut envelope = unsigned(type_uri, &principal);
+        envelope["payload"] = payload;
+        let (status, body) = sign(&router, &token, envelope).await;
+        assert_ne!(status, StatusCode::OK, "{type_uri}: {body}");
+        assert!(
+            !body.to_string().contains("signedEnvelope"),
+            "{type_uri} was signed: {body}"
+        );
+    }
+}
+
+/// An application entry and a context admin of the entry's context — each of
+/// which holds `sign-trust-task` there — cannot have the vault sign, as the
+/// approver, a `task-consent/decision/0.2` or
+/// `auth/step-up/approve-response/0.7` that approves (VTI-KEY-089).
+#[tokio::test]
+async fn vti_key_089_an_application_entry_or_context_admin_cannot_have_the_vault_sign_an_approval()
+{
+    let (router, _, principal, _, ctx) = app_with_ctx().await;
+    for (seed, role) in [(0x62u8, "application"), (0x63u8, "admin")] {
+        let caller = did_for_seed(seed).0;
+        let token = ctx.mint_token(&caller, role, vec![CONTEXT.into()]).await;
+        for (type_uri, payload) in [
+            (
+                "https://trusttasks.org/spec/task-consent/decision/0.2",
+                json!({ "challenge": "c1", "payloadDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR", "decision": "approve" }),
+            ),
+            (
+                "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
+                json!({ "subject": principal, "challenge": "c1", "decision": "approved" }),
+            ),
+        ] {
+            let mut envelope = unsigned(type_uri, &principal);
+            envelope["payload"] = payload;
+            let (status, body) = post(
+                &router,
+                &token,
+                &signed_doc_by(
+                    seed,
+                    SIGN_TT,
+                    json!({ "entryId": ENTRY, "unsignedEnvelope": envelope }),
+                ),
+            )
+            .await;
+            let text = body.to_string();
+            assert!(
+                status != StatusCode::OK || !text.contains("signedEnvelope"),
+                "{role} had {type_uri} signed: {text}"
+            );
+            assert!(!text.contains("signedEnvelope"), "{role}: {text}");
+        }
+        // Control: the same caller has an operational document signed, so the
+        // refusal is the approval's, not a lack of access.
+        let (status, body) = post(
+            &router,
+            &token,
+            &signed_doc_by(
+                seed,
+                SIGN_TT,
+                json!({
+                    "entryId": ENTRY,
+                    "unsignedEnvelope": unsigned(
+                        "https://trusttasks.org/spec/acl/grant/0.1",
+                        &principal,
+                    ),
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{role} control: {body}");
     }
 }
 
@@ -287,4 +436,30 @@ async fn a_requester_supplied_proof_is_refused() {
         text.contains("malformedRequest") && !text.contains("signedEnvelope"),
         "refused before signing: {text}"
     );
+}
+
+/// A case variant of the registry's authority on a wallet sign-in type is
+/// refused by the vault: the sign-in gate matches the registry's spelling
+/// exactly and would pass a variant through ungated.
+#[tokio::test]
+async fn a_case_variant_of_a_sign_in_type_is_refused() {
+    let (router, token, principal, _) = app().await;
+    for t in [
+        "HTTPS://TRUSTTASKS.ORG/spec/auth/oob/grant/0.3",
+        "HTTPS://TRUSTTASKS.ORG/spec/auth/oob/identify/0.1",
+        "HTTPS://TRUSTTASKS.ORG/spec/auth/signing-key/authorize/0.1",
+        "HTTPS://TRUSTTASKS.ORG/spec/auth/step-up/approve-response/0.7",
+        "HTTPS://TRUSTTASKS.ORG/spec/task-consent/decision/0.2",
+    ] {
+        let mut envelope = unsigned(t, &principal);
+        // Even the declining value: a variant is never a registry request.
+        envelope["payload"] = json!({ "decision": "deny" });
+        let (status, body) = sign(&router, &token, envelope).await;
+        let text = body.to_string();
+        assert!(
+            status != StatusCode::OK || !text.contains("signedEnvelope"),
+            "{t} was signed: {text}"
+        );
+        assert!(!text.contains("signedEnvelope"), "{t}: {text}");
+    }
 }

@@ -108,6 +108,8 @@ mod sign_characterization_tests;
 /// The byte strings `keys/sign-jws` and `keys/sign-csr` sign: a JWS signing
 /// input and a PKCS#10 `CertificationRequestInfo`, built here and nowhere else.
 pub mod sign_formats;
+/// The document types the general signing doors never sign (VTI-KEY-089).
+pub(crate) mod signing_classification;
 /// The guess limit behind a `vtaPin` user-verification key.
 pub mod uv_pin;
 pub mod vault;
