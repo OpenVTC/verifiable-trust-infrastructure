@@ -471,12 +471,34 @@ async fn a_case_variant_of_a_sign_in_type_is_refused() {
         "HTTPS://TRUSTTASKS.ORG/spec/auth/oob/identify/0.2",
         "HTTPS://TRUSTTASKS.ORG/spec/auth/signing-key/authorize/0.1",
     ] {
-        let (status, body) = sign(&router, &token, unsigned(t, &principal)).await;
-        let text = body.to_string();
-        assert!(
-            status != StatusCode::OK || !text.contains("signedEnvelope"),
-            "{t} was signed: {text}"
-        );
-        assert!(!text.contains("signedEnvelope"), "{t}: {text}");
+        assert_refused_by_classification(&router, &token, &principal, t, "registry request").await;
     }
+    // The member's own-device types are refused in every spelling.
+    for t in [
+        "HTTPS://TRUSTTASKS.ORG/spec/auth/step-up/approver/attest/0.2",
+        "HTTPS://TRUSTTASKS.ORG/spec/consent/decision/1.0",
+    ] {
+        assert_refused_by_classification(&router, &token, &principal, t, "own device").await;
+    }
+}
+
+/// `t` is refused `permissionDenied` by the signing classification, for
+/// `reason`, and nothing signed comes back.
+async fn assert_refused_by_classification(
+    router: &axum::Router,
+    token: &str,
+    principal: &str,
+    t: &str,
+    reason: &str,
+) {
+    let (status, body) = sign(router, token, unsigned(t, principal)).await;
+    let text = body.to_string();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{t}: {text}");
+    assert_eq!(body["payload"]["code"], "permissionDenied", "{t}: {text}");
+    assert!(!text.contains("signedEnvelope"), "{t} was signed: {text}");
+    let message = body["payload"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("not signed") && message.contains(reason),
+        "{t} refused for another reason: {text}"
+    );
 }

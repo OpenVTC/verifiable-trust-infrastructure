@@ -16,7 +16,7 @@
 //!   `vault/sign-trust-task`, on item 7a user verification
 //!   ([`crate::operations::vault::user_verification`]).
 //! - [`SigningClass::MemberOnly`]: never signed by `keys/sign-*` or
-//!   `keys/derive-and-sign*`, and in `vault/sign-trust-task` only under the
+//!   `keys/derive-and-sign-document`, and in `vault/sign-trust-task` only under the
 //!   row's [`MemberGate`]: [`MemberGate::WalletSignIn`] is the wallet sign-in
 //!   gate ([`crate::operations::vault::oob_sign_in`]: an enrolled device, the
 //!   entry's own principal and target, the device's UV decision for a grant or
@@ -610,9 +610,9 @@ mod tests {
                 format!("HTTPS://TRUSTTASKS.ORG/spec/{slug}/{version}"),
                 format!("https://TrustTasks.org/spec/{slug}/{version}"),
             ] {
-                let Ok(uri) = variant.parse::<TypeUri>() else {
-                    continue;
-                };
+                let uri: TypeUri = variant
+                    .parse()
+                    .expect("a case variant of the authority parses as a Type URI");
                 assert!(
                     matches!(vault_gate(&uri), VaultGate::Refused(_)),
                     "{variant} must be refused, not gated"
@@ -623,6 +623,37 @@ mod tests {
                 );
             }
         }
+        // The member's own-device slugs are refused in every spelling.
+        let own_device = REGISTRY.iter().filter(|r| {
+            matches!(
+                r.class,
+                SigningClass::MemberOnly {
+                    gate: MemberGate::OwnDevice,
+                    ..
+                }
+            )
+        });
+        let mut seen = 0;
+        for r in own_device {
+            seen += 1;
+            for authority in [
+                "https://trusttasks.org",
+                "HTTPS://TRUSTTASKS.ORG",
+                "https://TrustTasks.org",
+            ] {
+                let t = format!("{authority}/spec/{}/0.1", r.slug);
+                let uri: TypeUri = t.parse().expect("a Type URI");
+                assert!(
+                    matches!(vault_gate(&uri), VaultGate::Refused(_)),
+                    "{t} must be refused by the vault"
+                );
+                assert!(
+                    general_signer_refusal(&doc(&t)).is_some(),
+                    "{t} must be refused by the general doors"
+                );
+            }
+        }
+        assert!(seen >= 6, "the own-device rows are tested");
     }
 
     #[test]

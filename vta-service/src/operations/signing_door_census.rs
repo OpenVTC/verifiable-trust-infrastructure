@@ -282,6 +282,17 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
     ),
     (
         "src/operations/room_issuance.rs",
+        "sign",
+        "RoomKeySigner's Signer impl (sign_payload, ProtocolDefined), which VtaKeySigner wraps; \
+         every construction of either is pinned and its caller listed",
+    ),
+    (
+        "src/trust_tasks/keys.rs",
+        "handle_sign",
+        "keys/sign: sign_payload under the opaque signing domain, never a DI proof or JWS",
+    ),
+    (
+        "src/operations/room_issuance.rs",
         "new",
         "RoomKeySigner / VtaKeySigner constructors; their callers are listed",
     ),
@@ -309,7 +320,8 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
     (
         "src/operations/pcs_voter.rs",
         "sign_read",
-        "vta/pcs/voter/read: vtc/elections/list or show, held to that type and schema",
+        "vta/pcs/voter/read: a fixed election read (vtc/elections/list or show, or at 0.7 a \
+         tombstone show), held by the caller to that type and schema",
     ),
     (
         "src/operations/pcs_member.rs",
@@ -334,7 +346,8 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
     (
         "src/trust_tasks/pcs.rs",
         "handle_voter_read",
-        "vta/pcs/voter/read: signs vtc/elections/list or show only (sign_read)",
+        "vta/pcs/voter/read: signs only vtc/elections/list, show or (0.7) a tombstone show, each \
+         held to its schema (sign_read)",
     ),
     (
         "src/trust_tasks/pcs.rs",
@@ -385,6 +398,10 @@ const PATTERNS: &[&str] = &[
     "HolderSigner::new(",
     "PersonaTicketSigner::for_member",
     "RoomKeySigner {",
+    "RoomKeySigner::",
+    "CustodyKeySigner::",
+    "sign_payload(",
+    "SigningDomain::ProtocolDefined",
     "InternalKeySigner {",
     "HistoryEntrySigner {",
     "RaiseEntrySigner {",
@@ -531,14 +548,7 @@ fn blank_test_items(code: &str) -> String {
             from = attr_end;
             continue;
         }
-        let semi = code[at..].find(';').map(|k| at + k);
-        let brace = code[at..].find('{').map(|k| at + k);
-        let end = match (semi, brace) {
-            (Some(s), Some(b)) if s < b => s + 1,
-            (_, Some(b)) => block_end(code, b),
-            (Some(s), None) => s + 1,
-            (None, None) => code.len(),
-        };
+        let end = attributed_item_end(code, attr_end + 1);
         for c in &mut out[at..end] {
             if *c != b'\n' {
                 *c = b' ';
@@ -547,6 +557,76 @@ fn blank_test_items(code: &str) -> String {
         from = end;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The end of the item an attribute ending just before `from` applies to:
+/// further attributes are skipped, then the item runs to its `;`, its `,`
+/// (a field, variant or argument), the enclosing `}` / `)` that closes the
+/// list it is in, or the end of its own braced block (and a `;` or `,`
+/// straight after it). Only the attributed item, never what follows it.
+fn attributed_item_end(code: &str, from: usize) -> usize {
+    let b = code.as_bytes();
+    let mut i = from;
+    // Further attributes on the same item.
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if b.get(i) == Some(&b'#') && b.get(i + 1) == Some(&b'[') {
+            let mut depth = 0usize;
+            while i < b.len() {
+                match b[i] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    // A field (`name: Type` or `pub name: Type`) counts angle brackets, so
+    // the `,` inside `HashMap<K, V>` does not end it.
+    let head = code[i..]
+        .trim_start_matches("pub(crate) ")
+        .trim_start_matches("pub ");
+    let ident_len = head
+        .bytes()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        .count();
+    let after = head[ident_len..].trim_start();
+    let field = ident_len > 0 && after.starts_with(':') && !after.starts_with("::");
+    let (mut paren, mut angle) = (0usize, 0usize);
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'(' | b'[' => paren += 1,
+            b')' | b']' if paren > 0 => paren -= 1,
+            b')' | b'}' => return i,
+            b'<' if field => angle += 1,
+            b'>' if field && angle > 0 && b[i - 1] != b'-' && b[i - 1] != b'=' => angle -= 1,
+            b';' | b',' if paren == 0 && angle == 0 => return i + 1,
+            b'{' if paren == 0 => {
+                let end = block_end(code, i);
+                let rest = code[end..].trim_start();
+                return if rest.starts_with(';') || rest.starts_with(',') {
+                    end + (code[end..].len() - rest.len()) + 1
+                } else {
+                    end
+                };
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    code.len()
 }
 
 /// Whether a `cfg(…)` predicate holds only under test: `test`, or
@@ -598,13 +678,26 @@ fn fn_spans(code: &str) -> Vec<(String, usize, usize)> {
         if name.is_empty() {
             continue;
         }
-        let semi = code[at..].find(';').map(|k| at + k);
-        let Some(open) = code[at..].find('{').map(|k| at + k) else {
+        // The body opens at the first `{` outside brackets; a `;` there first
+        // is a declaration without one. A `;` inside brackets
+        // (`-> [u8; 32]`) is part of the signature.
+        let mut depth = 0usize;
+        let mut open = None;
+        for (k, c) in code[at..].char_indices() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => break,
+                '{' if depth == 0 => {
+                    open = Some(at + k);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(open) = open else {
             continue;
         };
-        if semi.is_some_and(|s| s < open) {
-            continue; // a declaration without a body
-        }
         spans.push((name, at, block_end(code, open)));
     }
     spans
@@ -637,11 +730,23 @@ fn signing_sites(crate_dir: &Path) -> BTreeSet<(String, String)> {
                 if at > 0 && is_ident(code.as_bytes()[at - 1]) {
                     continue;
                 }
+                // The type's own definition or impl header is not a use.
+                let before = code[..at].trim_end();
+                if ["struct", "enum", "impl", "for"].iter().any(|kw| {
+                    before.ends_with(kw)
+                        && !before[..before.len() - kw.len()]
+                            .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                }) {
+                    continue;
+                }
                 let enclosing = spans
                     .iter()
                     .filter(|(_, s, e)| *s <= at && at < *e)
                     .min_by_key(|(_, s, e)| e - s);
                 let Some((name, start, _)) = enclosing else {
+                    // Outside any function (a const, a static): listed by
+                    // the pattern, so it fails until reviewed.
+                    sites.insert((rel(crate_dir, &path), format!("<outside fn> {pattern}")));
                     continue;
                 };
                 // A function's own signature names itself: not a use.
@@ -764,7 +869,7 @@ fn every_door_consults_the_signing_classification() {
 /// purpose it is signed for, and the wallet sign-in gate before the signer.
 #[test]
 fn the_vault_handler_reads_the_registry_before_signing() {
-    let src = std::fs::read_to_string(manifest_dir().join("src/trust_tasks/vault.rs")).unwrap();
+    let src = production_code(&manifest_dir().join("src/trust_tasks/vault.rs")).unwrap();
     let gate = src
         .find("signing_classification::vault_gate")
         .expect("vault_gate");
@@ -823,4 +928,51 @@ fn the_scanner_reads_past_test_items_and_skips_comments() {
         "{ let general_signer_refusal = 1; }",
         "general_signer_refusal"
     ));
+}
+
+/// A `#[cfg(test)]` field blanks only that field, not the code after its
+/// struct; a `;` in a signature does not end the function.
+#[test]
+fn a_test_only_field_hides_only_itself() {
+    let src = "struct S {\n    a: u8,\n    #[cfg(test)]\n    b: HashMap<u8, u8>,\n    c: u8,\n}\n\
+               impl S { fn f(&self) { sign_message(1); } }\n\
+               struct T { x: u8, #[cfg(test)] y: u8 }\n\
+               fn g() -> [u8; 32] { sign_message(2); [0; 32] }\n";
+    let code = blank_test_items(&blank_comments_and_literals(src));
+    assert!(code.contains("a: u8,") && code.contains("c: u8,"), "{code}");
+    assert!(!code.contains("b: HashMap"), "{code}");
+    assert!(!code.contains("y: u8"), "{code}");
+    assert!(code.contains("x: u8"), "{code}");
+    assert_eq!(code.matches("sign_message(").count(), 2, "{code}");
+    let spans = fn_spans(&code);
+    for (want, needle) in [("f", "sign_message(1"), ("g", "sign_message(2")] {
+        let at = code.find(needle).unwrap();
+        let (name, _, _) = spans
+            .iter()
+            .filter(|(_, s, e)| *s <= at && at < *e)
+            .min_by_key(|(_, s, e)| e - s)
+            .unwrap();
+        assert_eq!(name, want);
+    }
+}
+
+/// A pattern outside any function is listed, not skipped.
+#[test]
+fn a_pattern_outside_a_function_is_listed() {
+    let dir = std::env::temp_dir().join(format!("door-census-{}", std::process::id()));
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "static K: Lazy<Key> = Lazy::new(|| derive_record_key_offline());\n",
+    )
+    .unwrap();
+    let found = signing_sites(&dir);
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(
+        found
+            .iter()
+            .any(|(f, n)| f == "src/lib.rs" && n.starts_with("<outside fn>")),
+        "{found:?}"
+    );
 }
