@@ -92,6 +92,150 @@ pub async fn schedule(
     })
 }
 
+/// The prefix of a removed `messaging` key's **decryption hold** in the `keys`
+/// keyspace: `role_hold:<key id>` ([`DecryptionHold`]; VTI-KEY-236,
+/// CONVENTIONS §8 "The hold" and "`holdUntil`").
+///
+/// Written by the activation of the plan whose published entry removed the
+/// key ([`activate_and_complete_reporting`]), in the batch that retires its
+/// record, so the hold is recorded exactly when the removal is committed
+/// locally and never without it (R2.1). Only for a key of the `messaging`
+/// role, removed by a planned retirement (`retireKey`, never a revocation for
+/// compromise), of an identity that had at least one holder of record when the
+/// entry was published. Beside the key's record, so a restore never brings a
+/// hold back without the record it governs.
+///
+/// The row is the **one** exception to "a retired or revoked key is refused
+/// for every use" (VTI-KEY-236): until its `holdUntil`, the key's private half
+/// may be released through `vta/contexts/secrets/2.0` to a holder of record
+/// the row names, as `state: retiring`, for decryption only. No other door
+/// reads it ([`crate::operations::key_custody`]'s `InForce::DecryptionHold`,
+/// reached only from that release; `tests/it/decryption_hold_census.rs`).
+pub const HOLD_PREFIX: &str = "role_hold:";
+
+fn hold_key(key_id: &str) -> String {
+    format!("{HOLD_PREFIX}{key_id}")
+}
+
+/// A removed `messaging` key's decryption hold (see [`HOLD_PREFIX`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecryptionHold {
+    /// The key's record id.
+    pub key_id: String,
+    /// The identity (its log DID) the entry removed it from.
+    pub did: String,
+    /// The key's public half as the record held it when the hold was
+    /// recorded: a record with other material is not the key this hold is
+    /// for.
+    pub public_key: String,
+    /// The plan whose entry removed it.
+    pub preview_id: String,
+    /// Unix seconds: when the removing entry was committed as published.
+    pub published_at: i64,
+    /// Unix seconds: the end of the hold, the removing entry's cache horizon
+    /// (`published_at` plus [`vta_key_roles::rotate::horizon_secs`] of the
+    /// document it published; CONVENTIONS §10.1). From then on the key is
+    /// `retired` and refused for every use, decryption included.
+    pub hold_until: i64,
+    /// The `entryId`s of the identity's holders of record when the entry was
+    /// published: the only parties the key is released to during the hold
+    /// (VTI-KEY-236 item 2). An entry that became a holder later never held
+    /// the key, and takes nothing.
+    pub holders: Vec<String>,
+}
+
+impl DecryptionHold {
+    /// Whether the hold still stands at `now` (Unix seconds).
+    pub fn stands_at(&self, now: i64) -> bool {
+        now < self.hold_until
+    }
+
+    /// Whether `entry_id` is a holder of record the hold was recorded for.
+    pub fn names_holder(&self, entry_id: &str) -> bool {
+        self.holders.iter().any(|h| h == entry_id)
+    }
+}
+
+/// `key_id`'s recorded decryption hold, if one was recorded, whether or not it
+/// still stands. A row this build cannot read is an error, never "no hold": a
+/// caller that cannot read it releases nothing.
+///
+/// This is also the `holdUntil` a `retire` notice of
+/// `vta/contexts/secrets/changed/0.2` states for the key (its producer and
+/// consumer items: "the hold the agent recorded … when it published the change
+/// that removed them").
+pub async fn decryption_hold(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+) -> Result<Option<DecryptionHold>, AppError> {
+    let Some(raw) = keys_ks.get_raw(hold_key(key_id)).await? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&raw).map(Some).map_err(|_| {
+        AppError::Internal(format!(
+            "the decryption hold of {key_id} cannot be read; the key is released to no one while \
+             it stands"
+        ))
+    })
+}
+
+/// What the publisher of a change knows, at publication, that a removed
+/// `messaging` key's hold is recorded from (VTI-KEY-236 item 1): the
+/// identity's holders of record and the validity period of the document the
+/// entry publishes.
+#[derive(Debug, Clone, Default)]
+pub struct RemovalHolds {
+    holders: Vec<String>,
+    ttl: Option<u32>,
+}
+
+impl RemovalHolds {
+    /// No hold is recorded: a change that removes no key (a creation), or a
+    /// path with no holder to record.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// The holders of record of `did` (any DID naming the same identity), as
+    /// the ACL keyspace lists them now, and `ttl`, the `ttl` the published
+    /// document states. An unreadable holder row is an error: the entry is
+    /// already published, so the caller fails the activation, which the
+    /// reconciler completes, rather than record a hold short of a holder.
+    pub async fn read(
+        acl_ks: &KeyspaceHandle,
+        did: &str,
+        ttl: Option<u32>,
+    ) -> Result<Self, AppError> {
+        let mut holders: Vec<String> = vti_common::acl::list_secrets_holders(acl_ks)
+            .await?
+            .into_iter()
+            .filter(|h| {
+                vta_sdk::notifications::identity(&h.did) == vta_sdk::notifications::identity(did)
+            })
+            .map(|h| h.entry)
+            .collect();
+        holders.sort();
+        holders.dedup();
+        Ok(Self { holders, ttl })
+    }
+
+    /// The holders this was read with.
+    pub fn holders(&self) -> &[String] {
+        &self.holders
+    }
+}
+
+/// The `ttl` a published log entry states in its `parameters`, if it states
+/// one (a did:webvh entry carries only the parameters it changes).
+pub fn entry_ttl(log_entry: &str) -> Option<u32> {
+    serde_json::from_str::<serde_json::Value>(log_entry)
+        .ok()?
+        .pointer("/parameters/ttl")?
+        .as_u64()
+        .and_then(|t| u32::try_from(t).ok())
+}
+
 /// Every schedule naming a key of `did`'s `role`. A row this build cannot
 /// read is an error: no rotation is planned past what cannot be read.
 pub async fn schedules_for(
@@ -1077,7 +1221,7 @@ pub async fn activate_and_complete(
     claimed: ClaimedPlan,
     did: &str,
 ) -> Result<Vec<String>, ActivateError> {
-    activate_and_complete_reporting(plans, keys_ks, claimed, did)
+    activate_and_complete_reporting(plans, keys_ks, claimed, did, &RemovalHolds::none())
         .await
         .map(|a| a.key_ids)
 }
@@ -1096,12 +1240,16 @@ pub struct Activated {
 }
 
 /// [`activate_and_complete`], reporting the records outside the identity a
-/// revocation for compromise revoked with it.
+/// revocation for compromise revoked with it, and recording, in the same
+/// batch, the decryption hold of each `messaging` key the change retires from
+/// an identity with a holder of record (`holds`; [`HOLD_PREFIX`],
+/// VTI-KEY-236 item 1).
 pub async fn activate_and_complete_reporting(
     plans: &PlanStore<'_>,
     keys_ks: &KeyspaceHandle,
     claimed: ClaimedPlan,
     did: &str,
+    holds: &RemovalHolds,
 ) -> Result<Activated, ActivateError> {
     let plan = claimed.plan().clone();
     if let vta_key_roles::plan::PlanSubject::Identity { did: subject } = &plan.subject
@@ -1119,7 +1267,7 @@ pub async fn activate_and_complete_reporting(
     const ATTEMPTS: usize = 3;
     for attempt in 1..=ATTEMPTS {
         let (batch, key_ids, revoked_foreign) =
-            activation_batch(keys_ks, &plan, did, level).await?;
+            activation_batch(keys_ks, &plan, did, level, holds).await?;
         if batch.is_empty() || keys_ks.apply_batch(batch).await?.is_applied() {
             plans.complete(claimed).await?;
             return Ok(Activated {
@@ -1144,6 +1292,7 @@ async fn activation_batch(
     plan: &Plan,
     did: &str,
     level: KeyAssuranceLevel,
+    holds: &RemovalHolds,
 ) -> Result<(Batch, Vec<String>, Vec<KeyRecord>), ActivateError> {
     let plan = plan.clone();
     let now = crate::clock::now();
@@ -1245,8 +1394,42 @@ async fn activation_batch(
         batch.insert(record_key, &stored)?;
         revoked_foreign.push(stored);
     }
+    let held = held_removals(keys_ks, &plan, did, holds).await?;
     for (raw_key, value, record) in scope.retire {
         let mut retired = record;
+        // A `messaging` key a holder of record holds is not retired by the
+        // entry that removes it: it is `retiring` until that entry's cache
+        // horizon, released to the holders alone, for decryption only
+        // (VTI-KEY-236, CONVENTIONS §8). Its record goes out of force here as
+        // every removed key's does; the hold row, in this batch, is what the
+        // one door that honours it reads.
+        if held.contains(&retired.key_id) {
+            let published_at = crate::clock::unix_secs(now);
+            let hold = DecryptionHold {
+                key_id: retired.key_id.clone(),
+                did: did.to_string(),
+                public_key: retired.public_key.clone(),
+                preview_id: plan.preview_id.clone(),
+                published_at,
+                hold_until: published_at
+                    .saturating_add(vta_key_roles::rotate::horizon_secs(holds.ttl)),
+                holders: holds.holders.clone(),
+            };
+            let row = hold_key(&retired.key_id);
+            match keys_ks.get_raw(row.clone()).await? {
+                Some(raw) => batch.require_unchanged(row.clone(), raw.to_vec()),
+                None => batch.require_absent(row.clone()),
+            };
+            batch.insert(row, &hold)?;
+            tracing::info!(
+                key_id = %retired.key_id,
+                did,
+                hold_until = hold.hold_until,
+                holders = hold.holders.len(),
+                "a removed messaging key is held for its holders of record, for decryption only, \
+                 until the removing entry's cache horizon"
+            );
+        }
         retired.status = KeyStatus::Revoked;
         retired.updated_at = now;
         retired_ids.insert(retired.key_id.clone());
@@ -2001,6 +2184,41 @@ pub async fn removal_scope(
         }
     }
     Ok(scope)
+}
+
+/// The keys of `plan`'s change that get a decryption hold (VTI-KEY-236,
+/// CONVENTIONS §8): each key it retires (`retireKey`) that is bound to the
+/// `messaging` role of `did`, when the identity had a holder of record at
+/// publication. None for a change that revokes anything for compromise: a
+/// revoked key has no hold, and a change revoking one is held to the stricter
+/// rule whole. None for a signing key, which has nothing to decrypt, nor for
+/// a key no holder held, which only the VTA decrypted with (§10.3).
+async fn held_removals(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    did: &str,
+    holds: &RemovalHolds,
+) -> Result<std::collections::HashSet<String>, AppError> {
+    let mut out = std::collections::HashSet::new();
+    if holds.holders.is_empty() || is_compromise_plan(plan) {
+        return Ok(out);
+    }
+    let retired: Vec<&str> = plan.preview["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["op"] == "retireKey")
+        .filter_map(|c| c["verificationMethod"].as_str())
+        .collect();
+    for key_id in retired {
+        if let Some(b) = binding(keys_ks, key_id).await?
+            && b.did == did
+            && b.role == "messaging"
+        {
+            out.insert(key_id.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// The `(verificationMethod, publicKeyMultibase)` of each `retireKey` and

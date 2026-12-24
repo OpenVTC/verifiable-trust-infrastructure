@@ -1449,11 +1449,20 @@ pub async fn apply_for(
 
     // The entry is durable where it is published: commit it locally.
     commit_local(deps, &head, &entry, &full_log, hosted).await?;
+    // Who holds the identity's keys now, for the decryption hold of a
+    // `messaging` key the entry removes (VTI-KEY-236 item 1).
+    let holds = crate::operations::dids::role_keys::RemovalHolds::read(
+        deps.acl_ks,
+        did,
+        crate::operations::dids::role_keys::entry_ttl(&entry.log_entry).or(head.ttl),
+    )
+    .await?;
     match crate::operations::dids::role_keys::activate_and_complete_reporting(
         &plans,
         deps.keys_ks,
         claimed,
         did,
+        &holds,
     )
     .await
     {

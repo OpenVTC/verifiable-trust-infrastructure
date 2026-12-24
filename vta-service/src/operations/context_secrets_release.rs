@@ -60,10 +60,42 @@
 //!    each record must be the public key the record holds (item 2).
 //!
 //! The keys that ought to be in the answer are the DID's keys less those the
-//! task leaves out (revoked and retired keys, retiring keys, and staged keys
-//! for a requester that is not a holder of record) and its `attestation` and
-//! `update` keys (VTI-CTX-034). Any of them failing a condition refuses the
-//! whole request before a key is loaded.
+//! task leaves out (revoked and retired keys; staged and retiring keys for a
+//! requester that is not a holder of record; a retiring key that has no hold)
+//! and its `attestation` and `update` keys (VTI-CTX-034). Any of them failing
+//! a condition refuses the whole request before a key is loaded.
+//!
+//! # The decryption hold (VTI-KEY-236, VTI-CTX-033 item 4)
+//!
+//! A retired or revoked key is refused for every use, at every door, with one
+//! exception, served here and nowhere else: a `messaging` key a holder of
+//! record holds stays `retiring` until the cache horizon of the entry that
+//! removes it (CONVENTIONS §8), and during that hold its private half goes to
+//! the holder of record alone, as `state: retiring` with its `holdUntil`, for
+//! decryption only.
+//!
+//! - **Before the removal is published**, a planned rotation's `messaging`
+//!   predecessor past its switch carries its planned hold: `overlapUntil`
+//!   plus the cache horizon of the document's current validity period. It is
+//!   not past its hold while no removal is published, whatever the planned
+//!   hold says (§8 "`holdUntil`" item 3).
+//! - **When the entry removing it is published**, the activation that retires
+//!   its record records its `holdUntil` — that entry's cache horizon — and the
+//!   `entryId`s of the identity's holders of record then
+//!   (`role_keys::DecryptionHold`, VTI-KEY-236 item 1). Until that instant it
+//!   is released to a holder of record the hold names, read from the live
+//!   record on every request; never after it, and never to an entry that
+//!   became a holder later.
+//! - A key revoked for compromise has no hold: none is recorded for a change
+//!   that revokes anything, so it is released to no one. A signing key has
+//!   nothing to decrypt and no hold: a retiring one is withheld. A key a change
+//!   being published removes (`retire_pending:`) is withheld until the change
+//!   is committed and its hold recorded.
+//!
+//! Custody admits the key under `InForce::DecryptionHoldToHolder` alone, which
+//! only this release reaches (`tests/it/decryption_hold_census.rs`); every
+//! other door — `keys/export-secret`, signing, the VTA's own decryption —
+//! treats it as retired (VTI-KEY-236 item 4).
 //!
 //! # One answer
 //!
@@ -128,7 +160,9 @@
 //! gone); and a `sealingKey` first presented after the backup can be presented
 //! with another document. After a restore, rotate the keys of every DID
 //! released since the backup was taken: `bundleVersion` alone does not tell a
-//! holder that a restore happened.
+//! holder that a restore happened. (A decryption hold, `role_hold:`, is in the
+//! `keys` keyspace beside the record it governs, so it comes back with it; a
+//! hold whose `holdUntil` passed before the restore stays passed.)
 //!
 //! # Node-wide refusals
 //!
@@ -223,12 +257,43 @@ impl From<Refused> for AppError {
     }
 }
 
+/// The `state` a released key is given in the 2.0 bundle (2.0 *`state`*,
+/// CONVENTIONS §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReleaseState {
+    /// Published and current: to every entitled producer.
+    Active,
+    /// A role key not yet in the DID's document: to the holder of record
+    /// alone.
+    Staged,
+    /// A `messaging` key in its decryption hold (VTI-KEY-236, CONVENTIONS §8):
+    /// to a holder of record alone, for decryption only, with its `holdUntil`
+    /// (Unix seconds) — the cache horizon recorded when the entry removing it
+    /// was published, or its planned hold while that entry is not.
+    Retiring {
+        /// `holdUntil`, Unix seconds.
+        hold_until: i64,
+    },
+}
+
+impl ReleaseState {
+    /// The 2.0 `state` name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Staged => "staged",
+            Self::Retiring { .. } => "retiring",
+        }
+    }
+}
+
 /// One key a release hands over.
 #[derive(Debug)]
 pub struct PlannedKey {
     kid: String,
     record: vta_sdk::keys::KeyRecord,
-    staged: bool,
+    state: ReleaseState,
 }
 
 impl PlannedKey {
@@ -245,7 +310,12 @@ impl PlannedKey {
     /// Whether it is `staged` (a role key not yet in the DID's document,
     /// released to the holder of record only); otherwise `active`.
     pub fn is_staged(&self) -> bool {
-        self.staged
+        self.state == ReleaseState::Staged
+    }
+
+    /// The `state` the bundle gives it.
+    pub fn state(&self) -> ReleaseState {
+        self.state
     }
 }
 
@@ -1035,9 +1105,13 @@ struct Candidate {
     kid: String,
     record: vta_sdk::keys::KeyRecord,
     /// The published key of the method it backs (empty when the document
-    /// gives none), or `None` for a staged role key not yet in the document.
+    /// gives none), or `None` for a staged role key not yet in the document,
+    /// or a `messaging` key in its hold that a published entry removed.
     published: Option<String>,
-    staged: bool,
+    state: ReleaseState,
+    /// A key a published entry removed, in its recorded decryption hold: its
+    /// record is out of force, and no method of the document lists it.
+    removed: bool,
 }
 
 /// What the task's own refusals (step 3) read about a context's DID, for
@@ -1112,15 +1186,32 @@ async fn read_did_document(deps: &ExportDeps<'_>, did: &str) -> Result<DidDocume
 
 /// The keys of `did` among `records` that the answer carries, and the DID's
 /// key state (what `bundleVersion` follows), for a requester that is
-/// (`holder`) or is not its holder of record. Revoked and retired records,
-/// retiring keys (a rotation's predecessor past its switch, or a key a pending
-/// retirement removes, whose `holdUntil` this node does not record), staged
-/// role keys for a requester that is not a holder of
-/// record, and `attestation` and `update` keys are left out without refusing
-/// (VTI-CTX-033 item 4, VTI-CTX-034). The state is the same whoever asks: every
-/// record of the DID's keys, its status, key, and whether it is retiring or
-/// staged — the set a holder of record would be released, and the state of
-/// each (2.0 `bundleVersion`).
+/// (`holder`, its `entryId`) or is not (`None`) its holder of record.
+///
+/// Left out without refusing (VTI-CTX-033 item 4, VTI-CTX-034): revoked and
+/// retired records, a key a change being published removes (its hold not yet
+/// recorded), a retiring key that is not a `messaging` key (a signing key has
+/// nothing to decrypt, so it has no hold, CONVENTIONS §8), staged role keys
+/// and retiring keys for a requester that is not a holder of record, and
+/// `attestation` and `update` keys.
+///
+/// A `messaging` key in its **decryption hold** (VTI-KEY-236, VTI-CTX-033
+/// item 4, CONVENTIONS §8) is `retiring`, released to a holder of record
+/// alone, with its `holdUntil`:
+///
+/// - a planned rotation's predecessor past its switch, whose removal is not
+///   yet published: its planned hold, `overlapUntil` plus the cache horizon of
+///   the document's current validity period (§8 "`holdUntil`" item 2) — past
+///   which it is still held while no removal is published (item 3);
+/// - a key a published entry removed: the hold recorded when that entry was
+///   published (`role_keys::DecryptionHold`), only to a holder of record that
+///   hold names, and only until its `holdUntil`. After it the key is
+///   withdrawn. A revoked key never has one.
+///
+/// The state is the same whoever asks: every record of the DID's keys, its
+/// status, key, and whether it is retiring (with its `holdUntil`) or staged —
+/// the set a holder of record would be released, and the state of each (2.0
+/// `bundleVersion`).
 ///
 /// `Ok((candidates, fingerprint, withdrawn_only))`; `Err` names the condition
 /// and the key a record of which could not be read.
@@ -1131,8 +1222,9 @@ async fn scan_keys(
     did: &str,
     records: &[vta_sdk::keys::KeyRecord],
     doc: &DidDocument,
-    holder: bool,
+    holder: Option<&str>,
 ) -> Result<(Vec<Candidate>, String, bool), (&'static str, String)> {
+    use vta_key_roles::rotate::{ScheduleSide, ScheduledState};
     use vta_sdk::did_secrets::select_secret_kid;
     use vta_sdk::keys::{KeyPurpose, KeyStatus};
     // `failedPrecondition` needs key material held for the DID with every such
@@ -1145,60 +1237,140 @@ async fn scan_keys(
     if doc.head.as_ref().is_some_and(|h| deactivated(&h.log)) {
         fingerprint.push("deactivated".into());
     }
+    let now = crate::clock::now_secs();
+    // The planned hold's cache horizon: the document's current validity
+    // period, or the verifier cache cap (CONVENTIONS §8 "`holdUntil`" item 2).
+    let horizon = vta_key_roles::rotate::horizon_secs(doc.head.as_ref().and_then(|h| h.ttl));
     for record in records {
         let Some(kid) = select_secret_kid(did, &record.key_id, None) else {
             continue;
         };
         held_any = true;
-        if record.status != KeyStatus::Active {
-            fingerprint.push(format!("{kid}|{:?}", record.status));
-            continue;
-        }
-        // A key's place in a planned rotation (CONVENTIONS §8, §10.2): a
-        // predecessor past its `overlapUntil` is `retired`, withdrawn like a
-        // revoked one; one past its switch is `retiring`, and a successor
-        // before its switch is `staged`.
-        let scheduled = match crate::operations::dids::role_keys::schedule(
-            deps.keys_ks,
-            &record.key_id,
-        )
-        .await
-        {
-            Ok(s) => s.map(|s| s.state_at(crate::clock::now_secs())),
-            Err(_) => return Err(("schedule-unreadable", record.key_id.clone())),
-        };
-        use vta_key_roles::rotate::ScheduledState;
-        if scheduled == Some(ScheduledState::Retired) {
-            fingerprint.push(format!("{kid}|retired"));
-            continue;
-        }
-        // A retiring key is withdrawn only once its `holdUntil` has passed,
-        // which this node does not record. Neither side can be established:
-        // not that the hold continues (so it is withheld, never released,
-        // VTI-CTX-033 item 4), nor that it has passed (so it is not counted
-        // withdrawn, and no holder is told by `failedPrecondition` to destroy
-        // its keys on an assumption). VTI-CTX-033: what cannot be established
-        // is not acted on.
-        withdrawn_only = false;
-        if scheduled == Some(ScheduledState::Retiring) {
-            fingerprint.push(format!("{kid}|retiring|{}", record.public_key));
-            continue;
-        }
-        match crate::operations::dids::role_keys::retirement_pending(deps.keys_ks, &record.key_id)
-            .await
-        {
-            Ok(false) => {}
-            Ok(true) => {
-                fingerprint.push(format!("{kid}|retiring|{}", record.public_key));
-                continue;
-            }
-            Err(_) => return Err(("marks-unreadable", record.key_id.clone())),
-        }
         let role_binding =
             match crate::operations::dids::role_keys::binding(deps.keys_ks, &record.key_id).await {
                 Ok(b) => b,
                 Err(_) => return Err(("binding-unreadable", record.key_id.clone())),
             };
+        let messaging_of_this_identity = role_binding.as_ref().is_some_and(|b| {
+            b.role == "messaging" && doc.log_did.as_deref() == Some(b.did.as_str())
+        });
+        if record.status != KeyStatus::Active {
+            // Withdrawn, unless it is a removed `messaging` key whose recorded
+            // hold still stands (VTI-KEY-236): the one exception.
+            let hold = match crate::operations::dids::role_keys::decryption_hold(
+                deps.keys_ks,
+                &record.key_id,
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(_) => return Err(("hold-unreadable", record.key_id.clone())),
+            };
+            let standing = hold.filter(|h| {
+                messaging_of_this_identity
+                    && h.stands_at(now)
+                    && h.key_id == record.key_id
+                    && h.public_key == record.public_key
+                    && doc.log_did.as_deref() == Some(h.did.as_str())
+            });
+            let Some(hold) = standing else {
+                fingerprint.push(format!("{kid}|{:?}", record.status));
+                continue;
+            };
+            // In its hold the key is not withdrawn (2.0 Conformance item 4).
+            withdrawn_only = false;
+            fingerprint.push(format!(
+                "{kid}|retiring|{}|{}",
+                record.public_key, hold.hold_until
+            ));
+            if holder.is_some_and(|entry| hold.names_holder(entry)) {
+                candidates.push(Candidate {
+                    kid,
+                    record: record.clone(),
+                    published: None,
+                    state: ReleaseState::Retiring {
+                        hold_until: hold.hold_until,
+                    },
+                    removed: true,
+                });
+            }
+            continue;
+        }
+        // A key's place in a planned rotation (CONVENTIONS §8, §10.2): a
+        // successor before its switch is `staged`; a predecessor from its
+        // switch is `retiring`.
+        let schedule = match crate::operations::dids::role_keys::schedule(
+            deps.keys_ks,
+            &record.key_id,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(_) => return Err(("schedule-unreadable", record.key_id.clone())),
+        };
+        let scheduled = schedule.as_ref().map(|s| s.state_at(now));
+        let pending = match crate::operations::dids::role_keys::retirement_pending(
+            deps.keys_ks,
+            &record.key_id,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(_) => return Err(("marks-unreadable", record.key_id.clone())),
+        };
+        // A `messaging` predecessor past its switch whose removal is not yet
+        // published is in its hold, past its planned hold too (§8
+        // "`holdUntil`" item 3: the removal can come later than planned).
+        let planned_hold = match &schedule {
+            Some(s)
+                if messaging_of_this_identity
+                    && !pending
+                    && s.side == ScheduleSide::Predecessor
+                    && matches!(
+                        scheduled,
+                        Some(ScheduledState::Retiring | ScheduledState::Retired)
+                    ) =>
+            {
+                Some(s.overlap_until.saturating_add(horizon))
+            }
+            _ => None,
+        };
+        if let Some(hold_until) = planned_hold {
+            withdrawn_only = false;
+            fingerprint.push(format!("{kid}|retiring|{}|{hold_until}", record.public_key));
+            if holder.is_some() {
+                let published = doc
+                    .methods
+                    .iter()
+                    .find(|(k, _)| *k == kid)
+                    .map(|(_, pk)| pk.clone().unwrap_or_default());
+                candidates.push(Candidate {
+                    kid,
+                    record: record.clone(),
+                    published,
+                    state: ReleaseState::Retiring { hold_until },
+                    removed: false,
+                });
+            }
+            continue;
+        }
+        // Any other predecessor past its `overlapUntil` is `retired`,
+        // withdrawn like a revoked one.
+        if scheduled == Some(ScheduledState::Retired) {
+            fingerprint.push(format!("{kid}|retired"));
+            continue;
+        }
+        // Any other retiring key — a signing key past its switch, or a key a
+        // change being published removes, whose hold is recorded only once
+        // the change is — is withheld, never released, and not counted
+        // withdrawn: no holder is told by `failedPrecondition` to destroy its
+        // keys on it (VTI-CTX-033: what cannot be established is not acted
+        // on).
+        withdrawn_only = false;
+        if scheduled == Some(ScheduledState::Retiring) || pending {
+            fingerprint.push(format!("{kid}|retiring|{}", record.public_key));
+            continue;
+        }
         // An `attestation` or `update` key is left out without refusing
         // (VTI-CTX-034), and so is a level-1 identity's committed
         // (pre-rotation) update key: it backs no verification method of the
@@ -1227,14 +1399,19 @@ async fn scan_keys(
             if staged { "staged" } else { "active" },
             record.public_key
         ));
-        if staged && !holder {
+        if staged && holder.is_none() {
             continue;
         }
         candidates.push(Candidate {
             kid,
             record: record.clone(),
             published,
-            staged,
+            state: if staged {
+                ReleaseState::Staged
+            } else {
+                ReleaseState::Active
+            },
+            removed: false,
         });
     }
     Ok((
@@ -1256,7 +1433,7 @@ async fn fingerprint_now(deps: &ExportDeps<'_>, context_id: &str, did: &str) -> 
         .filter(|r| r.context_id.as_deref() == Some(context_id))
         .collect();
     let doc = read_did_document(deps, did).await.ok()?;
-    scan_keys(deps, did, &records, &doc, false)
+    scan_keys(deps, did, &records, &doc, None)
         .await
         .ok()
         .map(|(_, f, _)| f)
@@ -1342,11 +1519,12 @@ async fn read_did_keys(
     let holder = match entry_id {
         Some(entry_id) => {
             match vti_common::acl::is_secrets_holder(deps.acl_ks, &did, entry_id).await {
-                Ok(h) => h,
+                Ok(true) => Some(entry_id),
+                Ok(false) => None,
                 Err(_) => return Err(refusal.deny("holders-unreadable", None).await),
             }
         }
-        None => false,
+        None => None,
     };
     let (candidates, fingerprint, withdrawn_only) =
         match scan_keys(deps, &did, &records, &doc, holder).await {
@@ -1395,10 +1573,17 @@ async fn read_did_keys(
             &auth.did,
             key_id,
             binding,
-            if c.staged {
-                crate::operations::key_custody::InForce::StagedSuccessorToHolder
-            } else {
-                crate::operations::key_custody::InForce::Strict
+            match c.state {
+                ReleaseState::Active => crate::operations::key_custody::InForce::Strict,
+                ReleaseState::Staged => {
+                    crate::operations::key_custody::InForce::StagedSuccessorToHolder
+                }
+                // A `messaging` key in its decryption hold, to a holder of
+                // record the hold names: the one exception to "a retired or
+                // revoked key is refused for every use" (VTI-KEY-236).
+                ReleaseState::Retiring { .. } => {
+                    crate::operations::key_custody::InForce::DecryptionHoldToHolder
+                }
             },
         )
         .await
@@ -1595,17 +1780,31 @@ async fn plan_held_log(
                     && select_secret_kid(&did, &r.key_id, None).as_deref() == Some(c.kid.as_str())
             })
             .count();
-        let backs = backing == 1
-            && match &c.published {
-                Some(pk) => !pk.is_empty() && *pk == c.record.public_key,
-                // A staged role key, whose custodian record names this
-                // identity (checked when the candidate was taken).
-                None => crate::operations::dids::role_keys::binding(deps.keys_ks, key_id)
+        let backs = if c.removed {
+            // A removed `messaging` key in its recorded hold (VTI-KEY-236):
+            // no method lists it any more, and no active record names its
+            // method; its custodian record names this identity, and the hold
+            // was recorded for this record's material (checked when the
+            // candidate was taken, and again by custody at delivery).
+            backing == 0
+                && crate::operations::dids::role_keys::binding(deps.keys_ks, key_id)
                     .await
                     .ok()
                     .flatten()
-                    .is_some_and(|b| b.did == log_did),
-            };
+                    .is_some_and(|b| b.did == log_did && b.role == "messaging")
+        } else {
+            backing == 1
+                && match &c.published {
+                    Some(pk) => !pk.is_empty() && *pk == c.record.public_key,
+                    // A staged role key, whose custodian record names this
+                    // identity (checked when the candidate was taken).
+                    None => crate::operations::dids::role_keys::binding(deps.keys_ks, key_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| b.did == log_did),
+                }
+        };
         if !backs {
             return Err(refusal.deny("method-not-backed", Some(key_id)).await);
         }
@@ -1702,7 +1901,7 @@ async fn plan_held_log(
         keys.push(PlannedKey {
             kid: c.kid,
             record: c.record,
-            staged: c.staged,
+            state: c.state,
         });
     }
 
@@ -1794,7 +1993,7 @@ pub async fn authorize_key_export(
             .map(|c| PlannedKey {
                 kid: c.kid,
                 record: c.record,
-                staged: false,
+                state: ReleaseState::Active,
             })
             .collect();
         let version = propose(deps, &did, &fingerprint).await?;
@@ -1880,7 +2079,7 @@ pub async fn deliver(
         _ => format!("authority={KEY_EXPORT_AUTHORITY}; entry={}", plan.entry_id),
     };
     let mut secrets: Vec<SecretEntry> = Vec::with_capacity(plan.keys.len());
-    let mut states: Vec<&'static str> = Vec::with_capacity(plan.keys.len());
+    let mut states: Vec<ReleaseState> = Vec::with_capacity(plan.keys.len());
     for key in &plan.keys {
         let released = match plan.authority {
             Authority::ContextSecretsRelease => {
@@ -1895,7 +2094,7 @@ pub async fn deliver(
                     &plan.binding,
                     &detail,
                     &plan.contexts,
-                    key.staged,
+                    key.state,
                 )
                 .await
             }
@@ -1931,7 +2130,7 @@ pub async fn deliver(
                     .await);
             }
             Ok(secret) => {
-                states.push(if key.staged { "staged" } else { "active" });
+                states.push(key.state);
                 secrets.push(SecretEntry {
                     key_id: key.kid.clone(),
                     key_type: secret.key_type,
@@ -2143,7 +2342,7 @@ fn sealed_payload(
     did: &str,
     bundle_version: u64,
     secrets: &[SecretEntry],
-    states: &[&str],
+    states: &[ReleaseState],
 ) -> Result<(vta_sdk::sealed_transfer::ContextSecretsSealed, String), String> {
     use sha2::{Digest, Sha256};
     use vta_sdk::specs::vta::contexts::secrets::v2_0 as t;
@@ -2157,8 +2356,19 @@ fn sealed_payload(
         let key_type: t::SecretEntryKeyType =
             serde_json::from_value(serde_json::to_value(&s.key_type).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("keyType: {e}"))?;
-        let state: t::SecretEntryState = serde_json::from_value(serde_json::Value::from(*state))
-            .map_err(|e| format!("state: {e}"))?;
+        let state_name: t::SecretEntryState =
+            serde_json::from_value(serde_json::Value::from(state.as_str()))
+                .map_err(|e| format!("state: {e}"))?;
+        // `holdUntil` exactly when `retiring` (2.0 Definitions).
+        let hold_until = match state {
+            ReleaseState::Retiring { hold_until } => Some(
+                serde_json::from_value(serde_json::Value::from(crate::clock::unix_rfc3339_secs(
+                    *hold_until,
+                )))
+                .map_err(|e| format!("holdUntil: {e}"))?,
+            ),
+            _ => None,
+        };
         let private: t::SecretEntryPrivateKeyMultibase =
             s.private_key_multibase
                 .as_str()
@@ -2168,7 +2378,8 @@ fn sealed_payload(
         let entry = t::SecretEntry::builder()
             .key_id(key_id)
             .key_type(key_type)
-            .state(state)
+            .state(state_name)
+            .hold_until(hold_until)
             .private_key_multibase(private)
             .try_into()
             .map_err(|e: t::error::ConversionError| e.to_string())?;

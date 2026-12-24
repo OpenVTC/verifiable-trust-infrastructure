@@ -323,8 +323,9 @@ pub(crate) async fn release_under_context_secrets_release(
     channel: &str,
     detail: &str,
     contexts: &crate::operations::key_custody::CustodyContexts,
-    staged: bool,
+    state: crate::operations::context_secrets_release::ReleaseState,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
+    use crate::operations::context_secrets_release::ReleaseState;
     release_key_secret(
         keys_ks,
         imported_ks,
@@ -336,13 +337,17 @@ pub(crate) async fn release_under_context_secrets_release(
         channel,
         Some(detail),
         Some(contexts),
-        // A planned rotation's `staged` successor goes to the holder of
-        // record alone, which the release decision established (CONVENTIONS
-        // §10.2, §22.3); every other door refuses it.
-        if staged {
-            InForce::StagedSuccessorToHolder
-        } else {
-            InForce::Strict
+        match state {
+            ReleaseState::Active => InForce::Strict,
+            // A planned rotation's `staged` successor goes to the holder of
+            // record alone, which the release decision established
+            // (CONVENTIONS §10.2, §22.3); every other door refuses it.
+            ReleaseState::Staged => InForce::StagedSuccessorToHolder,
+            // A `messaging` key in its decryption hold goes to a holder of
+            // record the hold names alone, for decryption only, which the
+            // release decision established (VTI-KEY-236); every other door
+            // refuses it.
+            ReleaseState::Retiring { .. } => InForce::DecryptionHoldToHolder,
         },
     )
     .await
@@ -438,7 +443,18 @@ pub(crate) async fn release_key_secret(
     // A revoked key is refused like a missing one would be to its owner: its
     // record is kept for history (and a rotation's retired and staging records
     // are revoked by construction), not so its private half can still leave.
-    if record.status != KeyStatus::Active {
+    // The one exception (VTI-KEY-236): a `messaging` key in its decryption
+    // hold, under `InForce::DecryptionHoldToHolder`, which only the
+    // `vta/contexts/secrets/2.0` release to a holder of record passes.
+    if record.status != KeyStatus::Active
+        && !(in_force == InForce::DecryptionHoldToHolder
+            && crate::operations::key_custody::in_decryption_hold(
+                keys_ks,
+                &record,
+                crate::clock::now_secs(),
+            )
+            .await)
+    {
         return Err(KeyExportError::Other(AppError::Forbidden(format!(
             "key `{key_id}` is not active and its private half is not released"
         ))));
@@ -552,6 +568,18 @@ pub(crate) async fn release_key_secret(
                 .await?;
             }
             let key = match in_force {
+                InForce::DecryptionHoldToHolder => {
+                    crate::operations::key_custody::derive_held_record_key_for_holder(
+                        contexts_ks,
+                        keys_ks,
+                        engine,
+                        audit,
+                        &auth.did,
+                        &record,
+                        channel,
+                    )
+                    .await?
+                }
                 InForce::StagedSuccessorToHolder => {
                     crate::operations::key_custody::derive_staged_record_key_for_holder(
                         contexts_ks,

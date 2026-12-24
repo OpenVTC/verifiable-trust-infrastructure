@@ -1312,11 +1312,20 @@ pub(super) async fn complete(
     let did = head.record.did.clone();
     let preview_id = claimed.plan().preview_id.clone();
     commit_local(deps, head, entry, full_log, hosted).await?;
+    // As the apply would have (VTI-KEY-236 item 1): the decryption hold of a
+    // `messaging` key the entry removes, from the holders of record now.
+    let holds = crate::operations::dids::role_keys::RemovalHolds::read(
+        deps.acl_ks,
+        &did,
+        crate::operations::dids::role_keys::entry_ttl(&entry.log_entry).or(head.ttl),
+    )
+    .await?;
     match crate::operations::dids::role_keys::activate_and_complete_reporting(
         plans,
         deps.keys_ks,
         claimed,
         &did,
+        &holds,
     )
     .await
     {

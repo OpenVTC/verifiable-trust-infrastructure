@@ -80,6 +80,16 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"retire_pending:",
             segments: &[Segment::hidden_rest()],
         },
+        // `role_hold:<key id>`: a removed `messaging` key's decryption hold
+        // (VTI-KEY-236, CONVENTIONS §8) — its `holdUntil` and the holders of
+        // record it may go to, recorded by the activation that retires its
+        // record, beside that record so a restore brings both back. Read by
+        // exact key.
+        Family {
+            name: "role_hold",
+            head: b"role_hold:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `rotation_record:<did>|<rotation id>`: a planned rotation's durable
         // record (key-roles plan, step 10f), written at its activation and
         // closed by the entry that ends it — history, beside the schedules, so

@@ -1131,3 +1131,176 @@ async fn step_10f_a_revocation_past_the_overlap_is_the_later_ends_cause() {
         vta_key_roles::listing::ChangeState::Completed
     );
 }
+
+// ── The decryption hold (VTI-KEY-236, CONVENTIONS §8) ──
+
+const HELD_KEY: &str = "did:webvh:QmVtc:vtc.example#messaging-old";
+
+/// An active key record of `VTC` at `key_id`, bound to `role`.
+async fn bound_record(h: &H, key_id: &str, role: &str) {
+    let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
+        key_id: key_id.into(),
+        derivation_path: "m/26'/2'/0'/7'".into(),
+        key_type: vta_sdk::keys::KeyType::X25519,
+        status: KeyStatus::Active,
+        public_key: "z6LSheld".into(),
+        label: None,
+        context_id: Some(CONTEXT.into()),
+        seed_id: None,
+        exportable: None,
+        origin: KeyOrigin::Derived,
+        purpose: None,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        updated_at: std::time::SystemTime::UNIX_EPOCH,
+    };
+    h.keys_ks
+        .insert(crate::keys::store_key(key_id), &record)
+        .await
+        .unwrap();
+    h.keys_ks
+        .insert_raw(
+            format!("{BINDING_PREFIX}{key_id}"),
+            serde_json::to_vec(&json!({
+                "keyId": key_id,
+                "did": VTC,
+                "role": role,
+                "slot": "current",
+                "assuranceLevel": 2,
+                "export": { "neverExportable": false, "inBackups": true },
+                "previewId": "plan-held",
+                "boundAt": 0,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+fn holds_for(holders: &[&str]) -> RemovalHolds {
+    RemovalHolds {
+        holders: holders.iter().map(|h| h.to_string()).collect(),
+        ttl: Some(172_800),
+    }
+}
+
+/// Activate `plan` against `VTC` with `holds`, applying the batch.
+async fn activate_with(h: &H, plan: &Plan, holds: &RemovalHolds) {
+    let (batch, _, _) = activation_batch(
+        &h.keys_ks,
+        plan,
+        VTC,
+        KeyAssuranceLevel::RoleSeparated,
+        holds,
+    )
+    .await
+    .unwrap();
+    assert!(h.keys_ks.apply_batch(batch).await.unwrap().is_applied());
+}
+
+/// VTI-KEY-236 item 1: the change that retires a `messaging` key of an
+/// identity with a holder of record records its `holdUntil` — the change's
+/// cache horizon, from the document's validity period — beside the key, in
+/// the batch that retires its record, naming the holders.
+#[tokio::test]
+async fn vti_key_236_a_retired_messaging_keys_hold_until_is_recorded_at_publish() {
+    let h = H::new().await;
+    bound_record(&h, HELD_KEY, "messaging").await;
+    let before = crate::clock::now_secs();
+    activate_with(
+        &h,
+        &ending_plan("retireKey", HELD_KEY, None),
+        &holds_for(&["entry-1"]),
+    )
+    .await;
+    let record: KeyRecord = h
+        .keys_ks
+        .get(crate::keys::store_key(HELD_KEY))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.status,
+        KeyStatus::Revoked,
+        "out of force at every door"
+    );
+    let hold = decryption_hold(&h.keys_ks, HELD_KEY)
+        .await
+        .unwrap()
+        .expect("the hold is recorded");
+    assert_eq!(hold.did, VTC);
+    assert_eq!(hold.public_key, "z6LSheld");
+    assert_eq!(hold.holders, vec!["entry-1".to_string()]);
+    assert!(hold.published_at >= before);
+    assert_eq!(
+        hold.hold_until,
+        hold.published_at + 172_800,
+        "the cache horizon"
+    );
+    assert!(hold.stands_at(hold.hold_until - 1));
+    assert!(!hold.stands_at(hold.hold_until));
+}
+
+/// VTI-KEY-236: a revoked key has no hold, so a change revoking for
+/// compromise records none; nor does a signing key (nothing to decrypt), nor
+/// a key no holder of record held.
+#[tokio::test]
+async fn vti_key_236_no_hold_for_a_revoked_or_signing_or_unheld_key() {
+    let h = H::new().await;
+    bound_record(&h, HELD_KEY, "messaging").await;
+    activate_with(
+        &h,
+        &ending_plan("revokeKey", HELD_KEY, None),
+        &holds_for(&["entry-1"]),
+    )
+    .await;
+    assert!(
+        decryption_hold(&h.keys_ks, HELD_KEY)
+            .await
+            .unwrap()
+            .is_none(),
+        "a revoked key is never held"
+    );
+
+    let h = H::new().await;
+    bound_record(&h, HELD_KEY, "operational").await;
+    activate_with(
+        &h,
+        &ending_plan("retireKey", HELD_KEY, None),
+        &holds_for(&["entry-1"]),
+    )
+    .await;
+    assert!(
+        decryption_hold(&h.keys_ks, HELD_KEY)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let h = H::new().await;
+    bound_record(&h, HELD_KEY, "messaging").await;
+    activate_with(
+        &h,
+        &ending_plan("retireKey", HELD_KEY, None),
+        &RemovalHolds::none(),
+    )
+    .await;
+    assert!(
+        decryption_hold(&h.keys_ks, HELD_KEY)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The `ttl` an entry states, when it states one.
+#[test]
+fn vti_key_236_an_entrys_own_ttl_is_read() {
+    assert_eq!(
+        entry_ttl(r#"{"parameters":{"ttl":3600},"state":{}}"#),
+        Some(3600)
+    );
+    assert_eq!(entry_ttl(r#"{"parameters":{}}"#), None);
+    assert_eq!(entry_ttl("not json"), None);
+}

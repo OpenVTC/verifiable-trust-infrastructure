@@ -385,14 +385,18 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > active keys alone. Sealed, so it is also served over HTTPS. `key-export`
 > held only for other contexts does not take a request for this one.
 >
-> Retiring keys (a rotation's predecessor after its switch, or a key a change
-> being published removes) are withheld: this VTA does not yet record the
-> `holdUntil` a retiring key would be released with, so it can establish
-> neither that the hold continues (needed to release the key) nor that it has
-> passed (needed to count the key withdrawn). A DID whose only usable keys are
-> retiring therefore gets an empty answer, not `failedPrecondition`. A planned
-> rotation's staged successor goes to the holder of record, as
-> `state: staged`, so it holds the key before the switch.
+> A `messaging` key in its **decryption hold** goes to the holder of record as
+> `state: retiring`, with its `holdUntil`, for decryption only (VTI-KEY-236,
+> VTI-CTX-033 item 4). A rotation's `messaging` predecessor after its switch
+> carries its planned hold (`overlapUntil` plus the cache horizon) until the
+> change removing it is published. That change records the key's `holdUntil`
+> — its own cache horizon — and the holders of record at that moment; until
+> then the key goes only to a holder named there, never after it, never to an
+> entry that became a holder later, and never under `key-export`. A key
+> revoked for compromise has no hold and is released to no one. A retiring
+> signing key (nothing to decrypt), and a key a change being published removes,
+> are withheld. A planned rotation's staged successor goes to the holder of
+> record, as `state: staged`, so it holds the key before the switch.
 >
 > A DID for which this VTA holds no key material is answered with an empty
 > `secrets` array, as 2.0 requires; `failedPrecondition` is kept for a DID
@@ -416,7 +420,7 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
   of the DID or a key is an ACL subject — a key's `did:key` (an Ed25519 key's
   X25519 `did:key` included), or a `did:jwk`, `did:peer:0`, `did:peer:2` or
   `did:peer:4` naming it in any form (an ML-DSA key's AKP JWK included). `attestation` and `update` keys, and
-  revoked or retiring keys, are left out.
+  revoked, retired or withheld retiring keys, are left out.
 - It is carried over TSP or DIDComm only, never HTTPS. The entry's `stepUp`
   applies, and an approval rule on the task can add consent.
 - A refusal for a condition the capability adds is the same `permissionDenied`

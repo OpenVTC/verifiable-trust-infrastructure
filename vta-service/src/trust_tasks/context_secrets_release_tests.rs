@@ -2134,11 +2134,31 @@ fn states(opened: &impl serde::Serialize) -> std::collections::BTreeMap<String, 
         .unwrap()
         .iter()
         .map(|s| {
-            assert!(s.get("holdUntil").is_none(), "holdUntil only when retiring");
+            assert_eq!(
+                s.get("holdUntil").is_some(),
+                s["state"] == "retiring",
+                "holdUntil exactly when retiring: {s}"
+            );
             (
                 s["keyId"].as_str().unwrap().to_string(),
                 s["state"].as_str().unwrap().to_string(),
             )
+        })
+        .collect()
+}
+
+/// The `holdUntil` of each `retiring` key in an opened bundle, by key id.
+fn hold_untils(opened: &impl serde::Serialize) -> std::collections::BTreeMap<String, String> {
+    let v = serde_json::to_value(opened).unwrap();
+    v["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| {
+            Some((
+                s["keyId"].as_str()?.to_string(),
+                s["holdUntil"].as_str()?.to_string(),
+            ))
         })
         .collect()
 }
@@ -2542,7 +2562,8 @@ async fn schedule(h: &H, did: &str, key_id: &str, side: &str, switch_at: i64, ov
 
 /// A planned rotation in progress refuses nothing (CONVENTIONS §10.2, §22.3):
 /// its `staged` successor goes to the holder of record as `state: staged`, its
-/// `retiring` predecessor is withheld (no `holdUntil` is recorded yet), and an
+/// `retiring` predecessor — not a `messaging` key, so it has no decryption hold
+/// (CONVENTIONS §8) — is withheld, and an
 /// export under `key-export` takes the `active` keys alone, never an internal
 /// error.
 #[tokio::test]
@@ -2685,4 +2706,339 @@ async fn vti_ctx_034_v2_a_key_being_removed_is_withheld_not_refused() {
     .await;
     assert_eq!(code(&b), "", "{b}");
     assert_eq!(v2_key_ids(&open_v2(&b, &secret)), vec![vm(&did, "key-0")]);
+}
+
+// ── The decryption hold (VTI-KEY-236, VTI-CTX-033 item 4) ──
+
+/// Bind `key_id` to the `messaging` role of `did`.
+async fn bind_messaging(h: &H, did: &str, key_id: &str) {
+    h.state
+        .keys_ks
+        .insert_raw(
+            format!(
+                "{}{key_id}",
+                crate::operations::dids::role_keys::BINDING_PREFIX
+            ),
+            serde_json::to_vec(&json!({
+                "keyId": key_id,
+                "did": did,
+                "role": "messaging",
+                "slot": "current",
+                "assuranceLevel": 2,
+                "export": { "neverExportable": false, "inBackups": true },
+                "previewId": "plan-messaging",
+                "boundAt": 0,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+/// A level-1 identity whose `key-1` is a `messaging` key, [`HOLDER`] its
+/// holder of record (after one release), and `key-1` then removed by a
+/// published entry: its record out of force and, when `hold_until` is given,
+/// its decryption hold recorded for `holders` (`None`: the holder's own
+/// entry). Returns the DID, the holder's claims and its `entryId`.
+async fn removed_messaging_key(
+    h: &H,
+    hold_until: Option<i64>,
+    holders: Option<Vec<String>>,
+) -> (String, AuthClaims, String) {
+    let did = level1(h, 1).await;
+    let holder = holder_of(h, &did).await;
+    let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let first = serve_v2(
+        h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&first), "", "{first}");
+    let entry_id = held(h, &did).await[0].entry.clone();
+    let key_id = vm(&did, "key-1");
+    bind_messaging(h, &did, &key_id).await;
+    let public_key = key(h, &key_id).await.public_key;
+    edit_key(h, &key_id, |k| k.status = vta_sdk::keys::KeyStatus::Revoked).await;
+    if let Some(hold_until) = hold_until {
+        let hold = crate::operations::dids::role_keys::DecryptionHold {
+            key_id: key_id.clone(),
+            did: did.clone(),
+            public_key,
+            preview_id: "plan-removal".into(),
+            published_at: hold_until - 86_400,
+            hold_until,
+            holders: holders.unwrap_or_else(|| vec![entry_id.clone()]),
+        };
+        h.state
+            .keys_ks
+            .insert(
+                format!(
+                    "{}{key_id}",
+                    crate::operations::dids::role_keys::HOLD_PREFIX
+                ),
+                &hold,
+            )
+            .await
+            .unwrap();
+    }
+    (did, holder, entry_id)
+}
+
+/// Serve `auth` a 2.0 release and open it.
+async fn opened_by(h: &H, auth: &AuthClaims, subject: &str) -> serde_json::Value {
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(h, auth, v2_doc(subject, CONTEXT, &pk.to_multibase()), true).await;
+    assert_eq!(code(&b), "", "{b}");
+    serde_json::to_value(open_v2(&b, &secret)).unwrap()
+}
+
+/// VTI-KEY-236 item 2, VTI-CTX-033 item 4: before its `holdUntil`, a removed
+/// `messaging` key goes to its holder of record, as `retiring`, with the
+/// `holdUntil` recorded when the removing entry was published.
+#[tokio::test]
+async fn vti_key_236_vti_ctx_033_the_hold_is_released_to_the_holder_before_hold_until() {
+    let h = H::new().await;
+    let hold_until = crate::clock::now_secs() + 3_600;
+    let (did, holder, _) = removed_messaging_key(&h, Some(hold_until), None).await;
+    let opened = opened_by(&h, &holder, HOLDER).await;
+    let got = states(&opened);
+    assert_eq!(got[&vm(&did, "key-1")], "retiring", "{got:?}");
+    assert_eq!(got[&vm(&did, "key-0")], "active", "{got:?}");
+    assert_eq!(
+        hold_untils(&opened)[&vm(&did, "key-1")],
+        crate::clock::unix_rfc3339_secs(hold_until),
+        "the recorded holdUntil, read from the live record"
+    );
+}
+
+/// VTI-KEY-236, 2.0 Conformance item 4: at and after its `holdUntil` the key
+/// is `retired`, withdrawn, and released to no one, the holder of record
+/// included — through the release and at the custody door alike.
+#[tokio::test]
+async fn vti_key_236_vti_ctx_033_the_hold_is_refused_after_hold_until() {
+    let h = H::new().await;
+    let (did, holder, _) = removed_messaging_key(&h, Some(crate::clock::now_secs()), None).await;
+    let got = states(&opened_by(&h, &holder, HOLDER).await);
+    assert!(
+        !got.contains_key(&vm(&did, "key-1")),
+        "past its hold: {got:?}"
+    );
+    let record = key(&h, &vm(&did, "key-1")).await;
+    assert!(
+        !crate::operations::key_custody::in_decryption_hold(
+            &h.state.keys_ks,
+            &record,
+            crate::clock::now_secs()
+        )
+        .await
+    );
+}
+
+/// VTI-KEY-236 item 2, VTI-CTX-033 item 4: during the hold the key goes to a
+/// holder of record the hold names and to no other party, whatever its
+/// authority: not to a holder of record the hold does not name (it became one
+/// after the removal), not to an entitled entry that is not a holder of
+/// record, and not under `key-export`.
+#[tokio::test]
+async fn vti_key_236_vti_ctx_033_the_hold_is_refused_to_a_non_holder() {
+    let h = H::new().await;
+    let hold_until = crate::clock::now_secs() + 3_600;
+    let (did, holder, _) =
+        removed_messaging_key(&h, Some(hold_until), Some(vec!["another-entry".into()])).await;
+    let got = states(&opened_by(&h, &holder, HOLDER).await);
+    assert!(
+        !got.contains_key(&vm(&did, "key-1")),
+        "a holder the hold does not name: {got:?}"
+    );
+
+    // An entitled entry not (yet) a holder of record: the first release.
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    let key_id = vm(&did, "key-1");
+    bind_messaging(&h, &did, &key_id).await;
+    let public_key = key(&h, &key_id).await.public_key;
+    edit_key(&h, &key_id, |k| {
+        k.status = vta_sdk::keys::KeyStatus::Revoked
+    })
+    .await;
+    h.state
+        .keys_ks
+        .insert(
+            format!(
+                "{}{key_id}",
+                crate::operations::dids::role_keys::HOLD_PREFIX
+            ),
+            &crate::operations::dids::role_keys::DecryptionHold {
+                key_id: key_id.clone(),
+                did: did.clone(),
+                public_key,
+                preview_id: "plan-removal".into(),
+                published_at: hold_until - 86_400,
+                hold_until,
+                holders: vec!["some-entry".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let got = states(&opened_by(&h, &holder, HOLDER).await);
+    assert!(
+        !got.contains_key(&key_id),
+        "not a holder of record: {got:?}"
+    );
+
+    // Under `key-export`: active keys alone.
+    let h = H::new().await;
+    let (did, _, _) = removed_messaging_key(&h, Some(hold_until), None).await;
+    const EXPORTER: &str = "did:key:zContextExporter";
+    let auth = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
+    let got = states(&opened_by(&h, &auth, EXPORTER).await);
+    assert!(!got.contains_key(&vm(&did, "key-1")), "key-export: {got:?}");
+    assert!(got.values().all(|s| s == "active"), "{got:?}");
+}
+
+/// VTI-KEY-236: a key revoked for compromise has no hold and is released to
+/// no party, the holder of record included, ever. A revocation records no
+/// hold row (`role_keys`' activation tests); with none, the revoked
+/// `messaging` key is never in a bundle and the custody door never admits it.
+#[tokio::test]
+async fn vti_key_236_a_revoked_key_is_refused_always() {
+    let h = H::new().await;
+    let (did, holder, _) = removed_messaging_key(&h, None, None).await;
+    let got = states(&opened_by(&h, &holder, HOLDER).await);
+    assert!(!got.contains_key(&vm(&did, "key-1")), "revoked: {got:?}");
+    let record = key(&h, &vm(&did, "key-1")).await;
+    assert!(
+        !crate::operations::key_custody::in_decryption_hold(
+            &h.state.keys_ks,
+            &record,
+            crate::clock::now_secs()
+        )
+        .await
+    );
+    // Nor a hold row recorded for other material (the key a revocation for
+    // compromise took out at the same id is not the one the hold was for).
+    let h = H::new().await;
+    let (did, holder, entry) =
+        removed_messaging_key(&h, Some(crate::clock::now_secs() + 3_600), None).await;
+    edit_key(&h, &vm(&did, "key-1"), |k| {
+        k.public_key = "z6LSother".into()
+    })
+    .await;
+    let _ = entry;
+    let got = states(&opened_by(&h, &holder, HOLDER).await);
+    assert!(!got.contains_key(&vm(&did, "key-1")), "{got:?}");
+}
+
+/// VTI-KEY-236 items 3 and 4: the hold is decryption only, and only through
+/// `vta/contexts/secrets/2.0`. During it the key is released as `retiring`
+/// (which 2.0 defines as decrypt-only: the holder MUST NOT sign or encrypt
+/// with it), and every other door treats it as retired: an export, a signing
+/// use, and the VTA's own derivation for use (its own decryption).
+#[tokio::test]
+async fn vti_key_236_the_hold_is_decrypt_only() {
+    use crate::operations::key_custody;
+    let h = H::new().await;
+    let (did, holder, _) =
+        removed_messaging_key(&h, Some(crate::clock::now_secs() + 3_600), None).await;
+    let key_id = vm(&did, "key-1");
+    assert_eq!(
+        states(&opened_by(&h, &holder, HOLDER).await)[&key_id],
+        "retiring"
+    );
+    let record = key(&h, &key_id).await;
+    assert!(
+        key_custody::in_decryption_hold(&h.state.keys_ks, &record, crate::clock::now_secs()).await
+    );
+    let sa = Caller::super_admin();
+    // Every use but the release refuses it, whatever the caller's authority.
+    assert!(
+        key_custody::require_key_in_force(
+            &h.state.keys_ks,
+            &h.state.audit_sink,
+            &sa.auth.did,
+            &key_id,
+            "test"
+        )
+        .await
+        .is_err(),
+        "in force for nothing"
+    );
+    assert!(
+        key_custody::require_key_use(
+            &h.state.keys_ks,
+            &h.state.audit_sink,
+            &sa.auth.did,
+            &key_id,
+            vta_key_roles::key_use::KeyUse::GeneralSigning,
+            "test"
+        )
+        .await
+        .is_err(),
+        "signs nothing"
+    );
+    assert!(
+        key_custody::derive_record_key(
+            &h.state.contexts_ks,
+            &h.state.keys_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            &sa.auth.did,
+            &record,
+            "test"
+        )
+        .await
+        .is_err(),
+        "the VTA does not decrypt with it"
+    );
+    assert!(
+        crate::operations::keys::release_key_secret(
+            &h.state.keys_ks,
+            &h.state.imported_ks,
+            &h.state.contexts_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            &sa.auth,
+            &key_id,
+            "test",
+            None,
+            None,
+            key_custody::InForce::Strict,
+        )
+        .await
+        .is_err(),
+        "no export releases it"
+    );
+}
+
+/// CONVENTIONS §8 "`holdUntil`" items 2 and 3, VTI-CTX-033 item 4: a
+/// `messaging` predecessor past its switch whose removal is not yet published
+/// is `retiring`, released to the holder of record with its planned hold
+/// (`overlapUntil` plus the cache horizon) — past that planned hold too, while
+/// no removal is published — and withheld from everyone else.
+#[tokio::test]
+async fn vti_key_236_a_retiring_messaging_predecessor_carries_its_planned_hold() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    let _ = opened_by(&h, &holder, HOLDER).await;
+    let key_id = vm(&did, "key-1");
+    bind_messaging(&h, &did, &key_id).await;
+    let now = crate::clock::now_secs();
+    for overlap_until in [now + 600, now - 60] {
+        schedule(&h, &did, &key_id, "predecessor", now - 120, overlap_until).await;
+        let opened = opened_by(&h, &holder, HOLDER).await;
+        assert_eq!(states(&opened)[&key_id], "retiring");
+        assert_eq!(
+            hold_untils(&opened)[&key_id],
+            crate::clock::unix_rfc3339_secs(
+                overlap_until + vta_key_roles::rotate::VERIFIER_CACHE_CAP_SECS
+            )
+        );
+    }
+    const EXPORTER: &str = "did:key:zContextExporter";
+    let auth = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
+    assert!(!states(&opened_by(&h, &auth, EXPORTER).await).contains_key(&key_id));
 }
