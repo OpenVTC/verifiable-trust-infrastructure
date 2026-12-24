@@ -180,28 +180,136 @@ pub async fn decryption_hold(
     })
 }
 
-/// What the publisher of a change knows, at publication, that a removed
-/// `messaging` key's hold is recorded from (VTI-KEY-236 item 1): the
-/// identity's holders of record and the validity period of the document the
-/// entry publishes.
+/// What a removed `messaging` key's hold is recorded from (VTI-KEY-236 item
+/// 1), as the publisher of the change knows it **before** it publishes: the
+/// identity's holders of record and the validity period of the document in
+/// force. Snapshot into the plan's [`HOLD_HOLDERS_PREFIX`] row by
+/// [`snapshot_holders`] before the entry is held for publication, so the
+/// activation — by the request or, hours later, by the reconciler — names the
+/// holders as they were at publication, never an entry that became one since.
 #[derive(Debug, Clone, Default)]
 pub struct RemovalHolds {
     holders: Vec<String>,
     ttl: Option<u32>,
 }
 
-impl RemovalHolds {
-    /// No hold is recorded: a change that removes no key (a creation), or a
-    /// path with no holder to record.
-    pub fn none() -> Self {
-        Self::default()
-    }
+/// The prefix of a plan's holder snapshot in the `keys` keyspace:
+/// `role_hold_holders:<previewId>` ([`HolderSnapshot`]). Written by
+/// [`snapshot_holders`] before the plan's entry is held for publication, read
+/// and removed by the activation that records the plan's decryption holds,
+/// and removed with the plan's pending retirements when the plan is dropped
+/// unpublished ([`clear_pending_retirements`]); one left behind is swept once
+/// its plan is gone ([`sweep_holds`]).
+pub const HOLD_HOLDERS_PREFIX: &str = "role_hold_holders:";
 
+fn hold_holders_key(preview_id: &str) -> String {
+    format!("{HOLD_HOLDERS_PREFIX}{preview_id}")
+}
+
+/// The holders of record of a plan's identity, and the document's validity
+/// period, as they stood before the plan's entry was published.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HolderSnapshot {
+    /// The identity (its log DID).
+    pub did: String,
+    /// The holders' `entryId`s.
+    pub holders: Vec<String>,
+    /// The `ttl` in force at the head the entry follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u32>,
+}
+
+/// Snapshot `holds` for `plan`, before its entry is held for publication
+/// (VTI-KEY-236 item 1). Only where a hold can follow: a plan that retires
+/// (`retireKey`) a key while the identity has a holder of record, and revokes
+/// nothing for compromise. A snapshot already written (an earlier attempt of
+/// the same plan, also before publication) stands.
+pub async fn snapshot_holders(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    did: &str,
+    holds: &RemovalHolds,
+) -> Result<(), AppError> {
+    let retires = plan.preview["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["op"] == "retireKey");
+    if holds.holders.is_empty() || !retires || is_compromise_plan(plan) {
+        return Ok(());
+    }
+    let key = hold_holders_key(&plan.preview_id);
+    let mut batch = Batch::new();
+    batch.require_absent(key.clone());
+    batch.insert(
+        key,
+        &HolderSnapshot {
+            did: did.to_string(),
+            holders: holds.holders.clone(),
+            ttl: holds.ttl,
+        },
+    )?;
+    // Not applied: a snapshot of an earlier attempt stands.
+    let _ = keys_ks.apply_batch(batch).await?;
+    Ok(())
+}
+
+/// Sweep the decryption-hold rows nothing reads any more (the plan sweep,
+/// [`super::plans::sweep`]): a hold whose `holdUntil` has passed or whose key
+/// record is gone (its context deleted), and a holder snapshot whose plan is
+/// gone. Each removed compare-and-set against what was read. The count
+/// removed.
+pub async fn sweep_holds(
+    keys_ks: &KeyspaceHandle,
+    plans: &PlanStore<'_>,
+    now: i64,
+) -> Result<usize, AppError> {
+    let mut removed = 0;
+    for (raw_key, raw) in keys_ks.prefix_iter_raw(HOLD_PREFIX).await? {
+        let done = match serde_json::from_slice::<DecryptionHold>(&raw) {
+            Ok(hold) => {
+                !hold.stands_at(now)
+                    || keys_ks
+                        .get_raw(crate::keys::store_key(&hold.key_id))
+                        .await?
+                        .is_none()
+            }
+            // Unreadable: it releases nothing (`decryption_hold` errs), and
+            // is left for an operator to read.
+            Err(_) => false,
+        };
+        if done {
+            let mut batch = Batch::new();
+            batch.require_unchanged(raw_key.to_vec(), raw.to_vec());
+            batch.remove(raw_key.to_vec());
+            if keys_ks.apply_batch(batch).await?.is_applied() {
+                removed += 1;
+            }
+        }
+    }
+    for (raw_key, raw) in keys_ks.prefix_iter_raw(HOLD_HOLDERS_PREFIX).await? {
+        let preview_id =
+            String::from_utf8_lossy(&raw_key[HOLD_HOLDERS_PREFIX.len()..]).into_owned();
+        if plans.get(&preview_id).await?.is_none()
+            && plans.get_quarantined(&preview_id).await?.is_none()
+        {
+            let mut batch = Batch::new();
+            batch.require_unchanged(raw_key.to_vec(), raw.to_vec());
+            batch.remove(raw_key.to_vec());
+            if keys_ks.apply_batch(batch).await?.is_applied() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+impl RemovalHolds {
     /// The holders of record of `did` (any DID naming the same identity), as
-    /// the ACL keyspace lists them now, and `ttl`, the `ttl` the published
-    /// document states. An unreadable holder row is an error: the entry is
-    /// already published, so the caller fails the activation, which the
-    /// reconciler completes, rather than record a hold short of a holder.
+    /// the ACL keyspace lists them now, and `ttl`, the `ttl` in force at the
+    /// head. Read before the entry is held for publication; an unreadable
+    /// holder row is an error, and nothing is published.
     pub async fn read(
         acl_ks: &KeyspaceHandle,
         did: &str,
@@ -1004,6 +1112,12 @@ pub async fn clear_pending_retirements(
         for (raw_key, raw, mark) in marks_of(keys_ks, preview_id).await? {
             release_in(&mut batch, raw_key, raw, &mark, preview_id)?;
         }
+        // Its holder snapshot goes too: the plan publishes nothing.
+        let snapshot = hold_holders_key(preview_id);
+        if let Some(raw) = keys_ks.get_raw(snapshot.clone()).await? {
+            batch.require_unchanged(snapshot.clone(), raw.to_vec());
+            batch.remove(snapshot);
+        }
         if batch.is_empty() || keys_ks.apply_batch(batch).await?.is_applied() {
             return Ok(());
         }
@@ -1221,7 +1335,7 @@ pub async fn activate_and_complete(
     claimed: ClaimedPlan,
     did: &str,
 ) -> Result<Vec<String>, ActivateError> {
-    activate_and_complete_reporting(plans, keys_ks, claimed, did, &RemovalHolds::none())
+    activate_and_complete_reporting(plans, keys_ks, claimed, did)
         .await
         .map(|a| a.key_ids)
 }
@@ -1242,14 +1356,13 @@ pub struct Activated {
 /// [`activate_and_complete`], reporting the records outside the identity a
 /// revocation for compromise revoked with it, and recording, in the same
 /// batch, the decryption hold of each `messaging` key the change retires from
-/// an identity with a holder of record (`holds`; [`HOLD_PREFIX`],
-/// VTI-KEY-236 item 1).
+/// an identity that had a holder of record before it was published (the
+/// plan's [`HolderSnapshot`]; [`HOLD_PREFIX`], VTI-KEY-236 item 1).
 pub async fn activate_and_complete_reporting(
     plans: &PlanStore<'_>,
     keys_ks: &KeyspaceHandle,
     claimed: ClaimedPlan,
     did: &str,
-    holds: &RemovalHolds,
 ) -> Result<Activated, ActivateError> {
     let plan = claimed.plan().clone();
     if let vta_key_roles::plan::PlanSubject::Identity { did: subject } = &plan.subject
@@ -1267,7 +1380,7 @@ pub async fn activate_and_complete_reporting(
     const ATTEMPTS: usize = 3;
     for attempt in 1..=ATTEMPTS {
         let (batch, key_ids, revoked_foreign) =
-            activation_batch(keys_ks, &plan, did, level, holds).await?;
+            activation_batch(keys_ks, &plan, did, level).await?;
         if batch.is_empty() || keys_ks.apply_batch(batch).await?.is_applied() {
             plans.complete(claimed).await?;
             return Ok(Activated {
@@ -1292,7 +1405,6 @@ async fn activation_batch(
     plan: &Plan,
     did: &str,
     level: KeyAssuranceLevel,
-    holds: &RemovalHolds,
 ) -> Result<(Batch, Vec<String>, Vec<KeyRecord>), ActivateError> {
     let plan = plan.clone();
     let now = crate::clock::now();
@@ -1394,7 +1506,34 @@ async fn activation_batch(
         batch.insert(record_key, &stored)?;
         revoked_foreign.push(stored);
     }
-    let held = held_removals(keys_ks, &plan, did, holds).await?;
+    // The holders as they stood before the entry was published, and the
+    // entry's own publication time, its `versionTime` (VTI-KEY-236 item 1):
+    // never the activation's, which the reconciler may reach hours later.
+    let snapshot_row = hold_holders_key(&plan.preview_id);
+    let snapshot_raw = keys_ks.get_raw(snapshot_row.clone()).await?;
+    let snapshot = snapshot_raw
+        .as_ref()
+        .and_then(|raw| serde_json::from_slice::<HolderSnapshot>(raw).ok())
+        .filter(|s| s.did == did);
+    let published_at = prepared_version_time(&plan);
+    let held = match (&snapshot, published_at) {
+        (Some(snapshot), Some(_)) => held_removals(keys_ks, &plan, did, &snapshot.holders).await?,
+        (Some(_), None) => {
+            tracing::warn!(
+                security_alert = true,
+                preview_id = %plan.preview_id,
+                did,
+                "a published change has no readable versionTime; no decryption hold is recorded \
+                 for the messaging keys it removes, which are released to no one"
+            );
+            std::collections::HashSet::new()
+        }
+        (None, _) => std::collections::HashSet::new(),
+    };
+    if let Some(raw) = &snapshot_raw {
+        batch.require_unchanged(snapshot_row.clone(), raw.to_vec());
+        batch.remove(snapshot_row);
+    }
     for (raw_key, value, record) in scope.retire {
         let mut retired = record;
         // A `messaging` key a holder of record holds is not retired by the
@@ -1403,17 +1542,24 @@ async fn activation_batch(
         // (VTI-KEY-236, CONVENTIONS §8). Its record goes out of force here as
         // every removed key's does; the hold row, in this batch, is what the
         // one door that honours it reads.
-        if held.contains(&retired.key_id) {
-            let published_at = crate::clock::unix_secs(now);
+        if let (true, Some(snapshot), Some(published_at)) =
+            (held.contains(&retired.key_id), &snapshot, published_at)
+        {
+            let ttl = plan
+                .prepared
+                .as_ref()
+                .and_then(|p| p.get("logEntry"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(entry_ttl)
+                .or(snapshot.ttl);
             let hold = DecryptionHold {
                 key_id: retired.key_id.clone(),
                 did: did.to_string(),
                 public_key: retired.public_key.clone(),
                 preview_id: plan.preview_id.clone(),
                 published_at,
-                hold_until: published_at
-                    .saturating_add(vta_key_roles::rotate::horizon_secs(holds.ttl)),
-                holders: holds.holders.clone(),
+                hold_until: published_at.saturating_add(vta_key_roles::rotate::horizon_secs(ttl)),
+                holders: snapshot.holders.clone(),
             };
             let row = hold_key(&retired.key_id);
             match keys_ks.get_raw(row.clone()).await? {
@@ -2197,10 +2343,10 @@ async fn held_removals(
     keys_ks: &KeyspaceHandle,
     plan: &Plan,
     did: &str,
-    holds: &RemovalHolds,
+    holders: &[String],
 ) -> Result<std::collections::HashSet<String>, AppError> {
     let mut out = std::collections::HashSet::new();
-    if holds.holders.is_empty() || is_compromise_plan(plan) {
+    if holders.is_empty() || is_compromise_plan(plan) {
         return Ok(out);
     }
     let retired: Vec<&str> = plan.preview["changes"]

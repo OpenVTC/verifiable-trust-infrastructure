@@ -90,6 +90,15 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"role_hold:",
             segments: &[Segment::hidden_rest()],
         },
+        // `role_hold_holders:<preview id>`: a plan's holders of record and
+        // validity period, snapshot before its entry is published, from which
+        // its activation records the decryption holds above (VTI-KEY-236
+        // item 1). Read by exact key; scanned whole by the plan sweep.
+        Family {
+            name: "hold_holders",
+            head: b"role_hold_holders:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `rotation_record:<did>|<rotation id>`: a planned rotation's durable
         // record (key-roles plan, step 10f), written at its activation and
         // closed by the entry that ends it — history, beside the schedules, so

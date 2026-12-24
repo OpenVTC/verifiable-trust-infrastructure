@@ -80,9 +80,11 @@
 //!   not past its hold while no removal is published, whatever the planned
 //!   hold says (§8 "`holdUntil`" item 3).
 //! - **When the entry removing it is published**, the activation that retires
-//!   its record records its `holdUntil` — that entry's cache horizon — and the
-//!   `entryId`s of the identity's holders of record then
-//!   (`role_keys::DecryptionHold`, VTI-KEY-236 item 1). Until that instant it
+//!   its record records its `holdUntil` — that entry's `versionTime` plus its
+//!   cache horizon — and the `entryId`s of the identity's holders of record
+//!   as snapshot before the entry was published (`role_keys::HolderSnapshot`,
+//!   `role_keys::DecryptionHold`, VTI-KEY-236 item 1), however late the
+//!   activation (the reconciler) comes. Until that instant it
 //!   is released to a holder of record the hold names, read from the live
 //!   record on every request; never after it, and never to an entry that
 //!   became a holder later.
@@ -1355,8 +1357,11 @@ async fn scan_keys(
             continue;
         }
         // Any other predecessor past its `overlapUntil` is `retired`,
-        // withdrawn like a revoked one.
-        if scheduled == Some(ScheduledState::Retired) {
+        // withdrawn like a revoked one — unless it is a `messaging` key a
+        // change being published removes: withheld, never counted withdrawn,
+        // so no holder is told by `failedPrecondition` to destroy a key whose
+        // hold the change is about to record (2.0 Conformance item 4).
+        if scheduled == Some(ScheduledState::Retired) && !(pending && messaging_of_this_identity) {
             fingerprint.push(format!("{kid}|retired"));
             continue;
         }
@@ -1367,7 +1372,11 @@ async fn scan_keys(
         // keys on it (VTI-CTX-033: what cannot be established is not acted
         // on).
         withdrawn_only = false;
-        if scheduled == Some(ScheduledState::Retiring) || pending {
+        if matches!(
+            scheduled,
+            Some(ScheduledState::Retiring | ScheduledState::Retired)
+        ) || pending
+        {
             fingerprint.push(format!("{kid}|retiring|{}", record.public_key));
             continue;
         }

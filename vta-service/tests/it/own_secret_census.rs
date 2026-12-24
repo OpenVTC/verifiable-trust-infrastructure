@@ -331,7 +331,7 @@ fn function_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 /// removed, so a call chain rustfmt splits across lines
 /// (`.secrets_resolver()` on one, `.insert(` on the next) counts as the
 /// one-line form does. `pattern` itself holds no whitespace.
-fn count_calls(text: &str, pattern: &str) -> usize {
+pub(crate) fn count_calls(text: &str, pattern: &str) -> usize {
     debug_assert!(
         !pattern.chars().any(char::is_whitespace),
         "a census pattern is matched against code with its whitespace removed"
@@ -596,7 +596,7 @@ fn the_census_refuses_an_unterminated_literal() {
     }
 }
 
-fn rust_files(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();

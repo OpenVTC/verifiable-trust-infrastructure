@@ -1185,18 +1185,37 @@ fn holds_for(holders: &[&str]) -> RemovalHolds {
     }
 }
 
-/// Activate `plan` against `VTC` with `holds`, applying the batch.
+/// The `versionTime` the [`ending_plan`]s of these tests publish at.
+const PUBLISHED: &str = "2026-12-01T00:00:00Z";
+const PUBLISHED_SECS: i64 = 1_796_083_200;
+
+/// Snapshot `holds` for `plan` as its apply does before publishing, then
+/// activate it against `VTC`, applying the batch.
 async fn activate_with(h: &H, plan: &Plan, holds: &RemovalHolds) {
-    let (batch, _, _) = activation_batch(
-        &h.keys_ks,
-        plan,
-        VTC,
-        KeyAssuranceLevel::RoleSeparated,
-        holds,
-    )
-    .await
-    .unwrap();
+    snapshot_holders(&h.keys_ks, plan, VTC, holds)
+        .await
+        .unwrap();
+    activate(h, plan).await;
+}
+
+/// Activate `plan` against `VTC` from what was snapshot for it, as the apply
+/// or the reconciler does after publishing.
+async fn activate(h: &H, plan: &Plan) {
+    let (batch, _, _) = activation_batch(&h.keys_ks, plan, VTC, KeyAssuranceLevel::RoleSeparated)
+        .await
+        .unwrap();
     assert!(h.keys_ks.apply_batch(batch).await.unwrap().is_applied());
+}
+
+/// Record `entry` as a holder of record of `VTC` in the ACL keyspace.
+async fn holder_of_record(h: &H, entry: &str) {
+    h.acl_ks
+        .insert(
+            format!("{}{entry}\0{VTC}", vti_common::acl::SECRETS_HOLDER_PREFIX),
+            &vti_common::acl::SecretsHolder::new(entry, "did:key:z6MkHolder", VTC),
+        )
+        .await
+        .unwrap();
 }
 
 /// VTI-KEY-236 item 1: the change that retires a `messaging` key of an
@@ -1207,10 +1226,9 @@ async fn activate_with(h: &H, plan: &Plan, holds: &RemovalHolds) {
 async fn vti_key_236_a_retired_messaging_keys_hold_until_is_recorded_at_publish() {
     let h = H::new().await;
     bound_record(&h, HELD_KEY, "messaging").await;
-    let before = crate::clock::now_secs();
     activate_with(
         &h,
-        &ending_plan("retireKey", HELD_KEY, None),
+        &ending_plan("retireKey", HELD_KEY, Some(PUBLISHED)),
         &holds_for(&["entry-1"]),
     )
     .await;
@@ -1232,7 +1250,7 @@ async fn vti_key_236_a_retired_messaging_keys_hold_until_is_recorded_at_publish(
     assert_eq!(hold.did, VTC);
     assert_eq!(hold.public_key, "z6LSheld");
     assert_eq!(hold.holders, vec!["entry-1".to_string()]);
-    assert!(hold.published_at >= before);
+    assert_eq!(hold.published_at, PUBLISHED_SECS, "the entry's versionTime");
     assert_eq!(
         hold.hold_until,
         hold.published_at + 172_800,
@@ -1240,6 +1258,140 @@ async fn vti_key_236_a_retired_messaging_keys_hold_until_is_recorded_at_publish(
     );
     assert!(hold.stands_at(hold.hold_until - 1));
     assert!(!hold.stands_at(hold.hold_until));
+    assert!(
+        h.keys_ks
+            .get_raw(format!("{HOLD_HOLDERS_PREFIX}prv-end-retireKey-{HELD_KEY}"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the snapshot is spent by the activation"
+    );
+}
+
+/// VTI-KEY-236 item 1 (#3476 review, S1): the reconciler completing a
+/// published change hours later records the hold from the publication — the
+/// entry's `versionTime`, and the holders of record snapshot before the entry
+/// was published — never from the activation's clock, and never naming an
+/// entry that became a holder after publication.
+#[tokio::test]
+async fn vti_key_236_a_delayed_activation_records_the_hold_as_of_publication() {
+    let h = H::new().await;
+    bound_record(&h, HELD_KEY, "messaging").await;
+    holder_of_record(&h, "entry-1").await;
+    // Published five hours ago; the apply snapshot its holders before that.
+    let published = crate::clock::now_secs() - 5 * 3_600;
+    let version_time = crate::clock::unix_rfc3339_secs(published);
+    let plan = ending_plan("retireKey", HELD_KEY, Some(&version_time));
+    let before = RemovalHolds::read(&h.acl_ks, VTC, Some(86_400))
+        .await
+        .unwrap();
+    assert_eq!(before.holders(), ["entry-1".to_string()]);
+    snapshot_holders(&h.keys_ks, &plan, VTC, &before)
+        .await
+        .unwrap();
+    // A holder recorded after publication, before the reconciler runs.
+    holder_of_record(&h, "entry-2").await;
+    activate(&h, &plan).await;
+    let hold = decryption_hold(&h.keys_ks, HELD_KEY)
+        .await
+        .unwrap()
+        .expect("the hold is recorded");
+    assert_eq!(hold.published_at, published, "the entry's versionTime");
+    assert_eq!(hold.hold_until, published + 86_400);
+    assert_eq!(
+        hold.holders,
+        vec!["entry-1".to_string()],
+        "only the holders of record at publication"
+    );
+}
+
+/// VTI-KEY-236: a change with no snapshot (no holder of record before it
+/// was published) records no hold, whoever holds the identity's keys when it
+/// is activated; a snapshot of another identity is not this one's.
+#[tokio::test]
+async fn vti_key_236_no_snapshot_no_hold() {
+    let h = H::new().await;
+    bound_record(&h, HELD_KEY, "messaging").await;
+    holder_of_record(&h, "entry-late").await;
+    activate(&h, &ending_plan("retireKey", HELD_KEY, Some(PUBLISHED))).await;
+    assert!(
+        decryption_hold(&h.keys_ks, HELD_KEY)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// VTI-KEY-236 item 1: a hold is kept until its `holdUntil` and swept after
+/// it, or once its key record is gone with its context; a holder snapshot is
+/// swept once its plan is gone (#3476 review, L3).
+#[tokio::test]
+async fn vti_key_236_holds_are_swept_after_hold_until() {
+    let h = H::new().await;
+    bound_record(&h, HELD_KEY, "messaging").await;
+    activate_with(
+        &h,
+        &ending_plan("retireKey", HELD_KEY, Some(PUBLISHED)),
+        &holds_for(&["entry-1"]),
+    )
+    .await;
+    let hold = decryption_hold(&h.keys_ks, HELD_KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    let plans = h.plans();
+    assert_eq!(
+        sweep_holds(&h.keys_ks, &plans, hold.hold_until - 1)
+            .await
+            .unwrap(),
+        0,
+        "kept while it stands"
+    );
+    assert_eq!(
+        sweep_holds(&h.keys_ks, &plans, hold.hold_until)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        decryption_hold(&h.keys_ks, HELD_KEY)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Its key record gone with its context: swept while it would stand.
+    let h = H::new().await;
+    bound_record(&h, HELD_KEY, "messaging").await;
+    activate_with(
+        &h,
+        &ending_plan("retireKey", HELD_KEY, Some(PUBLISHED)),
+        &holds_for(&["entry-1"]),
+    )
+    .await;
+    h.keys_ks
+        .remove(crate::keys::store_key(HELD_KEY))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_holds(&h.keys_ks, &h.plans(), PUBLISHED_SECS)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // A snapshot whose plan is gone.
+    let h = H::new().await;
+    let plan = ending_plan("retireKey", HELD_KEY, Some(PUBLISHED));
+    snapshot_holders(&h.keys_ks, &plan, VTC, &holds_for(&["entry-1"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_holds(&h.keys_ks, &h.plans(), PUBLISHED_SECS)
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 /// VTI-KEY-236: a revoked key has no hold, so a change revoking for
@@ -1251,7 +1403,7 @@ async fn vti_key_236_no_hold_for_a_revoked_or_signing_or_unheld_key() {
     bound_record(&h, HELD_KEY, "messaging").await;
     activate_with(
         &h,
-        &ending_plan("revokeKey", HELD_KEY, None),
+        &ending_plan("revokeKey", HELD_KEY, Some(PUBLISHED)),
         &holds_for(&["entry-1"]),
     )
     .await;
@@ -1267,7 +1419,7 @@ async fn vti_key_236_no_hold_for_a_revoked_or_signing_or_unheld_key() {
     bound_record(&h, HELD_KEY, "operational").await;
     activate_with(
         &h,
-        &ending_plan("retireKey", HELD_KEY, None),
+        &ending_plan("retireKey", HELD_KEY, Some(PUBLISHED)),
         &holds_for(&["entry-1"]),
     )
     .await;
@@ -1282,8 +1434,8 @@ async fn vti_key_236_no_hold_for_a_revoked_or_signing_or_unheld_key() {
     bound_record(&h, HELD_KEY, "messaging").await;
     activate_with(
         &h,
-        &ending_plan("retireKey", HELD_KEY, None),
-        &RemovalHolds::none(),
+        &ending_plan("retireKey", HELD_KEY, Some(PUBLISHED)),
+        &RemovalHolds::default(),
     )
     .await;
     assert!(

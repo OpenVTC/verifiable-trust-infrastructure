@@ -925,12 +925,17 @@ fn digest(request: &Request<'_>) -> Result<String, KeyRoleRetireError> {
 /// and its path at `keys/create`, and that is all the response claims. The
 /// divergence is recorded in the specification's Appendix F (VTI-KEY-120 –
 /// VTI-KEY-127, "a derived key cannot be destroyed").
+///
+/// `held`: the key is a `messaging` key a holder of record holds, whose
+/// decryption hold the change recorded (VTI-KEY-236; 1.5 *Conformance* item
+/// 4): reported `retiring`, not `retired`, until its `holdUntil`.
 fn retired_view(
     key: &PublishedRoleKey,
     level: KeyAssuranceLevel,
     protection: &'static str,
     removed_in: Option<&str>,
     rotation_id: Option<&str>,
+    held: bool,
 ) -> Value {
     let export = ExportPolicy::of(key.role, level);
     let mut custody = json!({
@@ -943,7 +948,7 @@ fn retired_view(
     let mut view = json!({
         "role": key.role,
         "keyType": key.key_type,
-        "state": "retired",
+        "state": if held { "retiring" } else { "retired" },
         "publicKeyMultibase": key.public_key_multibase,
         "verificationMethod": key.verification_method,
         "relationships": [],
@@ -1076,7 +1081,7 @@ async fn preview(
             "warnings": warnings,
         },
         "keys": [
-            retired_view(key, level, protection, None, rotation_id),
+            retired_view(key, level, protection, None, rotation_id, false),
             role_key_view(did, successor, level, false, &commitment, protection)?,
         ],
     });
@@ -1216,12 +1221,24 @@ async fn apply(
     let protection = derived_protection(deps.config);
     let key = &target.key;
     let rotation_id = target.schedule.as_ref().map(|s| s.rotation_id.clone());
+    // A held `messaging` key is `retiring` until its recorded `holdUntil`
+    // (1.5 *Conformance* item 4, VTI-KEY-236), read back from what the
+    // activation recorded.
+    let held = matches!(
+        crate::operations::dids::role_keys::decryption_hold(
+            deps.keys_ks,
+            &key.verification_method,
+        )
+        .await,
+        Ok(Some(h)) if h.stands_at(crate::clock::now_secs())
+    );
     let mut keys = vec![retired_view(
         key,
         level,
         protection,
         Some(version),
         rotation_id.as_deref(),
+        held,
     )];
     let mut response = json!({
         "did": request.did,

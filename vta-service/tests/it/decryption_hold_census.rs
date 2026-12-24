@@ -20,7 +20,13 @@
 //!   it), the export step that maps the release's `ReleaseState::Retiring` to
 //!   it, and the 2.0 release decision;
 //! - `in_decryption_hold` is called only under that mode; and
-//! - `derive_held_record_key_for_holder` is called only by that export step.
+//! - `derive_held_record_key_for_holder` is called only by that export step;
+//! - `release_under_context_secrets_release` is called only by the 2.0
+//!   release's delivery; and
+//! - `ReleaseState::Retiring` is built only by the release decision.
+//!
+//! `test_support.rs` is read too: a fixture that honoured the hold would be a
+//! door the other censuses do not see.
 //!
 //! # When it fails
 //!
@@ -29,33 +35,26 @@
 //!   change is to the one door itself, update the count with the reason.
 //! - **A count went down:** lower the entry so it cannot silently grow back.
 
+use super::own_secret_census::{count_calls, rust_files};
 use super::source_scan::production_part;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// `(pattern, [(file, count)])`: where each name of the exception may appear
-/// in production code.
+/// in production code (comments and whitespace stripped).
 const ALLOWED: &[(&str, &[(&str, usize)])] = &[
     (
         "DecryptionHoldToHolder",
         &[
-            // The variant, the derivation that passes it, the gate's own
-            // branch in `key_out_of_force_as` and the status check of
-            // `derive_with_base`.
             ("vta-service/src/operations/key_custody.rs", 4),
-            // `release_key_secret`'s status check and its derivation match,
-            // and the mapping from `ReleaseState::Retiring`.
             ("vta-service/src/operations/keys/secret.rs", 3),
-            // The release decision's in-force check of a retiring candidate.
             ("vta-service/src/operations/context_secrets_release.rs", 1),
         ],
     ),
     (
         "in_decryption_hold(",
         &[
-            // Its definition, the gate's branch and `derive_with_base`.
             ("vta-service/src/operations/key_custody.rs", 3),
-            // `release_key_secret`'s status check, under the mode alone.
             ("vta-service/src/operations/keys/secret.rs", 1),
         ],
     ),
@@ -64,6 +63,20 @@ const ALLOWED: &[(&str, &[(&str, usize)])] = &[
         &[
             ("vta-service/src/operations/key_custody.rs", 1),
             ("vta-service/src/operations/keys/secret.rs", 1),
+        ],
+    ),
+    (
+        "release_under_context_secrets_release(",
+        &[
+            ("vta-service/src/operations/keys/secret.rs", 1),
+            ("vta-service/src/operations/context_secrets_release.rs", 1),
+        ],
+    ),
+    (
+        "ReleaseState::Retiring",
+        &[
+            ("vta-service/src/operations/keys/secret.rs", 1),
+            ("vta-service/src/operations/context_secrets_release.rs", 4),
         ],
     ),
 ];
@@ -83,14 +96,11 @@ fn vti_key_236_the_decryption_hold_is_honoured_at_one_door_only() {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel.ends_with("_tests.rs")
-                || rel.ends_with("/tests.rs")
-                || rel.ends_with("test_support.rs")
-            {
+            if rel.ends_with("_tests.rs") || rel.ends_with("/tests.rs") {
                 continue;
             }
             let text = production_part(&std::fs::read_to_string(file).unwrap());
-            let n = count(&text, pattern);
+            let n = count_calls(&text, pattern);
             if n > 0 {
                 actual.insert(rel, n);
             }
@@ -119,30 +129,4 @@ fn vti_key_236_the_decryption_hold_is_honoured_at_one_door_only() {
          stale; see tests/it/decryption_hold_census.rs:\n{}",
         problems.join("\n"),
     );
-}
-
-/// Occurrences of `pattern` in `text` outside `//` line comments (doc
-/// comments included), so a name mentioned in prose is not a reference.
-fn count(text: &str, pattern: &str) -> usize {
-    text.lines()
-        .map(|line| match line.find("//") {
-            Some(i) => &line[..i],
-            None => line,
-        })
-        .map(|code| code.matches(pattern).count())
-        .sum()
-}
-
-fn rust_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            out.extend(rust_files(&path));
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-    out.sort();
-    out
 }

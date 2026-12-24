@@ -2277,3 +2277,118 @@ async fn step_10f_the_rotation_record_is_in_the_backup() {
         .expect("the record is exported");
     assert_eq!(b64.decode(&carried.1).unwrap(), stored.to_vec());
 }
+
+// ── The decryption hold (VTI-KEY-236; retire 1.5 Conformance item 4) ────
+
+/// `vta/dids/keys/retire/1.5` *Conformance* item 4, VTI-KEY-236: a
+/// `messaging` key a holder of record holds is reported `retiring`, not
+/// `retired`, by the retirement that removes it, and by `keys/list` until its
+/// recorded `holdUntil` (stated as its `retireAfter`) — then `retired`.
+#[tokio::test]
+async fn vti_key_236_a_held_messaging_key_is_reported_retiring_until_hold_until() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    // A second X25519 `messaging` key, so the role keeps one.
+    let (hr, sr) = (&h, &sa);
+    let (_, added) = h
+        .through(
+            &sa,
+            json!({ "did": did, "role": "messaging", "keyType": "x25519" }),
+            |p| async move {
+                let (h, sa) = (hr, sr);
+                body(
+                    &crate::trust_tasks::dids_keys_add::handle_keys_add(
+                        &h.state,
+                        &sa.auth,
+                        doc_with(&sa.auth.did, ADD_1_4, p),
+                    )
+                    .await,
+                )
+            },
+        )
+        .await;
+    let key = added["keys"][0]["verificationMethod"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{added}"))
+        .to_string();
+    // A holder of record of the identity, before the change is published.
+    h.state
+        .acl_ks
+        .insert(
+            format!(
+                "{}entry-holder\0{did}",
+                vti_common::acl::SECRETS_HOLDER_PREFIX
+            ),
+            &vti_common::acl::SecretsHolder::new("entry-holder", "did:key:z6MkHolder", did.clone()),
+        )
+        .await
+        .unwrap();
+    let (_, applied) = h
+        .through(
+            &sa,
+            json!({ "did": did, "verificationMethod": key, "acknowledgeHolderBreak": true }),
+            |p| {
+                call_retire(
+                    &h,
+                    &sa,
+                    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+                    p,
+                )
+            },
+        )
+        .await;
+    assert_eq!(applied["keys"][0]["state"], "retiring", "{applied}");
+    assert!(!role_ids(&h.head(&did).await.document, "messaging").contains(&key));
+    let hold = crate::operations::dids::role_keys::decryption_hold(&h.state.keys_ks, &key)
+        .await
+        .unwrap()
+        .expect("the hold is recorded");
+    assert_eq!(hold.holders, vec!["entry-holder".to_string()]);
+
+    let listed_key = |listed: &Value| {
+        listed["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r["keys"].as_array().unwrap().iter())
+            .find(|k| k["verificationMethod"] == key.as_str())
+            .cloned()
+            .unwrap_or_else(|| panic!("{key} is listed: {listed}"))
+    };
+    let list = || async {
+        body(
+            &crate::trust_tasks::dids_keys::handle_keys_list(
+                &h.state,
+                &sa.auth,
+                doc_with(
+                    &sa.auth.did,
+                    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1,
+                    json!({ "did": did, "includeEnded": true }),
+                ),
+            )
+            .await,
+        )["payload"]
+            .clone()
+    };
+    let listed = listed_key(&list().await);
+    assert_eq!(listed["state"], "retiring", "{listed}");
+    assert_eq!(
+        listed["retireAfter"],
+        crate::clock::unix_rfc3339_secs(hold.hold_until),
+        "{listed}"
+    );
+
+    // Past `holdUntil` the key is `retired` again.
+    let mut ended = hold.clone();
+    ended.hold_until = crate::clock::now_secs() - 1;
+    h.state
+        .keys_ks
+        .insert(
+            format!("{}{key}", crate::operations::dids::role_keys::HOLD_PREFIX),
+            &ended,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed_key(&list().await)["state"], "retired");
+}

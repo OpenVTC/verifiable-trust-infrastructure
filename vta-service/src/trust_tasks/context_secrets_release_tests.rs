@@ -3063,12 +3063,12 @@ async fn vti_key_236_a_retiring_messaging_predecessor_carries_its_planned_hold()
     assert!(!states(&opened_by(&h, &auth, EXPORTER).await).contains_key(&key_id));
 }
 
-/// VTI-CTX-044, 2.0 Conformance item 4: a DID whose only key not withdrawn is
+/// 2.0 *Conformance* item 4, VTI-CTX-033: a DID whose only key not withdrawn is
 /// in a decryption hold the requester is not named in is answered with an
 /// empty `secrets` array — no releasable material — never
 /// `failedPrecondition`, which would tell a working holder to destroy its keys.
 #[tokio::test]
-async fn vti_ctx_044_a_hold_for_another_holder_is_an_empty_answer_not_failed_precondition() {
+async fn vti_ctx_033_a_hold_for_another_holder_is_an_empty_answer_not_failed_precondition() {
     let h = H::new().await;
     let (_, holder, _) = removed_messaging_key_in(
         &h,
@@ -3093,4 +3093,37 @@ async fn vti_ctx_044_a_hold_for_another_holder_is_an_empty_answer_not_failed_pre
     )
     .await;
     assert_eq!(code(&b), "vta/contexts/secrets:failedPrecondition", "{b}");
+}
+
+/// 2.0 *Conformance* item 4, VTI-CTX-033 (#3476 review, L5): a `messaging`
+/// predecessor past its `overlapUntil` whose removal is being published (its
+/// retirement pending) is withheld, not counted withdrawn: a DID whose only
+/// other key is withdrawn is answered with an empty `secrets` array, never
+/// `failedPrecondition` — its hold is recorded only once the change is.
+#[tokio::test]
+async fn vti_ctx_033_a_pending_messaging_retirement_past_overlap_is_not_withdrawn() {
+    let h = H::new().await;
+    let did = level1(&h, 0).await;
+    let holder = holder_of(&h, &did).await;
+    // `#key-0` is the log's update authority, never released: withdrawn.
+    edit_key(&h, &vm(&did, "key-0"), |k| {
+        k.status = vta_sdk::keys::KeyStatus::Revoked
+    })
+    .await;
+    let _ = opened_by(&h, &holder, HOLDER).await;
+    let key_id = vm(&did, "key-1");
+    bind_messaging(&h, &did, &key_id).await;
+    let now = crate::clock::now_secs();
+    schedule(&h, &did, &key_id, "predecessor", now - 600, now - 60).await;
+    crate::operations::dids::role_keys::mark_keys_pending_retirement(
+        &h.state.keys_ks,
+        "plan-removal",
+        &did,
+        &[key_id.as_str()],
+        now,
+    )
+    .await
+    .unwrap();
+    let got = states(&opened_by(&h, &holder, HOLDER).await);
+    assert!(got.is_empty(), "withheld, not released: {got:?}");
 }

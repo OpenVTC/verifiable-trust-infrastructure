@@ -1190,6 +1190,12 @@ pub async fn sweep(
             report.reaped.push((id, lapsed));
         }
     }
+    // Decryption holds past their `holdUntil` (or whose key record went with
+    // its context), and holder snapshots whose plan is gone (VTI-KEY-236):
+    // kept until the instant has passed, as item 1 asks, and no longer.
+    if let Err(e) = super::role_keys::sweep_holds(keys_ks, &store, now).await {
+        tracing::warn!(error = %e, "the decryption holds could not be swept; the next pass retries");
+    }
     Ok(report)
 }
 

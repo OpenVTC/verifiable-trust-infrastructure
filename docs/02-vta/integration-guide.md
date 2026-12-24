@@ -390,8 +390,10 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > VTI-CTX-033 item 4). A rotation's `messaging` predecessor after its switch
 > carries its planned hold (`overlapUntil` plus the cache horizon) until the
 > change removing it is published. That change records the key's `holdUntil`
-> — its own cache horizon — and the holders of record at that moment; until
-> then the key goes only to a holder named there, never after it, never to an
+> — its publication time plus its own cache horizon — and the holders of
+> record at publication. Until that `holdUntil` the key is reported
+> `retiring` (by `vta/dids/keys/retire/1.5` and `keys/list`) and goes only to
+> a holder named there; never after it, never to an
 > entry that became a holder later, and never under `key-export`. A key
 > revoked for compromise has no hold and is released to no one. A retiring
 > signing key (nothing to decrypt), and a key a change being published removes,
