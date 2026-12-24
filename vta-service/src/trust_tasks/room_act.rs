@@ -1113,6 +1113,12 @@ pub(super) async fn sign_body(
     key: crate::operations::persona::PersonaKey,
     mut body: Value,
 ) -> Result<Vec<u8>, AppError> {
+    // The body is the caller's: it is never a document the signing
+    // classification keeps to the vault or does not classify (VTI-KEY-089).
+    if let Some(refusal) = crate::operations::signing_classification::general_signer_refusal(&body)
+    {
+        return Err(AppError::Forbidden(refusal.message("rooms/keys/seal")));
+    }
     let signer = crate::operations::room_issuance::VtaKeySigner::new(
         super::room_group::signing_context(state, auth),
         key.key_id,

@@ -2223,9 +2223,12 @@ async fn sign_trust_task(
 
     // 0.4 item 7a, before anything else is spent: an approval signed for
     // `authentication` that does not decline is signed only on the principal's
-    // user verification for exactly this envelope (VTI-KEY-089). The versions
-    // item 9 signs for `assertionMethod` keep the maintainer's own policy (the
-    // sign-in gate, below), and are refused as a key-role principal's.
+    // user verification for exactly this envelope (VTI-KEY-089). Of the
+    // versions item 9 signs for `assertionMethod`, an approval
+    // (approve-response 0.7, decision 0.2) is held to the same rule — the
+    // maintainer's policy, read from `signing_classification` — and a sign-in
+    // grant keeps the sign-in gate (below); both are refused as a key-role
+    // principal's.
     let mut verified_uv: Option<uv7a::VerifiedUserVerification> = None;
     if v0_4 {
         // Item 2 first: an entry with no signing identity is refused as such,
@@ -2241,13 +2244,25 @@ async fn sign_trust_task(
                 serde_json::json!({ "reason": "secretKind" }),
             );
         }
-        let signed_for_authentication = unsigned_envelope
+        let envelope_type = unsigned_envelope
             .get("type")
             .and_then(Value::as_str)
-            .and_then(|t| t.parse::<trust_tasks_rs::TypeUri>().ok())
-            .and_then(|t| vti_common::auth::required_proof_purpose(&t).ok())
+            .and_then(|t| t.parse::<trust_tasks_rs::TypeUri>().ok());
+        let signed_for_authentication = envelope_type
+            .as_ref()
+            .and_then(|t| vti_common::auth::required_proof_purpose(t).ok())
             .is_some_and(|p| p == vti_common::auth::ProofPurpose::Authentication);
-        if signed_for_authentication
+        // An approval the registry classifies `UserVerified` needs item 7a in
+        // every version, its `assertionMethod` ones (approve-response 0.7,
+        // decision 0.2) included; a sign-in grant signed for `assertionMethod`
+        // keeps the sign-in gate's own UV decision (item 9).
+        let user_verified = envelope_type.as_ref().is_some_and(|t| {
+            matches!(
+                crate::operations::signing_classification::vault_gate(t),
+                crate::operations::signing_classification::VaultGate::UserVerified { .. }
+            )
+        });
+        if (signed_for_authentication || user_verified)
             && uv7a::requirement(&unsigned_envelope) == uv7a::Requirement::Needed
         {
             match uv7a::verify(
