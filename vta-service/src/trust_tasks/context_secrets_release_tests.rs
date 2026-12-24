@@ -2745,8 +2745,28 @@ async fn removed_messaging_key(
     hold_until: Option<i64>,
     holders: Option<Vec<String>>,
 ) -> (String, AuthClaims, String) {
-    let did = level1(h, 1).await;
+    removed_messaging_key_in(h, 1, hold_until, holders).await
+}
+
+/// [`removed_messaging_key`] on an identity with `pre_rotation_count`
+/// pre-rotation keys.
+async fn removed_messaging_key_in(
+    h: &H,
+    pre_rotation_count: u32,
+    hold_until: Option<i64>,
+    holders: Option<Vec<String>>,
+) -> (String, AuthClaims, String) {
+    let did = level1(h, pre_rotation_count).await;
     let holder = holder_of(h, &did).await;
+    if pre_rotation_count == 0 {
+        // Without pre-rotation `#key-0` is the log's update authority, which
+        // is never released: withdrawn here, so `#key-1` is the DID's only
+        // releasable key.
+        edit_key(h, &vm(&did, "key-0"), |k| {
+            k.status = vta_sdk::keys::KeyStatus::Revoked
+        })
+        .await;
+    }
     let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
     let first = serve_v2(
         h,
@@ -3041,4 +3061,36 @@ async fn vti_key_236_a_retiring_messaging_predecessor_carries_its_planned_hold()
     const EXPORTER: &str = "did:key:zContextExporter";
     let auth = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
     assert!(!states(&opened_by(&h, &auth, EXPORTER).await).contains_key(&key_id));
+}
+
+/// VTI-CTX-044, 2.0 Conformance item 4: a DID whose only key not withdrawn is
+/// in a decryption hold the requester is not named in is answered with an
+/// empty `secrets` array — no releasable material — never
+/// `failedPrecondition`, which would tell a working holder to destroy its keys.
+#[tokio::test]
+async fn vti_ctx_044_a_hold_for_another_holder_is_an_empty_answer_not_failed_precondition() {
+    let h = H::new().await;
+    let (_, holder, _) = removed_messaging_key_in(
+        &h,
+        0,
+        Some(crate::clock::now_secs() + 3_600),
+        Some(vec!["another-entry".into()]),
+    )
+    .await;
+    let got = states(&opened_by(&h, &holder, HOLDER).await);
+    assert!(got.is_empty(), "{got:?}");
+
+    // Once the hold has passed, every key is withdrawn: `failedPrecondition`.
+    let h = H::new().await;
+    let (_, holder, _) =
+        removed_messaging_key_in(&h, 0, Some(crate::clock::now_secs()), None).await;
+    let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "vta/contexts/secrets:failedPrecondition", "{b}");
 }
