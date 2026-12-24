@@ -191,6 +191,13 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"tee:bootstrap-carveout-closed",
             segments: &[],
         },
+        // The first-boot admin enrolment's audit event, queued until the
+        // server's audit sink records it (`vta_tee::admin_bootstrap`).
+        Family {
+            name: "tee_boot_audit",
+            head: b"tee:boot-audit-pending",
+            segments: &[],
+        },
         // Legacy: migrated away at boot.
         Family {
             name: "tee_admin",

@@ -852,7 +852,8 @@ pub struct CreateAclRequest {
     pub expires_at: Option<u64>,
     /// VID authorized to ratify a **delegated** AAL2 step-up for this subject.
     pub step_up_approver: Option<String>,
-    /// Per-entry step-up override (`"self"` | `"delegated"`).
+    /// The entry's step-up requirement (`stepUp.require`): `"self"`, or
+    /// `None` for none. A VTA refuses `"delegated"` / `"delegated-any"`.
     pub step_up_require: Option<String>,
     /// Approve-authority over any context (confer via approval, act nowhere).
     pub approve_all_contexts: bool,
@@ -924,14 +925,28 @@ impl CreateAclRequest {
             entry.approve_capabilities = Some(ApproveCapabilityScope::Ceiling);
         }
         entry.approve = Some(approve);
-        if self.step_up_approver.is_some() || self.step_up_require.is_some() {
+        let require = self
+            .step_up_require
+            .as_deref()
+            .and_then(step_up_require_on_wire);
+        if self.step_up_approver.is_some() || require.is_some() {
             entry.step_up = Some(StepUp {
                 approver: self.step_up_approver.clone(),
-                require: self.step_up_require.clone(),
+                require,
             });
         }
         entry.ext = crate::protocols::acl_management::entry::handoff_into_ext(None, self.handoff);
         entry
+    }
+}
+
+/// A caller's `stepUp.require` as the wire states it: `None` for no
+/// requirement (empty, or `none`, which the schema has no token for), else the
+/// trimmed mode. The VTA decides which modes it accepts.
+pub(crate) fn step_up_require_on_wire(s: &str) -> Option<String> {
+    match s.trim() {
+        "" | "none" => None,
+        mode => Some(mode.to_string()),
     }
 }
 
@@ -1086,8 +1101,9 @@ impl CreateAclRequest {
         self.step_up_approver = Some(approver.into());
         self
     }
-    /// Set the per-entry step-up override (`stepUp.require`: `"self"` |
-    /// `"delegated"`), which raises the system floor for this subject.
+    /// Set the entry's step-up requirement (`stepUp.require`). A VTA accepts
+    /// `"self"` — the subject re-authenticates before it acts — and refuses
+    /// `"delegated"` / `"delegated-any"` (VTI-APV-005).
     pub fn step_up_require(mut self, require: impl Into<String>) -> Self {
         self.step_up_require = Some(require.into());
         self
@@ -1148,8 +1164,9 @@ pub struct UpdateAclRequest {
     /// string to clear; `None` leaves the current value unchanged).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_up_approver: Option<String>,
-    /// Per-entry step-up override (`"self"` | `"delegated"`): `Some` sets — pass
-    /// an empty string to clear; `None` leaves the current value unchanged.
+    /// The entry's step-up requirement (`stepUp.require`): `Some("self")` sets
+    /// it, an empty string (or `"none"`) clears it, `None` leaves it unchanged.
+    /// A VTA refuses `"delegated"` / `"delegated-any"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_up_require: Option<String>,
     /// Set the approve scope to exactly this value; `None` leaves it unchanged.
@@ -1335,4 +1352,28 @@ pub struct ChangeAclRoleRequest {
 pub struct GetDidLogResponse {
     pub did: String,
     pub log: Option<String>,
+}
+
+#[cfg(test)]
+mod step_up_require_tests {
+    use super::*;
+
+    /// `none` and empty mean no requirement, which the 0.3 schema states by
+    /// absence: neither may reach the wire as a token it has no enum value for.
+    #[test]
+    fn a_create_states_none_by_absence_and_self_as_self() {
+        for none in ["", "none", " none "] {
+            let entry = CreateAclRequest::new("did:key:z6MkS", "application")
+                .step_up_require(none)
+                .to_entry_v0_2();
+            assert!(entry.step_up.is_none(), "{none:?}");
+        }
+        let entry = CreateAclRequest::new("did:key:z6MkS", "application")
+            .step_up_require("self")
+            .to_entry_v0_2();
+        assert_eq!(
+            entry.step_up.and_then(|s| s.require).as_deref(),
+            Some("self")
+        );
+    }
 }

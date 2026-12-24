@@ -67,6 +67,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/device.rs",
             "vta-service/src/trust_tasks/discovery.rs",
+            // The caller's entry's own step-up requirement (VTI-ACL-002).
+            "vta-service/src/trust_tasks/entry_step_up.rs",
             "vta-service/src/trust_tasks/external.rs",
             "vta-service/src/trust_tasks/hcp.rs",
             "vta-service/src/trust_tasks/health.rs",
@@ -477,6 +479,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/routes/passkey_vms.rs",
             "vta-service/src/trust_tasks/auth.rs",
             "vta-service/src/trust_tasks/dids_step_up.rs",
+            // Whether the session's step-up elevation is live (VTI-ACL-002).
+            "vta-service/src/trust_tasks/entry_step_up.rs",
             "vta-service/src/trust_tasks/keys.rs",
             "vta-service/src/trust_tasks/passkey_vms.rs",
             "vta-service/src/trust_tasks/step_up.rs",

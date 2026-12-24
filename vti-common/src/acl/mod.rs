@@ -2340,6 +2340,33 @@ pub async fn list_acl_entries(acl: &KeyspaceHandle) -> Result<Vec<AclEntry>, App
     Ok(entries)
 }
 
+/// Whether the ACL holds any administrator entry — one whose role may write
+/// entries (`Role::Admin` or `Role::Initiator`) — live or expired.
+///
+/// VTI-ACL-059 item 3: a first-administrator claim from configuration is
+/// honoured only while no administrator entry exists, "whether the claim
+/// wrote it or not". This is that test, and it fails closed: a row that does
+/// not deserialize could be an administrator, so it counts as one (unlike
+/// [`list_acl_entries`], which skips such rows to keep listing available).
+pub async fn any_administrator_entry(acl: &KeyspaceHandle) -> Result<bool, AppError> {
+    let raw = acl.prefix_iter_raw("acl:").await?;
+    for (key, value) in raw {
+        match serde_json::from_slice::<AclEntry>(&value) {
+            Ok(entry) if matches!(entry.role, Role::Admin | Role::Initiator) => return Ok(true),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    key = %String::from_utf8_lossy(&key),
+                    error = %e,
+                    "undeserializable ACL row counted as an administrator entry (fail closed)"
+                );
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn now_epoch() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3991,6 +4018,33 @@ mod tests {
         assert!(dids.contains(&"did:key:zAlice"));
         assert!(dids.contains(&"did:key:zBob"));
         assert_eq!(entries.len(), 2, "the corrupt row is skipped, not surfaced");
+    }
+
+    /// VTI-ACL-059 item 3: administrators are Admin and Initiator entries,
+    /// expired ones included, and an unreadable row counts as one.
+    #[tokio::test]
+    async fn vti_acl_059_any_administrator_entry_fails_closed() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        assert!(!any_administrator_entry(&ks).await.unwrap(), "empty ACL");
+
+        store_acl_entry(&ks, &sample_entry("did:key:zReader", Role::Reader))
+            .await
+            .unwrap();
+        assert!(!any_administrator_entry(&ks).await.unwrap());
+
+        let expired = sample_entry("did:key:zInit", Role::Initiator).with_expires_at(Some(1));
+        store_acl_entry(&ks, &expired).await.unwrap();
+        assert!(
+            any_administrator_entry(&ks).await.unwrap(),
+            "expired initiator"
+        );
+        delete_acl_entry(&ks, "did:key:zInit").await.unwrap();
+
+        ks.insert_raw("acl:did:key:zCorrupt", b"{not valid json".to_vec())
+            .await
+            .unwrap();
+        assert!(any_administrator_entry(&ks).await.unwrap(), "corrupt row");
     }
 
     /// VTI-ACL-101: an entry written before purposes existed is rewritten to

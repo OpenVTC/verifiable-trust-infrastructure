@@ -589,6 +589,38 @@ impl Held {
     }
 }
 
+/// Decline the guest's pending booking `booking_id`, displaced by a member's booking of its slot
+/// (VTI-BKG-051): its registration becomes `declined`, telling the guest only that the slot is
+/// no longer available (VTI-BKG-041). `None` where it is gone or no longer pending. The caller
+/// holds the events write lock.
+///
+/// # Errors
+/// A store failure.
+pub async fn decline_displaced(
+    ks: &KeyspaceHandle,
+    booking_id: &str,
+    now: SystemTime,
+) -> Result<Option<Held>, AppError> {
+    let Some(b) = get_booking(ks, booking_id).await? else {
+        return Ok(None);
+    };
+    let Some(mut h) = held(ks, b).await? else {
+        return Ok(None);
+    };
+    let Some(reg) = h.registration.as_mut() else {
+        return Ok(None);
+    };
+    if h.booking.tier != Tier::Guests || reg.status != RegStatus::Pending {
+        return Ok(None);
+    }
+    reg.status = RegStatus::Declined;
+    reg.note = Some(SLOT_NO_LONGER_AVAILABLE.to_string());
+    reg.event_sequence = h.event.sequence;
+    reg.updated_at = now;
+    ce::put_registration(ks, reg).await?;
+    Ok(Some(h))
+}
+
 /// `b` with its event and its booker's registration. `None` where its event is gone.
 ///
 /// # Errors
@@ -1073,6 +1105,28 @@ pub(crate) fn overlaps(a: &Interval, b: &Interval) -> bool {
     a.start < b.end && b.start < a.end
 }
 
+/// Whether a slot (`slot`, and `padded` by its own buffers) collides with booking `b`, or the
+/// buffers kept around `b`.
+fn collides(slot: &Interval, padded: &Interval, b: &Taken) -> bool {
+    let theirs = Interval {
+        start: b.interval.start - b.before,
+        end: b.interval.end + b.after,
+    };
+    overlaps(padded, &b.interval) || overlaps(slot, &theirs)
+}
+
+/// The most pending bookings one booker holds on one page (VTI-BKG-051): a booker waiting on
+/// the host does not hold more of the host's time than this.
+pub const MAX_PENDING_PER_BOOKER: usize = 3;
+
+/// The most pending bookings in the `guests` tier one page holds (VTI-BKG-051): parties the
+/// community does not know cannot fill a host's week with requests.
+pub const MAX_GUEST_PENDING_PER_PAGE: usize = 10;
+
+/// The note a guest's pending booking carries when a member's booking displaces it: that the
+/// slot is no longer available, and nothing of why (VTI-BKG-051, 041).
+pub const SLOT_NO_LONGER_AVAILABLE: &str = "The slot is no longer available.";
+
 /// A booking already on the host's pages, as it bears on a new slot.
 #[derive(Debug, Clone)]
 pub struct Taken {
@@ -1084,6 +1138,9 @@ pub struct Taken {
     /// Its own buffers, kept free around it.
     pub before: Duration,
     pub after: Duration,
+    /// A `pending` booking in the `guests` tier: it holds its slot against every booker but one
+    /// in the `members` tier, to whom it yields (VTI-BKG-051, 022).
+    pub yields_to_members: bool,
 }
 
 /// Everything a slot must be clear of for one host, gathered by the caller (VTI-BKG-022, 062).
@@ -1126,6 +1183,9 @@ pub struct Offer<'a> {
     pub booker_id: Option<&'a str>,
     pub moving: Option<&'a str>,
     pub now: SystemTime,
+    /// The booker is in the `members` tier: a guest's pending booking does not hold a slot
+    /// against them (VTI-BKG-051). Set with [`Offer::for_tier`].
+    pub members_booker: bool,
 }
 
 impl<'a> Offer<'a> {
@@ -1153,7 +1213,52 @@ impl<'a> Offer<'a> {
             booker_id,
             moving,
             now,
+            members_booker: false,
         })
+    }
+
+    /// The same offer, judged for a booker in `tier` (VTI-BKG-051, 022).
+    #[must_use]
+    pub fn for_tier(mut self, tier: Tier) -> Self {
+        self.members_booker = tier == Tier::Members;
+        self
+    }
+
+    /// Whether `b` holds its time against this booker: every live booking but a guest's
+    /// pending one, against a booker in the `members` tier (VTI-BKG-051).
+    #[must_use]
+    pub fn held_against(&self, b: &Taken) -> bool {
+        !(self.members_booker && b.yields_to_members)
+    }
+
+    /// The guests' pending bookings in `clear` a booking of `start` by this booker would
+    /// displace: those it yields to and would otherwise collide with (VTI-BKG-051).
+    #[must_use]
+    pub fn displaced<'c>(&self, start: SystemTime, clear: &'c Clear) -> Vec<&'c Taken> {
+        if !self.members_booker {
+            return Vec::new();
+        }
+        let (slot, padded) = self.slot_at(start);
+        clear
+            .bookings
+            .iter()
+            .filter(|b| b.yields_to_members && Some(b.booking_id.as_str()) != self.moving)
+            .filter(|b| collides(&slot, &padded, b))
+            .collect()
+    }
+
+    /// `[start, start + length)` and the same widened by the meeting's own buffers.
+    fn slot_at(&self, start: SystemTime) -> (Interval, Interval) {
+        let slot = Interval {
+            start,
+            end: start + self.length(),
+        };
+        let (before, after) = self.buffers();
+        let padded = Interval {
+            start: start - before,
+            end: slot.end + after,
+        };
+        (slot, padded)
     }
 
     fn length(&self) -> Duration {
@@ -1218,16 +1323,7 @@ impl<'a> Offer<'a> {
     }
 
     fn judge_candidate(&self, start: SystemTime, clear: &Clear) -> Verdict {
-        let len = self.length();
-        let slot = Interval {
-            start,
-            end: start + len,
-        };
-        let (before, after) = self.buffers();
-        let padded = Interval {
-            start: start - before,
-            end: slot.end + after,
-        };
+        let (slot, padded) = self.slot_at(start);
         if clear
             .events
             .iter()
@@ -1237,12 +1333,9 @@ impl<'a> Offer<'a> {
             return Verdict::NotOffered;
         }
         let not_moving = |b: &&Taken| Some(b.booking_id.as_str()) != self.moving;
-        for b in clear.bookings.iter().filter(not_moving) {
-            let theirs = Interval {
-                start: b.interval.start - b.before,
-                end: b.interval.end + b.after,
-            };
-            if overlaps(&padded, &b.interval) || overlaps(&slot, &theirs) {
+        let holds = |b: &&Taken| self.held_against(b);
+        for b in clear.bookings.iter().filter(not_moving).filter(holds) {
+            if collides(&slot, &padded, b) {
                 return Verdict::Taken;
             }
         }
@@ -1251,6 +1344,7 @@ impl<'a> Offer<'a> {
             .on_page
             .iter()
             .filter(not_moving)
+            .filter(holds)
             .filter(|b| b.page_id == self.page.page_id && b.meeting_type_id == mt_id)
             .collect();
         if let Some(cap) = u64_of(self.meeting_type, "dailyCap") {
@@ -1579,6 +1673,10 @@ fn taken_of(page: &Page, h: &Held) -> Option<Taken> {
         interval: Interval { start, end },
         before: clock::minutes(mins("bufferBeforeMinutes")),
         after: clock::minutes(mins("bufferAfterMinutes")),
+        yields_to_members: h.booking.tier == Tier::Guests
+            && h.registration
+                .as_ref()
+                .is_some_and(|r| r.status == RegStatus::Pending),
     })
 }
 
@@ -2177,6 +2275,7 @@ mod tests {
             },
             before: Duration::ZERO,
             after: clock::minutes(15),
+            yields_to_members: false,
         };
         let clear = Clear {
             bookings: vec![taken.clone()],
