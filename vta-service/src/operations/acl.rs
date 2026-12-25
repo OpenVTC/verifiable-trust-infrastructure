@@ -1987,6 +1987,11 @@ async fn update_acl_as(
         channel,
     )
     .await;
+    if vti_common::acl::holds_service_owner(&landed_over)
+        && !vti_common::acl::holds_service_owner(&entry)
+    {
+        super::acl_service::depart_sub_services(acl_ks, did, &auth.did).await?;
+    }
     Ok(to_result_body(&entry))
 }
 
@@ -2443,10 +2448,39 @@ impl RevokeError {
 /// ineligible, and the dependant is suspended with the capability (and its
 /// holder-of-record rows) kept, since a transfer changes nothing else about
 /// it.
+///
+/// A service owner adopts as it writes (VTI-ACL-075 item 1 as amended by spec
+/// #230): only a dependant whose reach lies wholly within its own, under
+/// VTI-CTX-041 and VTI-CTX-042; a sub-service only where it stays one, a
+/// context strictly beneath the adopter's root. Its standing as a service
+/// owner (its own delegation chain) is the caller's to check, as
+/// [`adopter_stands`] does.
 pub(crate) fn could_write(adopter: &AclEntry, dependant: &AclEntry, now: u64) -> bool {
-    adopter_standing(adopter, now)
-        && holds_adopting_role(adopter)
-        && validate_entry_write(&claims_of(adopter), adopter, dependant, None).is_ok()
+    if !adopter_standing(adopter, now) || !holds_adopting_role(adopter) {
+        return false;
+    }
+    if adopter.role == Role::Admin {
+        return validate_entry_write(&claims_of(adopter), adopter, dependant, None).is_ok();
+    }
+    let Some(root) = vti_common::acl::service::single_context(adopter) else {
+        return false;
+    };
+    (!dependant.sub_service || super::acl_service::is_sub_service_of(root, dependant))
+        && validate_entry_write(&claims_of(adopter), adopter, dependant, Some(root)).is_ok()
+}
+
+/// Whether a named adopter stands at `now` beyond its own row: its writer has
+/// not departed, and, where it is a sub-service, its service owner stands
+/// (VTI-ACL-075, VTI-CTX-042). Fails closed.
+async fn adopter_stands(
+    acl_ks: &KeyspaceHandle,
+    adopter: &AclEntry,
+    now: u64,
+) -> Result<bool, AppError> {
+    Ok(
+        !vti_common::acl::writer_departed(acl_ks, adopter, now).await?
+            && vti_common::acl::service::delegation_stands(acl_ks, adopter, now).await?,
+    )
 }
 
 /// VTI-ACL-075 item 1: the adopter is a live, unsuspended entry, recorded by
@@ -2455,11 +2489,14 @@ fn adopter_standing(adopter: &AclEntry, now: u64) -> bool {
     adopter.confers_authority(now) && adopter.entry_id.is_some()
 }
 
-/// VTI-ACL-075 item 1: the adopter "holds an administrative role". Kept apart
-/// from the write-authority test ([`validate_entry_write`]): it is who may
-/// adopt at all, and is extended here alone when another party may.
+/// VTI-ACL-075 item 1: the adopter "holds an administrative role" — or, for
+/// a dependant whose reach lies wholly within a service, is a service owner of
+/// that service whose reach covers it (spec #230, VTI-CTX-040, VTI-CTX-041).
+/// Kept apart from the write-authority test ([`validate_entry_write`]): it is
+/// who may adopt at all; which dependants a service owner covers is
+/// [`could_write`]'s question.
 pub(crate) fn holds_adopting_role(adopter: &AclEntry) -> bool {
-    adopter.role == Role::Admin
+    adopter.role == Role::Admin || vti_common::acl::holds_service_owner(adopter)
 }
 
 /// Remove `did`'s entry by an operation other than the revoke operation — a
@@ -2486,7 +2523,7 @@ pub(crate) async fn remove_entry_departing(
             Some((e, bytes))
                 if adopter_standing(&e, now)
                     && holds_adopting_role(&e)
-                    && !vti_common::acl::writer_departed(acl_ks, &e, now).await? =>
+                    && adopter_stands(acl_ks, &e, now).await? =>
             {
                 Some((e, bytes))
             }
@@ -2637,10 +2674,11 @@ pub async fn revoke_entry(
                 };
                 if !adopter_standing(&a, now_epoch())
                     || !holds_adopting_role(&a)
-                    || vti_common::acl::writer_departed(acl_ks, &a, now_epoch()).await?
+                    || !adopter_stands(acl_ks, &a, now_epoch()).await?
                 {
                     return Err(not_entry(
-                        "holds no live, unsuspended entry with an administrative role",
+                        "holds no live, unsuspended entry with an administrative role or \
+                         service-owner",
                     ));
                 }
                 if dependants
@@ -4833,6 +4871,192 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    /// Another service owner, of `root`, stored.
+    async fn second_owner(acl_ks: &KeyspaceHandle, did: &str, root: &str) {
+        store_acl_entry(
+            acl_ks,
+            &AclEntry::new(did, Role::Initiator, "did:key:zRoot")
+                .with_contexts(vec![root.into()])
+                .with_capabilities(vec![
+                    Capability::ServiceOwner,
+                    Capability::ContextMessagingRelease,
+                ]),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The fixture's owner writes the sub-service `sub` in `svc/a`, carrying
+    /// `context-messaging-release`.
+    async fn owner_writes_sub(
+        store: &Store,
+        acl_ks: &KeyspaceHandle,
+        audit: &vta_audit::SharedAuditSink,
+        contexts_ks: &KeyspaceHandle,
+        owner: &AuthClaims,
+        sub: &str,
+    ) {
+        create_acl(
+            acl_ks,
+            audit,
+            &keys_ks_of(store),
+            contexts_ks,
+            owner,
+            delegation(sub, "svc/a", vec![Capability::ContextMessagingRelease]),
+            "test",
+        )
+        .await
+        .unwrap();
+    }
+
+    fn adopt(did: &str) -> RevokeRequest {
+        RevokeRequest {
+            disposition: Disposition::Adopt(did.into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn vti_acl_075_another_service_owner_of_the_service_adopts_its_sub_services() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        owner_writes_sub(&store, &acl_ks, &audit, &contexts_ks, &owner, sub).await;
+        second_owner(&acl_ks, "did:key:zOwner2", "svc").await;
+        let root = seeded(&acl_ks, super_admin("did:key:zRoot")).await;
+
+        let outcomes = revoke_entry(
+            &acl_ks,
+            &audit,
+            &root,
+            OWNER,
+            adopt("did:key:zOwner2"),
+            None,
+            "t",
+        )
+        .await
+        .expect("revoked, naming another owner of the service");
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o.outcome, vti_common::acl::Outcome::Transferred))
+        );
+        let moved = get_acl_entry(&acl_ks, sub).await.unwrap().unwrap();
+        assert!(moved.sub_service, "still a sub-service, now of the adopter");
+        assert_eq!(moved.writer_subject.as_deref(), Some("did:key:zOwner2"));
+        crate::auth::backend::current_authority(&acl_ks, sub)
+            .await
+            .expect("stands under its adopter, so the service stays up");
+    }
+
+    #[tokio::test]
+    async fn vti_acl_075_a_service_owner_of_another_service_cannot_adopt() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        owner_writes_sub(&store, &acl_ks, &audit, &contexts_ks, &owner, sub).await;
+        second_owner(&acl_ks, "did:key:zElsewhere", "other").await;
+        let root = seeded(&acl_ks, super_admin("did:key:zRoot")).await;
+
+        revoke_entry(
+            &acl_ks,
+            &audit,
+            &root,
+            OWNER,
+            adopt("did:key:zElsewhere"),
+            None,
+            "t",
+        )
+        .await
+        .unwrap();
+        let left = get_acl_entry(&acl_ks, sub).await.unwrap().unwrap();
+        assert!(
+            left.is_suspended(),
+            "outside the adopter's reach: suspended"
+        );
+    }
+
+    #[tokio::test]
+    async fn vti_acl_075_an_administrator_adopting_a_sub_service_takes_it_as_its_own_grant() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        owner_writes_sub(&store, &acl_ks, &audit, &contexts_ks, &owner, sub).await;
+        let root = seeded(&acl_ks, super_admin("did:key:zRoot")).await;
+        seed_caller(&acl_ks, &super_admin("did:key:zAdopter")).await;
+
+        revoke_entry(
+            &acl_ks,
+            &audit,
+            &root,
+            OWNER,
+            adopt("did:key:zAdopter"),
+            None,
+            "t",
+        )
+        .await
+        .unwrap();
+        let moved = get_acl_entry(&acl_ks, sub).await.unwrap().unwrap();
+        assert!(!moved.is_suspended());
+        assert!(
+            !moved.sub_service,
+            "no longer a delegation within a service"
+        );
+        crate::auth::backend::current_authority(&acl_ks, sub)
+            .await
+            .expect("stands on the administrator's word");
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_045_removing_service_owner_suspends_its_sub_services_only() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        owner_writes_sub(&store, &acl_ks, &audit, &contexts_ks, &owner, sub).await;
+        // A plain entry the owner wrote at its root: not a sub-service.
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&store),
+            &contexts_ks,
+            &owner,
+            delegation("did:key:zPlain", "svc", vec![]),
+            "test",
+        )
+        .await
+        .unwrap();
+        let root = seeded(&acl_ks, super_admin("did:key:zRoot")).await;
+
+        update_acl(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &root,
+            OWNER,
+            UpdateAclParams {
+                capabilities: Some(vec![Capability::ContextMessagingRelease]),
+                ..no_change()
+            },
+            "test",
+        )
+        .await
+        .expect("service-owner removed");
+        let s = get_acl_entry(&acl_ks, sub).await.unwrap().unwrap();
+        assert!(
+            s.is_suspended(),
+            "a departure for what it wrote under the capability"
+        );
+        let p = get_acl_entry(&acl_ks, "did:key:zPlain")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!p.is_suspended(), "and for nothing else");
+        assert!(
+            get_acl_entry(&acl_ks, OWNER).await.unwrap().is_some(),
+            "the entry stays"
         );
     }
 

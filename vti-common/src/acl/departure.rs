@@ -256,6 +256,15 @@ pub enum DepartureKind {
     /// one carries `revoked` (or `adopterIneligible` where an adopter was
     /// named); the audit rows name the operation's actor.
     Removal,
+    /// `service-owner` removed from the entry, which stays (VTI-CTX-045 item
+    /// 2): a departure for the dependants it wrote under that capability —
+    /// its sub-service delegations ([`AclEntry::sub_service`]) — and for no
+    /// other. Each is transferred to a named adopter where it could write it,
+    /// and suspended otherwise (`revoked`, or `adopterIneligible` where an
+    /// adopter was named, as for [`DepartureKind::Removal`]). `expected` is the
+    /// entry's row as it stands without the capability; it is required
+    /// unchanged and is not removed.
+    ServiceOwnerRemoved,
 }
 
 /// One departure, for [`depart_acl_entry_if_unchanged`].
@@ -319,6 +328,19 @@ impl<'a> Departure<'a> {
         }
     }
 
+    /// The removal of `service-owner` from `did`, whose row, without it, is
+    /// `expected` ([`DepartureKind::ServiceOwnerRemoved`]).
+    pub fn service_owner_removed(did: &str, expected: Vec<u8>, actor: &str) -> Self {
+        Self {
+            did: did.to_string(),
+            expected,
+            bound: None,
+            kind: DepartureKind::ServiceOwnerRemoved,
+            adopter: None,
+            actor: actor.to_string(),
+        }
+    }
+
     /// The withdrawal of the suspended entry `did`.
     pub fn withdrawal(did: &str, expected: Vec<u8>, actor: &str) -> Self {
         Self {
@@ -350,6 +372,18 @@ impl<'a> Departure<'a> {
         }
         self
     }
+}
+
+/// Whether `adopter`, taking `dependant`, keeps it a sub-service: it holds
+/// `service-owner` on one context strictly above the dependant's one
+/// context (VTI-CTX-042). The caller has decided the adopter may write it.
+fn adopts_as_service(adopter: &AclEntry, dependant: &AclEntry) -> bool {
+    use super::service::{single_context, strictly_beneath};
+    super::holds_service_owner(adopter)
+        && matches!(
+            (single_context(adopter), single_context(dependant)),
+            (Some(root), Some(ctx)) if strictly_beneath(root, ctx)
+        )
 }
 
 /// What a departure, transfer, re-establishment or withdrawal recorded
@@ -559,6 +593,20 @@ where
     let departing: AclEntry = serde_json::from_slice(&departure.expected)?;
     let now = now_epoch();
     let mut rows = dependant_rows(acl, &departing.did, departing.entry_id.as_deref()).await?;
+    // Only what was written under `service-owner` departs with it: the
+    // entry's sub-service delegations, never its other dependants or grants.
+    if departure.kind == DepartureKind::ServiceOwnerRemoved {
+        if super::holds_service_owner(&departing) {
+            return Err(AppError::Internal(format!(
+                "{} still holds service-owner; its sub-services have not departed",
+                departing.did
+            )));
+        }
+        rows.retain(|_, row| row.is_entry && row.entry.sub_service);
+        for row in rows.values_mut() {
+            row.grants.clear();
+        }
+    }
 
     // The adopter applies only to a revocation not stated compromised, and
     // never when it stands on the departing entry's word itself.
@@ -567,7 +615,8 @@ where
             DepartureKind::Revocation {
                 compromised: false, ..
             }
-            | DepartureKind::Removal,
+            | DepartureKind::Removal
+            | DepartureKind::ServiceOwnerRemoved,
             Some((a, _)),
         ) if a.did != departing.did && !rows.contains_key(&a.did) => Some(a),
         _ => None,
@@ -580,8 +629,12 @@ where
             SuspensionCause::AdopterIneligible
         }
         DepartureKind::Revocation { .. } => SuspensionCause::Revoked,
-        DepartureKind::Removal if departure.adopter.is_some() => SuspensionCause::AdopterIneligible,
-        DepartureKind::Removal => SuspensionCause::Revoked,
+        DepartureKind::Removal | DepartureKind::ServiceOwnerRemoved
+            if departure.adopter.is_some() =>
+        {
+            SuspensionCause::AdopterIneligible
+        }
+        DepartureKind::Removal | DepartureKind::ServiceOwnerRemoved => SuspensionCause::Revoked,
         DepartureKind::Lapse(cause) => *cause,
         DepartureKind::Withdrawal => SuspensionCause::Withdrawn,
     };
@@ -617,6 +670,10 @@ where
                 Some((a, id)) => {
                     next.writer_entry = Some(id);
                     next.writer_subject = Some(a.did.clone());
+                    // A sub-service stays one only under another service
+                    // owner whose reach holds it (VTI-CTX-042); adopted by an
+                    // administrator it is that administrator's grant.
+                    next.sub_service = original.sub_service && adopts_as_service(a, &original);
                     events.push(DepartureEvent::new(
                         DepartureEventKind::Transfer,
                         &departing.did,
@@ -713,8 +770,10 @@ where
         rewritten.push((original, next));
     }
 
-    // The departing entry goes.
-    batch.remove(acl_key(&departing.did));
+    // The departing entry goes — unless only its `service-owner` did.
+    if departure.kind != DepartureKind::ServiceOwnerRemoved {
+        batch.remove(acl_key(&departing.did));
+    }
     match &departure.kind {
         DepartureKind::Revocation { revoked_by, .. } => {
             revocation::revocation_into_batch(
@@ -742,13 +801,19 @@ where
                 ));
             }
         }
-        DepartureKind::Lapse(_) | DepartureKind::Removal => {}
+        DepartureKind::Lapse(_) | DepartureKind::Removal | DepartureKind::ServiceOwnerRemoved => {}
     }
     for event in &events {
         event_into(&mut batch, event)?;
     }
-    let mut withdrawn =
-        secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&departing), None).await?;
+    let mut withdrawn = if departure.kind == DepartureKind::ServiceOwnerRemoved {
+        // The entry stays, as it now stands: what its own write changed was
+        // recorded by that write.
+        secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&departing), Some(&departing))
+            .await?
+    } else {
+        secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&departing), None).await?
+    };
     for (original, next) in &rewritten {
         // A transfer and a suspension change no capability, so this removes
         // nothing; it is asked all the same, so a change that did would still
@@ -936,6 +1001,7 @@ pub async fn reestablish_if_unchanged(
             })?;
             entry.writer_entry = Some(adopter_id);
             entry.writer_subject = Some(adopter.did.clone());
+            entry.sub_service = entry.sub_service && adopts_as_service(adopter, &entry);
             (s, Dependant::entry(entry.did.clone()))
         }
         Reestablish::Grant { identity } => {

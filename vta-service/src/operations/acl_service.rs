@@ -142,6 +142,51 @@ pub(crate) fn additive_names(entry: &AclEntry) -> Vec<String> {
         .collect()
 }
 
+/// `service-owner` was removed from `did`'s entry, which stays: a departure
+/// for every sub-service it wrote under the capability (VTI-CTX-045 item 2,
+/// spec #230), each suspended in one batch, the entry required as now stored.
+/// An update names no adopter, so none is transferred; an administrator or
+/// another service owner of the service re-establishes them (VTI-ACL-077).
+/// Until this lands they confer nothing already
+/// ([`vti_common::acl::service::delegation_stands`]), so a lost race is
+/// retried on the fresh row, and a row that regained the capability departs
+/// nothing.
+pub(crate) async fn depart_sub_services(
+    acl_ks: &KeyspaceHandle,
+    did: &str,
+    actor: &str,
+) -> Result<(), AppError> {
+    for _ in 0..8 {
+        let Some((entry, bytes)) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did).await?
+        else {
+            // Removed meanwhile: that removal was a departure of its own.
+            return Ok(());
+        };
+        if vti_common::acl::holds_service_owner(&entry) {
+            return Ok(());
+        }
+        let departure = vti_common::acl::Departure::service_owner_removed(did, bytes, actor);
+        if let Some(outcomes) =
+            vti_common::acl::depart_acl_entry_if_unchanged(acl_ks, departure, |_, _| false).await?
+        {
+            if !outcomes.is_empty() {
+                tracing::warn!(
+                    security_alert = true,
+                    did,
+                    suspended = outcomes.len(),
+                    "service-owner removed: its sub-services are suspended until re-established \
+                     (VTI-CTX-045 item 2, VTI-ACL-075)"
+                );
+            }
+            return Ok(());
+        }
+    }
+    Err(AppError::Conflict(format!(
+        "service-owner was removed from {did}, but its sub-services could not be suspended \
+         while the ACL kept changing; they confer nothing meanwhile — retry the update"
+    )))
+}
+
 /// Audit what a write did to a service (VTI-CTX-039 item 1, VTI-CTX-042 item
 /// 3, VTI-CTX-045 item 2), from the entry before and after it:
 ///

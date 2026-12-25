@@ -522,8 +522,17 @@ pnm acl create --did <service-did> --role initiator --contexts gw \
 - Audit: `acl.service_owner.granted` / `.removed` (entry, service root,
   granter) and `acl.service.delegation.written` (writer entry, delegated
   entry, context, additive capabilities).
-- Not implemented yet: `context-did-create` (VTI-CTX-043), and a service
-  owner adopting a departed service owner's entries (spec #230).
+- A service owner's removal — of its entry, or of `service-owner` from it —
+  is a departure for the sub-services it wrote (VTI-ACL-074 – 078,
+  VTI-CTX-045 item 2). Revoking the entry may name another service owner of
+  the same service as adopter (`pnm acl delete <DID> --adopt <OWNER-DID>`):
+  every dependant whose reach lies within the adopter's is transferred to it
+  and stays a sub-service, so replacing a service's entry does not take its
+  connection points down; the rest are suspended. An administrator adopter
+  takes a sub-service as its own grant. Removing only `service-owner` (an
+  update) suspends its sub-services; re-establish them with
+  `acl/suspended/re-establish`.
+- Not implemented yet: `context-did-create` (VTI-CTX-043).
 
 > **Operator note: conditions that refuse every release.** Three conditions
 > stop every release on the VTA, not one request, because each leaves a key

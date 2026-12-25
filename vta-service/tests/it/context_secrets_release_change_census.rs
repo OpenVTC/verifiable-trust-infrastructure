@@ -136,6 +136,13 @@ const WRITERS: &[(&str, &str, Rule)] = &[
         ),
     ),
     (
+        "vta-service/src/operations/acl_service.rs",
+        "depart_sub_services",
+        Exempt(
+            "service-owner was removed from the entry by an update already held to item 2; this suspends the sub-services written under it (VTI-CTX-045 item 2), changing no field item 2 names on them and keeping their capabilities and holder rows, and leaves the entry as stored",
+        ),
+    ),
+    (
         "vta-service/src/operations/acl.rs",
         "remove_entry_departing",
         Exempt(
