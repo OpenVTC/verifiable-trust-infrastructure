@@ -978,7 +978,7 @@ When adding a flow, add it here and a line to the root index.
   themselves; a revoked approver DID is never bound again. Once a subject holds
   a dedicated factor, their session passkeys stop counting. A
   console-key-signed answer is `subjectMismatch`.
-- **The hand-off** (`auth/step-up/requests/show/0.1`, VTI-LNK-125 – 131): a
+- **The hand-off** (`auth/step-up/requests/show/0.2` and `0.1`, VTI-LNK-125 – 131): a
   refusal for a subject holding an approver carries `details.stepUpHandoff`
   beside the inline request — a 16-byte handle naming the pending step-up, the
   inline request and the operation **as received** (`handoff:<handle>` in
@@ -987,7 +987,8 @@ When adding a flow, add it here and a line to the root index.
   accepts — `signed-act.ts`'s `handOffToWallet`, the link built byte for byte as
   `vtc_client::step_up::link`) shows the subject a `step-up` link; their wallet
   reads it **signed as the subject** (VTI-LNK-129) and gets the request as a
-  document this community signs to the subject, plus the operation. Keep: the handle is answered **only to a
+  document this community signs to the subject (approve-request 0.7 for a 0.2 reading, 0.5
+  for a 0.1 one), plus the operation. Keep: the handle is answered **only to a
   reading signed by its step-up's subject** for `authentication`, never by a
   key recorded as acting for someone (`acts_for_approver`); any other reading
   is the same `notFound` and does **not** spend it — `take_handoff` looks the
@@ -995,7 +996,11 @@ When adding a flow, add it here and a line to the root index.
   subject's read takes the row atomically, is answered at most once, and
   every unanswerable handle (never minted, read, expired, step-up already
   answered, someone else's reading) is the one `notFound`; reading is no part of an approval — the step-up is recorded
-  only from an approve-response as before; no hand-off on an enrolment
+  only from an approve-response as before: 0.8 signed for `authentication`, or
+  0.7 signed for `assertionMethod` by a level-1 approver (show 0.2 consumer
+  item 6), and every step-up refusal's `details.expects` names 0.7 then 0.8,
+  each with the inline request as `hint` (`refusal_details`; approve-response
+  0.8 item 6a); no hand-off on an enrolment
   step-up (it reaches only its requester) or a passkey-only subject.
 - **Code**: `vtc-service/src/acl/{bound_step_up,approver}.rs`,
   `vtc-service/src/step_up_approver.rs`,

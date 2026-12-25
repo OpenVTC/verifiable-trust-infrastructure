@@ -197,6 +197,7 @@ async fn create_1_2_a_plan_is_held_for_a_step_up_bound_to_it() {
     assert_eq!(expects[1]["hint"], expects[0]["hint"]);
 
     let hint = &expects[0]["hint"];
+    #[allow(deprecated)] // the hold issues approve-request 0.6
     vta_sdk::schema_cache::check_payload::<approve_request::Payload>(hint).unwrap();
     assert!(hint.get("sessionId").is_none(), "{hint}");
     assert_eq!(hint["subject"], json!(caller));

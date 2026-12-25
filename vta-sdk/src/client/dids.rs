@@ -474,6 +474,9 @@ impl VtaClient {
     /// `rejected` (a lapsed or replaced plan) is an error.
     pub async fn approve_step_up(&self, approve_request: &Value) -> Result<Value, VtaError> {
         use vti_specs::auth::step_up::approve_request::v0_6 as approve_request_spec;
+        // 0.6 is superseded by 0.7; it is still what the VTA's DID step-up
+        // hint carries, and this reads that hint.
+        #[allow(deprecated)]
         crate::schema_cache::check_payload::<approve_request_spec::Payload>(approve_request)
             .map_err(|e| {
                 VtaError::Protocol(format!(
