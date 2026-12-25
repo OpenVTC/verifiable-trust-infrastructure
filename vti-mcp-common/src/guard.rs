@@ -683,6 +683,9 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
     // `vtc/elections/certify`: fixes the result for good.
     "close",
     "certify",
+    // `voting/election/ticket-count`: stated once and for good; a count below the crowd
+    // floor withholds the election's result for ever (VTI-VOT-066).
+    "ticket-count",
     // `vtc/groups/leave`, `vtc/networks/leave`, `vtn/memberships/leave`: ends
     // the caller's own membership.
     "leave",
