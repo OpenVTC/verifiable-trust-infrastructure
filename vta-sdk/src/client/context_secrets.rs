@@ -798,7 +798,7 @@ mod tests {
         ] {
             let generated: t::SecretEntryKeyType = serde_json::from_value(json!(name)).unwrap();
             let sdk: crate::keys::KeyType =
-                serde_json::from_value(serde_json::to_value(&generated).unwrap())
+                serde_json::from_value(serde_json::to_value(generated).unwrap())
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(serde_json::to_value(&sdk).unwrap(), json!(name));
         }
