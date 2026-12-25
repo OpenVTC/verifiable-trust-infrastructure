@@ -824,11 +824,18 @@ pub(crate) async fn management_candidates(state: &AppState) -> Result<Vec<Vid>, 
 /// read `hcp/management-client/get`.
 async fn is_administrator(state: &AppState, did: &str) -> Result<bool, HcpError> {
     let now = now_secs();
-    Ok(crate::acl::list_acl_entries(&state.acl_ks)
+    for e in crate::acl::list_acl_entries(&state.acl_ks)
         .await
         .map_err(|e| HcpError::Internal(format!("acl: {e}")))?
-        .into_iter()
-        .any(|e| e.role == crate::acl::Role::Admin && e.did == did && e.confers_authority(now)))
+    {
+        if e.role == crate::acl::Role::Admin
+            && e.did == did
+            && vti_common::acl::entry_stands(&state.acl_ks, &e, now).await
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The Management Client in effect (the suite's `hcp/management-client/set`,

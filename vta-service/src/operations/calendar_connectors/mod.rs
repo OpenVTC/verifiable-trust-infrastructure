@@ -2492,8 +2492,13 @@ fn written_digest(w: &Written) -> String {
 async fn standing(state: &AppState, did: &str, ctx: &str, now: SystemTime) -> bool {
     match vti_common::acl::get_acl_entry(&state.acl_ks, did).await {
         Ok(Some(e)) => {
-            e.confers_authority(u64::try_from(clock::unix_secs(now)).unwrap_or(0))
-                && e.can_act_in(ctx)
+            e.can_act_in(ctx)
+                && vti_common::acl::entry_stands(
+                    &state.acl_ks,
+                    &e,
+                    u64::try_from(clock::unix_secs(now)).unwrap_or(0),
+                )
+                .await
         }
         _ => false,
     }

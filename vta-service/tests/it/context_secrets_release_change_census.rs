@@ -134,6 +134,13 @@ const WRITERS: &[(&str, &str, Rule)] = &[
     ),
     (
         "vta-service/src/operations/acl.rs",
+        "remove_entry_departing",
+        Exempt(
+            "removes the entry (a context's deletion, a deleted DID's cascade, a provisioning rollover): a removal, and the holder rows go in its batch; its dependants are transferred unchanged or suspended, keeping the capability and the holder rows, as revoke_entry's are",
+        ),
+    ),
+    (
+        "vta-service/src/operations/acl.rs",
         "revoke_entry",
         Exempt(
             "removes the entry (a revocation): removing a grant is never a new one, and the holder rows go in its batch. Its dependants are transferred unchanged (VTI-ACL-075: the writer alone moves, never a field item 2 names) or suspended, which keeps the capability and the holder rows; an adopter must be able to write the dependant as it stands, so one holding the capability needs unrestricted act authority (VTI-ACL-033)",
@@ -186,21 +193,11 @@ const WRITERS: &[(&str, &str, Rule)] = &[
         Exempt("sets the binding's wiped and disabled times alone: no field item 2 names"),
     ),
     (
-        "vta-service/src/operations/did_webvh/mod.rs",
-        "delete_did_webvh_with",
-        Exempt("removes the entries naming a deleted DID: a removal, never a grant"),
-    ),
-    (
         "vta-service/src/operations/provision_integration/mod.rs",
         "carry_additive_capabilities",
         Exempt(
             "adds only what is_carried_by_handoff carries, which never includes the capability, to a fresh successor",
         ),
-    ),
-    (
-        "vta-service/src/operations/provision_integration/mod.rs",
-        "retire_ephemeral_after_rollover",
-        Exempt("removes the ephemeral entry a rollover replaced: a removal"),
     ),
     (
         "vta-service/src/routes/bootstrap.rs",

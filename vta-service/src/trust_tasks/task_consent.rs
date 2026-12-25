@@ -120,7 +120,7 @@ async fn count_conferrers(state: &AppState, approvers: &[String], ctx: &str, now
         let Ok(Some(entry)) = get_acl_entry(&state.acl_ks, approver).await else {
             continue;
         };
-        if !entry.confers_authority(now) {
+        if !vti_common::acl::entry_stands(&state.acl_ks, &entry, now).await {
             continue;
         }
         if crate::operations::acl::acl_entry_can_confer(&entry, ctx) {

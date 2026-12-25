@@ -392,6 +392,12 @@ async fn caller_entry_with_bytes(
         // A suspended writer writes nothing (VTI-ACL-075 item 2, CONVENTIONS
         // §9): its entry confers no authority to grant.
         Some((entry, _)) if entry.is_suspended() => Err(vti_common::acl::suspended(&auth.did)),
+        // Nor does one whose own writer has departed (VTI-ACL-075).
+        Some((entry, _))
+            if vti_common::acl::writer_departed(acl_ks, &entry, now_epoch()).await? =>
+        {
+            Err(vti_common::acl::writer_gone(&auth.did))
+        }
         Some((entry, bytes)) => Ok((entry, Some(bytes))),
         None => Err(AppError::Forbidden(format!(
             "{} has no ACL entry of its own, so there is no authority to bound this change by \
@@ -2318,7 +2324,7 @@ impl RevokeError {
                 "dispositionRequired: this entry stands behind {count} dependant(s) — entries or \
                  grants it wrote — and its removal must say what becomes of them (VTI-ACL-076). \
                  Revoke it with acl/revoke/0.4 naming an adopting administrator or suspension \
-                 (pnm: `pnm acl delete <DID> --adopter <ADMIN-DID>` or `--suspend-dependants`)"
+                 (pnm: `pnm acl delete <DID> --adopt <ADMIN-DID>` or `--suspend-dependants`)"
             )),
             Self::AdopterNotEntry(why) => AppError::Validation(format!("adopterNotEntry: {why}")),
             Self::App(e) => e,
@@ -2356,6 +2362,61 @@ fn adopter_standing(adopter: &AclEntry, now: u64) -> bool {
 /// adopt at all, and is extended here alone when another party may.
 pub(crate) fn holds_adopting_role(adopter: &AclEntry) -> bool {
     adopter.role == Role::Admin
+}
+
+/// Remove `did`'s entry by an operation other than the revoke operation — a
+/// context's deletion, a deleted DID's cascade, a provisioning rollover — as a
+/// departure (VTI-ACL-074, VTI-ACL-075): in the one batch that removes it,
+/// every entry it wrote is transferred to `adopter` where `adopter` could
+/// write it ([`could_write`]) and suspended otherwise, and every grant it wrote
+/// is suspended. No revocation record is written. The events reach the audit
+/// log by the storage pass (`audit_departure_events`).
+///
+/// Applies only while the row is still `expected`: `Ok(false)` when it changed,
+/// for the caller to re-read and re-decide. An adopter that is not a live,
+/// administrative entry standing on a live writer is not used.
+pub(crate) async fn remove_entry_departing(
+    acl_ks: &KeyspaceHandle,
+    did: &str,
+    expected: Vec<u8>,
+    adopter: Option<&str>,
+    actor: &str,
+) -> Result<bool, AppError> {
+    let now = now_epoch();
+    let adopter = match adopter {
+        Some(a) if a != did => match vti_common::acl::get_acl_entry_with_bytes(acl_ks, a).await? {
+            Some((e, bytes))
+                if adopter_standing(&e, now)
+                    && holds_adopting_role(&e)
+                    && !vti_common::acl::writer_departed(acl_ks, &e, now).await? =>
+            {
+                Some((e, bytes))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let departure = vti_common::acl::Departure::removal(did, expected, actor).with_adopter(adopter);
+    let outcomes = vti_common::acl::depart_acl_entry_if_unchanged(
+        acl_ks,
+        departure,
+        |a, target| match target {
+            vti_common::acl::Target::Entry(e) => could_write(a, e, now),
+            _ => false,
+        },
+    )
+    .await?;
+    if let Some(outcomes) = &outcomes
+        && !outcomes.is_empty()
+    {
+        info!(
+            did = %did,
+            actor,
+            dependants = outcomes.len(),
+            "ACL entry removed; its dependants transferred or suspended (VTI-ACL-075)"
+        );
+    }
+    Ok(outcomes.is_some())
 }
 
 /// The claims of `entry` acting under its own stored authority, for the
@@ -2476,7 +2537,10 @@ pub async fn revoke_entry(
                 else {
                     return Err(not_entry("holds no entry at this VTA"));
                 };
-                if !adopter_standing(&a, now_epoch()) || !holds_adopting_role(&a) {
+                if !adopter_standing(&a, now_epoch())
+                    || !holds_adopting_role(&a)
+                    || vti_common::acl::writer_departed(acl_ks, &a, now_epoch()).await?
+                {
                     return Err(not_entry(
                         "holds no live, unsuspended entry with an administrative role",
                     ));

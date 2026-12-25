@@ -705,7 +705,7 @@ async fn authorize(
         };
     };
     let now = crate::auth::session::now_epoch();
-    if !entry.confers_authority(now) {
+    if !vti_common::acl::entry_stands(deps.acl_ks, &entry, now).await {
         return deny(denial(own));
     }
     match entry.role {

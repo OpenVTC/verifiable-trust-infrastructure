@@ -693,6 +693,14 @@ pub async fn authorize(
     if entry.is_suspended() {
         return Err(refusal.deny("entry-suspended", None).await);
     }
+    // Nor while the entry that wrote it has departed and the departure is not
+    // yet swept (VTI-ACL-075). A writer that cannot be read refuses too.
+    if !matches!(
+        vti_common::acl::writer_departed(deps.acl_ks, &entry, now_secs()).await,
+        Ok(false)
+    ) {
+        return Err(refusal.deny("writer-departed", None).await);
+    }
     if !refusal.holds {
         return Err(refusal.deny("capability-not-held", None).await);
     }

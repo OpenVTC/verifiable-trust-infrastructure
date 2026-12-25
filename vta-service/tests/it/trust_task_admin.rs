@@ -2601,3 +2601,64 @@ async fn vti_acl_077_suspended_refusals_carry_their_declared_codes() {
         "{body}"
     );
 }
+
+/// VTI-ACL-075 before any sweep: a dependant whose writer has lapsed, or
+/// whose writer's row is gone, is refused on its next request; an entry with
+/// no recorded writer is unaffected.
+#[tokio::test]
+async fn vti_acl_075_a_dependant_of_a_lapsed_or_vanished_writer_is_refused_before_the_sweep() {
+    let (app, ctx) = TestApp::new().await;
+    let writer = ctx.login(SEED_WRITER, "admin", vec![]).await;
+    let dep_did = did_for_seed(SEED_DEPENDANT).0;
+    grant_admin_of_ctx1(&app, &ctx, &writer, &dep_did).await;
+    let dep = ctx
+        .login(SEED_DEPENDANT, "admin", vec!["ctx1".into()])
+        .await;
+    let list = |c: &Caller| {
+        let (app, ctx) = (&app, &ctx);
+        let (seed, did, token) = (c.seed, c.did.clone(), c.token.clone());
+        async move {
+            app.task(
+                ctx,
+                &Caller { seed, did, token },
+                vta_sdk::trust_tasks::TASK_ACL_LIST_0_4,
+                json!({}),
+            )
+            .await
+            .0
+        }
+    };
+    assert!(list(&dep).await.is_success());
+
+    // The writer lapses at its expiry; no sweep has run.
+    let (mut w, _) = vti_common::acl::get_acl_entry_with_bytes(ctx.acl_ks(), &writer.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        w.writer_entry.is_none(),
+        "the writer itself has no recorded writer"
+    );
+    w.expires_at = Some(1);
+    ctx.acl_ks()
+        .insert(format!("acl:{}", writer.did), &w)
+        .await
+        .unwrap();
+    assert!(
+        !list(&dep).await.is_success(),
+        "a lapsed writer's dependant"
+    );
+
+    // The writer's row is gone without a departure.
+    vti_common::acl::delete_acl_entry(ctx.acl_ks(), &writer.did)
+        .await
+        .unwrap();
+    assert!(
+        !list(&dep).await.is_success(),
+        "a vanished writer's dependant"
+    );
+
+    // An entry with no recorded writer stands.
+    let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
+    assert!(list(&sup).await.is_success());
+}

@@ -2007,7 +2007,7 @@ pub async fn feed_contexts(state: &AppState, feed: &Feed) -> Result<Vec<String>,
         return Ok(Vec::new());
     };
     let now = vti_common::auth::session::now_epoch();
-    if !entry.confers_authority(now) {
+    if !vti_common::acl::entry_stands(&state.acl_ks, &entry, now).await {
         return Ok(Vec::new());
     }
     let scope = entry.act_scope();

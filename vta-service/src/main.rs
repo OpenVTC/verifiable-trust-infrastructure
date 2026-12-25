@@ -1689,7 +1689,7 @@ enum AclCommands {
         yes: bool,
         /// Suspend every entry and grant this entry wrote (VTI-ACL-075). An
         /// entry with dependants is not deleted without it (VTI-ACL-076);
-        /// adopt them instead with `pnm acl delete --adopter` against the
+        /// adopt them instead with `pnm acl delete --adopt` against the
         /// running VTA, or re-establish them afterwards.
         #[arg(long)]
         suspend_dependants: bool,

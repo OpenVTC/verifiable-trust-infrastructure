@@ -218,9 +218,14 @@ async fn querying_entry(
     auth: &AuthClaims,
 ) -> Result<Option<(AclEntry, Vec<u8>)>, AppError> {
     let now = now_epoch();
-    Ok(vti_common::acl::get_acl_entry_with_bytes(acl_ks, &auth.did)
-        .await?
-        .filter(|(e, _)| e.confers_authority(now) && !e.is_unclaimed()))
+    match vti_common::acl::get_acl_entry_with_bytes(acl_ks, &auth.did).await? {
+        Some((e, b))
+            if !e.is_unclaimed() && vti_common::acl::entry_stands(acl_ks, &e, now).await =>
+        {
+            Ok(Some((e, b)))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Whether `me` covers `carrier`'s whole reach by its act scope

@@ -1567,6 +1567,9 @@ async fn purge_context_resources(
 /// believing the other context remains, cannot both remove theirs and leave
 /// the entry with an empty list. An empty list on an admin entry is
 /// unrestricted (a super-admin), so it is never written here.
+/// The actor a context deletion's departures name in their audit rows.
+const CONTEXT_DELETE_ACTOR: &str = "system:context-delete";
+
 pub(crate) async fn drop_context_from_entry(
     acl: &KeyspaceHandle,
     did: &str,
@@ -1589,7 +1592,9 @@ pub(crate) async fn drop_context_from_entry(
         #[cfg(test)]
         super::acl::write_hook::run().await;
         let written = if entry.allowed_contexts.is_empty() {
-            vti_common::acl::delete_acl_entry_if_unchanged(acl, did, bytes, None).await?
+            // A removal, and so a departure (VTI-ACL-074): what the entry wrote
+            // is suspended with it, never left standing on it (VTI-ACL-075).
+            super::acl::remove_entry_departing(acl, did, bytes, None, CONTEXT_DELETE_ACTOR).await?
         } else {
             entry.version = entry.version.saturating_add(1);
             vti_common::acl::replace_acl_entry_if_unchanged(acl, bytes, &entry, None).await?
@@ -3388,6 +3393,7 @@ mod tests {
             attestation_grants: Vec::new(),
             entry_id: Some(vti_common::acl::new_entry_id()),
             writer_entry: None,
+            writer_subject: None,
             suspension: None,
         };
         vti_common::acl::store_acl_entry(acl_ks, &entry)
@@ -4388,6 +4394,51 @@ mod tests {
         .unwrap()
         .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         (store.keyspace(crate::keyspaces::ACL).unwrap(), dir)
+    }
+
+    /// VTI-ACL-074, VTI-ACL-075: a context's deletion that removes an
+    /// entry's last context removes it as a departure — what it wrote is
+    /// suspended, with an audit event, never left standing on it.
+    #[tokio::test]
+    async fn a_context_deletion_suspends_what_the_removed_entry_wrote() {
+        let (acl, _dir) = purge_acl_ks();
+        let writer = crate::acl::AclEntry::new("did:key:zCtxWriter", Role::Admin, "seed")
+            .with_contexts(vec!["ctx-a".into()]);
+        crate::acl::store_acl_entry(&acl, &writer).await.unwrap();
+        let dep = crate::acl::AclEntry::new("did:key:zCtxDep", Role::Admin, "did:key:zCtxWriter")
+            .with_contexts(vec!["ctx-b".into()])
+            .written_by(&writer);
+        crate::acl::store_acl_entry(&acl, &dep).await.unwrap();
+
+        drop_context_from_entry(&acl, "did:key:zCtxWriter", "ctx-a")
+            .await
+            .unwrap();
+        assert!(
+            crate::acl::get_acl_entry(&acl, "did:key:zCtxWriter")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let dep = crate::acl::get_acl_entry(&acl, "did:key:zCtxDep")
+            .await
+            .unwrap()
+            .unwrap();
+        let s = dep.suspension.expect("suspended");
+        assert_eq!(s.departed, "did:key:zCtxWriter");
+        assert!(
+            vti_common::acl::get_revocation_record(&acl, "did:key:zCtxWriter")
+                .await
+                .unwrap()
+                .is_none(),
+            "a removal, not a revocation"
+        );
+        let events = vti_common::acl::list_departure_events(&acl).await.unwrap();
+        assert!(events.iter().any(|(_, e)| {
+            e.as_ref().is_ok_and(|e| {
+                e.actor == CONTEXT_DELETE_ACTOR
+                    && e.event == vti_common::acl::DepartureEventKind::Suspend
+            })
+        }));
     }
 
     async fn seed_admin(acl: &KeyspaceHandle, did: &str, contexts: &[&str]) {

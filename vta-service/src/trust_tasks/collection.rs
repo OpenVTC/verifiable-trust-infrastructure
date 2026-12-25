@@ -462,11 +462,10 @@ pub(crate) async fn answer_collected(
     // (VTI-NTF-088): a sender with no entry here counts against the bound for
     // senders without standing.
     let now_unix = crate::clock::now_secs_u64();
-    let has_standing = vti_common::acl::get_acl_entry(&state.acl_ks, sender)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|e| e.confers_authority(now_unix));
+    let has_standing = match vti_common::acl::get_acl_entry(&state.acl_ks, sender).await {
+        Ok(Some(e)) => vti_common::acl::entry_stands(&state.acl_ks, &e, now_unix).await,
+        _ => false,
+    };
     // VTI-PEV-021: an invitee's operation is charged to the budget for senders without
     // standing, whatever the invitee's relationship with the principal.
     let invitee = is_invitee_task(&type_uri);

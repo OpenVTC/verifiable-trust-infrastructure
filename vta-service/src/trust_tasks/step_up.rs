@@ -325,7 +325,7 @@ async fn authorize_step_up_signer(
         // (super-admin covers all). Expired approver entries can't ratify.
         let now = now_epoch();
         let issuer_entry = match get_acl_entry(&state.acl_ks, issuer).await {
-            Ok(Some(e)) if e.confers_authority(now) => e,
+            Ok(Some(e)) if vti_common::acl::entry_stands(&state.acl_ks, &e, now).await => e,
             _ => {
                 return Err(reject_with(
                     doc,
@@ -3261,8 +3261,8 @@ pub(crate) async fn wake_devices_in_context(state: &AppState, context: &str) {
                 continue;
             };
             if !device.push_capable()
-                || !entry.confers_authority(now)
                 || !entry.act_scope().covers(context)
+                || !vti_common::acl::entry_stands(&state.acl_ks, &entry, now).await
             {
                 continue;
             }

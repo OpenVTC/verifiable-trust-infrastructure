@@ -247,6 +247,15 @@ pub enum DepartureKind {
     Lapse(SuspensionCause),
     /// Withdrawn as a suspended dependant past its deadline (VTI-ACL-078).
     Withdrawal,
+    /// Removed by an operation other than the revoke operation — a context's
+    /// deletion taking the entry's last context, a deleted DID's cascade, a
+    /// provisioning rollover retiring an ephemeral entry. No revocation record
+    /// is written. Its dependants are transferred to a named adopter where it
+    /// could write them, and suspended otherwise. The wire vocabulary of
+    /// suspension causes names no such removal, so a dependant suspended by
+    /// one carries `revoked` (or `adopterIneligible` where an adopter was
+    /// named); the audit rows name the operation's actor.
+    Removal,
 }
 
 /// One departure, for [`depart_acl_entry_if_unchanged`].
@@ -292,6 +301,19 @@ impl<'a> Departure<'a> {
             expected,
             bound: None,
             kind: DepartureKind::Lapse(cause),
+            adopter: None,
+            actor: actor.to_string(),
+        }
+    }
+
+    /// The removal of `did` by an operation other than the revoke operation
+    /// ([`DepartureKind::Removal`]).
+    pub fn removal(did: &str, expected: Vec<u8>, actor: &str) -> Self {
+        Self {
+            did: did.to_string(),
+            expected,
+            bound: None,
+            kind: DepartureKind::Removal,
             adopter: None,
             actor: actor.to_string(),
         }
@@ -544,7 +566,8 @@ where
         (
             DepartureKind::Revocation {
                 compromised: false, ..
-            },
+            }
+            | DepartureKind::Removal,
             Some((a, _)),
         ) if a.did != departing.did && !rows.contains_key(&a.did) => Some(a),
         _ => None,
@@ -557,6 +580,8 @@ where
             SuspensionCause::AdopterIneligible
         }
         DepartureKind::Revocation { .. } => SuspensionCause::Revoked,
+        DepartureKind::Removal if departure.adopter.is_some() => SuspensionCause::AdopterIneligible,
+        DepartureKind::Removal => SuspensionCause::Revoked,
         DepartureKind::Lapse(cause) => *cause,
         DepartureKind::Withdrawal => SuspensionCause::Withdrawn,
     };
@@ -591,6 +616,7 @@ where
             match take {
                 Some((a, id)) => {
                     next.writer_entry = Some(id);
+                    next.writer_subject = Some(a.did.clone());
                     events.push(DepartureEvent::new(
                         DepartureEventKind::Transfer,
                         &departing.did,
@@ -716,7 +742,7 @@ where
                 ));
             }
         }
-        DepartureKind::Lapse(_) => {}
+        DepartureKind::Lapse(_) | DepartureKind::Removal => {}
     }
     for event in &events {
         event_into(&mut batch, event)?;
@@ -752,6 +778,82 @@ where
         }
     }
     Ok(Some(outcomes))
+}
+
+/// Whether `entry` stands on the word of a writer that has departed but whose
+/// departure has not yet been swept (VTI-ACL-075: "A node MUST NOT leave a
+/// dependant of a departed entry standing on that entry's authority"): its
+/// [`AclEntry::writer_entry`] names an entry that is no longer stored, or one
+/// past its `expiresAt` or `claimBy` (a lapse is a departure, VTI-ACL-074).
+///
+/// - One level: only the direct writer. A writer *suspended* by its own
+///   writer's departure has not departed, so its dependants stand.
+/// - An entry with no recorded writer (the first administrator, an offline
+///   write, a row written before writers were recorded) is unaffected.
+/// - The writer is looked for first under [`AclEntry::writer_subject`] (one
+///   read), then by a scan for its entry id (once it has rotated away).
+/// - Fails closed: an ACL row that cannot be read during the scan could be
+///   the writer, so the answer is an error, and two rows carrying the id is
+///   departed.
+pub async fn writer_departed(
+    acl: &KeyspaceHandle,
+    entry: &AclEntry,
+    now: u64,
+) -> Result<bool, AppError> {
+    let Some(id) = entry.writer_entry.as_deref() else {
+        return Ok(false);
+    };
+    if let Some(hint) = entry.writer_subject.as_deref()
+        && let Some(raw) = acl.get_raw(acl_key(hint)).await?
+    {
+        let writer: AclEntry = serde_json::from_slice(&raw).map_err(|e| {
+            AppError::Internal(format!(
+                "the ACL row of {hint}, which may be the writer of {}, cannot be read: {e}",
+                entry.did
+            ))
+        })?;
+        if writer.entry_id.as_deref() == Some(id) {
+            return Ok(writer.is_expired(now));
+        }
+    }
+    let mut found: Option<AclEntry> = None;
+    for (key, raw) in acl.prefix_iter_raw("acl:").await? {
+        let writer: AclEntry = serde_json::from_slice(&raw).map_err(|e| {
+            AppError::Internal(format!(
+                "the ACL row {} cannot be read and may be the writer of {}: {e}",
+                String::from_utf8_lossy(&key),
+                entry.did
+            ))
+        })?;
+        if writer.entry_id.as_deref() == Some(id) {
+            if found.is_some() {
+                tracing::warn!(
+                    security_alert = true,
+                    writer_entry = id,
+                    "two ACL entries carry one entry id; the entries it wrote confer nothing"
+                );
+                return Ok(true);
+            }
+            found = Some(writer);
+        }
+    }
+    Ok(found.is_none_or(|w| w.is_expired(now)))
+}
+
+/// Whether `entry` confers authority at `now`: [`AclEntry::confers_authority`]
+/// and its writer has not departed ([`writer_departed`]). An error reading the
+/// writer is `false` — fail closed — and logged.
+pub async fn entry_stands(acl: &KeyspaceHandle, entry: &AclEntry, now: u64) -> bool {
+    if !entry.confers_authority(now) {
+        return false;
+    }
+    match writer_departed(acl, entry, now).await {
+        Ok(departed) => !departed,
+        Err(e) => {
+            tracing::warn!(did = %entry.did, error = %e, "writer of an ACL entry unreadable; it confers nothing");
+            false
+        }
+    }
 }
 
 /// What a re-establishment adopts.
@@ -796,6 +898,7 @@ pub async fn reestablish_if_unchanged(
                 AppError::NotFound(format!("{} is not a suspended entry", entry.did))
             })?;
             entry.writer_entry = Some(adopter_id);
+            entry.writer_subject = Some(adopter.did.clone());
             (s, Dependant::entry(entry.did.clone()))
         }
         Reestablish::Grant { identity } => {
@@ -1063,6 +1166,7 @@ mod tests {
         // Nothing else changed.
         let mut same = b.clone();
         same.writer_entry = b_before.writer_entry.clone();
+        same.writer_subject = b_before.writer_subject.clone();
         same.version = b_before.version;
         same.attestation_grants[0].suspension = None;
         assert_eq!(
@@ -1287,5 +1391,83 @@ mod tests {
                 .unwrap()
         );
         assert!(read(&ks, B).await.0.attestation_grants.is_empty());
+    }
+
+    /// VTI-ACL-075 before any sweep: a dependant of a writer past its
+    /// `expiresAt`, or past an uncleared `claimBy`, or whose writer row is
+    /// gone, confers nothing at the authorization check; one with no recorded
+    /// writer is unaffected; one whose writer is merely suspended stands.
+    #[tokio::test]
+    async fn vti_acl_075_a_dependant_of_a_departed_writer_confers_nothing_before_the_sweep() {
+        let (store, _d) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let now = now_epoch();
+        let (a, b, c) = chain(&ks).await;
+        assert!(check_acl_entry(&ks, B).await.is_ok(), "a live writer");
+        assert!(entry_stands(&ks, &b, now).await);
+
+        // Expired, not yet swept.
+        put(&ks, &a.clone().with_expires_at(Some(now - 1))).await;
+        assert!(writer_departed(&ks, &b, now).await.unwrap());
+        assert!(matches!(
+            check_acl_entry(&ks, B).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(!entry_stands(&ks, &b, now).await);
+        // One level only: C's writer (B) has not itself departed.
+        assert!(check_acl_entry(&ks, C).await.is_ok());
+
+        // Past an uncleared claimBy.
+        put(&ks, &a.clone().with_claim_by(Some(now - 1))).await;
+        assert!(writer_departed(&ks, &b, now).await.unwrap());
+
+        // Gone without a departure.
+        crate::acl::delete_acl_entry(&ks, A).await.unwrap();
+        assert!(matches!(
+            check_acl_entry(&ks, B).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // A writer suspended (not departed) leaves its dependants standing.
+        let mut b_suspended = b.clone();
+        b_suspended.suspension = Some(Suspension {
+            departed: A.into(),
+            departed_entry: a.entry_id.clone(),
+            cause: SuspensionCause::Revoked,
+            suspended_at: now,
+            withdraw_after: now + REVIEW_PERIOD_SECS,
+        });
+        put(&ks, &b_suspended).await;
+        assert!(!writer_departed(&ks, &c, now).await.unwrap());
+        assert!(check_acl_entry(&ks, C).await.is_ok());
+
+        // No recorded writer: unaffected.
+        let legacy = put(&ks, &admin("did:key:zLegacy")).await;
+        assert!(legacy.writer_entry.is_none());
+        assert!(check_acl_entry(&ks, "did:key:zLegacy").await.is_ok());
+    }
+
+    /// The writer is followed by entry id when it has rotated away from the
+    /// subject the hint names, and an unreadable row fails closed.
+    #[tokio::test]
+    async fn a_rotated_writer_is_found_and_an_unreadable_row_fails_closed() {
+        let (store, _d) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let now = now_epoch();
+        let (a, b, _) = chain(&ks).await;
+        let mut rotated = a.clone();
+        rotated.did = "did:key:zRotatedA".into();
+        put(&ks, &rotated).await;
+        crate::acl::delete_acl_entry(&ks, A).await.unwrap();
+        assert!(!writer_departed(&ks, &b, now).await.unwrap(), "found by id");
+
+        ks.insert_raw(acl_key("did:key:zGarbled"), b"not json".to_vec())
+            .await
+            .unwrap();
+        crate::acl::delete_acl_entry(&ks, "did:key:zRotatedA")
+            .await
+            .unwrap();
+        assert!(writer_departed(&ks, &b, now).await.is_err());
+        assert!(!entry_stands(&ks, &b, now).await);
     }
 }
