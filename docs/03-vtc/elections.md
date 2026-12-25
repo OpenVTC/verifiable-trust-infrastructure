@@ -322,6 +322,16 @@ The community reads and keeps the ballot box's signed board head when voting ope
 hours while it is open, and at close. Certification proves the final board consistent with
 every one, so a ballot box that rewrote its board after a checkpoint is caught.
 
+### Closing early
+
+No ticket is issued from the moment a close is sent until the community knows what came of it. If
+the ballot box does not answer, the close may still have taken effect, so members asking for a
+ticket are told the election is not open while the community asks the ballot box for the
+election's state, about once a minute. If voting is over, the close is recorded with the final head; if
+voting is still open, tickets are issued again once the unanswered close is too old for the
+ballot box to accept (about 12 minutes). None of this needs an administrator, and asking to close
+again is safe.
+
 ### When the ballot box stops answering
 
 The community keeps what it hears from each election's ballot box. Every head request is

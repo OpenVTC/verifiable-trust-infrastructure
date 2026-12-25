@@ -185,6 +185,7 @@ impl BallotBoxChannel for InProcessBox {
                 bb.register_at(ElectionVersion::V0_4, signer, payload, now)
             }
             "voting/election/close" => bb.close(signer, payload, now),
+            "voting/election/show" => bb.show(Caller::Did(signer), payload, now),
             "voting/election/cancel" => bb.cancel(signer, payload, now),
             "voting/board/head" => bb.board_head(Caller::Did(signer), payload, now),
             "voting/board/read" => bb.board_read(Caller::Did(signer), payload, now),
