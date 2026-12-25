@@ -39,6 +39,9 @@ pub struct ExportDeps<'a> {
     pub imported_ks: &'a KeyspaceHandle,
     pub audit: &'a vta_audit::SharedAuditSink,
     pub acl_ks: &'a KeyspaceHandle,
+    /// The key-role plans: whose plan a pending retirement is, so a
+    /// revocation's is never read as a routine removal (VTI-KEY-236).
+    pub plans_ks: &'a KeyspaceHandle,
     #[cfg(feature = "webvh")]
     pub webvh_ks: &'a KeyspaceHandle,
     /// The `did:webs` records, whose key event logs give such a DID's current
@@ -552,6 +555,7 @@ mod tests {
         imported_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
         acl_ks: KeyspaceHandle,
+        plans_ks: KeyspaceHandle,
         #[cfg(feature = "webvh")]
         webvh_ks: KeyspaceHandle,
         webs_ks: KeyspaceHandle,
@@ -576,6 +580,7 @@ mod tests {
                 store.keyspace(crate::keyspaces::AUDIT).unwrap(),
             ),
             acl_ks: store.keyspace(crate::keyspaces::ACL).unwrap(),
+            plans_ks: store.keyspace(crate::keyspaces::DIDS_PLANS).unwrap(),
             #[cfg(feature = "webvh")]
             webvh_ks: store.keyspace(crate::keyspaces::WEBVH).unwrap(),
             webs_ks: store.keyspace(crate::keyspaces::WEBS).unwrap(),
@@ -596,6 +601,7 @@ mod tests {
             imported_ks: &env.imported_ks,
             audit: &env.audit,
             acl_ks: &env.acl_ks,
+            plans_ks: &env.plans_ks,
             #[cfg(feature = "webvh")]
             webvh_ks: &env.webvh_ks,
             webs_ks: &env.webs_ks,

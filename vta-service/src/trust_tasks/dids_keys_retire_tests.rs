@@ -2345,6 +2345,11 @@ async fn vti_key_236_a_held_messaging_key_is_reported_retiring_until_hold_until(
         .unwrap()
         .expect("the hold is recorded");
     assert_eq!(hold.holders, vec!["entry-holder".to_string()]);
+    assert_eq!(
+        applied["keys"][0]["retireAfter"],
+        crate::clock::unix_rfc3339_secs(hold.hold_until),
+        "{applied}"
+    );
 
     let listed_key = |listed: &Value| {
         listed["roles"]

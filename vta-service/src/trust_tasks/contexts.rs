@@ -227,6 +227,7 @@ pub(super) fn export_deps(state: &AppState) -> operations::export::ExportDeps<'_
         imported_ks: &state.imported_ks,
         audit: &state.audit_sink,
         acl_ks: &state.acl_ks,
+        plans_ks: &state.dids_plans_ks,
         #[cfg(feature = "webvh")]
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,

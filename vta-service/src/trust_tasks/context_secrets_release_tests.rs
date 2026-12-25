@@ -27,6 +27,7 @@ fn deps(h: &H) -> ExportDeps<'_> {
         imported_ks: &h.state.imported_ks,
         audit: &h.state.audit_sink,
         acl_ks: &h.state.acl_ks,
+        plans_ks: &h.state.dids_plans_ks,
         #[cfg(feature = "webvh")]
         webvh_ks: &h.state.webvh_ks,
         webs_ks: &h.state.webs_ks,
@@ -3126,4 +3127,38 @@ async fn vti_ctx_033_a_pending_messaging_retirement_past_overlap_is_not_withdraw
     .unwrap();
     let got = states(&opened_by(&h, &holder, HOLDER).await);
     assert!(got.is_empty(), "withheld, not released: {got:?}");
+
+    // A revocation's pending removal records no hold (#3476 re-review,
+    // LOW-4): the key is withdrawn, and with every other key withdrawn the
+    // DID answers `failedPrecondition`.
+    crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks)
+        .preview_with_id(
+            vta_key_roles::plan::PlanDraft {
+                type_uri: vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5.into(),
+                subject: vta_key_roles::plan::PlanSubject::Identity { did: did.clone() },
+                caller: "did:key:z6MkInitiator".into(),
+                roles: vec![vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole::Messaging],
+                assurance_level: vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated,
+                request_digest: "sha256:revocation".into(),
+                base_version_id: None,
+                identity_keys: Vec::new(),
+                preview: json!({ "changes": [{ "op": "revokeKey", "verificationMethod": key_id }] }),
+                pending_keys: Vec::new(),
+            },
+            "plan-removal".into(),
+            None,
+            now,
+            3_600,
+        )
+        .await
+        .unwrap();
+    let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "vta/contexts/secrets:failedPrecondition", "{b}");
 }

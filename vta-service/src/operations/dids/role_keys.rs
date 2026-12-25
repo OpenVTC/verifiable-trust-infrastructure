@@ -1515,7 +1515,9 @@ async fn activation_batch(
         .as_ref()
         .and_then(|raw| serde_json::from_slice::<HolderSnapshot>(raw).ok())
         .filter(|s| s.did == did);
-    let published_at = prepared_version_time(&plan);
+    // Never later than now: a `versionTime` ahead of this VTA's clock (an
+    // imported chain, a clock stepped back) must not stretch `holdUntil`.
+    let published_at = prepared_version_time(&plan).map(|t| t.min(crate::clock::unix_secs(now)));
     let held = match (&snapshot, published_at) {
         (Some(snapshot), Some(_)) => held_removals(keys_ks, &plan, did, &snapshot.holders).await?,
         (Some(_), None) => {

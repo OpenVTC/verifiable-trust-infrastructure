@@ -1358,10 +1358,19 @@ async fn scan_keys(
         }
         // Any other predecessor past its `overlapUntil` is `retired`,
         // withdrawn like a revoked one — unless it is a `messaging` key a
-        // change being published removes: withheld, never counted withdrawn,
-        // so no holder is told by `failedPrecondition` to destroy a key whose
-        // hold the change is about to record (2.0 Conformance item 4).
-        if scheduled == Some(ScheduledState::Retired) && !(pending && messaging_of_this_identity) {
+        // routine change being published removes: withheld, never counted
+        // withdrawn, so no holder is told by `failedPrecondition` to destroy a
+        // key whose hold the change is about to record (2.0 Conformance item
+        // 4). A revocation's removal records no hold (a revoked key never has
+        // one), so its key is withdrawn.
+        let held_removal = scheduled == Some(ScheduledState::Retired)
+            && pending
+            && messaging_of_this_identity
+            && !match pending_for_revocation(deps, &record.key_id).await {
+                Ok(revoking) => revoking,
+                Err(_) => return Err(("marks-unreadable", record.key_id.clone())),
+            };
+        if scheduled == Some(ScheduledState::Retired) && !held_removal {
             fingerprint.push(format!("{kid}|retired"));
             continue;
         }
@@ -1372,11 +1381,7 @@ async fn scan_keys(
         // keys on it (VTI-CTX-033: what cannot be established is not acted
         // on).
         withdrawn_only = false;
-        if matches!(
-            scheduled,
-            Some(ScheduledState::Retiring | ScheduledState::Retired)
-        ) || pending
-        {
+        if scheduled == Some(ScheduledState::Retiring) || pending {
             fingerprint.push(format!("{kid}|retiring|{}", record.public_key));
             continue;
         }
@@ -1428,6 +1433,35 @@ async fn scan_keys(
         fingerprint.join("\n"),
         held_any && withdrawn_only,
     ))
+}
+
+/// Whether a plan whose entry revokes a key (`vta/dids/keys/revoke`, or any
+/// plan with a `revokeKey` change) holds `key_id`'s pending retirement: its
+/// removal records no decryption hold (VTI-KEY-236), so the key is withdrawn,
+/// not withheld. A plan already gone is not read as one; an unreadable mark
+/// or plan is an error.
+#[cfg(feature = "webvh")]
+async fn pending_for_revocation(deps: &ExportDeps<'_>, key_id: &str) -> Result<bool, AppError> {
+    use crate::operations::dids::role_keys::{RETIRE_PENDING_PREFIX, RetirementMark};
+    let Some(raw) = deps
+        .keys_ks
+        .get_raw(format!("{RETIRE_PENDING_PREFIX}{key_id}"))
+        .await?
+    else {
+        return Ok(false);
+    };
+    let mark: RetirementMark = serde_json::from_slice(&raw)?;
+    let plans = crate::operations::dids::plans::PlanStore::new(deps.plans_ks);
+    for owner in mark.owners() {
+        let plan = match plans.get(&owner.preview_id).await? {
+            Some(p) => Some(p),
+            None => plans.get_quarantined(&owner.preview_id).await?,
+        };
+        if plan.is_some_and(|p| crate::operations::dids::role_keys::is_compromise_plan(&p)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The DID's key state as [`scan_keys`] reads it, read again from the live

@@ -926,16 +926,17 @@ fn digest(request: &Request<'_>) -> Result<String, KeyRoleRetireError> {
 /// divergence is recorded in the specification's Appendix F (VTI-KEY-120 –
 /// VTI-KEY-127, "a derived key cannot be destroyed").
 ///
-/// `held`: the key is a `messaging` key a holder of record holds, whose
+/// `held_until`: the key is a `messaging` key a holder of record holds, whose
 /// decryption hold the change recorded (VTI-KEY-236; 1.5 *Conformance* item
-/// 4): reported `retiring`, not `retired`, until its `holdUntil`.
+/// 4): reported `retiring`, not `retired`, with its `holdUntil` as its
+/// `retireAfter`, as `keys/list` states it.
 fn retired_view(
     key: &PublishedRoleKey,
     level: KeyAssuranceLevel,
     protection: &'static str,
     removed_in: Option<&str>,
     rotation_id: Option<&str>,
-    held: bool,
+    held_until: Option<i64>,
 ) -> Value {
     let export = ExportPolicy::of(key.role, level);
     let mut custody = json!({
@@ -948,7 +949,7 @@ fn retired_view(
     let mut view = json!({
         "role": key.role,
         "keyType": key.key_type,
-        "state": if held { "retiring" } else { "retired" },
+        "state": if held_until.is_some() { "retiring" } else { "retired" },
         "publicKeyMultibase": key.public_key_multibase,
         "verificationMethod": key.verification_method,
         "relationships": [],
@@ -959,6 +960,9 @@ fn retired_view(
     }
     if let Some(r) = rotation_id {
         view["rotationId"] = json!(r);
+    }
+    if let Some(until) = held_until {
+        view["retireAfter"] = json!(rfc3339(until));
     }
     view["custody"] = custody;
     view
@@ -1081,7 +1085,7 @@ async fn preview(
             "warnings": warnings,
         },
         "keys": [
-            retired_view(key, level, protection, None, rotation_id, false),
+            retired_view(key, level, protection, None, rotation_id, None),
             role_key_view(did, successor, level, false, &commitment, protection)?,
         ],
     });
@@ -1224,21 +1228,22 @@ async fn apply(
     // A held `messaging` key is `retiring` until its recorded `holdUntil`
     // (1.5 *Conformance* item 4, VTI-KEY-236), read back from what the
     // activation recorded.
-    let held = matches!(
-        crate::operations::dids::role_keys::decryption_hold(
-            deps.keys_ks,
-            &key.verification_method,
-        )
-        .await,
-        Ok(Some(h)) if h.stands_at(crate::clock::now_secs())
-    );
+    let held_until = match crate::operations::dids::role_keys::decryption_hold(
+        deps.keys_ks,
+        &key.verification_method,
+    )
+    .await
+    {
+        Ok(Some(h)) if h.stands_at(crate::clock::now_secs()) => Some(h.hold_until),
+        _ => None,
+    };
     let mut keys = vec![retired_view(
         key,
         level,
         protection,
         Some(version),
         rotation_id.as_deref(),
-        held,
+        held_until,
     )];
     let mut response = json!({
         "did": request.did,

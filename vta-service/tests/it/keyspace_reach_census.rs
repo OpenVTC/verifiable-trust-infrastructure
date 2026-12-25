@@ -230,6 +230,10 @@ const REACH: &[(&str, &[&str])] = &[
     (
         "dids_plans_ks",
         &[
+            // `ExportDeps`: a secrets release reads whose plan a pending
+            // retirement is, so a revocation's pending key is withdrawn, never
+            // withheld as a decryption hold (VTI-KEY-236; #3476 re-review).
+            "vta-service/src/bootstrap_cli.rs",
             // The single-key webvh deps (`WebvhDeps::from_app_state`,
             // `ServiceOpDeps`, `VtaState`): the level-1 update path refuses an
             // identity with a key-role change in flight (#3238 review).
@@ -242,6 +246,7 @@ const REACH: &[(&str, &[&str])] = &[
             // slice 2).
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/rollover.rs",
+            "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/dids_create.rs",
             // `vta/dids/keys/list`: a plan's pending keys and change records.
             "vta-service/src/trust_tasks/dids_keys.rs",

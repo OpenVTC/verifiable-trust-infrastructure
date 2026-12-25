@@ -1305,6 +1305,34 @@ async fn vti_key_236_a_delayed_activation_records_the_hold_as_of_publication() {
     );
 }
 
+/// VTI-KEY-236 item 1 (#3476 re-review, LOW-1): a `versionTime` ahead of the
+/// VTA's clock — an imported chain, a clock stepped back — does not stretch
+/// `holdUntil`: publication is read as no later than the activation.
+#[tokio::test]
+async fn vti_key_236_a_future_version_time_does_not_stretch_the_hold() {
+    let h = H::new().await;
+    bound_record(&h, HELD_KEY, "messaging").await;
+    let before = crate::clock::now_secs();
+    let future = crate::clock::unix_rfc3339_secs(before + 30 * 86_400);
+    activate_with(
+        &h,
+        &ending_plan("retireKey", HELD_KEY, Some(&future)),
+        &holds_for(&["entry-1"]),
+    )
+    .await;
+    let after = crate::clock::now_secs();
+    let hold = decryption_hold(&h.keys_ks, HELD_KEY)
+        .await
+        .unwrap()
+        .expect("the hold is recorded");
+    assert!(
+        (before..=after).contains(&hold.published_at),
+        "clamped to now: {}",
+        hold.published_at
+    );
+    assert_eq!(hold.hold_until, hold.published_at + 172_800);
+}
+
 /// VTI-KEY-236: a change with no snapshot (no holder of record before it
 /// was published) records no hold, whoever holds the identity's keys when it
 /// is activated; a snapshot of another identity is not this one's.
