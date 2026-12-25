@@ -26,6 +26,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use anyhow::Context as _;
 use vti_voting::service::{Journal, Restored, StoredElection};
 
 pub struct FileJournal {
@@ -88,6 +89,21 @@ enum Log {
     Receipts,
 }
 
+/// What [`FileJournal::load`] found.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    pub elections: Vec<Restored>,
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// An election's directory that could not be read back. Which election it is may be unknown, but
+/// its directory is named by a digest of the `(community, electionId)` a request names.
+#[derive(Debug)]
+pub struct Unreadable {
+    pub(crate) dir: String,
+    pub(crate) why: String,
+}
+
 impl std::fmt::Debug for FileJournal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileJournal")
@@ -97,7 +113,7 @@ impl std::fmt::Debug for FileJournal {
 }
 
 /// SHA-256 over the length-framed pair, hex: no caller-supplied string reaches a path.
-fn dir_name(community: &str, election_id: &str) -> String {
+pub(crate) fn dir_name(community: &str, election_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     for f in [community, election_id] {
@@ -144,32 +160,56 @@ impl FileJournal {
         Ok(files)
     }
 
-    /// Everything the journal holds, for [`vti_voting::service::BallotBox::restore`].
+    /// Everything the journal holds, for [`crate::boxes::Boxes::restore`]. An election whose
+    /// files cannot be read is named beside the others, not an error: one of them must not
+    /// keep the rest from being served.
     ///
     /// # Errors
-    /// If a file cannot be read or a registration does not parse.
-    pub fn load(&self) -> anyhow::Result<Vec<Restored>> {
-        let mut out = Vec::new();
-        for dir in fs::read_dir(&self.root)? {
-            let dir = dir?.path();
+    /// If the journal's own directory cannot be listed.
+    pub fn load(&self) -> std::io::Result<Loaded> {
+        let mut out = Loaded::default();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let dir = entry.path();
             if !dir.is_dir() {
                 continue;
             }
-            let election_path = dir.join("election.json");
-            if !election_path.exists() {
-                continue;
+            match load_election(&dir) {
+                Ok(Some(r)) => out.elections.push(r),
+                Ok(None) => {}
+                Err(e) => out.unreadable.push(Unreadable {
+                    dir: entry.file_name().to_string_lossy().into_owned(),
+                    why: format!("{e:#}"),
+                }),
             }
-            let election: StoredElection = serde_json::from_slice(&fs::read(&election_path)?)?;
-            let entries = read_entries(&dir.join("entries.log"))?;
-            let receipts = read_receipts(&dir.join("receipts.log"))?;
-            out.push(Restored {
-                election: Some(election),
-                entries,
-                receipts,
-            });
         }
         Ok(out)
     }
+}
+
+/// One election's files. `None` for a registration cut short before it was written, which was
+/// never answered.
+fn load_election(dir: &Path) -> anyhow::Result<Option<Restored>> {
+    let election: StoredElection = match fs::read(dir.join("election.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("election.json")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The registration is written before any entry or receipt: with either there, it
+            // was lost, and registering the election anew would append to another board.
+            for log in ["entries.log", "receipts.log"] {
+                anyhow::ensure!(
+                    !dir.join(log).try_exists().context(log)?,
+                    "election.json is missing beside a {log}"
+                );
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(e).context("election.json"),
+    };
+    Ok(Some(Restored {
+        election: Some(election),
+        entries: read_entries(&dir.join("entries.log")).context("entries.log")?,
+        receipts: read_receipts(&dir.join("receipts.log")).context("receipts.log")?,
+    }))
 }
 
 /// Read length-prefixed records, truncating a torn tail.
