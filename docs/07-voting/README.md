@@ -136,7 +136,11 @@ Every key is checked: an unknown one is a load error, never a silently ignored s
 vti-voting-service run --config /etc/vti-voting/config.toml
 ```
 
-`run` restores every election from the journal, then:
+`run` restores every election from the journal. One that cannot be read (a damaged file, or a
+record written by a later release) is named in an error log line, by its directory under
+`data_dir/journal`, and the rest are served. Every request about it, a new registration included,
+is answered `unavailable`, so it is never started again over the record that is there. Restore that
+directory from a backup, or go back to the release that wrote it, and restart. Then `run`:
 
 - **Opens the identity's mediator session.** It waits until the DID resolves over the network,
   connects with capped, jittered backoff, and supervises the session as the witness does.

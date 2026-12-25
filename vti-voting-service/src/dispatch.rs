@@ -742,7 +742,7 @@ async fn run(
                 |bb| bb.register_at(version, signer_did, p, now),
             );
         }
-        let shard: Shard = boxes.for_task(&community, &election_id);
+        let shard: Shard = boxes.for_task(&community, &election_id)?;
         let Ok(mut bb) = shard.lock() else {
             return Err(box_unavailable());
         };
@@ -861,7 +861,7 @@ async fn check_cast(
     now: std::time::SystemTime,
 ) -> Result<Option<VerifiedCast>, Failure> {
     let (community, election_id) = named_election(task, payload);
-    let shard = state.ballot_boxes.for_task(community, election_id);
+    let shard = state.ballot_boxes.for_task(community, election_id)?;
     let payload = payload.clone();
     // On a blocking thread: running the election's clock may journal an entry.
     let check = tokio::task::spawn_blocking(move || {

@@ -202,6 +202,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         box_state
             .ballot_boxes
             .for_task(&community.did, ELECTION)
+            .unwrap()
             .lock()
             .unwrap()
             .trustees_status(Caller::Did(&community.did), &sel, at)
@@ -238,6 +239,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     let steps = box_state
         .ballot_boxes
         .for_task(&community.did, ELECTION)
+        .unwrap()
         .lock()
         .unwrap()
         .board_read(
@@ -309,6 +311,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     let entries: Vec<Value> = box_state
         .ballot_boxes
         .for_task(&community.did, ELECTION)
+        .unwrap()
         .lock()
         .unwrap()
         .board_read(
@@ -369,6 +372,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     let result = box_state
         .ballot_boxes
         .for_task(&community.did, ELECTION)
+        .unwrap()
         .lock()
         .unwrap()
         .result(Caller::Did(&community.did), &sel, SystemTime::now())
