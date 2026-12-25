@@ -19,7 +19,7 @@ use vti_voting::{
     election::{Election, ElectionId},
     registrar::Registrar,
     rules::{digest_multibase, manifest_digest},
-    service::{BallotBox, Caller, MemoryJournal, NoJournal},
+    service::{BallotBox, Caller, NoJournal},
     steps::ProvenRequests,
     trustees::{
         Dealing, Share, Threshold, TransportSecret, TrusteeKey, deal, open_share, partial_decrypt,
@@ -28,6 +28,10 @@ use vti_voting::{
     voter::{EncryptedForm, Voter, encrypted_form},
     wire,
 };
+
+mod flaky;
+
+use flaky::Flaky;
 
 const COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
 const BOX: &str = "did:webvh:QmVote:vote.example.net";
@@ -109,7 +113,7 @@ struct Trustee {
 struct Run {
     reg: Registrar,
     bb: BallotBox,
-    journal: Arc<MemoryJournal>,
+    journal: Arc<Flaky>,
     manifest: Value,
     digest: [u8; 32],
     trustees: Vec<Trustee>,
@@ -130,7 +134,7 @@ impl Run {
         let reg = Registrar::generate(COMMUNITY, &mut rng).unwrap();
         let manifest = manifest(secrecy, visibility);
         let digest = manifest_digest(&manifest).unwrap();
-        let journal = Arc::new(MemoryJournal::default());
+        let journal = Arc::new(Flaky::default());
         let mut bb = BallotBox::with_journal(BOX, journal.clone());
         bb.register(
             COMMUNITY,
@@ -191,6 +195,12 @@ impl Run {
 
     /// The whole key ceremony, each step as its trustee would send it.
     fn ceremony(&mut self) {
+        self.ceremony_interrupted(false);
+    }
+
+    /// The ceremony, with the write of the last confirmation and the key it forms failing once
+    /// if `interrupted`.
+    fn ceremony_interrupted(&mut self, interrupted: bool) {
         let ctx = self.election().trustee_context();
         for j in 0..3 {
             let tk = self.trustees[j].transport.publish(&ctx, &mut self.rng);
@@ -273,6 +283,13 @@ impl Run {
                 did,
                 self.with(json!({ "trustee": j + 1, "complaints": complaints })),
             );
+            if interrupted && j == 2 {
+                self.journal.refuse(Some("electionKey"));
+                let f = self.bb.trustees_confirm(did, &p, t(BEFORE)).unwrap_err();
+                assert_eq!(f.local, "internalError");
+                assert_eq!(self.status(BEFORE)["phase"], "confirming");
+                self.journal.refuse(None);
+            }
             self.bb.trustees_confirm(did, &p, t(BEFORE)).unwrap();
         }
         let status = self.status(BEFORE);
@@ -377,6 +394,10 @@ impl Run {
     }
 
     fn decrypt(&mut self, j: usize) -> Value {
+        self.try_decrypt(j).unwrap()
+    }
+
+    fn try_decrypt(&mut self, j: usize) -> Result<Value, vti_voting::service::Failure> {
         let ctx = self.election().trustee_context();
         if self.status(AFTER).get("authorization").is_none() {
             self.authorize();
@@ -398,7 +419,7 @@ impl Run {
             TRUSTEES[j],
             self.with(json!({ "trustee": j + 1, "partials": partials })),
         );
-        self.bb.trustees_decrypt(TRUSTEES[j], &p, t(AFTER)).unwrap()
+        self.bb.trustees_decrypt(TRUSTEES[j], &p, t(AFTER))
     }
 }
 
@@ -411,12 +432,16 @@ impl Run {
 
     /// The board's entries, as anyone it admits reads them.
     fn entries(&mut self) -> Vec<Value> {
+        self.entries_at(AFTER)
+    }
+
+    fn entries_at(&mut self, now: &str) -> Vec<Value> {
         let board = self
             .bb
             .board_read(
                 Caller::Did(COMMUNITY),
                 &self.with(json!({ "from": 0, "limit": 1000 })),
-                t(AFTER),
+                t(now),
             )
             .unwrap();
         board["entries"]
@@ -899,4 +924,84 @@ fn vot_063_a_restart_finishes_a_decryption_cut_short() {
     let again = restored.result(Caller::Anonymous, &sel, t(AFTER)).unwrap();
     assert_eq!(again["result"]["questions"], result["result"]["questions"]);
     assert_eq!(again["result"]["ballotsCounted"], 1);
+}
+
+/// Restart from the journal with its board's last `lost` entries cut off, as a crash would.
+fn restart_without(run: &mut Run, lost: usize) {
+    let mut contents = run.journal.contents();
+    let r = &mut contents[0];
+    r.entries.truncate(r.entries.len() - lost);
+    run.bb = BallotBox::restore(BOX, Arc::new(NoJournal), contents).unwrap();
+}
+
+/// VTI-VOT-041 at the encrypted levels: a crash or a failed write between a replacing cast and
+/// its `replaced` entry leaves a board that still certifies.
+#[test]
+fn vot_041_an_encrypted_revote_and_its_replacement_are_one_write() {
+    for level in ["sealed", "talliedEncrypted"] {
+        let mut run = Run::new(level);
+        run.ceremony();
+        // The same seed is the same voter, under the same ticket and tag.
+        let p = run.cast(500, run.ballot(Some("ana"), &["kiln"]));
+        run.bb.cast_encrypted(&p, t(DURING)).unwrap();
+        let before = run.journal.contents()[0].entries.len();
+        let second = run.cast(500, run.ballot(Some("ben"), &[]));
+
+        run.journal.refuse(Some("replaced"));
+        let f = run.bb.cast_encrypted(&second, t(DURING)).unwrap_err();
+        assert_eq!(f.local, "internalError");
+        assert_eq!(run.journal.contents()[0].entries.len(), before);
+        run.journal.refuse(None);
+        let receipt = run.bb.cast_encrypted(&second, t(DURING)).unwrap();
+        assert_eq!(receipt["outcome"], "replaced");
+
+        restart_without(&mut run, 1);
+        assert!(run.bb.uncertifiable().is_empty());
+        let again = run.bb.cast_encrypted(&second, t(DURING)).unwrap();
+        assert_eq!(again["receiptToken"], receipt["receiptToken"]);
+        run.decrypt(0);
+        run.decrypt(1);
+        assert_eq!(run.certify(|_| {}), Ok(1), "{level}");
+    }
+}
+
+/// The step that forms the election key and the key's own entry are one write: a failed one
+/// leaves the ceremony where it was, so the trustee's retry is appended rather than answered as
+/// a repeat, and a crash between the two is mended on restore.
+#[test]
+fn vot_062_the_step_that_forms_the_key_and_the_key_are_one_write() {
+    let mut run = Run::new("sealed");
+    run.ceremony_interrupted(true);
+    let key = |run: &mut Run| run.entries_at(BEFORE).pop().unwrap()["kind"] == "electionKey";
+    assert!(key(&mut run));
+
+    restart_without(&mut run, 1);
+    assert!(key(&mut run), "the restart enters the key");
+    let p = run.cast(510, run.ballot(Some("ana"), &["kiln"]));
+    run.bb.cast_encrypted(&p, t(DURING)).unwrap();
+    run.decrypt(0);
+    run.decrypt(1);
+    assert_eq!(run.certify(|_| {}), Ok(1));
+}
+
+/// A trustee's partials whose write fails are not held: the trustee's retry is appended.
+#[test]
+fn vot_063_partials_whose_write_fails_are_not_held() {
+    let mut run = Run::new("sealed");
+    run.ceremony();
+    let p = run.cast(520, run.ballot(Some("ana"), &["kiln"]));
+    run.bb.cast_encrypted(&p, t(DURING)).unwrap();
+    run.authorize();
+    run.journal.refuse(Some("partials"));
+    assert_eq!(run.try_decrypt(0).unwrap_err().local, "internalError");
+    assert!(
+        run.status(AFTER)["decrypted"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    run.journal.refuse(None);
+    run.decrypt(0);
+    run.decrypt(1);
+    assert_eq!(run.certify(|_| {}), Ok(1));
 }

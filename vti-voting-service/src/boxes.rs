@@ -81,6 +81,9 @@ impl Boxes {
                     .to_string(),
             );
             let bb = BallotBox::restore(did, Arc::clone(&journal), vec![r])?;
+            for why in bb.uncertifiable() {
+                tracing::error!("{why}; its community must cancel it or run it again");
+            }
             elections.insert(key, Arc::new(Mutex::new(bb)));
         }
         Ok(Self {
