@@ -182,8 +182,13 @@ pub enum VtaError {
     ///
     /// Typed because the holder must act on it, not retry: it **stops
     /// operating as the DID and destroys the keys it holds for it**, rather
-    /// than wait for keys (2.0 producer item 9). The reply carrying it was
-    /// verified as the VTA's before it became this error. Distinct from a
+    /// than wait for keys (2.0 producer item 9) — which it does only once the
+    /// error's proof verifies against the VTA. A `VtaClient` or
+    /// `DetachedTrustTasks` makes this variant only from a refusal whose proof
+    /// verified as the VTA's: an unsigned `vta/contexts/secrets:*` refusal is
+    /// [`Self::UnsignedReply`], even under `trusting_unsigned_replies`. Code
+    /// that builds this variant from a refusal it has not verified must not act
+    /// on it. Distinct from a
     /// release with no keys, which is an answer
     /// ([`crate::client::ContextSecretsRelease::is_empty`]).
     #[error("the context has no DID whose keys may be used: {0}")]

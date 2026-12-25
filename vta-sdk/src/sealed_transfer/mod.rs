@@ -39,7 +39,7 @@ pub use calendar::{
 };
 pub use chunk::{ChunkPlaintext, MAX_PAYLOAD_FRAGMENT, VERSION, VERSION_V2, VERSION_V3};
 #[cfg(feature = "specs-vta")]
-pub use context_secrets::{ContextSecretsPayload, ContextSecretsSealed};
+pub use context_secrets::{ContextSecretsPayload, ContextSecretsSealed, SealedSecret};
 pub use error::SealedTransferError;
 pub use external::{ExternalCredentialPayload, ExternalSecretPayload, PresignedEntry};
 pub use hpke::{

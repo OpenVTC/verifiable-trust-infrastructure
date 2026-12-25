@@ -3165,24 +3165,87 @@ async fn vti_ctx_033_a_pending_messaging_retirement_past_overlap_is_not_withdraw
 
 // ── The SDK's 2.0 client against the handler ──
 
-/// A release asked for with `vta_sdk`'s own sealing key and opened by its
-/// producer-side checks — the client of #3476's handler, end to end but for
-/// the transport.
+/// A `did:key` party: its DID and its multibase seed.
+fn sdk_party() -> (String, String) {
+    let (did, seed, _) = vta_sdk::did_key::generate_did_key().unwrap();
+    (did, seed)
+}
+
+/// The SDK's detached client, signing as a fresh `did:key` and taking replies
+/// only from `vta`.
+fn sdk_tasks(vta: &(String, String)) -> vta_sdk::client::detached::DetachedTrustTasks {
+    let (client_did, client_seed) = sdk_party();
+    vta_sdk::client::detached::DetachedTrustTasks::new(vta_sdk::client::ClientIdentity {
+        client_did,
+        private_key_multibase: client_seed,
+        vta_did: vta.0.clone(),
+        verification_method: None,
+        ml_dsa_65: None,
+    })
+}
+
+/// The handler's answer `body` (a `#response` or a `trust-task-error`) as the
+/// VTA's signed reply to `request`, signed by `vta`.
+async fn signed_reply_to(
+    request: &vta_sdk::client::detached::DetachedRequest,
+    vta: &(String, String),
+    body: &Value,
+) -> Value {
+    let req: TrustTask<Value> = serde_json::from_value(request.document().clone()).unwrap();
+    let mut resp = req.respond_with(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        body["payload"].clone(),
+    );
+    if let Some(t) = body["type"].as_str()
+        && !t.ends_with("#response")
+    {
+        resp.type_uri = t.parse().unwrap();
+    }
+    resp.issuer = Some(vta.0.clone());
+    resp.recipient = req.issuer.clone();
+    let fragment = vta.0.trim_start_matches("did:key:");
+    let key =
+        vta_sdk::trust_task_sign::HolderKey::new(format!("{}#{fragment}", vta.0), vta.1.clone())
+            .unwrap();
+    vta_sdk::trust_task_sign::sign_in_place_with(&mut resp, &key)
+        .await
+        .unwrap();
+    serde_json::to_value(&resp).unwrap()
+}
+
+/// A release asked for through `vta_sdk`'s public detached client — its own
+/// sealing key in the request, the handler's answer signed back as the VTA's
+/// reply — and opened by the SDK's producer-side checks: #3476's handler and
+/// its client, end to end but for the transport.
 async fn sdk_release(
     h: &H,
     auth: &AuthClaims,
     did: &str,
 ) -> Result<vta_sdk::client::ContextSecretsRelease, vta_sdk::error::VtaError> {
-    let key = vta_sdk::client::ContextSecretsSealingKey::generate();
-    let b = serve_v2(h, auth, v2_doc(HOLDER, CONTEXT, key.sealing_key()), true).await;
+    let vta = sdk_party();
+    let tasks = sdk_tasks(&vta);
+    let request = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
+    let b = serve_v2(
+        h,
+        auth,
+        v2_doc(HOLDER, CONTEXT, request.sealing_key()),
+        true,
+    )
+    .await;
     assert_eq!(code(&b), "", "{b}");
     // Another request's key opens nothing of it.
+    let other = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
+    let misdirected = signed_reply_to(other.request(), &vta, &b).await;
     assert!(
-        vta_sdk::client::ContextSecretsSealingKey::generate()
-            .open(b["payload"].clone(), Some(did))
+        tasks
+            .open_context_secrets_sealed_reply(&other, misdirected, Some(did))
+            .await
             .is_err()
     );
-    key.open(b["payload"].clone(), Some(did))
+    let reply = signed_reply_to(request.request(), &vta, &b).await;
+    tasks
+        .open_context_secrets_sealed_reply(&request, reply, Some(did))
+        .await
 }
 
 /// 2.0 producer rules over what the handler seals: the SDK opens the v3
@@ -3201,7 +3264,7 @@ async fn vti_ctx_035_the_sdk_client_opens_what_the_handler_seals() {
     let mut ids: Vec<String> = first.keys().map(|k| k.key_id().to_string()).collect();
     ids.sort();
     assert_eq!(ids, vec![vm(&did, "key-0"), vm(&did, "key-1")]);
-    assert!(first.keys().all(|k| k.state == ReleasedKeyState::Active));
+    assert!(first.keys().all(|k| k.state() == ReleasedKeyState::Active));
 
     // Now the holder of record: a `messaging` predecessor past its switch is
     // released to it `retiring`, with its planned hold.
@@ -3220,30 +3283,20 @@ async fn vti_ctx_035_the_sdk_client_opens_what_the_handler_seals() {
         + std::time::Duration::from_secs(
             (overlap_until + vta_key_roles::rotate::VERIFIER_CACHE_CAP_SECS) as u64,
         );
-    assert_eq!(retiring.state, ReleasedKeyState::Retiring { hold_until });
-    assert!(!retiring.state.may_sign());
+    assert_eq!(retiring.state(), ReleasedKeyState::Retiring { hold_until });
+    assert!(!retiring.state().may_sign());
 
     // A DID other than the one expected is refused, keys and all.
-    let key = vta_sdk::client::ContextSecretsSealingKey::generate();
-    let b = serve_v2(
-        &h,
-        &holder,
-        v2_doc(HOLDER, CONTEXT, key.sealing_key()),
-        true,
-    )
-    .await;
     assert!(
-        key.open(
-            b["payload"].clone(),
-            Some("did:webvh:QmOther:other.example")
-        )
-        .is_err()
+        sdk_release(&h, &holder, "did:webvh:QmOther:other.example")
+            .await
+            .is_err()
     );
 }
 
 /// What the SDK makes of the handler's empty answer: a release with no keys,
-/// not an error — distinct from `failedPrecondition`, which the SDK types as
-/// `ContextKeysWithdrawn` from the very code the handler sends.
+/// not an error — distinct from `failedPrecondition`, which the handler's
+/// signed refusal becomes `ContextKeysWithdrawn`.
 #[tokio::test]
 async fn vti_ctx_033_the_sdk_client_reads_an_empty_answer_as_a_release() {
     let h = H::new().await;
@@ -3260,17 +3313,24 @@ async fn vti_ctx_033_the_sdk_client_reads_an_empty_answer_as_a_release() {
     let h = H::new().await;
     let (_, holder, _) =
         removed_messaging_key_in(&h, 0, Some(crate::clock::now_secs()), None).await;
-    let key = vta_sdk::client::ContextSecretsSealingKey::generate();
+    let vta = sdk_party();
+    let tasks = sdk_tasks(&vta);
+    let request = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
     let b = serve_v2(
         &h,
         &holder,
-        v2_doc(HOLDER, CONTEXT, key.sealing_key()),
+        v2_doc(HOLDER, CONTEXT, request.sealing_key()),
         true,
     )
     .await;
-    assert_eq!(
-        Some(code(&b).as_str()),
-        vta_sdk::error::VtaError::ContextKeysWithdrawn(String::new()).rejection_code(),
-        "{b}"
+    assert_eq!(code(&b), "vta/contexts/secrets:failedPrecondition", "{b}");
+    let reply = signed_reply_to(request.request(), &vta, &b).await;
+    let err = tasks
+        .open_context_secrets_sealed_reply(&request, reply, None)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, vta_sdk::error::VtaError::ContextKeysWithdrawn(_)),
+        "{err:?}"
     );
 }

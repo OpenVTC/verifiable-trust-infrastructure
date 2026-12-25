@@ -1,12 +1,14 @@
 //! The client of `vta/contexts/secrets/2.0`: a context DID's private keys,
 //! sealed with sealed transfer v3 to a fresh ML-KEM-1024 key the request names.
 //!
-//! [`VtaClient::fetch_context_secrets_sealed`] makes the key, sends the request
-//! over the client's Trust Task transport and opens the answer;
+//! [`VtaClient::fetch_context_secrets_sealed`](super::VtaClient::fetch_context_secrets_sealed)
+//! makes the key, sends the request over the client's Trust Task transport and
+//! opens the answer;
 //! [`DetachedTrustTasks`](super::detached::DetachedTrustTasks) has the same pair
 //! for a caller that carries the documents itself. Both open through
-//! [`open_context_secrets_response`], which is where the specification's
-//! producer rules live:
+//! [`open_context_secrets_response`], crate-private so only a reply this crate
+//! has verified reaches it, which is where the specification's producer rules
+//! live:
 //!
 //! - only a v3 bundle sealed to the request's own key opens ([`open_bundle_v3`]
 //!   refuses every other version, v2 included);
@@ -15,20 +17,23 @@
 //!   expects when it expects one;
 //! - `bundleDigest` must be the SHA-256 of the RFC 8785 form of the opened
 //!   `secrets`;
-//! - every `keyId` is a DID URL under that DID, and `holdUntil` is present
-//!   exactly on a `retiring` key.
+//! - every `keyId` is a DID URL under that DID, named once, and `holdUntil` is
+//!   present exactly on a `retiring` key.
 //!
 //! A bundle failing any of these is discarded whole, before a key reaches the
 //! caller. The bundle's integrity anchor is the proof on the `#response` that
-//! carried it (the assertion inside is `PinnedOnly`), which the client verifies
-//! as the VTA's before anything here runs.
+//! carried it (the assertion inside is `PinnedOnly`). Both callers verify that
+//! proof as the VTA's before opening, and refuse an unsigned 2.0 result even
+//! under `trusting_unsigned_replies` — as they refuse any unsigned
+//! `vta/contexts/secrets:*` refusal, so a forged `failedPrecondition` never
+//! becomes [`VtaError::ContextKeysWithdrawn`].
 //!
 //! [`open_bundle_v3`]: crate::sealed_transfer::open_bundle_v3
 
 use std::time::SystemTime;
 
 use crate::error::VtaError;
-use crate::sealed_transfer::{ContextSecretsSealed, MlKem1024Secret};
+use crate::sealed_transfer::{ContextSecretsSealed, MlKem1024Secret, SealedSecret};
 use crate::specs::vta::contexts::secrets::v2_0 as t;
 
 /// Round-trip budget (seconds) for one release.
@@ -38,19 +43,19 @@ pub(super) const CONTEXT_SECRETS_TIMEOUT: u64 = 30;
 /// the encapsulation key is the request's `sealingKey`, and the decapsulation
 /// key opens the answer to that request and nothing else.
 ///
-/// Make one per request and keep it in memory only until the answer is opened
-/// or the request is abandoned; a retry of the same request document carries
-/// the same key (the VTA refuses a key presented with a second document as
+/// One per request, kept in memory only until the answer is opened or the
+/// request is abandoned; a retry of the same request document carries the same
+/// key (the VTA refuses a key presented with a second document as
 /// `sealingKeyInvalid`), and a new request a new key. The decapsulation key is
 /// zeroized on drop, and `Debug` never prints it.
-pub struct ContextSecretsSealingKey {
+pub(crate) struct ContextSecretsSealingKey {
     secret: MlKem1024Secret,
     sealing_key: String,
 }
 
 impl ContextSecretsSealingKey {
     /// A new key pair, from the system's CSPRNG.
-    pub fn generate() -> Self {
+    pub(crate) fn generate() -> Self {
         let (secret, public) = crate::sealed_transfer::generate_mlkem1024_keypair();
         Self {
             secret,
@@ -60,13 +65,13 @@ impl ContextSecretsSealingKey {
 
     /// The request's `sealingKey`: base58btc (`z`) of the raw 1568-byte
     /// encapsulation key, with no multicodec prefix.
-    pub fn sealing_key(&self) -> &str {
+    pub(crate) fn sealing_key(&self) -> &str {
         &self.sealing_key
     }
 
     /// The 2.0 payload asking for `context_id`'s keys sealed to this key,
     /// built through the generated type so the schema's rules hold.
-    pub fn payload(&self, context_id: &str) -> Result<serde_json::Value, VtaError> {
+    pub(crate) fn payload(&self, context_id: &str) -> Result<serde_json::Value, VtaError> {
         let payload: t::Payload = t::Payload::builder()
             .id(context_id
                 .parse::<t::PayloadId>()
@@ -82,9 +87,9 @@ impl ContextSecretsSealingKey {
             .map_err(|e| VtaError::Validation(format!("contexts/secrets/2.0 request: {e}")))
     }
 
-    /// Open the payload of the VTA's (verified) answer to the request that
+    /// Open the payload of the VTA's **verified** answer to the request that
     /// carried this key. See [`open_context_secrets_response`].
-    pub fn open(
+    pub(crate) fn open(
         &self,
         response: serde_json::Value,
         expected_did: Option<&str>,
@@ -122,7 +127,9 @@ pub enum ReleasedKeyState {
 }
 
 impl ReleasedKeyState {
-    /// Whether the key may sign, or be named as a sender key: `active` only.
+    /// Whether the key's **state** lets it sign, or be named as a sender key:
+    /// `active` only. It says nothing about the key's type — an `x25519` or
+    /// ML-KEM key signs nothing in any state ([`ReleasedKey::key_type`]).
     pub fn may_sign(&self) -> bool {
         matches!(self, Self::Active)
     }
@@ -137,30 +144,45 @@ impl ReleasedKeyState {
     }
 }
 
-/// One released key: the opened entry and its state.
+/// One released key and its state, borrowed from a [`ContextSecretsRelease`].
 ///
-/// `Debug` names the key and its state, never the private key.
+/// `Debug` names the key and its state, never the private key, which is read
+/// only through [`Self::private_key_multibase`] to install it.
 #[derive(Clone, Copy)]
-#[non_exhaustive]
 pub struct ReleasedKey<'a> {
-    /// The entry as sealed: `keyId`, `keyType`, `privateKeyMultibase`.
-    pub entry: &'a t::SecretEntry,
-    /// Its state, `holdUntil` included for a `retiring` key.
-    pub state: ReleasedKeyState,
+    secret: SealedSecret<'a>,
+    state: ReleasedKeyState,
 }
 
-impl ReleasedKey<'_> {
-    /// The verification method the key backs (`{did}#…`).
-    pub fn key_id(&self) -> &str {
-        self.entry.key_id.as_str()
+impl<'a> ReleasedKey<'a> {
+    /// The verification method the key backs (`{did}#…`). Check it is one of
+    /// the DID's current document before installing the key: the SDK does not
+    /// resolve the DID.
+    pub fn key_id(&self) -> &'a str {
+        self.secret.key_id()
+    }
+
+    /// What the key is for (`ed25519`, `x25519`, `mlkem1024`, …).
+    pub fn key_type(&self) -> &'a t::SecretEntryKeyType {
+        self.secret.key_type()
+    }
+
+    /// Its state, `holdUntil` included for a `retiring` key.
+    pub fn state(&self) -> ReleasedKeyState {
+        self.state
+    }
+
+    /// The private key, multibase as sealed: copy it only into key storage.
+    pub fn private_key_multibase(&self) -> &'a str {
+        self.secret.private_key_multibase()
     }
 }
 
 impl std::fmt::Debug for ReleasedKey<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReleasedKey")
-            .field("key_id", &self.entry.key_id.as_str())
-            .field("key_type", &self.entry.key_type)
+            .field("key_id", &self.key_id())
+            .field("key_type", self.key_type())
             .field("state", &self.state)
             .field("private_key", &"<redacted>")
             .finish()
@@ -176,9 +198,9 @@ impl std::fmt::Debug for ReleasedKey<'_> {
 /// (`failedPrecondition`), which tells the holder to stop operating as the DID
 /// and destroy its keys.
 ///
-/// Each key's state comes with it ([`Self::keys`]). Before installing, the
-/// holder also checks each `keyId` is a verification method of the DID's
-/// current document, which this client does not resolve.
+/// **Before installing any key, check its `keyId` is a verification method of
+/// the DID's current document** (2.0 producer rules). The SDK checks only that
+/// each `keyId` is a DID URL under the DID; it does not resolve the DID.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ContextSecretsRelease {
@@ -190,13 +212,13 @@ pub struct ContextSecretsRelease {
 impl ContextSecretsRelease {
     /// The DID the keys belong to.
     pub fn did(&self) -> &str {
-        self.secrets.0.did.as_str()
+        self.secrets.did()
     }
 
     /// The release's `bundleVersion`: compare it with the version last loaded
     /// to tell a changed bundle from the same one fetched again.
     pub fn bundle_version(&self) -> u64 {
-        self.secrets.0.bundle_version.get()
+        self.secrets.bundle_version()
     }
 
     /// The release's `bundleDigest`, recomputed and matched: the name
@@ -207,17 +229,15 @@ impl ContextSecretsRelease {
 
     /// Whether the VTA released no key: an answer, not an error.
     pub fn is_empty(&self) -> bool {
-        self.secrets.0.secrets.is_empty()
+        self.secrets.is_empty()
     }
 
     /// The released keys, in the order sealed, each with its state.
     pub fn keys(&self) -> impl Iterator<Item = ReleasedKey<'_>> {
         self.secrets
-            .0
-            .secrets
-            .iter()
+            .entries()
             .zip(self.states.iter().copied())
-            .map(|(entry, state)| ReleasedKey { entry, state })
+            .map(|(secret, state)| ReleasedKey { secret, state })
     }
 
     /// The opened cleartext, zeroized when it drops.
@@ -240,17 +260,18 @@ impl ContextSecretsRelease {
 /// a context-secrets payload whose `did` and `bundleVersion` equal the
 /// response's; the DID is `expected_did` when one is given; `bundleDigest` is
 /// the SHA-256 of the RFC 8785 form of the opened `secrets`; every `keyId` is a
-/// DID URL under the DID; and `holdUntil` is present exactly on `retiring` keys.
+/// DID URL under the DID and named once; and `holdUntil` is present exactly on
+/// `retiring` keys.
 ///
-/// Call it only on a payload whose response document was verified as the
-/// VTA's: that proof is the bundle's integrity anchor.
-pub fn open_context_secrets_response(
+/// Crate-private: its callers hand it only a payload whose response document
+/// they verified as the VTA's, since that proof is the bundle's integrity
+/// anchor.
+pub(crate) fn open_context_secrets_response(
     response: serde_json::Value,
     sealing_secret: &MlKem1024Secret,
     expected_did: Option<&str>,
 ) -> Result<ContextSecretsRelease, VtaError> {
     use crate::sealed_transfer::{PinnedOnlyPolicy, SealedPayloadV1, armor, open_bundle_v3};
-    use sha2::{Digest, Sha256};
 
     let response: t::Response = serde_json::from_value(response).map_err(|e| {
         VtaError::Protocol(format!(
@@ -291,24 +312,23 @@ pub fn open_context_secrets_response(
         }
     };
 
-    if secrets.0.did.as_str() != did {
+    if secrets.did() != did {
         return Err(VtaError::Protocol(format!(
             "the sealed bundle names `{}`, the response `{did}`",
-            secrets.0.did.as_str()
+            secrets.did()
         )));
     }
-    if secrets.0.bundle_version != response.bundle_version {
+    if secrets.bundle_version() != response.bundle_version.get() {
         return Err(VtaError::Protocol(format!(
             "the sealed bundle is version {}, the response {}",
-            secrets.0.bundle_version, response.bundle_version
+            secrets.bundle_version(),
+            response.bundle_version
         )));
     }
 
-    let canonical = zeroize::Zeroizing::new(
-        serde_json_canonicalizer::to_vec(&secrets.0.secrets)
-            .map_err(|e| VtaError::Protocol(format!("bundleDigest: {e}")))?,
-    );
-    let digest = crate::hex::lower(Sha256::digest(canonical.as_slice()).as_slice());
+    let digest = secrets
+        .bundle_digest()
+        .map_err(|e| VtaError::Protocol(format!("bundleDigest: {e}")))?;
     if digest != response.bundle_digest.as_str() {
         return Err(VtaError::Protocol(
             "the sealed bundle does not match the response's bundleDigest".into(),
@@ -316,20 +336,28 @@ pub fn open_context_secrets_response(
     }
 
     let prefix = format!("{did}#");
-    let mut states = Vec::with_capacity(secrets.0.secrets.len());
-    for entry in &secrets.0.secrets {
-        let key_id = entry.key_id.as_str();
+    let mut seen = std::collections::HashSet::with_capacity(secrets.len());
+    let mut states = Vec::with_capacity(secrets.len());
+    for entry in secrets.entries() {
+        let key_id = entry.key_id();
         if !key_id.starts_with(&prefix) || key_id.len() == prefix.len() {
             return Err(VtaError::Protocol(format!(
                 "the sealed key `{key_id}` is not a verification method of `{did}`"
             )));
         }
-        let state = match (&entry.state, &entry.hold_until) {
+        // One entry per verification method (`ContextSecretsPayload.secrets`):
+        // two under one `keyId` leave the holder to guess which to install.
+        if !seen.insert(key_id) {
+            return Err(VtaError::Protocol(format!(
+                "the sealed bundle names `{key_id}` more than once"
+            )));
+        }
+        let state = match (entry.state(), entry.hold_until()) {
             (t::SecretEntryState::Staged, None) => ReleasedKeyState::Staged,
             (t::SecretEntryState::Active, None) => ReleasedKeyState::Active,
-            (t::SecretEntryState::Retiring, Some(hold)) => ReleasedKeyState::Retiring {
-                hold_until: hold.system_time(),
-            },
+            (t::SecretEntryState::Retiring, Some(hold_until)) => {
+                ReleasedKeyState::Retiring { hold_until }
+            }
             (t::SecretEntryState::Retiring, None) => {
                 return Err(VtaError::Protocol(format!(
                     "the retiring key `{key_id}` carries no holdUntil"
@@ -406,7 +434,7 @@ mod tests {
                 producer_did: "did:webvh:QmVta:vta.example".into(),
                 proof: AssertionProof::PinnedOnly,
             },
-            &SealedPayloadV1::ContextSecrets(Box::new(ContextSecretsSealed(cleartext))),
+            &SealedPayloadV1::ContextSecrets(Box::new(ContextSecretsSealed::new(cleartext))),
             &InMemoryNonceStore::new(),
         )
         .await
@@ -460,22 +488,24 @@ mod tests {
         assert!(!release.is_empty());
         let keys: Vec<_> = release.keys().collect();
         assert_eq!(keys.len(), 3);
-        assert_eq!(keys[0].state, ReleasedKeyState::Active);
-        assert!(keys[0].state.may_sign());
-        assert_eq!(keys[1].state, ReleasedKeyState::Staged);
-        assert!(!keys[1].state.may_sign(), "a staged key never signs");
+        assert_eq!(keys[0].state(), ReleasedKeyState::Active);
+        assert!(keys[0].state().may_sign());
+        assert_eq!(keys[1].state(), ReleasedKeyState::Staged);
+        assert!(!keys[1].state().may_sign(), "a staged key never signs");
         let hold_until = affinidi_time::parse_rfc3339(hold).unwrap();
-        assert_eq!(keys[2].state, ReleasedKeyState::Retiring { hold_until });
+        assert_eq!(keys[2].state(), ReleasedKeyState::Retiring { hold_until });
         assert_eq!(keys[2].key_id(), format!("{DID}#key-2"));
-        assert!(!keys[2].state.may_sign());
+        assert!(!keys[2].state().may_sign());
         assert!(
             keys[2]
-                .state
+                .state()
                 .keep_at(hold_until - std::time::Duration::from_secs(1))
         );
-        assert!(!keys[2].state.keep_at(hold_until), "destroyed at the hold");
-        let shown = format!("{release:?} {:?}", keys[0]);
-        assert!(!shown.contains("z3u2en7t5LR2"), "{shown}");
+        assert!(
+            !keys[2].state().keep_at(hold_until),
+            "destroyed at the hold"
+        );
+        assert!(keys[0].private_key_multibase().starts_with("z3u2en7t5LR2"));
     }
 
     /// An empty `secrets` array is an answer — no releasable material — not an
@@ -572,6 +602,47 @@ mod tests {
         )
         .await;
         assert!(key.open(r, None).is_err(), "holdUntil on an active key");
+
+        let r = response_to(
+            recipient_of(&key),
+            DID,
+            1,
+            json!([
+                entry("key-0", "active", None),
+                entry("key-0", "staged", None)
+            ]),
+        )
+        .await;
+        assert!(key.open(r, None).is_err(), "one keyId named twice");
+    }
+
+    /// No public type of the 2.0 client prints a private key or the sealing
+    /// key's secret half in `Debug`.
+    #[tokio::test]
+    async fn debug_of_every_public_type_redacts_the_keys() {
+        let key = ContextSecretsSealingKey::generate();
+        let response = response_to(
+            recipient_of(&key),
+            DID,
+            1,
+            json!([entry("key-0", "retiring", Some("2027-01-31T00:00:00Z"))]),
+        )
+        .await;
+        let release = key.open(response, Some(DID)).expect("opens");
+        let released = release.keys().next().unwrap();
+        let sealed = release.bundle().entries().next().unwrap();
+        for shown in [
+            format!("{key:?}"),
+            format!("{release:?}"),
+            format!("{released:?}"),
+            format!("{:?}", released.state()),
+            format!("{:?}", release.bundle()),
+            format!("{sealed:?}"),
+        ] {
+            assert!(!shown.contains("z3u2en7t5LR2"), "{shown}");
+        }
+        assert!(format!("{key:?}").contains("<redacted>"));
+        assert!(format!("{released:?}").contains("#key-0"));
     }
 
     #[cfg(feature = "test-loopback")]

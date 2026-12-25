@@ -2363,10 +2363,8 @@ impl Released {
     /// The key ids released, in order.
     pub fn key_ids(&self) -> Vec<String> {
         self.payload
-            .0
-            .secrets
-            .iter()
-            .map(|s| s.key_id.to_string())
+            .entries()
+            .map(|s| s.key_id().to_string())
             .collect()
     }
 }
@@ -2387,7 +2385,6 @@ fn sealed_payload(
     secrets: &[SecretEntry],
     states: &[ReleaseState],
 ) -> Result<(vta_sdk::sealed_transfer::ContextSecretsSealed, String), String> {
-    use sha2::{Digest, Sha256};
     use vta_sdk::specs::vta::contexts::secrets::v2_0 as t;
     let did: t::ContextSecretsPayloadDid = did.parse().map_err(|e| format!("did: {e}"))?;
     let bundle_version = std::num::NonZeroU64::new(bundle_version)
@@ -2428,7 +2425,7 @@ fn sealed_payload(
             .map_err(|e: t::error::ConversionError| e.to_string())?;
         entries.push(entry);
     }
-    let payload = vta_sdk::sealed_transfer::ContextSecretsSealed(
+    let payload = vta_sdk::sealed_transfer::ContextSecretsSealed::new(
         t::ContextSecretsPayload::builder()
             .did(did)
             .bundle_version(bundle_version)
@@ -2436,10 +2433,8 @@ fn sealed_payload(
             .try_into()
             .map_err(|e: t::error::ConversionError| e.to_string())?,
     );
-    let canonical = zeroize::Zeroizing::new(
-        serde_json_canonicalizer::to_vec(&payload.0.secrets).map_err(|e| e.to_string())?,
-    );
-    let digest = hex::encode(Sha256::digest(canonical.as_slice()));
+    // The one computation the holder checks against (`vta_sdk`).
+    let digest = payload.bundle_digest()?;
     Ok((payload, digest))
 }
 

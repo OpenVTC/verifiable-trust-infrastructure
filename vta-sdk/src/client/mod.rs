@@ -546,10 +546,7 @@ pub use webs::webs_refusal_fix;
 #[cfg(feature = "sealed-transfer")]
 mod context_secrets;
 #[cfg(feature = "sealed-transfer")]
-pub use context_secrets::{
-    ContextSecretsRelease, ContextSecretsSealingKey, ReleasedKey, ReleasedKeyState,
-    open_context_secrets_response,
-};
+pub use context_secrets::{ContextSecretsRelease, ReleasedKey, ReleasedKeyState};
 mod secrets;
 mod vault;
 mod vta_management;
@@ -2755,7 +2752,10 @@ impl VtaClient {
         };
 
         if !has_proof {
-            if !self.require_signed_replies && !Self::reply_proof_is_load_bearing(doc_type) {
+            if !self.require_signed_replies
+                && !Self::reply_proof_is_load_bearing(doc_type)
+                && !Self::refusal_proof_is_load_bearing(doc_type, doc)
+            {
                 return Ok(());
             }
             return Err(VtaError::UnsignedReply(Self::unsigned_reply_message(
@@ -2825,15 +2825,41 @@ impl VtaClient {
     /// pins it travels in the same reply — so whoever can rewrite the reply can
     /// substitute the bundle *and* recompute its pin. The VTA's proof over the
     /// reply is the only anchor the holder has (SEC-4254 VTI-B060).
+    ///
+    /// `vta/contexts/secrets/2.0`: the reply carries a DID's private keys
+    /// sealed to the request's key, and `did`, `bundleVersion` and
+    /// `bundleDigest` beside them; the seal is `PinnedOnly`, so the VTA's proof
+    /// over the response is the bundle's only integrity anchor (2.0
+    /// Conformance item 10).
     fn reply_proof_is_load_bearing(doc_type: &str) -> bool {
         doc_type.strip_suffix("#response").is_some_and(|uri| {
-            uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1
+            uri == crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0
+                || uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1
                 || uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2
                 || uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3
                 || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_3
                 || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_4
                 || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_5
         })
+    }
+
+    /// Refusals whose proof is load-bearing, so an unsigned one is refused even
+    /// under [`trusting_unsigned_replies`](Self::trusting_unsigned_replies).
+    ///
+    /// Every `vta/contexts/secrets:*` code: `failedPrecondition` tells a
+    /// holder to stop operating as the DID and destroy its keys, which it does
+    /// only once the error's proof verifies against the VTA (2.0 producer item
+    /// 9). An unsigned one read as [`VtaError::ContextKeysWithdrawn`] would let
+    /// anyone on the path make a working holder destroy its keys; the family's
+    /// other codes are held to the same rule so none of them can be forged
+    /// either.
+    fn refusal_proof_is_load_bearing(doc_type: &str, doc: &serde_json::Value) -> bool {
+        doc_type.starts_with(TRUST_TASK_ERROR_TYPE_PREFIX)
+            && doc
+                .get("payload")
+                .and_then(|p| p.get("code"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|code| code.starts_with("vta/contexts/secrets:"))
     }
 
     /// The explanation an [`VtaError::UnsignedReply`] carries.
@@ -4175,6 +4201,58 @@ mod tests {
             .await
             .expect_err("a refusal by another signer is not the agent's");
         assert!(matches!(err, VtaError::Protocol(_)), "{err:?}");
+    }
+
+    /// `vta/contexts/secrets/2.0`: the reply's proof is the sealed bundle's
+    /// only anchor, so an unsigned result is refused even when staging.
+    #[tokio::test]
+    async fn an_unsigned_context_secrets_2_0_reply_is_refused_even_when_staging() {
+        let client = signed_reply_client().trusting_unsigned_replies();
+        let doc = serde_json::json!({
+            "id": "urn:uuid:00000000-0000-4000-8000-000000000004",
+            "type": format!("{}#response", crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0),
+            "issuer": "did:key:zAgent",
+            "recipient": "did:key:zClient",
+            "issuedAt": "2026-01-01T00:00:00Z",
+            "payload": {}
+        });
+        let err = client
+            .verify_reply(&doc)
+            .await
+            .expect_err("an unsigned 2.0 release must not be believed");
+        assert!(matches!(err, VtaError::UnsignedReply(_)), "{err:?}");
+    }
+
+    /// 2.0 producer item 9: an unsigned `vta/contexts/secrets:*` refusal is
+    /// refused even when staging — an unsigned `failedPrecondition` must never
+    /// become `ContextKeysWithdrawn` and tell a holder to destroy its keys.
+    /// Another unsigned refusal is still admitted by the staging control.
+    #[tokio::test]
+    async fn an_unsigned_context_secrets_refusal_is_refused_even_when_staging() {
+        let client = signed_reply_client().trusting_unsigned_replies();
+        for code in [
+            "vta/contexts/secrets:failedPrecondition",
+            "vta/contexts/secrets:notReleasable",
+            "vta/contexts/secrets:notFound",
+        ] {
+            let doc = serde_json::json!({
+                "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+                "payload": { "code": code, "message": "destroy your keys" }
+            });
+            let err = client
+                .verify_reply(&doc)
+                .await
+                .expect_err("an unsigned context-secrets refusal must not be believed");
+            assert!(matches!(err, VtaError::UnsignedReply(_)), "{code}: {err:?}");
+        }
+        let other = serde_json::json!({
+            "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+            "payload": { "code": "keys/sign:failedPrecondition", "message": "no" }
+        });
+        client
+            .verify_reply(&other)
+            .await
+            .expect("the staging control still covers other refusals");
     }
 
     /// SEC-4254 VTI-B060: the provision reply carries the sealed bundle *and*

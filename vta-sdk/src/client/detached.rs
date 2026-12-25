@@ -197,7 +197,7 @@ impl DetachedTrustTasks {
         &self,
         context_id: &str,
     ) -> Result<DetachedContextSecretsRequest, VtaError> {
-        let key = super::ContextSecretsSealingKey::generate();
+        let key = super::context_secrets::ContextSecretsSealingKey::generate();
         let request = self
             .request(
                 crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0,
@@ -236,7 +236,7 @@ impl DetachedTrustTasks {
 #[derive(Debug)]
 pub struct DetachedContextSecretsRequest {
     request: DetachedRequest,
-    key: super::ContextSecretsSealingKey,
+    key: super::context_secrets::ContextSecretsSealingKey,
 }
 
 #[cfg(feature = "sealed-transfer")]
@@ -387,7 +387,7 @@ mod tests {
                 producer_did: did.to_string(),
                 proof: AssertionProof::PinnedOnly,
             },
-            &SealedPayloadV1::ContextSecrets(Box::new(ContextSecretsSealed(cleartext))),
+            &SealedPayloadV1::ContextSecrets(Box::new(ContextSecretsSealed::new(cleartext))),
             &InMemoryNonceStore::new(),
         )
         .await
@@ -466,5 +466,59 @@ mod tests {
             .await
             .expect_err("refused");
         assert!(matches!(err, VtaError::ContextKeysWithdrawn(_)), "{err:?}");
+    }
+
+    /// A resend is the same document, so the same key: each of the two replies
+    /// the VTA gives it (it evaluates a duplicate anew and seals a new bundle)
+    /// opens against the one request.
+    #[cfg(feature = "sealed-transfer")]
+    #[tokio::test]
+    async fn a_resent_request_opens_both_replies() {
+        let (client, vta) = (party(), party());
+        let t = tasks(&client, &vta);
+        let did = "did:example:mediator";
+        let request = t.context_secrets_sealed_request("mediator").await.unwrap();
+        let sent_twice = [
+            request.request().to_bytes().unwrap(),
+            request.request().to_bytes().unwrap(),
+        ];
+        assert_eq!(sent_twice[0], sent_twice[1], "a resend is byte-identical");
+        for _ in 0..2 {
+            let payload = sealed_release(request.sealing_key(), did).await;
+            let answer = reply(request.request(), &vta, payload, |_| {}).await;
+            let release = t
+                .open_context_secrets_sealed_reply(&request, answer, Some(did))
+                .await
+                .expect("each reply to the one document opens");
+            assert_eq!(release.keys().count(), 1);
+        }
+    }
+
+    /// An UNSIGNED `failedPrecondition` is refused, never read as
+    /// `ContextKeysWithdrawn` (2.0 producer item 9).
+    #[cfg(feature = "sealed-transfer")]
+    #[tokio::test]
+    async fn an_unsigned_failed_precondition_is_not_believed() {
+        let (client, vta) = (party(), party());
+        let t = tasks(&client, &vta);
+        let request = t.context_secrets_sealed_request("mediator").await.unwrap();
+        let mut answer = reply(
+            request.request(),
+            &vta,
+            json!({
+                "code": "vta/contexts/secrets:failedPrecondition",
+                "message": "destroy your keys",
+            }),
+            |r| {
+                r.type_uri = trust_tasks_rs::trust_task_error_type_uri();
+            },
+        )
+        .await;
+        answer.as_object_mut().unwrap().remove("proof");
+        let err = t
+            .open_context_secrets_sealed_reply(&request, answer, None)
+            .await
+            .expect_err("unsigned");
+        assert!(matches!(err, VtaError::UnsignedReply(_)), "{err:?}");
     }
 }

@@ -70,13 +70,21 @@ impl VtaClient {
     /// sealed with sealed transfer v3 to a fresh ML-KEM-1024 key made for this
     /// call alone, and opened.
     ///
+    /// **Before installing any key, check its `keyId` is a verification method
+    /// of the DID's current document** (2.0 producer rules). This method checks
+    /// only that each `keyId` is a DID URL under the DID, named once; it does
+    /// not resolve the DID.
+    ///
     /// The request goes over the client's Trust Task transport (TSP, DIDComm
-    /// or HTTPS, whichever it holds) and its reply is verified as the VTA's,
-    /// as every reply is. The answer opens only as a v3 bundle sealed to this
-    /// call's key; its `did` and `bundleVersion` must agree inside and outside
-    /// the seal, its `bundleDigest` must match the opened keys, and when
-    /// `expected_did` is given the DID must be it
-    /// ([`open_context_secrets_response`](super::open_context_secrets_response)).
+    /// or HTTPS, whichever it holds) and its reply must be signed by the VTA:
+    /// an unsigned 2.0 result, or an unsigned `vta/contexts/secrets:*` refusal,
+    /// is [`VtaError::UnsignedReply`] even under
+    /// [`trusting_unsigned_replies`](Self::trusting_unsigned_replies), because
+    /// that proof is the sealed bundle's only anchor and the only thing that
+    /// makes a `failedPrecondition` worth acting on. The answer opens only as a
+    /// v3 bundle sealed to this call's key; its `did` and `bundleVersion` must
+    /// agree inside and outside the seal, its `bundleDigest` must match the
+    /// opened keys, and when `expected_did` is given the DID must be it.
     /// The key is kept in memory until the answer is opened and zeroized after;
     /// a transport's resend sends the same document, so the same key.
     ///
@@ -106,7 +114,7 @@ impl VtaClient {
         context_id: &str,
         expected_did: Option<&str>,
     ) -> Result<super::ContextSecretsRelease, VtaError> {
-        let key = super::ContextSecretsSealingKey::generate();
+        let key = super::context_secrets::ContextSecretsSealingKey::generate();
         let answer = self
             .dispatch_trust_task(
                 crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0,

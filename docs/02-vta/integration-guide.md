@@ -407,6 +407,10 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 
 From the SDK (features `client` and `sealed-transfer`):
 
+> **Check every `keyId` against the DID's current document before installing
+> the key.** The SDK checks only that each `keyId` is a DID URL under the DID,
+> named once; it does not resolve the DID.
+
 ```rust,ignore
 use vta_sdk::client::ReleasedKeyState;
 use vta_sdk::error::VtaError;
@@ -416,7 +420,8 @@ match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
     Ok(release) if release.is_empty() => {}
     Ok(release) => {
         for key in release.keys() {
-            match key.state {
+            // key.key_id() checked against the DID's current document first.
+            match key.state() {
                 ReleasedKeyState::Active => { /* sign and decrypt */ }
                 ReleasedKeyState::Staged => { /* decrypt only, until told to switch */ }
                 ReleasedKeyState::Retiring { hold_until } => {
@@ -437,16 +442,18 @@ match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
 Each call makes a fresh ML-KEM-1024 key pair, names its encapsulation key as
 `sealingKey`, keeps the decapsulation key in memory only until the answer is
 opened (zeroized after), and sends the request over the client's own transport
-(TSP, DIDComm, or HTTPS for a `key-export` holder). The reply is verified as
-the VTA's like every reply. The answer opens only as one sealed transfer v3
+(TSP, DIDComm, or HTTPS for a `key-export` holder). The reply must carry the
+VTA's proof: an unsigned 2.0 result, or an unsigned `vta/contexts/secrets:*`
+refusal, is `VtaError::UnsignedReply` even under `trusting_unsigned_replies`,
+since that proof is the sealed bundle's only anchor and the only thing that
+makes a `failedPrecondition` worth acting on. The answer opens only as one sealed transfer v3
 bundle to that key: a v2 or v1 bundle, or one sealed to another key, is
 refused unopened. The SDK then refuses the whole bundle, installing nothing,
 unless its `did` and `bundleVersion` equal the response's, the DID is the one
 you name (pass `None` only when you do not know it yet), `bundleDigest` is the
 SHA-256 of the RFC 8785 form of the opened `secrets`, every `keyId` is a DID
-URL under the DID, and `holdUntil` is on exactly the `retiring` keys. Check
-each `keyId` against the DID's current document before you install it: the SDK
-does not resolve the DID. `notFound` arrives as `VtaError::NotFound`,
+URL under the DID named once, and `holdUntil` is on exactly the `retiring`
+keys. `notFound` arrives as `VtaError::NotFound`,
 `permissionDenied` as `VtaError::Forbidden`, and `sealingKeyInvalid` and
 `responseTooLarge` as `VtaError::Rejected` with their code. A transport's
 resend carries the same document, so the same key; never wrap the call in a

@@ -160,7 +160,13 @@ request, over the client's own Trust Task transport, and opens the answer only
 as a sealed transfer v3 bundle to that key (a v2 or v1 bundle, or one sealed to
 another key, is refused). The bundle must agree with the signed response
 (`did`, `bundleVersion`, `bundleDigest`), and with the DID you expect when you
-name one:
+name one. The VTA's proof on that response is required: an unsigned result, or
+an unsigned `vta/contexts/secrets:*` refusal, is refused even under
+`trusting_unsigned_replies`.
+
+> **Check every `keyId` against the DID's current document before installing
+> the key.** The SDK checks only that each `keyId` is a DID URL under the DID,
+> named once; it does not resolve the DID.
 
 ```rust,ignore
 use vta_sdk::client::ReleasedKeyState;
@@ -169,7 +175,8 @@ match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
     Ok(release) if release.is_empty() => { /* nothing releasable yet: not an error */ }
     Ok(release) => {
         for key in release.keys() {
-            match key.state {
+            // key.key_id() checked against the DID's current document first.
+            match key.state() {
                 ReleasedKeyState::Active => { /* sign and decrypt */ }
                 ReleasedKeyState::Staged => { /* decrypt only, until told to switch */ }
                 ReleasedKeyState::Retiring { hold_until } => { /* decrypt only; destroy at hold_until */ }
