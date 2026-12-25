@@ -422,6 +422,28 @@ impl VtaClient {
         .await
     }
 
+    /// Remove an entry with `acl/revoke/0.4`, stating what becomes of the
+    /// entries and grants it wrote (VTI-ACL-076): transferred to an adopting
+    /// administrator where it could write them, or suspended. `compromised`
+    /// suspends every dependant whatever is stated. A VTA refuses a removal
+    /// that states no disposition when the entry has dependants
+    /// (`acl/revoke:dispositionRequired`).
+    #[cfg(feature = "specs-core")]
+    pub async fn revoke_acl_entry(
+        &self,
+        did: &str,
+        disposition: Option<&acl_management::revoke::RevokeDisposition>,
+        compromised: bool,
+        reason: Option<&str>,
+    ) -> Result<acl_management::revoke::RevokeEntryResult, VtaError> {
+        self.rpc_tt(
+            crate::trust_tasks::TASK_ACL_REVOKE_0_4,
+            acl_management::revoke::revoke_entry_payload(did, disposition, compromised, reason),
+            30,
+        )
+        .await
+    }
+
     /// Atomic self-service key rotation: move the caller's own ACL entry onto
     /// the DID proven by `req.presentation` (a VP-JWT). Returns the new entry.
     ///

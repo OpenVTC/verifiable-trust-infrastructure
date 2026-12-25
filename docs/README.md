@@ -334,6 +334,9 @@ area they cover:
   qualifiers.
 - **[ACL scope semantics](05-design-notes/acl-scope-semantics.md)** —
   the *act* vs *confer* axis on an ACL entry.
+- **[When a writer departs](05-design-notes/acl-writer-departure.md)** —
+  transferring or suspending what a revoked, lapsed or withdrawn
+  administrator wrote (VTI-ACL-074 – 079).
 - **[Retry and idempotency](05-design-notes/retry-and-idempotency.md)** —
   which layer owns retry, and the `idempotencyKey` contract.
 - **[vta-service decomposition](05-design-notes/vta-service-decomposition.md)** —

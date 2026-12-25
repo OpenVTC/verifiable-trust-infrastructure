@@ -292,6 +292,7 @@ fn split_entry(doc: &TrustTask<Value>) -> Result<(WireEntry, PurposeScope), Trus
 }
 
 /// Handler for `acl/list/0.4`.
+#[allow(deprecated)] // 0.4, superseded by 0.6 (not yet served: it needs AclEntry 0.5 delegations), still served
 pub(super) async fn handle_list(
     state: &AppState,
     auth: &AuthClaims,
@@ -365,6 +366,7 @@ pub(super) async fn handle_create(
 }
 
 /// Handler for `acl/show/0.3`.
+#[allow(deprecated)] // 0.3, superseded by 0.5, still served
 pub(super) async fn handle_get(
     state: &AppState,
     auth: &AuthClaims,
@@ -461,6 +463,7 @@ pub(super) async fn handle_change_role(
 }
 
 /// Handler for `acl/revoke/0.3`.
+#[allow(deprecated)] // 0.3, superseded by 0.4, still served
 pub(super) async fn handle_delete(
     state: &AppState,
     auth: &AuthClaims,
@@ -490,6 +493,341 @@ pub(super) async fn handle_delete(
     )
     .await;
     typed_response::<revoke_spec::Response>(&doc, body, revoke_codes())
+}
+
+// ─── When a writer departs (VTI-ACL-074 – 079) ─────────────────────────────
+
+/// Handler for `acl/revoke/0.4`: a removal states its dependants'
+/// disposition; a narrowing is `acl/revoke/0.3`'s, answered in AclEntry 0.5.
+pub(super) async fn handle_revoke_v0_4(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use vti_specs::acl::revoke::v0_4 as spec;
+    if let Err(e) = auth.require_manage() {
+        return app_error_to_reject(&doc, e);
+    }
+    let req = match parse_payload::<spec::Payload>(&doc) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let subject = req.subject.as_str().to_string();
+    let reason = req.reason.as_ref().map(|r| r.to_string());
+    let revocation = doc
+        .payload
+        .get("revocation")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let code = |c: DeclaredErrorCode, m: String, d: Option<Value>| {
+        reject_with_code(&doc, extended(c), m, d)
+    };
+    // `subjectNotPresent`, as 0.3 answers it: an entry the caller cannot read
+    // is not present to it.
+    match operations::acl_v0_3::show(&state.acl_ks, auth, &subject, TRANSPORT_TRUST_TASK).await {
+        Ok(v) if v.get("entry").is_some_and(Value::is_null) => {
+            // Suspended entries are hidden from 0.3's show; look for one.
+            let present = crate::acl::get_acl_entry(&state.acl_ks, &subject)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|e| crate::acl::is_acl_entry_auditable(auth, &e));
+            if !present {
+                return code(
+                    spec::error_codes::SUBJECT_NOT_PRESENT,
+                    format!("{subject} has no entry here"),
+                    None,
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(e) => return refuse(&doc, e, revoke_codes()),
+    }
+    match revocation.get("kind").and_then(Value::as_str) {
+        Some("entry") => {
+            let compromised = revocation
+                .get("compromised")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let disposition = match revocation.get("disposition") {
+                None => operations::acl::Disposition::Unstated,
+                Some(d) => match d.get("kind").and_then(Value::as_str) {
+                    Some("suspend") => operations::acl::Disposition::Suspend,
+                    Some("adopt") => match d.get("adopter").and_then(Value::as_str) {
+                        Some(a) => operations::acl::Disposition::Adopt(a.to_string()),
+                        None => operations::acl::Disposition::Unstated,
+                    },
+                    _ => operations::acl::Disposition::Unstated,
+                },
+            };
+            let writer = operations::acl_v0_3::AttestationGrantWriter::from_state(state).await;
+            match operations::acl_departure::revoke_removal(
+                &state.acl_ks,
+                &state.audit_sink,
+                auth,
+                &writer,
+                &subject,
+                disposition,
+                compromised,
+                reason,
+                TRANSPORT_TRUST_TASK,
+            )
+            .await
+            {
+                Ok(body) => match serde_json::from_value::<spec::Response>(body) {
+                    Ok(r) => success_response(&doc, r),
+                    Err(e) => reject_with(
+                        &doc,
+                        RejectReason::InternalError {
+                            reason: format!("ACL response does not match its schema: {e}"),
+                        },
+                    ),
+                },
+                Err(operations::acl::RevokeError::DispositionRequired { count }) => code(
+                    spec::error_codes::DISPOSITION_REQUIRED,
+                    format!(
+                        "{subject} stands behind {count} dependant(s); name an adopting \
+                         administrator or state suspension"
+                    ),
+                    Some(json!({ "dependantCount": count })),
+                ),
+                Err(operations::acl::RevokeError::AdopterNotEntry(why)) => {
+                    code(spec::error_codes::ADOPTER_NOT_ENTRY, why, None)
+                }
+                Err(operations::acl::RevokeError::App(AppError::NotFound(m))) => {
+                    code(spec::error_codes::SUBJECT_NOT_PRESENT, m, None)
+                }
+                Err(operations::acl::RevokeError::App(e)) => app_error_to_reject(&doc, e),
+            }
+        }
+        Some("act") => {
+            let revocation: Revocation = match member(&doc, "revocation") {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            let body = operations::acl_v0_3::revoke(
+                &state.acl_ks,
+                &state.audit_sink,
+                &state.contexts_ks,
+                auth,
+                &subject,
+                revocation,
+                reason,
+                TRANSPORT_TRUST_TASK,
+            )
+            .await;
+            let body = match body {
+                Ok(_) => match operations::acl_departure::show(&state.acl_ks, auth, &subject).await
+                {
+                    Ok(entry) => Ok(json!({ "entry": entry })),
+                    Err(e) => Err(V03Error::App(e)),
+                },
+                Err(e) => Err(e),
+            };
+            let codes = Codes {
+                invalid_act_scope: Some(spec::error_codes::INVALID_ACT_SCOPE),
+                not_found: Some(spec::error_codes::SUBJECT_NOT_PRESENT),
+                not_narrowing: Some(spec::error_codes::NOT_NARROWING),
+                ..Codes::default()
+            };
+            typed_response::<spec::Response>(&doc, body, codes)
+        }
+        _ => reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "`revocation.kind` is `entry` or `act`".into(),
+            },
+        ),
+    }
+}
+
+/// Handler for `acl/show/0.5`.
+pub(super) async fn handle_show_v0_5(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use vti_specs::acl::show::v0_5 as spec;
+    let req = match parse_payload::<spec::Payload>(&doc) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let body = operations::acl_departure::show(&state.acl_ks, auth, req.subject.as_str())
+        .await
+        .map(|entry| json!({ "entry": entry }))
+        .map_err(V03Error::App);
+    typed_response::<spec::Response>(&doc, body, Codes::default())
+}
+
+fn suspended_refusal(
+    doc: &TrustTask<Value>,
+    e: operations::acl_departure::SuspendedError,
+) -> TrustTaskOutcome {
+    use operations::acl_departure::SuspendedError as E;
+    use vti_specs::acl::suspended::{list::v0_1 as list, re_establish::v0_1 as re};
+    let code = |c: DeclaredErrorCode, m: String, d: Option<Value>| {
+        reject_with_code(doc, extended(c), m, d)
+    };
+    match e {
+        E::CursorMismatch => code(
+            list::error_codes::CURSOR_MISMATCH,
+            "the cursor was minted under other filters".into(),
+            None,
+        ),
+        E::NotFound => code(
+            re::error_codes::NOT_FOUND,
+            "no suspended dependant matching this request is within your act scope".into(),
+            None,
+        ),
+        E::AdopterIneligible(m) => code(re::error_codes::ADOPTER_INELIGIBLE, m, None),
+        E::DependantExpired => code(
+            re::error_codes::DEPENDANT_EXPIRED,
+            "the dependant has passed its own expiry; write it anew".into(),
+            None,
+        ),
+        E::SubjectRevoked => code(
+            re::error_codes::SUBJECT_REVOKED,
+            "the dependant's subject holds a revocation record overlapping its reach \
+             (VTI-ACL-086)"
+                .into(),
+            None,
+        ),
+        E::VersionConflict { expected, current } => code(
+            re::error_codes::VERSION_CONFLICT,
+            format!("expected version {expected}, found {current}"),
+            Some(json!({ "expectedVersion": expected, "currentVersion": current })),
+        ),
+        E::App(e) => app_error_to_reject(doc, e),
+    }
+}
+
+/// Handler for `acl/suspended/list/0.1` (VTI-ACL-078).
+pub(super) async fn handle_suspended_list(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use vti_specs::acl::suspended::list::v0_1 as spec;
+    if let Err(resp) = parse_payload::<spec::Payload>(&doc) {
+        return resp;
+    }
+    let p = &doc.payload;
+    let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+    let withdraw_before = match s("withdrawBefore") {
+        None => None,
+        Some(t) => match affinidi_time::parse_rfc3339(&t) {
+            Ok(t) => Some(u64::try_from(crate::clock::unix_secs(t)).unwrap_or(0)),
+            Err(e) => {
+                return reject_with(
+                    &doc,
+                    RejectReason::MalformedRequest {
+                        reason: format!("`withdrawBefore`: {e}"),
+                    },
+                );
+            }
+        },
+    };
+    let q = operations::acl_departure::SuspendedQuery {
+        departed: s("departed"),
+        kind: s("kind"),
+        withdraw_before,
+        cursor: s("cursor"),
+        limit: p
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|l| usize::try_from(l).ok()),
+    };
+    match operations::acl_departure::list_suspended(&state.acl_ks, auth, &q).await {
+        Ok(body) => match serde_json::from_value::<spec::Response>(body) {
+            Ok(r) => success_response(&doc, r),
+            Err(e) => reject_with(
+                &doc,
+                RejectReason::InternalError {
+                    reason: format!("ACL response does not match its schema: {e}"),
+                },
+            ),
+        },
+        Err(e) => suspended_refusal(&doc, e),
+    }
+}
+
+/// Handler for `acl/suspended/re-establish/0.1` (VTI-ACL-077).
+pub(super) async fn handle_suspended_reestablish(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use vti_specs::acl::suspended::re_establish::v0_1 as spec;
+    if let Err(e) = auth.require_manage() {
+        return app_error_to_reject(&doc, e);
+    }
+    if let Err(resp) = parse_payload::<spec::Payload>(&doc) {
+        return resp;
+    }
+    let p = &doc.payload;
+    let dependant: crate::acl::Dependant = match p.get("dependant").cloned().map(|d| {
+        let kind = d.get("kind").cloned().unwrap_or(Value::Null);
+        serde_json::from_value::<crate::acl::DependantKind>(kind).map(|kind| (kind, d))
+    }) {
+        Some(Ok((kind, d))) => {
+            let subject = d.get("subject").and_then(Value::as_str).map(str::to_string);
+            let resource = d
+                .get("resource")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            match (kind, subject, resource) {
+                (crate::acl::DependantKind::Entry, Some(s), _) => crate::acl::Dependant::entry(s),
+                (crate::acl::DependantKind::Grant, Some(s), Some(r)) => {
+                    crate::acl::Dependant::grant(s, r)
+                }
+                (crate::acl::DependantKind::CreatorRecord, _, Some(r)) => {
+                    crate::acl::Dependant::creator_record(r)
+                }
+                _ => {
+                    return suspended_refusal(
+                        &doc,
+                        operations::acl_departure::SuspendedError::NotFound,
+                    );
+                }
+            }
+        }
+        // A kind this VTA keeps none of (appointment, groupBinding,
+        // ownerRecord): nothing of it is suspended here.
+        _ => {
+            return suspended_refusal(&doc, operations::acl_departure::SuspendedError::NotFound);
+        }
+    };
+    let departed = p
+        .get("departed")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let expected = p.get("expectedVersion").and_then(Value::as_u64);
+    let reason = p.get("reason").and_then(Value::as_str);
+    let writer = operations::acl_v0_3::AttestationGrantWriter::from_state(state).await;
+    match operations::acl_departure::reestablish(
+        &state.acl_ks,
+        &state.audit_sink,
+        auth,
+        &writer,
+        &dependant,
+        departed,
+        expected,
+        reason,
+        TRANSPORT_TRUST_TASK,
+    )
+    .await
+    {
+        Ok(body) => match serde_json::from_value::<spec::Response>(body) {
+            Ok(r) => success_response(&doc, r),
+            Err(e) => reject_with(
+                &doc,
+                RejectReason::InternalError {
+                    reason: format!("ACL response does not match its schema: {e}"),
+                },
+            ),
+        },
+        Err(e) => suspended_refusal(&doc, e),
+    }
 }
 
 /// Handler for the canonical `acl/swap-key/0.1` Trust Task — self-service

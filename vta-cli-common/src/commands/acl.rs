@@ -907,6 +907,7 @@ pub async fn cmd_acl_delete(
     client: &VtaClient,
     did: &str,
     reason: Option<&str>,
+    disposition: Option<vta_sdk::protocols::acl_management::revoke::RevokeDisposition>,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // What is about to go, so the confirmation is about a thing, not a string.
@@ -930,13 +931,68 @@ pub async fn cmd_acl_delete(
     if !crate::confirm::confirm_or_cancel(&format!("delete the ACL entry for {did}"), yes)? {
         return Ok(());
     }
-    client.delete_acl_with_reason(did, reason).await?;
+    // With a disposition, `acl/revoke/0.4`, which says what becomes of the
+    // entries and grants it wrote (VTI-ACL-076); without one, `acl/revoke/0.3`,
+    // which a VTA refuses for an entry that has any.
+    let Some(disposition) = disposition else {
+        client
+            .delete_acl_with_reason(did, reason)
+            .await
+            .map_err(name_the_disposition_flags)?;
+        if crate::render::is_json_output() {
+            crate::render::print_json(&serde_json::json!({ "ok": true, "deleted": did }))?;
+        } else {
+            println!("ACL entry deleted: {did}");
+        }
+        return Ok(());
+    };
+    let result = serde_json::to_value(
+        client
+            .revoke_acl_entry(did, Some(&disposition), false, reason)
+            .await?,
+    )?;
+    let dependants = result["dependants"].as_array().cloned().unwrap_or_default();
     if crate::render::is_json_output() {
-        crate::render::print_json(&serde_json::json!({ "ok": true, "deleted": did }))?;
+        crate::render::print_json(&serde_json::json!({
+            "ok": true,
+            "deleted": did,
+            "adopter": result.get("adopter"),
+            "dependants": dependants,
+        }))?;
     } else {
         println!("ACL entry deleted: {did}");
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or("-").to_string();
+        for d in &dependants {
+            let dep = &d["dependant"];
+            println!(
+                "  {} {}{}: {}",
+                text(&dep["kind"]),
+                text(&dep["subject"]),
+                dep["resource"]
+                    .as_str()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default(),
+                text(&d["outcome"])
+            );
+        }
     }
     Ok(())
+}
+
+/// A refusal of a removal that stated no disposition, with the flags that
+/// state one.
+fn name_the_disposition_flags(e: vta_sdk::error::VtaError) -> Box<dyn std::error::Error> {
+    let text = e.to_string();
+    if text.contains("dispositionRequired") {
+        format!(
+            "{text}\nThis entry wrote other entries or grants; say what becomes of them with \
+             --adopt <ADMIN-DID> (transfer to that administrator, acl/revoke/0.4) or \
+             --suspend-dependants."
+        )
+        .into()
+    } else {
+        Box::new(e)
+    }
 }
 
 #[cfg(test)]

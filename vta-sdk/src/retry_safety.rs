@@ -145,6 +145,13 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_ACL_UPDATE_0_3, RetrySafe),
     (trust_tasks::TASK_ACL_CHANGE_ROLE_0_3, RetrySafe),
     (trust_tasks::TASK_ACL_REVOKE_0_3, RetrySafe),
+    // A repeat finds no entry (`subjectNotPresent`) and moves or suspends no
+    // dependant again (the spec's retry class `harmless`).
+    (trust_tasks::TASK_ACL_REVOKE_0_4, RetrySafe),
+    (trust_tasks::TASK_ACL_SHOW_0_5, ReadOnly),
+    (trust_tasks::TASK_ACL_SUSPENDED_LIST_0_1, ReadOnly),
+    // A repeat finds no suspended dependant (`notFound`) and changes nothing.
+    (trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1, RetrySafe),
     // Swap deletes the current subject's entry as it creates the new one. A lost
     // reply strands the caller: old entry gone, new one unknown to them. This is
     // remediation-plan F6 seen from the wire.

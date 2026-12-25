@@ -796,6 +796,10 @@ const MUTATING_VERBS: &[&str] = &[
     "promote",
     // `persona/profile/reinstate`: makes a face wearable; binds nothing.
     "reinstate",
+    // `acl/suspended/re-establish`: lets a suspended dependant of a departed
+    // writer confer again under an eligible re-establisher (VTI-ACL-077). It
+    // restores what the entry held and removes nothing.
+    "re-establish",
     // Mints a KeyPackage and retains its private half. Consequential, but
     // what it emits is public by construction — hence Mutating rather than
     // Sensitive, unlike its siblings `welcome` and `open`.

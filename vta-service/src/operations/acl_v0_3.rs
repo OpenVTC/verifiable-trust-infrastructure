@@ -930,9 +930,11 @@ pub async fn show(
     channel: &str,
 ) -> Result<Value, V03Error> {
     auth.require_manage()?;
+    // A suspended entry is answered as one that does not exist: AclEntry 0.3
+    // cannot say why it confers nothing (`acl/_shared/0.5` CONVENTIONS §16).
     let entry = get_acl_entry(acl_ks, subject)
         .await?
-        .filter(|e| is_acl_entry_auditable(auth, e));
+        .filter(|e| is_acl_entry_auditable(auth, e) && !e.is_suspended());
     tracing::info!(channel, did = %subject, found = entry.is_some(), "ACL entry shown");
     Ok(serde_json::json!({ "entry": entry.as_ref().map(render_json) }))
 }
@@ -1052,6 +1054,11 @@ pub async fn list(
         .await?
         .into_iter()
         .filter(|e| is_acl_entry_auditable(auth, e))
+        // AclEntry 0.3 cannot say why a suspended entry confers nothing, so it
+        // is not rendered to a 0.3 client as though it were in force
+        // (`acl/_shared/0.5` CONVENTIONS §16): `acl/suspended/list/0.1` and
+        // `acl/show/0.5` show it.
+        .filter(|e| !e.is_suspended())
         .filter(|e| match &role {
             None => true,
             Some(None) => false,

@@ -343,6 +343,9 @@ pub(crate) fn never_exercisable(
             entry.created_at, b.entry_created_at
         ));
     }
+    if entry.is_suspended() {
+        return Some("the holder's bootstrap entry is suspended (VTI-ACL-075)".into());
+    }
     if entry.is_expired(now) {
         return Some("the holder's bootstrap entry has lapsed".into());
     }

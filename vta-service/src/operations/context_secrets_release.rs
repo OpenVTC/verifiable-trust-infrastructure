@@ -687,6 +687,20 @@ pub async fn authorize(
     if entry.expires_at.is_some_and(|at| at <= now_secs()) {
         return Err(refusal.deny("entry-expired", None).await);
     }
+    // A suspended entry confers nothing until an administrator re-establishes
+    // it (VTI-ACL-075 item 2), this capability included: its holder-of-record
+    // rows stay, since the grant is not removed, but nothing is released.
+    if entry.is_suspended() {
+        return Err(refusal.deny("entry-suspended", None).await);
+    }
+    // Nor while the entry that wrote it has departed and the departure is not
+    // yet swept (VTI-ACL-075). A writer that cannot be read refuses too.
+    if !matches!(
+        vti_common::acl::writer_departed(deps.acl_ks, &entry, now_secs()).await,
+        Ok(false)
+    ) {
+        return Err(refusal.deny("writer-departed", None).await);
+    }
     if !refusal.holds {
         return Err(refusal.deny("capability-not-held", None).await);
     }

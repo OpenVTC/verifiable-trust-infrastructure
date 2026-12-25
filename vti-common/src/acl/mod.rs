@@ -524,6 +524,12 @@ pub struct AttestationGrant {
     /// writer's subject enrolled again later can never bind it (VTI-ACL-112).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writer_unbound: bool,
+    /// Set while the grant is suspended because its writer departed and no
+    /// adopting entry took it over (VTI-ACL-075 item 2): it is never honoured
+    /// until it is re-established ([`reestablish_if_unchanged`]), and it is
+    /// withdrawn at its deadline (VTI-ACL-078).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<Suspension>,
 }
 
 impl AttestationGrant {
@@ -536,6 +542,7 @@ impl AttestationGrant {
             granted_at: crate::auth::session::now_epoch(),
             writer_entry: None,
             writer_unbound: true,
+            suspension: None,
         }
     }
 
@@ -568,6 +575,7 @@ impl AttestationGrant {
             granted_at,
             writer_entry: None,
             writer_unbound: false,
+            suspension: None,
         }
     }
 }
@@ -1312,6 +1320,31 @@ pub struct AclEntry {
     /// until the boot migration ([`bind_attestation_grant_writers`]) assigns it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
+    /// The [`Self::entry_id`] of the entry that wrote this one (VTI-ACL-074):
+    /// the record by which the dependants of any entry are found when it
+    /// departs. A rotation keeps the writing entry's `entryId`, so the record
+    /// follows it; only a transfer or a re-establishment (VTI-ACL-075,
+    /// VTI-ACL-077) changes it, never an amendment by another writer.
+    ///
+    /// `None` where no stored entry wrote it: the first administrator, an
+    /// entry written offline, and a row written before writers were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_entry: Option<String>,
+    /// The subject [`Self::writer_entry`] had when it last became this
+    /// entry's writer: where the writer is looked for first at each use
+    /// ([`writer_departed`]). A hint only — the writer is identified by its
+    /// entry id, and found by a scan once it has rotated away from this
+    /// subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_subject: Option<String>,
+    /// Set while the entry is suspended because its writer departed and no
+    /// adopting entry took it over (VTI-ACL-075 item 2). A suspended entry
+    /// confers **no authority on any axis** ([`Self::confers_authority`]) until
+    /// it is re-established, and it is withdrawn at its deadline
+    /// (VTI-ACL-077, VTI-ACL-078). Set and cleared only by
+    /// [`depart_acl_entry_if_unchanged`] and [`reestablish_if_unchanged`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<Suspension>,
 }
 
 /// A fresh, never-reused [`AclEntry::entry_id`].
@@ -1352,6 +1385,9 @@ impl AclEntry {
             presentation_lifetime_secs: None,
             attestation_grants: Vec::new(),
             entry_id: Some(new_entry_id()),
+            writer_entry: None,
+            writer_subject: None,
+            suspension: None,
         }
     }
 
@@ -1540,6 +1576,27 @@ impl AclEntry {
         past_expiry || self.is_past_claim_by(now_unix)
     }
 
+    /// Whether this entry is suspended because its writer departed
+    /// (VTI-ACL-075 item 2).
+    pub fn is_suspended(&self) -> bool {
+        self.suspension.is_some()
+    }
+
+    /// Whether this entry confers any authority at `now_unix`: it is neither
+    /// expired (VTI-ACL-004) nor suspended (VTI-ACL-075). Every authorization
+    /// decision that reads a stored entry asks this, never [`Self::is_expired`]
+    /// alone.
+    pub fn confers_authority(&self, now_unix: u64) -> bool {
+        !self.is_expired(now_unix) && !self.is_suspended()
+    }
+
+    /// Record `writer` as the entry that wrote this one (VTI-ACL-074).
+    pub fn written_by(mut self, writer: &AclEntry) -> Self {
+        self.writer_entry = writer.entry_id.clone();
+        self.writer_subject = writer.entry_id.as_ref().map(|_| writer.did.clone());
+        self
+    }
+
     /// Strong validator string suitable for the `ETag` response
     /// header and the `If-Match` precondition on subsequent
     /// updates. Combines the DID and the version so a moving
@@ -1564,8 +1621,16 @@ fn acl_key(did: &str) -> String {
     format!("acl:{did}")
 }
 
+mod departure;
 mod revocation;
 mod secrets_holder;
+pub use departure::{
+    DEPARTURE_EVENT_PREFIX, Departure, DepartureEvent, DepartureEventKind, DepartureKind,
+    Dependant, DependantKind, DependantOutcome, Outcome, REVIEW_PERIOD_SECS, Reestablish,
+    Suspension, SuspensionCause, Target, acl_dependants_of, clear_departure_event,
+    depart_acl_entry_if_unchanged, entry_stands, list_departure_events, reestablish_if_unchanged,
+    withdraw_after, withdraw_due_grants_if_unchanged, writer_departed,
+};
 pub use revocation::{
     REVOCATION_PREFIX, Reach, RevocationEvent, RevocationRecord, get_revocation_record,
     get_revocation_record_with_bytes, lift_revocation_record_if_unchanged, list_revocation_records,
@@ -2491,6 +2556,23 @@ fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
+/// The refusal of an entry whose writer has departed and whose departure has
+/// not yet been swept (VTI-ACL-075): it confers nothing meanwhile.
+pub fn writer_gone(did: &str) -> AppError {
+    AppError::Forbidden(format!(
+        "ACL entry not in force: {did} — the entry that wrote it has lapsed or is gone, and it \
+         confers nothing until an administrator re-establishes it (VTI-ACL-075)"
+    ))
+}
+
+/// The refusal of a suspended entry (VTI-ACL-075 item 2).
+pub fn suspended(did: &str) -> AppError {
+    AppError::Forbidden(format!(
+        "ACL entry suspended: {did} — the entry that wrote it departed, and it confers nothing \
+         until an administrator who could write it re-establishes it (VTI-ACL-075, VTI-ACL-077)"
+    ))
+}
+
 /// Check whether a DID is in the ACL and return its role.
 ///
 /// Returns `Forbidden` if the DID is not found or if its entry has expired.
@@ -2499,6 +2581,8 @@ pub async fn check_acl(acl: &KeyspaceHandle, did: &str) -> Result<Role, AppError
         Some(entry) if entry.is_expired(now_epoch()) => {
             Err(AppError::Forbidden(format!("ACL entry expired: {did}")))
         }
+        Some(entry) if entry.is_suspended() => Err(suspended(did)),
+        Some(entry) if writer_departed(acl, &entry, now_epoch()).await? => Err(writer_gone(did)),
         Some(entry) => Ok(entry.role),
         None => Err(AppError::Forbidden(format!("DID not in ACL: {did}"))),
     }
@@ -2528,6 +2612,8 @@ pub async fn check_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<AclEntry
         Some(entry) if entry.is_expired(now_epoch()) => {
             Err(AppError::Forbidden(format!("ACL entry expired: {did}")))
         }
+        Some(entry) if entry.is_suspended() => Err(suspended(did)),
+        Some(entry) if writer_departed(acl, &entry, now_epoch()).await? => Err(writer_gone(did)),
         Some(entry) => Ok(entry),
         None => Err(AppError::Forbidden(format!("DID not in ACL: {did}"))),
     }

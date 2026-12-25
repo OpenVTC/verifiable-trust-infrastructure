@@ -759,15 +759,15 @@ pub(crate) async fn management_candidates_in(
     let entries = crate::acl::list_acl_entries(acl_ks)
         .await
         .map_err(|e| HcpError::Internal(format!("acl: {e}")))?;
-    let mut candidates: Vec<Vid> = entries
-        .into_iter()
-        .filter(|e| {
-            e.role == crate::acl::Role::Admin
-                && e.act_scope().is_unrestricted()
-                && !e.is_expired(now)
-        })
-        .map(|e| Vid::new(e.did))
-        .collect();
+    let mut candidates: Vec<Vid> = Vec::new();
+    for e in entries {
+        if e.role == crate::acl::Role::Admin
+            && e.act_scope().is_unrestricted()
+            && vti_common::acl::entry_stands(acl_ks, &e, now).await
+        {
+            candidates.push(Vid::new(e.did));
+        }
+    }
     candidates.sort();
     candidates.dedup();
     Ok(candidates)
