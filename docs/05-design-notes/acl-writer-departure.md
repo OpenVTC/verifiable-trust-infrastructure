@@ -15,6 +15,7 @@ suspended, in the same atomic write that removes the departing entry.
 | Field | Where | Meaning |
 |---|---|---|
 | `writer_entry` | `AclEntry`, `AttestationGrant` | The `entryId` of the entry that wrote it. Absent for the first administrator, an offline (`vta acl`) write and rows written before this was recorded. |
+| `writer_subject` | `AclEntry` | The writer's subject when it became the writer: where the writer is looked for first at each use (a grant uses `granted_by`). A hint; the writer is found by `entryId` once it has rotated away. |
 | `suspension` | `AclEntry`, `AttestationGrant` | `{departed, departed_entry, cause, suspended_at, withdraw_after}` while suspended. |
 | `acl-departure:<uuid>` | ACL keyspace | One row per transfer, suspension, re-establishment and withdrawal, written in the same batch and moved into the audit log (`acl.dependant.{transfer,suspend,reestablish,withdraw}`) by the storage pass or the request that made it. |
 
@@ -27,11 +28,25 @@ entry wrote, and a subject removed and enrolled again is a new writer.
 | Path | Code | Disposition |
 |---|---|---|
 | `acl/revoke/0.4` `{kind: entry}` | `operations::acl::revoke_entry` | Stated: `adopt` (with `adopter`) or `suspend`; `compromised: true` suspends all. No disposition with dependants: `dispositionRequired`. |
-| `acl/revoke/0.3`, REST delete, `pnm acl delete` | `delete_acl` → `revoke_entry` | Cannot state one: refused with `dispositionRequired` (a `Conflict`) when the entry has dependants. |
+| `pnm acl delete --adopt <DID>` / `--suspend-dependants` | SDK `revoke_acl_entry` → `acl/revoke/0.4` | Stated by the flag. |
+| `acl/revoke/0.3`, REST delete, `pnm acl delete` with neither flag | `delete_acl` → `revoke_entry` | Cannot state one: refused with `dispositionRequired` (a `Conflict`) when the entry has dependants; the refusal names `acl/revoke/0.4` and the pnm flags. |
 | `vta acl delete` (offline) | `acl_cli::run_acl_delete` | `--suspend-dependants` required when there are dependants. |
 | Lapse at `expiresAt` / `claimBy` | `vta_sweepers::acl_sweeper::sweep_expired` | Suspend all (`expired` / `claimLapsed`). |
 | Withdrawal of a suspended entry past `withdraw_after` | same | Remove it (no revocation record) and suspend its own dependants (`withdrawn`): the cascade. |
 | Withdrawal of a suspended grant past its deadline | same | Removed from its carrier. |
+| A context's deletion taking an entry's last context | `contexts::drop_context_from_entry` → `acl::remove_entry_departing` | Suspend all (`revoked`); no revocation record. |
+| A deleted `did:webvh`'s cascade | `did_webvh::delete_did_webvh_with` → `remove_entry_departing` | Suspend all (`revoked`). |
+| A provisioning admin rollover retiring the ephemeral entry | `provision_integration::retire_ephemeral_after_rollover` → `remove_entry_departing` | Transfer to the admin entry where it could write them, suspend the rest. |
+
+The rollbacks of an entry written moments before (`routes/bootstrap.rs`'s
+lost carve-out race, `bootstrap_cli`'s and `vta acl create`'s undo of an
+unaudited create) remain plain deletes: nothing can have been written by an
+entry in that window.
+
+The wire vocabulary of suspension causes has no value for a removal that is
+not a revocation, so those dependants carry `revoked`; their audit rows name
+the operation (`system:context-delete`, `system:did-delete`,
+`system:provision-rollover`).
 
 An entry renewed by `acl/update` after it expired gets a new `entryId`; if it
 has dependants the renewal is refused until the sweep has performed its
@@ -71,6 +86,18 @@ keeping the capability and its `acl-secrets-holder:` rows, and every
 until an administrator with unrestricted act authority re-establishes it.
 The capability is not dropped to make a transfer possible: that would change
 the dependant.
+
+## Until the sweep
+
+A lapse is a departure at the moment of `expiresAt` or `claimBy`, but the
+sweep that performs it runs periodically. Meanwhile each use checks the direct
+writer (`vti_common::acl::writer_departed`, through `check_acl_entry` and
+`entry_stands`): an entry whose writer is past its expiry or `claimBy`, or is
+no longer stored, confers nothing. One level only — a writer that is merely
+suspended has not departed — and an entry with no recorded writer is
+unaffected. The writer is read under `writer_subject` (one read); a writer
+that rotated away is found by a scan for its `entryId`. An ACL row that
+cannot be read during that scan refuses (it could be the writer).
 
 ## Suspension
 
@@ -112,9 +139,10 @@ suspended, never standing.
   (AclEntry 0.5 delegations, `expectedVersion`) are not served.
 - Creator records (`ctx_provisioner:` in the contexts keyspace, VTI-CTX-029)
   are keyed by DID, not by entry, so they are not yet treated as dependants.
+- A dependant of a writer that rotated away costs an ACL scan per use, until
+  it is transferred or re-established (which refreshes `writer_subject`).
 - The VTA's `version` restarts when an entry is removed and granted anew; it
   is not the single counter ACL CONVENTIONS §13 item 2 asks for.
-- Between an entry's expiry and the next sweep its dependants still stand.
 
 ## VTC
 
