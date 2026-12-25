@@ -2731,7 +2731,27 @@ pub async fn delete_did_webvh_with(
     // issued and go the same way.
     let mut sessions_revoked = 0;
     for name in &names {
-        vti_common::acl::delete_acl_entry(cascade.acl_ks, name).await?;
+        // A removal, and so a departure (VTI-ACL-074): what the entry wrote is
+        // suspended with it, never left standing on it (VTI-ACL-075).
+        let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
+        while let Some((_, bytes)) =
+            vti_common::acl::get_acl_entry_with_bytes(cascade.acl_ks, name).await?
+        {
+            if crate::operations::acl::remove_entry_departing(
+                cascade.acl_ks,
+                name,
+                bytes,
+                None,
+                "system:did-delete",
+            )
+            .await?
+            {
+                break;
+            }
+            if !retry.another() {
+                return Err(retry.exhausted(name));
+            }
+        }
         sessions_revoked += revoke_sessions_for_did(cascade.sessions_ks, name).await?;
     }
 

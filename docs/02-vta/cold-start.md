@@ -370,7 +370,7 @@ vta import-did --did <did> --role admin [--label <text>] [--context <id>]...
 vta acl list [--context <id>] [--direction acting-in|subtree|any] [--role <role>]
 vta acl get <did>
 vta acl update <did> [--role <role>] [--label <text>] [--contexts <id,...>]
-vta acl delete <did>
+vta acl delete <did> [--suspend-dependants]   # required when <did> wrote other entries
 
 # Manage keys offline
 vta keys list [--context <id>] [--status active|revoked]

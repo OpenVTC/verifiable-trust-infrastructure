@@ -342,6 +342,15 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"acl-csr-removal:",
             segments: &[Segment::hidden_rest()],
         },
+        // `acl-departure:<uuid>`: a transfer, suspension, re-establishment or
+        // withdrawal of a departed entry's dependant, written in the batch
+        // that made it and deleted once the node has audited it
+        // (VTI-ACL-079). Scanned whole.
+        Family {
+            name: "acl_departure",
+            head: b"acl-departure:",
+            segments: &[Segment::hidden_rest()],
+        },
         Family {
             name: "sealed",
             head: b"vta:sealed",

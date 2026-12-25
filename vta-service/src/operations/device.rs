@@ -892,7 +892,7 @@ pub fn uv_approver_eligible(
     approver_set_members: &std::collections::HashSet<String>,
     now_unix: u64,
 ) -> bool {
-    if candidate.did == device.did || candidate.is_expired(now_unix) {
+    if candidate.did == device.did || !candidate.confers_authority(now_unix) {
         return false;
     }
     let designated = device.step_up_approver.as_deref() == Some(candidate.did.as_str())

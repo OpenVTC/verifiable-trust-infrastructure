@@ -886,14 +886,27 @@ When adding a flow, add it here and a line to the root index.
   `did:key` exceeds it), 4,096 at 0.5 (which every `did:key` that signs fits),
   8,192 at 0.6 (a post-quantum `did:peer`, trust-tasks-tf #1648;
   `operations::keys::SIGNER_DID_MAX_CHARS{,_0_5,_THROUGH_0_4}`). Gated on `sign-document`
-  **only**; never sign a document that names no signer or already has a proof,
-  nor one that carries the member's authority — `auth/oob/{identify,grant}` or
-  `auth/signing-key/authorize`, any version or host
-  (`oob_sign_in::gated_document_slug`, also applied by
-  `keys/derive-and-sign-document`). Those are signed only through
-  `vault/sign-trust-task`, where `oob_sign_in::authorize` holds a grant and a
-  key authorization to the device's UV decision and one signature per `id`.
-  Never add another path that signs a persona's Trust Task without that gate.
+  **only**; never sign a document that names no signer, already has a proof or
+  has an `expiresAt` that has passed, nor one whose type
+  `operations::signing_classification` classifies `UserVerified`
+  (`auth/step-up/approve-response`, `task-consent/decision`: item 7a, VTI-KEY-089)
+  or `MemberOnly` — `WalletSignIn` (`auth/oob/{identify,grant}`,
+  `auth/signing-key/authorize`) or `OwnDevice` (`auth/step-up/approver/attest`,
+  `consent/decision`, `confirm/response`, `git-ns/right/ratify`,
+  `hcp/entries/confirm`, `hcp/grants/elect`) — by slug in any version, fragment
+  or host, nor a registry type it does not classify (an unpinned slug).
+  `keys/derive-and-sign-document`, `rooms/keys/act` and `rooms/keys/seal` apply
+  the same refusal. In `vault/sign-trust-task` (`vault_gate`, inside
+  `sign_envelope_with_uv`): a `UserVerified` type that does not decline needs
+  item 7a in **every** version and purpose, the `assertionMethod` ones
+  (approve-response 0.7, decision 0.2) included, so 0.1 and 0.2 refuse it; a
+  `WalletSignIn` type goes to `oob_sign_in::authorize`; an `OwnDevice` type, a
+  gated slug outside the registry's request type and an unclassified registry
+  type are refused. One table, read by every door: a new approval type gets a
+  row there, the registry's census fails on an approval-shaped pinned type
+  without one, and `operations::signing_door_census` fails on a function that
+  signs with a held key without being listed as a door that reads it (or as
+  not one, with why).
 - **ML-DSA-87 and `keys/_shared/0.3`**: only the `keys/*` versions over
   `keys/_shared/0.3` (`list/0.4`, `create/0.3`, `import/0.4`, `show/0.3`,
   `set-exportability/0.3`, `export-secret/0.3`, `sign/0.3`, `sign-jws/0.3`,

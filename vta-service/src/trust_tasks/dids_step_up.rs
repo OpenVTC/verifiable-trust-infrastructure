@@ -166,7 +166,11 @@ pub(crate) async fn hold_for_step_up(
         "webauthn": webauthn,
         "ttlSeconds": STEP_UP_TTL_SECS,
     });
-    if let Err(e) = vta_sdk::schema_cache::check_payload::<approve_request::Payload>(&hint) {
+    // 0.6 is superseded by 0.7; the hold still issues 0.6, which its
+    // approvers read, until they move.
+    #[allow(deprecated)]
+    let checked = vta_sdk::schema_cache::check_payload::<approve_request::Payload>(&hint);
+    if let Err(e) = checked {
         tracing::error!(error = %e, "a plan's step-up request does not conform to approve-request/0.6");
         return reject_with(
             doc,

@@ -373,6 +373,61 @@ async fn l_d_a_rollover_retires_the_holder_only_after_the_seal() {
     assert_eq!(webvh_dids(&ts).await.len(), 1);
 }
 
+/// VTI-ACL-074, VTI-ACL-075: an admin rollover retires the holder's entry
+/// as a departure — what the holder wrote is transferred to the admin entry
+/// it rolled over to where that entry could write it, and suspended
+/// otherwise; never left standing on the retired entry.
+#[tokio::test]
+async fn a_rollover_retires_the_holder_as_a_departure() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = holder_claims(&ts, "community").await;
+    let holder_entry = crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+        .await
+        .unwrap()
+        .expect("the holder's entry");
+    let dep_did = "did:key:zWrittenByTheHolder";
+    crate::acl::store_acl_entry(
+        &ts.acl_ks,
+        &crate::acl::AclEntry::new(dep_did, crate::acl::Role::Application, &holder.did)
+            .with_contexts(vec!["community".into()])
+            .written_by(&holder_entry),
+    )
+    .await
+    .unwrap();
+
+    let output = provision_integration(
+        &deps,
+        &holder,
+        params(
+            request_with("community", Some("vta-admin")).await,
+            "community",
+        ),
+    )
+    .await
+    .expect("answered");
+    assert!(output.summary.admin_rolled_over);
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let admin = crate::acl::get_acl_entry(&ts.acl_ks, &output.summary.admin_did)
+        .await
+        .unwrap()
+        .expect("the admin entry");
+    let dep = crate::acl::get_acl_entry(&ts.acl_ks, dep_did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        dep.is_suspended() || dep.writer_entry == admin.entry_id,
+        "taken over by the admin entry or suspended: {dep:?}"
+    );
+}
+
 /// Run the reconciler over `deps` at the wall clock.
 async fn reconcile(deps: &ProvisionIntegrationDeps) -> Vec<(String, Reconciled)> {
     let config = deps.config.read().await;

@@ -945,8 +945,8 @@ async fn consent_gate(
         let mut eligible = 0u32;
         for member in &members {
             if let Ok(Some(entry)) = crate::acl::get_acl_entry(&state.acl_ks, member).await
-                && !entry.is_expired(now)
                 && crate::operations::acl::acl_entry_can_confer(&entry, ctx)
+                && vti_common::acl::entry_stands(&state.acl_ks, &entry, now).await
             {
                 eligible += 1;
             }
@@ -1236,8 +1236,9 @@ pub(crate) async fn holds_approve_authority(
     now: u64,
 ) -> bool {
     match crate::acl::get_acl_entry(&state.acl_ks, approver).await {
-        Ok(Some(entry)) if !entry.is_expired(now) => {
+        Ok(Some(entry)) => {
             crate::operations::acl::acl_entry_can_approve(&entry, reach)
+                && vti_common::acl::entry_stands(&state.acl_ks, &entry, now).await
         }
         _ => false,
     }

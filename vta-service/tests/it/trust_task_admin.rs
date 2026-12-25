@@ -2128,3 +2128,537 @@ async fn acl_purposes_are_stated_and_bounded_by_the_writer() {
     assert!(status.is_success(), "{b}");
     assert_eq!(b["entry"]["purposes"], task_execution, "{b}");
 }
+
+// ── When a writer departs (VTI-ACL-074 – 079) ─────────────────────────
+
+const SEED_WRITER: u8 = 0x30;
+const SEED_DEPENDANT: u8 = 0x31;
+const SEED_OTHER_ADMIN: u8 = 0x32;
+
+/// A grant of an administrator of `ctx1` to `subject`, written by `writer`
+/// through `acl/grant`, so the stored entry records `writer` as its writer.
+async fn grant_admin_of_ctx1(app: &TestApp, ctx: &TestContext, writer: &Caller, subject: &str) {
+    let (status, body) = app
+        .task(
+            ctx,
+            writer,
+            vta_sdk::trust_tasks::TASK_ACL_GRANT_0_3,
+            json!({"entry": {
+                "purposes": {"scope": "any"},
+                "subject": subject, "role": "admin",
+                "act": {"scope": "contexts", "contexts": ["ctx1"]},
+                "keys": {"scope": "all"}, "capabilities": {"scope": "ceiling"},
+            }}),
+        )
+        .await;
+    assert!(status.is_success(), "grant {subject}: {body}");
+}
+
+async fn revoke_v0_4(
+    app: &TestApp,
+    ctx: &TestContext,
+    by: &Caller,
+    subject: &str,
+    revocation: Value,
+) -> (StatusCode, Value) {
+    app.task(
+        ctx,
+        by,
+        vta_sdk::trust_tasks::TASK_ACL_REVOKE_0_4,
+        json!({"subject": subject, "revocation": revocation}),
+    )
+    .await
+}
+
+/// VTI-ACL-074 – 079 over the wire: a revocation must state its dependants'
+/// disposition; a named adopter must be another live administrative entry,
+/// never a dependant; a suspended entry confers nothing on any request, is
+/// hidden from AclEntry 0.3 readers, is listed by `acl/suspended/list`, and
+/// is re-established only by an administrator who could write it — after
+/// which it confers its authority again. Every suspension and
+/// re-establishment reaches the audit log.
+#[tokio::test]
+async fn vti_acl_075_revoke_suspend_list_and_reestablish_over_trust_tasks() {
+    let (app, ctx) = TestApp::new().await;
+    let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
+    let writer = ctx.login(SEED_WRITER, "admin", vec![]).await;
+    let dep_did = did_for_seed(SEED_DEPENDANT).0;
+    grant_admin_of_ctx1(&app, &ctx, &writer, &dep_did).await;
+    // The grant recorded its writer; the dependant logs in on that entry.
+    let dep = ctx
+        .login(SEED_DEPENDANT, "admin", vec!["ctx1".into()])
+        .await;
+    let (status, body) = app
+        .task(
+            &ctx,
+            &dep,
+            vta_sdk::trust_tasks::TASK_ACL_LIST_0_4,
+            json!({}),
+        )
+        .await;
+    assert!(status.is_success(), "the dependant acts before: {body}");
+
+    // VTI-ACL-076: no disposition, no removal — on 0.3 and 0.4 alike.
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_REVOKE_0_3,
+            json!({"subject": writer.did, "revocation": {"kind": "entry"}}),
+        )
+        .await;
+    assert!(
+        !status.is_success(),
+        "0.3 cannot state a disposition: {body}"
+    );
+    assert!(body.to_string().contains("dispositionRequired"), "{body}");
+    let (status, body) = revoke_v0_4(&app, &ctx, &sup, &writer.did, json!({"kind": "entry"})).await;
+    assert!(!status.is_success());
+    assert_eq!(body["code"], "acl/revoke:dispositionRequired", "{body}");
+
+    // An adopter that holds no entry, and one that is itself a dependant.
+    for adopter in ["did:key:z6MkNoEntryHere", dep_did.as_str()] {
+        let (status, body) = revoke_v0_4(
+            &app,
+            &ctx,
+            &sup,
+            &writer.did,
+            json!({"kind": "entry", "disposition": {"kind": "adopt", "adopter": adopter}}),
+        )
+        .await;
+        assert!(!status.is_success());
+        assert_eq!(
+            body["code"], "acl/revoke:adopterNotEntry",
+            "{adopter}: {body}"
+        );
+    }
+    assert!(
+        vti_common::acl::get_acl_entry(ctx.acl_ks(), &writer.did)
+            .await
+            .unwrap()
+            .is_some(),
+        "every refusal leaves the entry in place"
+    );
+
+    // Suspend.
+    let (status, body) = revoke_v0_4(
+        &app,
+        &ctx,
+        &sup,
+        &writer.did,
+        json!({"kind": "entry", "disposition": {"kind": "suspend"}}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert!(body["entry"].is_null(), "{body}");
+    assert_eq!(
+        body["dependants"][0]["dependant"]["subject"], dep_did,
+        "{body}"
+    );
+    assert_eq!(body["dependants"][0]["outcome"], "suspended", "{body}");
+    assert_eq!(
+        body["dependants"][0]["suspension"]["cause"], "revoked",
+        "{body}"
+    );
+
+    // A suspended entry confers nothing (VTI-ACL-075 item 2).
+    let (status, body) = app
+        .task(
+            &ctx,
+            &dep,
+            vta_sdk::trust_tasks::TASK_ACL_LIST_0_4,
+            json!({}),
+        )
+        .await;
+    assert!(
+        !status.is_success(),
+        "a suspended entry confers nothing: {body}"
+    );
+
+    // AclEntry 0.3 readers never see it as in force (CONVENTIONS §16).
+    let (_, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_3,
+            json!({"subject": dep_did}),
+        )
+        .await;
+    assert!(body["entry"].is_null(), "{body}");
+    let (_, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_LIST_0_4,
+            json!({}),
+        )
+        .await;
+    assert!(!body.to_string().contains(&dep_did), "{body}");
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_5,
+            json!({"subject": dep_did}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(
+        body["entry"]["suspension"]["departed"], writer.did,
+        "{body}"
+    );
+
+    // acl/suspended/list.
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_LIST_0_1,
+            json!({"departed": writer.did}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(
+        body["dependants"][0]["dependant"]["subject"], dep_did,
+        "{body}"
+    );
+
+    // An administrator whose scope does not cover it: not found, and it is
+    // listed nothing.
+    let other = ctx
+        .login(SEED_OTHER_ADMIN, "admin", vec!["ctx-elsewhere".into()])
+        .await;
+    let (_, body) = app
+        .task(
+            &ctx,
+            &other,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_LIST_0_1,
+            json!({}),
+        )
+        .await;
+    assert_eq!(body["dependants"], json!([]), "{body}");
+    let reestablish = json!({
+        "dependant": {"kind": "entry", "subject": dep_did},
+        "departed": writer.did,
+    });
+    let (status, body) = app
+        .task(
+            &ctx,
+            &other,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+            reestablish.clone(),
+        )
+        .await;
+    assert!(!status.is_success());
+    assert_eq!(
+        body["code"], "acl/suspended/re-establish:notFound",
+        "{body}"
+    );
+    // The dependant cannot re-establish itself.
+    let (status, _) = app
+        .task(
+            &ctx,
+            &dep,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+            reestablish.clone(),
+        )
+        .await;
+    assert!(!status.is_success());
+    assert!(
+        vti_common::acl::get_acl_entry(ctx.acl_ks(), &dep_did)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_suspended()
+    );
+
+    // A stale expectedVersion.
+    let mut stale = reestablish.clone();
+    stale["expectedVersion"] = json!(999);
+    let (_, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+            stale,
+        )
+        .await;
+    assert_eq!(
+        body["code"], "acl/suspended/re-establish:versionConflict",
+        "{body}"
+    );
+
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+            reestablish,
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["adopter"], sup.did, "{body}");
+    assert_eq!(body["entry"]["writer"], sup.did, "{body}");
+    let (status, body) = app
+        .task(
+            &ctx,
+            &dep,
+            vta_sdk::trust_tasks::TASK_ACL_LIST_0_4,
+            json!({}),
+        )
+        .await;
+    assert!(status.is_success(), "re-established, it acts again: {body}");
+
+    // VTI-ACL-079.
+    let (_, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_AUDIT_LIST_0_2,
+            json!({}),
+        )
+        .await;
+    let text = body.to_string();
+    for action in [
+        "acl.dependant.suspend",
+        "acl.dependant.reestablish",
+        "acl.reestablish",
+    ] {
+        assert!(text.contains(action), "audited {action}: {body}");
+    }
+}
+
+/// VTI-ACL-075 item 1: an adopter that could write the dependant takes it
+/// over, and the dependant goes on acting; a revocation stated compromised
+/// transfers nothing even with an adopter named (VTI-ACL-076).
+#[tokio::test]
+async fn vti_acl_075_an_adopter_takes_over_and_compromised_transfers_nothing() {
+    let (app, ctx) = TestApp::new().await;
+    let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
+    let writer = ctx.login(SEED_WRITER, "admin", vec![]).await;
+    let dep_did = did_for_seed(SEED_DEPENDANT).0;
+    grant_admin_of_ctx1(&app, &ctx, &writer, &dep_did).await;
+    let dep = ctx
+        .login(SEED_DEPENDANT, "admin", vec!["ctx1".into()])
+        .await;
+
+    let (status, body) = revoke_v0_4(
+        &app,
+        &ctx,
+        &sup,
+        &writer.did,
+        json!({"kind": "entry", "disposition": {"kind": "adopt", "adopter": sup.did}}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["adopter"], sup.did, "{body}");
+    assert_eq!(body["dependants"][0]["outcome"], "transferred", "{body}");
+    let (status, body) = app
+        .task(
+            &ctx,
+            &dep,
+            vta_sdk::trust_tasks::TASK_ACL_LIST_0_4,
+            json!({}),
+        )
+        .await;
+    assert!(
+        status.is_success(),
+        "transferred, it goes on acting: {body}"
+    );
+    let (_, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_5,
+            json!({"subject": dep_did}),
+        )
+        .await;
+    assert_eq!(body["entry"]["writer"], sup.did, "{body}");
+
+    // The dependant now stands on `sup`'s word: `dep` writes another, and
+    // `dep` is revoked as compromised naming `sup` — nothing transfers.
+    let leaf = "did:key:z6MkLeafOfDependant";
+    grant_admin_of_ctx1(&app, &ctx, &dep, leaf).await;
+    let (status, body) = revoke_v0_4(
+        &app,
+        &ctx,
+        &sup,
+        &dep_did,
+        json!({"kind": "entry", "compromised": true,
+               "disposition": {"kind": "adopt", "adopter": sup.did}}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["dependants"][0]["outcome"], "suspended", "{body}");
+    assert_eq!(
+        body["dependants"][0]["suspension"]["cause"], "compromised",
+        "{body}"
+    );
+}
+
+const SEED_INITIATOR: u8 = 0x33;
+
+/// The refusals `acl/suspended/list/0.1` and `acl/suspended/re-establish/0.1`
+/// declare (VTI-ACL-077, VTI-ACL-078), each driven over the wire.
+#[tokio::test]
+async fn vti_acl_077_suspended_refusals_carry_their_declared_codes() {
+    let (app, ctx) = TestApp::new().await;
+    let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
+    let writer = ctx.login(SEED_WRITER, "admin", vec![]).await;
+    let dep_did = did_for_seed(SEED_DEPENDANT).0;
+    grant_admin_of_ctx1(&app, &ctx, &writer, &dep_did).await;
+    let (status, body) = revoke_v0_4(
+        &app,
+        &ctx,
+        &sup,
+        &writer.did,
+        json!({"kind": "entry", "disposition": {"kind": "suspend"}}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let reestablish = |subject: &str| {
+        json!({
+            "dependant": {"kind": "entry", "subject": subject},
+            "departed": writer.did,
+        })
+    };
+    let ask = |caller: &'static Caller, payload: Value| {
+        let (app, ctx) = (&app, &ctx);
+        async move {
+            app.task(
+                ctx,
+                caller,
+                vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+                payload,
+            )
+            .await
+            .1
+        }
+    };
+    let sup: &'static Caller = Box::leak(Box::new(sup));
+
+    // cursorMismatch: a cursor minted under other filters.
+    let (_, body) = app
+        .task(
+            &ctx,
+            sup,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_LIST_0_1,
+            json!({"cursor": "not-a-cursor-for-this:1"}),
+        )
+        .await;
+    assert_eq!(body["code"], "acl/suspended/list:cursorMismatch", "{body}");
+
+    // adopterIneligible: a caller without an administrative role.
+    let initiator: &'static Caller = Box::leak(Box::new(
+        ctx.login(SEED_INITIATOR, "initiator", vec!["ctx1".into()])
+            .await,
+    ));
+    let body = ask(initiator, reestablish(&dep_did)).await;
+    assert_eq!(
+        body["code"], "acl/suspended/re-establish:adopterIneligible",
+        "{body}"
+    );
+
+    // dependantExpired: suspended, and past its own expiry.
+    let (mut dep, _) = vti_common::acl::get_acl_entry_with_bytes(ctx.acl_ks(), &dep_did)
+        .await
+        .unwrap()
+        .unwrap();
+    dep.expires_at = Some(1);
+    ctx.acl_ks()
+        .insert(format!("acl:{dep_did}"), &dep)
+        .await
+        .unwrap();
+    let body = ask(sup, reestablish(&dep_did)).await;
+    assert_eq!(
+        body["code"], "acl/suspended/re-establish:dependantExpired",
+        "{body}"
+    );
+
+    // subjectRevoked: a suspended entry whose subject holds a revocation
+    // record overlapping it (here put back past the store's own refusal).
+    let revoked = "did:key:z6MkRevokedSubjectHere";
+    grant_admin_of_ctx1(&app, &ctx, sup, revoked).await;
+    let (status, body) = revoke_v0_4(
+        &app,
+        &ctx,
+        sup,
+        revoked,
+        json!({"kind": "entry", "disposition": {"kind": "suspend"}}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let mut back = dep.clone();
+    back.did = revoked.into();
+    back.expires_at = None;
+    ctx.acl_ks()
+        .insert(format!("acl:{revoked}"), &back)
+        .await
+        .unwrap();
+    let body = ask(sup, reestablish(revoked)).await;
+    assert_eq!(
+        body["code"], "acl/suspended/re-establish:subjectRevoked",
+        "{body}"
+    );
+}
+
+/// VTI-ACL-075 before any sweep: a dependant whose writer has lapsed, or
+/// whose writer's row is gone, is refused on its next request; an entry with
+/// no recorded writer is unaffected.
+#[tokio::test]
+async fn vti_acl_075_a_dependant_of_a_lapsed_or_vanished_writer_is_refused_before_the_sweep() {
+    let (app, ctx) = TestApp::new().await;
+    let writer = ctx.login(SEED_WRITER, "admin", vec![]).await;
+    let dep_did = did_for_seed(SEED_DEPENDANT).0;
+    grant_admin_of_ctx1(&app, &ctx, &writer, &dep_did).await;
+    let dep = ctx
+        .login(SEED_DEPENDANT, "admin", vec!["ctx1".into()])
+        .await;
+    let list = |c: &Caller| {
+        let (app, ctx) = (&app, &ctx);
+        let (seed, did, token) = (c.seed, c.did.clone(), c.token.clone());
+        async move {
+            app.task(
+                ctx,
+                &Caller { seed, did, token },
+                vta_sdk::trust_tasks::TASK_ACL_LIST_0_4,
+                json!({}),
+            )
+            .await
+            .0
+        }
+    };
+    assert!(list(&dep).await.is_success());
+
+    // The writer lapses at its expiry; no sweep has run.
+    let (mut w, _) = vti_common::acl::get_acl_entry_with_bytes(ctx.acl_ks(), &writer.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        w.writer_entry.is_none(),
+        "the writer itself has no recorded writer"
+    );
+    w.expires_at = Some(1);
+    ctx.acl_ks()
+        .insert(format!("acl:{}", writer.did), &w)
+        .await
+        .unwrap();
+    assert!(
+        !list(&dep).await.is_success(),
+        "a lapsed writer's dependant"
+    );
+
+    // The writer's row is gone without a departure.
+    vti_common::acl::delete_acl_entry(ctx.acl_ks(), &writer.did)
+        .await
+        .unwrap();
+    assert!(
+        !list(&dep).await.is_success(),
+        "a vanished writer's dependant"
+    );
+
+    // An entry with no recorded writer stands.
+    let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
+    assert!(list(&sup).await.is_success());
+}

@@ -358,10 +358,17 @@ pub fn check_new_manifest(
     let m: Manifest =
         serde_json::from_value(manifest.clone()).map_err(|e| bad_manifest(e.to_string()))?;
     check_manifest(&m, None)?;
+    check_not_closed(&m, now)?;
+    Ok(m)
+}
+
+/// Refuse a manifest whose voting has already closed at `now`: nobody could vote in it
+/// (`voting/election/register` consumer item 5).
+pub(crate) fn check_not_closed(m: &Manifest, now: std::time::SystemTime) -> Result<(), RuleError> {
     if m.voting_closes_at.system_time() <= now {
         return Err(bad_manifest("votingClosesAt is already past"));
     }
-    Ok(m)
+    Ok(())
 }
 
 fn bad_ballot(why: impl Into<String>) -> RuleError {

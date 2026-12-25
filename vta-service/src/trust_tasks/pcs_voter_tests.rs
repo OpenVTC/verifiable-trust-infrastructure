@@ -881,6 +881,21 @@ async fn an_election_read_is_signed_as_the_member() {
         ok(&out)["document"]["type"],
         "https://trusttasks.org/spec/vtc/elections/show/0.6"
     );
+    // Its list is the one its specification names, 0.5 (voter/read/0.6 item 7).
+    let out = handle_voter_read(
+        &state,
+        &auth,
+        doc(
+            uris::TASK_VTA_PCS_VOTER_READ_0_6,
+            json!({ "contextId": "member", "community": COMMUNITY, "member": persona.did,
+                    "read": "list", "payload": {} }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        ok(&out)["document"]["type"],
+        "https://trusttasks.org/spec/vtc/elections/list/0.5"
+    );
 
     let shown = ok(&handle_voter_read(
         &state,
@@ -1184,4 +1199,239 @@ async fn vti_vot_016_a_read_presents_only_a_credential_memberof_issued() {
     assert_eq!(vp["domain"], COMMUNITY);
     assert_eq!(vp["verifiableCredential"][0]["issuer"], party);
     assert_eq!(d["payload"]["electionId"], "party-2027");
+}
+
+/// One counted cast in a public open election: the ballot box that holds it and the signed
+/// receipt, for the receipt checks below.
+struct Counted {
+    election: &'static str,
+    bb: BallotBox,
+    box_did: String,
+    box_signer: HolderKey,
+    receipt: Value,
+}
+
+impl Counted {
+    async fn new(state: &AppState, auth: &AuthClaims, election: &'static str) -> Self {
+        let mut rng = StdRng::seed_from_u64(0xBE);
+        let reg = Registrar::generate(COMMUNITY, &mut rng).unwrap();
+        let (box_did, box_signer) = box_key(12);
+        let m = manifest(election, &box_did, true, "open");
+        let digest = manifest_digest(&m).unwrap();
+        let params = params_for(&reg, &m);
+        let registered = ok(&handle_voter_register(state, auth, register_doc(&params, &m)).await);
+        let now = crate::clock::now();
+        let mut bb = BallotBox::new(&box_did);
+        bb.register(
+            COMMUNITY,
+            &json!({ "community": COMMUNITY, "manifest": m,
+                     "manifestDigest": digest_multibase(&digest), "parameters": params }),
+            now,
+        )
+        .unwrap();
+
+        // receipt/0.1 item 3: a request for a ticket is not an accepted one.
+        let early = signed(
+            "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
+            &box_did,
+            &box_signer,
+            json!({ "electionId": election }),
+        )
+        .await;
+        assert_eq!(
+            code(&handle_voter_receipt(state, auth, Self::ask(election, &early, None)).await),
+            "vta/pcs/voter/receipt:notFound",
+            "no ticket accepted yet"
+        );
+
+        let e = Election::new(COMMUNITY, ElectionId::new(election).unwrap(), digest).unwrap();
+        let id =
+            vti_vetting_pcs::scheme::point_from_text(registered["request"]["id"].as_str().unwrap())
+                .unwrap();
+        let request =
+            vti_vetting_pcs::issuer::request_from_value(&registered["request"]["request"]).unwrap();
+        let pre =
+            vti_vetting_pcs::scheme::enc(&reg.issue_ticket(&e, &id, &request, &mut rng).unwrap())
+                .unwrap();
+        ok(&handle_voter_accept(state, auth, accept_doc(election, &params, &pre)).await);
+        let mut receipts = Vec::new();
+        // A revote, so the tree is deep enough for a path to have a length to get wrong.
+        for choice in ["yes", "no"] {
+            let voted =
+                ok(&handle_vote(state, auth, vote_doc(&params, &m, ballot(&m, choice))).await);
+            receipts.push(bb.cast(&voted["castDocument"]["payload"], now).unwrap());
+        }
+        let receipt = signed(
+            "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
+            &box_did,
+            &box_signer,
+            receipts.remove(0),
+        )
+        .await;
+        Self {
+            election,
+            bb,
+            box_did,
+            box_signer,
+            receipt,
+        }
+    }
+
+    fn ask(
+        election: &str,
+        receipt: &Value,
+        evidence: Option<(&Value, &Value)>,
+    ) -> TrustTask<Value> {
+        let mut p = json!({ "contextId": "member", "community": COMMUNITY,
+                            "electionId": election, "receipt": receipt });
+        if let Some((checkpoint, inclusion)) = evidence {
+            p["checkpoint"] = checkpoint.clone();
+            p["inclusion"] = inclusion.clone();
+        }
+        doc(uris::TASK_VTA_PCS_VOTER_RECEIPT_0_1, p)
+    }
+
+    /// The board's current head payload and the receipt's inclusion in it.
+    fn evidence(&mut self) -> (Value, Value) {
+        let now = crate::clock::now();
+        let mut q = json!({ "community": COMMUNITY, "electionId": self.election });
+        let head = self.bb.board_head(BoxCaller::Anonymous, &q, now).unwrap();
+        q["leafIndex"] = self.receipt["payload"]["leafIndex"].clone();
+        q["treeSize"] = head["head"]["treeSize"].clone();
+        let inclusion = self
+            .bb
+            .board_inclusion(BoxCaller::Anonymous, &q, now)
+            .unwrap();
+        (head, inclusion)
+    }
+
+    async fn head(&self, payload: Value) -> Value {
+        signed(
+            "https://trusttasks.org/spec/voting/board/head/0.1#response",
+            &self.box_did,
+            &self.box_signer,
+            payload,
+        )
+        .await
+    }
+
+    async fn kept(&self, state: &AppState) -> Vec<(String, Value, Value)> {
+        crate::operations::pcs_voter::kept_omissions(state, "member", COMMUNITY, self.election)
+            .await
+    }
+}
+
+/// receipt/0.1 items 3 and 7, VTI-VOT-053: a proof that is not one for the leaf and tree says
+/// nothing either way, so it is `evidenceInvalid` and never blames the ballot box; a `notIncluded`
+/// keeps the checkpoint and inclusion that produced it with the receipt, a bounded number of them.
+#[tokio::test]
+async fn vti_vot_053_a_malformed_proof_blames_nobody_and_an_omission_keeps_its_evidence() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkVoter", Role::Admin, "member");
+    let mut c = Counted::new(&state, &auth, "agm-2031").await;
+    let (head, inclusion) = c.evidence();
+    let checkpoint = c.head(head.clone()).await;
+    let check = async |checkpoint: &Value, inclusion: &Value| {
+        let ask = Counted::ask("agm-2031", &c.receipt, Some((checkpoint, inclusion)));
+        handle_voter_receipt(&state, &auth, ask).await
+    };
+
+    // Item 7.3: a path too short, too long, or empty.
+    let path = inclusion["path"].as_array().unwrap();
+    assert!(!path.is_empty());
+    let mut long = path.clone();
+    long.push(path[0].clone());
+    for wrong in [path[1..].to_vec(), long, Vec::new()] {
+        let mut bad = inclusion.clone();
+        bad["path"] = json!(wrong);
+        assert_eq!(
+            code(&check(&checkpoint, &bad).await),
+            "vta/pcs/voter/receipt:evidenceInvalid",
+            "a path of {} where {} belong",
+            wrong.len(),
+            path.len()
+        );
+    }
+    // A head whose size cannot be read is no head to be missing from.
+    let mut sizeless = head.clone();
+    sizeless["head"].as_object_mut().unwrap().remove("treeSize");
+    let sizeless = c.head(sizeless).await;
+    assert_eq!(
+        code(&check(&sizeless, &inclusion).await),
+        "vta/pcs/voter/receipt:evidenceInvalid"
+    );
+    assert_eq!(
+        ok(&check(&checkpoint, &inclusion).await)["status"],
+        "included"
+    );
+    assert!(c.kept(&state).await.is_empty(), "nothing was omitted");
+    // The receipt is kept whatever became of the evidence.
+    let list = doc(
+        uris::TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1,
+        json!({ "contextId": "member", "community": COMMUNITY, "electionId": "agm-2031" }),
+    );
+    assert_eq!(
+        ok(&handle_voter_receipts_list(&state, &auth, list).await)["receipts"],
+        json!([c.receipt])
+    );
+
+    // A head of a board without the cast: a well-formed proof does not reach its root.
+    let mut other = head.clone();
+    other["head"]["rootHash"] = c.receipt["payload"]["entryHash"].clone();
+    let omitting = c.head(other.clone()).await;
+    let entry = c.receipt["payload"]["entryHash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for _ in 0..2 {
+        assert_eq!(
+            ok(&check(&omitting, &inclusion).await)["status"],
+            "notIncluded"
+        );
+    }
+    assert_eq!(
+        c.kept(&state).await,
+        vec![(entry.clone(), omitting.clone(), inclusion.clone())],
+        "whole, and once however often it is checked"
+    );
+    // A head too small to hold the cast (item 7.2).
+    let mut short = head.clone();
+    short["head"]["treeSize"] = c.receipt["payload"]["leafIndex"].clone();
+    let short = c.head(short).await;
+    assert_eq!(
+        ok(&check(&short, &inclusion).await)["status"],
+        "notIncluded"
+    );
+    assert_eq!(
+        c.kept(&state).await[1],
+        (entry, short.clone(), inclusion.clone())
+    );
+
+    // Nothing of it is readable without the seed.
+    for row in unwrapped_rows(&state).await {
+        assert!(!row.contains("rootHash"), "evidence in the clear: {row}");
+    }
+
+    // However many heads omit it, the store does not grow with them: the newest are kept.
+    let max = crate::operations::pcs_voter::MAX_OMISSIONS_PER_CAST;
+    let mut last = Value::Null;
+    for _ in 0..max {
+        last = c.head(other.clone()).await;
+        assert_eq!(ok(&check(&last, &inclusion).await)["status"], "notIncluded");
+    }
+    let kept = c.kept(&state).await;
+    assert_eq!(kept.len(), max);
+    assert_eq!(kept[max - 1].1, last);
+    // A head too large to be one is refused rather than answered and not kept.
+    let mut huge = other.clone();
+    huge["ext"] = json!({ "org.example.pad": "x".repeat(70_000) });
+    let huge = c.head(huge).await;
+    assert_eq!(
+        code(&check(&huge, &inclusion).await),
+        "vta/pcs/voter/receipt:evidenceInvalid"
+    );
+    assert_eq!(c.kept(&state).await.len(), max);
 }

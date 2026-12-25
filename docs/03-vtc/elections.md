@@ -137,8 +137,9 @@ pnm elections verify agm-2027 --vtc … --vtc-did … --member … --context …
 `verify` is VTI-VOT-053's check. The VTA keeps every receipt (`vta/pcs/voter/receipts/list`);
 `pnm` reads the head the community kept at close, fetches each cast's inclusion proof from the
 ballot box over its own connection, and the VTA answers `included` or `notIncluded`. A cast the
-head omits is printed in red and the command fails: the VTA keeps the receipt as the evidence to
-raise with the community. It works until the VTA sweeps the receipts, 30 days after close.
+head omits is printed in red and the command fails: the VTA keeps the receipt, with the head and
+the proof that omit it, as the evidence to raise with the community. It works until the VTA sweeps
+the receipts, 30 days after close.
 
 Taking the ticket and voting are separate runs: the community knows when it issued a ticket and
 the ballot box when a cast arrived, so a cast sent straight after its ticket can be paired by
@@ -147,8 +148,10 @@ time. `vote` with no ticket held takes one and stops; `--now` casts in the same 
 The VTA signs the community's reads and the ticket request as the member
 (`vta/pcs/voter/read`, `vta/pcs/voter/register` with `member`), unblinds the ticket, and
 builds the cast under a key made for it alone; `pnm` posts the cast to the ballot box from
-its own connection after a random pause. Running `vote` again after a lost answer resends;
-where the manifest allows, a later vote replaces the earlier one. In a sealed or
+its own connection after a random pause. If the ballot box does not answer, `pnm` sends the same
+cast again a few times, and it is counted once however often it arrives. The cast is never written
+to disk, so running `vote` again makes a new one: where the manifest allows, it replaces the
+earlier vote, and where it does not, it is refused if the earlier one arrived. In a sealed or
 tallied-encrypted election the VTA encrypts the ballot (`vta/pcs/vote-encrypted`) under the
 election key `show` carries: once the trustees have formed it, the community reads the board,
 verifies every step of the ceremony as its trustee's signed request, and keeps the key only if
@@ -321,6 +324,16 @@ a claim carries a presentation, checked first (see [Credential rolls](#credentia
 The community reads and keeps the ballot box's signed board head when voting opens, every six
 hours while it is open, and at close. Certification proves the final board consistent with
 every one, so a ballot box that rewrote its board after a checkpoint is caught.
+
+### Closing early
+
+No ticket is issued from the moment a close is sent until the community knows what came of it. If
+the ballot box does not answer, the close may still have taken effect, so members asking for a
+ticket are told the election is not open while the community asks the ballot box for the
+election's state, about once a minute. If voting is over, the close is recorded with the final head; if
+voting is still open, tickets are issued again once the unanswered close is too old for the
+ballot box to accept (about 12 minutes). None of this needs an administrator, and asking to close
+again is safe.
 
 ### When the ballot box stops answering
 

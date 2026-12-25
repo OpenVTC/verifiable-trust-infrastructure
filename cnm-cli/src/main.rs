@@ -1894,7 +1894,7 @@ async fn main() {
                 .await
             }
             AclCommands::Delete { did, reason, yes } => {
-                acl::cmd_acl_delete(&client, &did, reason.as_deref(), yes).await
+                acl::cmd_acl_delete(&client, &did, reason.as_deref(), None, yes).await
             }
         },
         Commands::AuthCredential { command } => match command {

@@ -12,9 +12,15 @@
 use tracing::{debug, info, warn};
 
 use vta_audit::SharedAuditSink;
-use vti_common::acl::{AclEntry, delete_acl_entry_if_unchanged};
+use vti_common::acl::{
+    AclEntry, Departure, SuspensionCause, clear_departure_event, depart_acl_entry_if_unchanged,
+    list_departure_events, withdraw_due_grants_if_unchanged,
+};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
+
+/// The actor the sweep's audit rows name.
+const SWEEPER: &str = "system:sweeper";
 
 fn now_epoch() -> u64 {
     std::time::SystemTime::now()
@@ -23,21 +29,23 @@ fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
-/// Sweep the ACL keyspace and delete any row whose `expires_at` has
-/// passed. Each deletion produces:
+/// Sweep the ACL keyspace: every departure no request directs (VTI-ACL-074).
 ///
-/// - one `info!` line with `did`, `role`, `expired_at`, and a
-///   `reason = "expired"` field so operators can grep
-///   `acl_sweeper` lines and see WHICH DIDs were pruned, not just
-///   the aggregate count;
-/// - one `audit::record(acl.expire, system:sweeper, <did>, ...)`
-///   entry so the removal is queryable from the audit log alongside
-///   `acl.create` / `acl.swap` / `acl.revoke`.
+/// - An entry past its `expiresAt`, or past an uncleared `claimBy`, **lapses**:
+///   it is removed, and every dependant of it — the entries and
+///   `sign-attestation` grants it wrote — is suspended in the same batch
+///   (VTI-ACL-075: "A departure by lapse or by withdrawal, which no caller
+///   directs, MUST suspend every dependant").
+/// - A suspended entry past its deadline is **withdrawn** (VTI-ACL-078): it is
+///   removed, and its own dependants are suspended in turn, in the same batch.
+/// - A suspended grant past its deadline is withdrawn from the entry carrying
+///   it.
 ///
-/// Audit-record failures are warn-logged but don't abort the sweep
-/// — the deletion has already happened; losing the audit row is
-/// strictly worse if it would cause the keyspace to keep an
-/// expired entry around.
+/// Each is one conditional batch ([`depart_acl_entry_if_unchanged`]): a row
+/// changed since it was read is left for the next sweep. Each removal produces
+/// an `info!` line and an `acl.expire` (or `acl.withdraw`) audit row; every
+/// transfer, suspension and withdrawal the batch recorded is moved into the
+/// audit log by [`audit_departure_events`] before this returns.
 pub async fn sweep_expired(
     acl_ks: &KeyspaceHandle,
     audit: &SharedAuditSink,
@@ -58,58 +66,143 @@ pub async fn sweep_expired(
                 continue;
             }
         };
-        if entry.is_expired(now) {
-            let did = entry.did.clone();
-            let role = entry.role.to_string();
-            let expired_at = entry.expires_at;
-
-            // Only while the row is still the expired entry just read: an
-            // administrator who extended the expiry meanwhile keeps the entry.
-            if !delete_acl_entry_if_unchanged(acl_ks, &did, value.to_vec(), None).await? {
-                debug!(did = %did, "sweeper: acl entry changed since it was read; left");
-                continue;
-            }
-            pruned += 1;
-
-            info!(
-                did = %did,
-                role = %role,
-                expired_at = ?expired_at,
-                now_epoch = now,
-                reason = "expired",
-                "acl sweeper deleted expired entry"
-            );
-
-            // Audit-log the removal so operators can correlate
-            // "DID not in ACL" errors with the sweeper's prior
-            // deletion. The actor is `system:sweeper` (synthetic,
-            // matches the format `cli:vault-seed` uses elsewhere)
-            // because no human / consumer triggered this — it's a
-            // background timer firing on a previously-set TTL.
-            if let Err(e) = vta_audit::record(
-                audit,
+        let did = entry.did.clone();
+        let departure = if entry.is_expired(now) {
+            // `claimBy` before `expiresAt`: an unrotated entry lapses at its
+            // claim deadline first.
+            let cause = if entry.is_past_claim_by(now) {
+                SuspensionCause::ClaimLapsed
+            } else {
+                SuspensionCause::Expired
+            };
+            Some((
+                Departure::lapse(&did, value.to_vec(), cause, SWEEPER),
                 "acl.expire",
-                "system:sweeper",
-                Some(&did),
-                "success",
-                None,
-                None,
-            )
-            .await
+                "expired",
+            ))
+        } else if entry.suspension.as_ref().is_some_and(|s| s.due(now)) {
+            Some((
+                Departure::withdrawal(&did, value.to_vec(), SWEEPER),
+                "acl.withdraw",
+                "withdrawn",
+            ))
+        } else {
+            None
+        };
+        let Some((departure, action, reason)) = departure else {
+            if entry
+                .attestation_grants
+                .iter()
+                .any(|g| g.suspension.as_ref().is_some_and(|s| s.due(now)))
+                && !withdraw_due_grants_if_unchanged(acl_ks, value.to_vec(), now, SWEEPER).await?
             {
-                warn!(
-                    did = %did,
-                    error = %e,
-                    "acl sweeper: deletion succeeded but audit::record failed; audit log will be missing this removal"
-                );
+                debug!(did = %did, "sweeper: acl entry changed since it was read; left");
             }
+            continue;
+        };
+        // Only while the row, and every dependant of it, is still as read: an
+        // administrator who extended the expiry meanwhile keeps the entry.
+        let Some(outcomes) = depart_acl_entry_if_unchanged(acl_ks, departure, |_, _| false).await?
+        else {
+            debug!(did = %did, "sweeper: acl entry changed since it was read; left");
+            continue;
+        };
+        pruned += 1;
+
+        info!(
+            did = %did,
+            role = %entry.role,
+            expired_at = ?entry.expires_at,
+            now_epoch = now,
+            reason,
+            dependants_suspended = outcomes.len(),
+            "acl sweeper removed entry"
+        );
+
+        // The actor is `system:sweeper` because no human or consumer
+        // triggered this: it is a background timer firing on a deadline.
+        if let Err(e) =
+            vta_audit::record(audit, action, SWEEPER, Some(&did), "success", None, None).await
+        {
+            warn!(
+                did = %did,
+                error = %e,
+                "acl sweeper: removal succeeded but audit::record failed; audit log will be missing this removal"
+            );
         }
     }
 
     if pruned > 0 {
-        info!(acl_pruned = pruned, "acl sweeper pruned expired rows");
+        info!(
+            acl_pruned = pruned,
+            "acl sweeper removed lapsed or withdrawn rows"
+        );
     }
+    audit_departure_events(acl_ks, audit).await?;
     Ok(())
+}
+
+/// Move every recorded transfer, suspension, re-establishment and withdrawal
+/// into the audit log (VTI-ACL-079), deleting each once its row is written.
+/// An event whose audit row cannot be written is kept for the next pass, so a
+/// crash or an audit outage loses none. Returns how many were moved.
+pub async fn audit_departure_events(
+    acl_ks: &KeyspaceHandle,
+    audit: &SharedAuditSink,
+) -> Result<usize, AppError> {
+    let mut done = 0;
+    for (key, read) in list_departure_events(acl_ks).await? {
+        let (action, actor, resource, detail) = match &read {
+            Ok(e) => (
+                e.event.action(),
+                e.actor.clone(),
+                e.dependant
+                    .subject
+                    .clone()
+                    .or_else(|| e.dependant.resource.clone())
+                    .unwrap_or_else(|| "-".into()),
+                format!(
+                    "departed={}; departedEntry={}; dependant={}; subject={}; resource={}; \
+                     adopter={}; cause={}; at={} (VTI-ACL-079)",
+                    e.departed,
+                    e.departed_entry.as_deref().unwrap_or("-"),
+                    e.dependant.kind.as_str(),
+                    e.dependant.subject.as_deref().unwrap_or("-"),
+                    e.dependant.resource.as_deref().unwrap_or("-"),
+                    e.adopter.as_deref().unwrap_or("-"),
+                    e.cause.map_or("-", |c| c.as_str()),
+                    e.at,
+                ),
+            ),
+            Err(err) => (
+                "acl.dependant.unreadable",
+                "system:acl".to_string(),
+                "-".to_string(),
+                format!("departure event unreadable: {err}"),
+            ),
+        };
+        if read.is_err() {
+            warn!(security_alert = true, %detail, "departure event unreadable");
+        }
+        if vta_audit::record_with_detail(
+            audit,
+            action,
+            &actor,
+            Some(&resource),
+            "success",
+            None,
+            None,
+            Some(&detail),
+        )
+        .await
+        .is_err()
+        {
+            continue;
+        }
+        clear_departure_event(acl_ks, key).await?;
+        done += 1;
+    }
+    Ok(done)
 }
 
 #[cfg(test)]
@@ -211,5 +304,125 @@ mod tests {
     async fn sweeper_handles_empty_keyspace() {
         let (_store, acl_ks, audit, _audit_ks, _dir) = fresh_store().await;
         sweep_expired(&acl_ks, &audit).await.unwrap();
+    }
+
+    async fn audit_actions(audit_ks: &KeyspaceHandle) -> Vec<(String, String)> {
+        audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, v)| {
+                let row: serde_json::Value = serde_json::from_slice(&v).ok()?;
+                Some((
+                    row["action"].as_str()?.to_string(),
+                    row["resource"].as_str().unwrap_or_default().to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    /// VTI-ACL-074, VTI-ACL-075, VTI-ACL-079: a lapse at `expiresAt` suspends
+    /// the entries the lapsed entry wrote, in its batch, and each suspension
+    /// reaches the audit log; a lapse at `claimBy` says so.
+    #[tokio::test]
+    async fn vti_acl_075_a_lapse_suspends_what_the_entry_wrote_and_audits_it() {
+        let (_store, acl_ks, audit, audit_ks, _dir) = fresh_store().await;
+        let now = now_epoch();
+        let writer = entry("did:key:zLapsing", Some(now - 1));
+        let unclaimed = entry("did:key:zUnclaimed", Some(now + 3600)).with_claim_by(Some(now - 1));
+        let dep = entry("did:key:zDep", None).written_by(&writer);
+        let dep2 = entry("did:key:zDep2", None).written_by(&unclaimed);
+        for e in [&writer, &unclaimed, &dep, &dep2] {
+            store_acl_entry(&acl_ks, e).await.unwrap();
+        }
+        sweep_expired(&acl_ks, &audit).await.unwrap();
+
+        let get = |d: &'static str| {
+            let ks = acl_ks.clone();
+            async move { vti_common::acl::get_acl_entry(&ks, d).await.unwrap() }
+        };
+        assert!(get("did:key:zLapsing").await.is_none());
+        assert!(get("did:key:zUnclaimed").await.is_none());
+        let s = get("did:key:zDep").await.unwrap().suspension.unwrap();
+        assert_eq!(s.cause, SuspensionCause::Expired);
+        let s = get("did:key:zDep2").await.unwrap().suspension.unwrap();
+        assert_eq!(s.cause, SuspensionCause::ClaimLapsed);
+        // No revocation record: a lapse is not a revocation.
+        assert!(
+            vti_common::acl::get_revocation_record(&acl_ks, "did:key:zLapsing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let rows = audit_actions(&audit_ks).await;
+        assert!(rows.contains(&("acl.dependant.suspend".into(), "did:key:zDep".into())));
+        assert!(rows.contains(&("acl.dependant.suspend".into(), "did:key:zDep2".into())));
+        assert!(
+            list_departure_events(&acl_ks).await.unwrap().is_empty(),
+            "every event moved into the audit log"
+        );
+    }
+
+    /// VTI-ACL-078: a suspended entry past its deadline is withdrawn, and its
+    /// own dependants are suspended in turn (the cascade); a suspended grant
+    /// past its deadline is withdrawn from its carrier.
+    #[tokio::test]
+    async fn vti_acl_078_withdrawal_cascades() {
+        let (_store, acl_ks, audit, audit_ks, _dir) = fresh_store().await;
+        let now = now_epoch();
+        let gone = entry("did:key:zGone", None);
+        let mut mid = entry("did:key:zMid", None).written_by(&gone);
+        // Revoked 40 days ago; its review period is over.
+        mid.suspension = Some(
+            serde_json::from_value(serde_json::json!({
+                "departed": "did:key:zGone",
+                "departed_entry": gone.entry_id,
+                "cause": "revoked",
+                "suspended_at": now - 40 * 86_400,
+                "withdraw_after": now - 1,
+            }))
+            .unwrap(),
+        );
+        let leaf = entry("did:key:zLeaf", None).written_by(&mid);
+        let mut carrier = entry("did:key:zCarrier", None);
+        let mut g =
+            vti_common::acl::AttestationGrant::written_by_entry("did:web:id.example", &gone);
+        g.suspension = mid.suspension.clone();
+        carrier.attestation_grants.push(g);
+        for e in [&mid, &leaf, &carrier] {
+            store_acl_entry(&acl_ks, e).await.unwrap();
+        }
+        sweep_expired(&acl_ks, &audit).await.unwrap();
+
+        assert!(
+            vti_common::acl::get_acl_entry(&acl_ks, "did:key:zMid")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let leaf = vti_common::acl::get_acl_entry(&acl_ks, "did:key:zLeaf")
+            .await
+            .unwrap()
+            .unwrap();
+        let s = leaf.suspension.unwrap();
+        assert_eq!(s.cause, SuspensionCause::Withdrawn);
+        assert_eq!(s.departed, "did:key:zMid");
+        assert!(
+            vti_common::acl::get_acl_entry(&acl_ks, "did:key:zCarrier")
+                .await
+                .unwrap()
+                .unwrap()
+                .attestation_grants
+                .is_empty()
+        );
+        let rows = audit_actions(&audit_ks).await;
+        assert!(rows.contains(&("acl.withdraw".into(), "did:key:zMid".into())));
+        assert!(rows.contains(&("acl.dependant.withdraw".into(), "did:key:zMid".into())));
+        assert!(rows.contains(&("acl.dependant.suspend".into(), "did:key:zLeaf".into())));
+        assert!(
+            rows.iter()
+                .any(|(a, r)| a == "acl.dependant.withdraw" && r == "did:key:zCarrier")
+        );
     }
 }

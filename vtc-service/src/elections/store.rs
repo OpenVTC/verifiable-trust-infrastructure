@@ -368,15 +368,24 @@ pub struct ElectionRecord {
     /// Set durably before anything else on a cancellation, and never cleared (VTI-VOT-024).
     #[serde(default)]
     pub issuance_stopped: bool,
-    /// A close sent and not yet answered: no ticket is issued meanwhile (close item 4).
+    /// A close was sent and the community does not know what came of it: no ticket is issued
+    /// meanwhile (close item 4). Cleared only once the ballot box is known to have closed, or to
+    /// be still open with no close left that could reach it; the elections sweeper finds out
+    /// which (`ops::resolve_close`).
     #[serde(default)]
     pub close_in_flight: bool,
+    /// With `close_in_flight`, when the latest close was sent, by the community's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub close_sent_at: Option<SystemTime>,
     /// When a restore found this election able to issue tickets. A ticket issued after the
     /// backup was taken is not in it, so its holder could take a second one (VTI-VOT-022): no
     /// ticket is issued after a restore, ever. Never cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(with = "affinidi_time::serde_rfc3339_option")]
     pub issuance_closed_by_restore: Option<SystemTime>,
+    /// A running count, written after each ticket and so behind by any whose write was cut
+    /// short. Never read it alone: [`tickets_issued`] counts the tickets themselves.
     #[serde(default)]
     pub tickets_issued: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -647,6 +656,26 @@ pub async fn tickets(
                 .map_err(|e| AppError::Internal(format!("a ticket record does not parse: {e}")))
         })
         .collect()
+}
+
+/// How many tickets the community issued for `rec`: what `show` tells a manager and what
+/// certification holds the count to (VTI-VOT-072).
+///
+/// Counted from the ticket records, which are written before a ticket is answered. A rotation
+/// copies a record to the party's new DID ([`carry_tickets`]) with the request it answered, so
+/// one issue is one distinct request: its `doc_digest` covers the whole signed document, its
+/// issuer included, and no two parties can share one. The election's own running count is behind
+/// when its write failed after the ticket's, and never ahead, so the larger of the two is taken.
+///
+/// # Errors
+/// A store failure, or a ticket record that does not parse.
+pub async fn tickets_issued(ks: &KeyspaceHandle, rec: &ElectionRecord) -> Result<u64, AppError> {
+    let held = tickets(ks, &rec.election_id).await?;
+    let issues: std::collections::HashSet<(&str, &str)> = held
+        .iter()
+        .map(|t| (t.doc_id.as_str(), t.doc_digest.as_str()))
+        .collect();
+    Ok(rec.tickets_issued.max(issues.len() as u64))
 }
 
 /// Overwrite a ticket record (to discard its pre-credential).
@@ -939,6 +968,7 @@ mod tests {
             action_id: None,
             issuance_stopped: false,
             close_in_flight: false,
+            close_sent_at: None,
             issuance_closed_by_restore: None,
             tickets_issued: 0,
             delivery: None,
@@ -1022,6 +1052,52 @@ mod tests {
             carry_tickets(&ks, "did:key:A", "did:key:B").await.unwrap(),
             0
         );
+    }
+
+    /// VTI-VOT-072: one issue is counted once, however many DIDs its record was carried to and
+    /// whether or not the election's running count was written.
+    #[tokio::test]
+    async fn vot_072_tickets_issued_counts_each_issue_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::test_fixture::open_with_keyspaces(
+            &dir.path().join("db"),
+            &["elections"],
+        )
+        .unwrap();
+        let ks = store.keyspace("elections").unwrap();
+        let mut rec = record(SystemTime::now());
+        for (election, signer, digest) in [
+            ("agm", "did:key:A", "d1"),
+            ("agm", "did:key:C", "d2"),
+            ("agm.2", "did:key:A", "d3"),
+        ] {
+            let t = TicketIssued {
+                election_id: election.into(),
+                signer: signer.into(),
+                issued_at: SystemTime::now(),
+                // A party chooses its document's `id`, so two may share one.
+                doc_id: "urn:uuid:1".into(),
+                doc_digest: digest.into(),
+                pre_credential: None,
+            };
+            assert!(put_ticket(&ks, &t).await.unwrap());
+        }
+        for (from, to) in [("did:key:A", "did:key:B"), ("did:key:B", "did:key:D")] {
+            carry_tickets(&ks, from, to).await.unwrap();
+        }
+        // The running count was never written.
+        assert_eq!(tickets_issued(&ks, &rec).await.unwrap(), 2);
+        // A running count ahead of the records held is what was issued.
+        rec.tickets_issued = 3;
+        assert_eq!(tickets_issued(&ks, &rec).await.unwrap(), 3);
+    }
+
+    #[test]
+    fn a_record_written_before_close_sent_at_reads_with_none() {
+        let mut v = serde_json::to_value(record(SystemTime::now())).unwrap();
+        assert!(v.as_object_mut().unwrap().remove("closeSentAt").is_none());
+        let rec: ElectionRecord = serde_json::from_value(v).unwrap();
+        assert!(rec.close_sent_at.is_none());
     }
 
     #[test]

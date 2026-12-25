@@ -1,6 +1,7 @@
 pub mod change_role;
 pub mod create;
 pub mod entry;
+pub mod revoke;
 pub mod swap;
 pub mod update;
 pub mod v0_2;

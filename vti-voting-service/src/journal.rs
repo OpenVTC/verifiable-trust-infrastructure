@@ -10,7 +10,9 @@
 //!
 //! Every write is followed by `sync_data` before the ballot box answers, so an answer is never
 //! given for something a crash could lose. A torn final record (a crash mid-write) is
-//! truncated away on open: its answer was never sent.
+//! truncated away on open: its answer was never sent. Entries that belong together (a replacing
+//! cast and its `replaced` entry) are records of one write; when a crash tears it after the
+//! first, the ballot box completes the board as it restores the election.
 //!
 //! Each election's files are opened once and kept open, under a lock of their own (#2604):
 //! elections are journalled side by side, and an append is a write and a `sync_data`, not an
@@ -39,16 +41,20 @@ struct ElectionFiles {
     dir: PathBuf,
     entries: Option<File>,
     receipts: Option<File>,
+    /// Per log, the length to cut it back to before anything more is appended: a write failed
+    /// and so did cutting it off, so the log may hold what the ballot box refused.
+    cut_entries: Option<u64>,
+    cut_receipts: Option<u64>,
 }
 
 impl ElectionFiles {
     /// Append `record` to the log in `slot` (opened as `name` in the election's directory)
     /// and sync it. A write that fails is cut back off, so the next record does not follow a
-    /// torn one.
+    /// torn one, or one its ballot box never took; until that succeeds, nothing is appended.
     fn append(&mut self, which: Log, record: &[u8]) -> std::io::Result<()> {
-        let (slot, name) = match which {
-            Log::Entries => (&mut self.entries, "entries.log"),
-            Log::Receipts => (&mut self.receipts, "receipts.log"),
+        let (slot, cut, name) = match which {
+            Log::Entries => (&mut self.entries, &mut self.cut_entries, "entries.log"),
+            Log::Receipts => (&mut self.receipts, &mut self.cut_receipts, "receipts.log"),
         };
         let f = match slot {
             Some(f) => f,
@@ -59,10 +65,17 @@ impl ElectionFiles {
                     .open(self.dir.join(name))?,
             ),
         };
+        if let Some(len) = *cut {
+            f.set_len(len)?;
+            f.sync_data()?;
+            *cut = None;
+        }
         let before = f.metadata()?.len();
         let written = f.write_all(record).and_then(|()| f.sync_data());
         if written.is_err() {
-            let _ = f.set_len(before);
+            if f.set_len(before).and_then(|()| f.sync_data()).is_err() {
+                *cut = Some(before);
+            }
             *slot = None;
         }
         written
@@ -124,6 +137,8 @@ impl FileJournal {
             dir,
             entries: None,
             receipts: None,
+            cut_entries: None,
+            cut_receipts: None,
         }));
         open.insert(name, Arc::clone(&files));
         Ok(files)
@@ -218,6 +233,14 @@ fn read_receipts(path: &Path) -> std::io::Result<HashMap<u64, String>> {
     Ok(out)
 }
 
+/// Add one board entry's record to `out`: its length, then its bytes.
+fn push_entry(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    let len = u32::try_from(bytes.len()).map_err(|_| "entry too large".to_string())?;
+    out.extend(len.to_be_bytes());
+    out.extend(bytes);
+    Ok(())
+}
+
 impl Journal for FileJournal {
     fn election(
         &self,
@@ -244,10 +267,26 @@ impl Journal for FileJournal {
         _index: u64,
         bytes: &[u8],
     ) -> Result<(), String> {
-        let len = u32::try_from(bytes.len()).map_err(|_| "entry too large".to_string())?;
         let mut record = Vec::with_capacity(4 + bytes.len());
-        record.extend(len.to_be_bytes());
-        record.extend(bytes);
+        push_entry(&mut record, bytes)?;
+        let files = self.files(community, election_id)?;
+        let mut files = files.lock().map_err(|e| e.to_string())?;
+        files
+            .append(Log::Entries, &record)
+            .map_err(|e| e.to_string())
+    }
+
+    fn entries(
+        &self,
+        community: &str,
+        election_id: &str,
+        _first: u64,
+        entries: &[Vec<u8>],
+    ) -> Result<(), String> {
+        let mut record = Vec::with_capacity(entries.iter().map(|e| 4 + e.len()).sum());
+        for bytes in entries {
+            push_entry(&mut record, bytes)?;
+        }
         let files = self.files(community, election_id)?;
         let mut files = files.lock().map_err(|e| e.to_string())?;
         files
@@ -272,5 +311,90 @@ impl Journal for FileJournal {
         files
             .append(Log::Receipts, &record)
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh directory, removed when the test ends.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("vti-voting-journal-{}", uuid::Uuid::new_v4())))
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn log(dir: &Dir) -> PathBuf {
+        dir.0.join(dir_name("c", "e")).join("entries.log")
+    }
+
+    #[test]
+    fn entries_written_together_read_back_as_entries() {
+        let dir = Dir::new();
+        let j = FileJournal::open(&dir.0).unwrap();
+        j.entry("c", "e", 0, b"one").unwrap();
+        j.entries("c", "e", 1, &[b"two".to_vec(), b"three".to_vec()])
+            .unwrap();
+        j.entry("c", "e", 3, b"four").unwrap();
+        assert_eq!(
+            read_entries(&log(&dir)).unwrap(),
+            [&b"one"[..], b"two", b"three", b"four"]
+        );
+    }
+
+    /// A crash inside a write of two entries leaves neither or the first, whole, wherever it
+    /// tears: what [`vti_voting::service::BallotBox::restore`] completes.
+    #[test]
+    fn a_torn_write_of_two_entries_leaves_none_or_the_first() {
+        let dir = Dir::new();
+        let j = FileJournal::open(&dir.0).unwrap();
+        j.entry("c", "e", 0, b"one").unwrap();
+        j.entries("c", "e", 1, &[b"two".to_vec(), b"three".to_vec()])
+            .unwrap();
+        let whole = fs::read(log(&dir)).unwrap();
+        for at in 7..whole.len() {
+            fs::write(log(&dir), &whole[..at]).unwrap();
+            let read = read_entries(&log(&dir)).unwrap();
+            let want: &[&[u8]] = if at < 14 {
+                &[b"one"]
+            } else {
+                &[b"one", b"two"]
+            };
+            assert_eq!(read, want, "torn at {at}");
+        }
+    }
+
+    /// A failed write that could not be cut off holds up the next append until it is, so no entry
+    /// ever follows one the ballot box refused.
+    #[test]
+    fn what_a_failed_write_left_is_cut_off_before_the_next_append() {
+        let dir = Dir::new();
+        let j = FileJournal::open(&dir.0).unwrap();
+        j.entry("c", "e", 0, b"one").unwrap();
+        let files = j.files("c", "e").unwrap();
+        // A handle that can neither write nor truncate.
+        files.lock().unwrap().entries = Some(File::open(log(&dir)).unwrap());
+        assert!(
+            j.entries("c", "e", 1, &[b"two".to_vec(), b"three".to_vec()])
+                .is_err()
+        );
+        assert_eq!(files.lock().unwrap().cut_entries, Some(7));
+        // What such a write may have left on the disk.
+        let mut left = fs::read(log(&dir)).unwrap();
+        push_entry(&mut left, b"two").unwrap();
+        fs::write(log(&dir), left).unwrap();
+
+        j.entry("c", "e", 1, b"other").unwrap();
+        assert_eq!(files.lock().unwrap().cut_entries, None);
+        assert_eq!(read_entries(&log(&dir)).unwrap(), [&b"one"[..], b"other"]);
     }
 }

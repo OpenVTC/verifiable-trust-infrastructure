@@ -2834,6 +2834,55 @@ async fn an_approval_without_user_verification_is_not_signed_unless_it_declines(
     }
 }
 
+/// VTI-KEY-089 in every version: the `assertionMethod` approval versions
+/// (`auth/step-up/approve-response/0.7`, `task-consent/decision/0.2`) that
+/// approve are signed only on item 7a user verification of exactly that
+/// envelope, like the `authentication` ones; with it they are signed, still for
+/// `assertionMethod`; declining needs none; and `vault/sign-trust-task/0.2`,
+/// which cannot carry user verification, refuses them.
+#[tokio::test]
+async fn vti_key_089_the_assertion_method_approval_versions_need_user_verification() {
+    let uv = hardware_key(0x5b);
+    let app = app_with_hardware(&uv).await;
+    for (t, payload, declining) in [
+        (
+            DECISION,
+            json!({ "challenge": "c1", "payloadDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR", "decision": "approve" }),
+            "deny",
+        ),
+        (
+            "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
+            json!({ "subject": app.principal, "challenge": "c1", "decision": "approved" }),
+            "denied",
+        ),
+    ] {
+        let env = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": t,
+            "issuer": app.principal,
+            "recipient": VTC,
+            "issuedAt": now(),
+            "payload": payload,
+        });
+        // 0.2 cannot carry user verification.
+        let (s, b) = sign(&app, &env, None).await;
+        assert_refused(s, &b, "not signed");
+        // 0.4 without it.
+        let (s, b) = sign_v0_4(&app, &env, None).await;
+        assert_not_signable(s, &b, "userVerificationRequired");
+        // 0.4 with it.
+        let d = uv_decision(&app, &uv, &env).await;
+        let (s, b) = sign_v0_4(&app, &env, Some(d)).await;
+        assert_signed(s, &b, "assertionMethod");
+        // Declining needs none.
+        let mut declined = env.clone();
+        declined["id"] = json!(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+        declined["payload"]["decision"] = json!(declining);
+        let (s, b) = sign_v0_4(&app, &declined, None).await;
+        assert_signed(s, &b, "assertionMethod");
+    }
+}
+
 #[tokio::test]
 async fn a_decision_for_another_envelope_is_refused_and_not_spent() {
     let uv = hardware_key(0x5b);

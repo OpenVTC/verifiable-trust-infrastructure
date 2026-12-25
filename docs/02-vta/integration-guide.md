@@ -549,6 +549,15 @@ request's, unsigned, another signer's) leaves the key for the genuine reply.
   rotation of the DID's keys. Each removal reaches the audit trail as
   `acl.context_secrets_release.removed` (entry, context, granter, the remover
   where known, and `record=`, the id by which a rare duplicate row is known).
+- When the administrator who wrote the entry departs (is revoked, lapses, or
+  is withdrawn), the entry is **transferred** to an adopting administrator or
+  **suspended** (VTI-ACL-075). An adopter must be able to write the entry as
+  it stands, and only unrestricted act authority grants this capability
+  (VTI-ACL-033), so an adopter scoped to contexts is ineligible: the entry is
+  suspended (`adopterIneligible`) with the capability and its holder-of-record
+  rows kept, and every release is refused (`condition=entry-suspended`) until
+  an unrestricted administrator re-establishes it. See
+  [When a writer departs](../05-design-notes/acl-writer-departure.md).
 
 > **Operator note: conditions that refuse every release.** Three conditions
 > stop every release on the VTA, not one request, because each leaves a key

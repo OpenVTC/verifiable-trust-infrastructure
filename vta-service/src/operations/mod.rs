@@ -1,4 +1,5 @@
 pub mod acl;
+pub mod acl_departure;
 pub mod acl_subject;
 pub mod acl_v0_3;
 /// Versioned, namespaced application state. Backs the
@@ -155,6 +156,11 @@ mod sign_characterization_tests;
 /// The byte strings `keys/sign-jws` and `keys/sign-csr` sign: a JWS signing
 /// input and a PKCS#10 `CertificationRequestInfo`, built here and nowhere else.
 pub mod sign_formats;
+/// Which signing door may sign which document type: one classification read by
+/// every door (VTI-KEY-089, `vault/sign-trust-task/0.4` item 7a).
+pub(crate) mod signing_classification;
+#[cfg(test)]
+mod signing_door_census;
 /// Replacing a `remoteApprover` UV key with the phone's remotely-asked approval.
 pub mod uv_key_change;
 /// The guess limit behind a `vtaPin` user-verification key.

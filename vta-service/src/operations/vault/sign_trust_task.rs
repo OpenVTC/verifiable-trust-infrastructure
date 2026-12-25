@@ -242,38 +242,54 @@ pub async fn sign_envelope_with_uv(
         }
     }
 
-    // VTI-KEY-089: an approval by an identity at key level 2 or 3 is signed
-    // with its `operational` key, for `authentication`, in the versions that
-    // say so (grant 0.5, approve-response 0.8, decision 0.3), and only after a
-    // user-verification decision bound to that document. `vault/sign-trust-task`
-    // 0.1 / 0.2 cannot take one, so on those the versions are refused for
-    // every principal: signed with the operational key, receivers would accept
-    // them with no user verification. 0.4's item 7a takes one, verified by the
-    // handler; it is held to this exact envelope here. The `assertionMethod` versions (0.7, 0.2,
-    // grant 0.4) still sign for a level-1 principal; a key-role principal's
-    // `assertionMethod` key is an attestation key, refused below
-    // (`AssertionMethodNeedsAttestationKey`, VTI-KEY-081).
-    if vti_common::auth::is_approval_document_type(&document_type)
-        && proof_purpose != ProofPurpose::AssertionMethod
+    // One classification for every signing door (`signing_classification`):
+    // the vault reads the same registry as `keys/sign-document`.
+    //
+    // - An approval item 7a covers (`auth/step-up/approve-response`,
+    //   `task-consent/decision`) that does not decline is signed only on the
+    //   principal's user verification of exactly this envelope — in **every**
+    //   version and whatever purpose it is signed for (VTI-KEY-089). Signed for
+    //   `assertionMethod` (approve-response 0.7, decision 0.2) a receiver
+    //   accepts it as the approver's decision just as it does the
+    //   `authentication` versions, so the maintainer's policy for those
+    //   versions is this same rule. `vault/sign-trust-task` 0.1 / 0.2 cannot
+    //   carry user verification, so there such an approval is refused unless
+    //   it declines (an `authentication` version is refused even then, as
+    //   before).
+    // - A wallet sign-in document is held by the sign-in gate, which the
+    //   handler runs before this signer.
+    // - A type the member signs only on their own device, a gated slug outside
+    //   the registry, and an unclassified registry type are refused.
     {
         use super::user_verification::{Requirement, requirement};
-        match approval_uv {
-            ApprovalUserVerification::NotTaken => {
-                return Err(AppError::Forbidden(format!(
-                    "not signed: {document_type} is an approval signed for authentication, \
-                     which needs a user-verification decision bound to the document \
-                     (VTI-KEY-089) that vault/sign-trust-task 0.1 and 0.2 cannot take"
-                ))
-                .into());
-            }
-            // Item 7a: bound to exactly this envelope.
-            ApprovalUserVerification::ItemSevenA(Some(uv)) if uv.binds(unsigned_envelope) => {}
-            ApprovalUserVerification::ItemSevenA(None)
-                if requirement(unsigned_envelope) == Requirement::Declines => {}
-            ApprovalUserVerification::ItemSevenA(_) => {
-                return Err(SignTrustTaskError::UserVerificationRequired {
-                    envelope_type: document_type.to_string(),
-                });
+        use crate::operations::signing_classification::{VaultGate, vault_gate};
+        match vault_gate(&document_type) {
+            VaultGate::Free | VaultGate::WalletSignIn => {}
+            VaultGate::UserVerified { .. } => match approval_uv {
+                ApprovalUserVerification::NotTaken
+                    if proof_purpose == ProofPurpose::AssertionMethod
+                        && requirement(unsigned_envelope) == Requirement::Declines => {}
+                ApprovalUserVerification::NotTaken => {
+                    return Err(AppError::Forbidden(format!(
+                        "not signed: {document_type} is an approval, which needs a \
+                         user-verification decision bound to the document (VTI-KEY-089, \
+                         vault/sign-trust-task/0.4 item 7a) that vault/sign-trust-task 0.1 and \
+                         0.2 cannot take"
+                    ))
+                    .into());
+                }
+                // Item 7a: bound to exactly this envelope.
+                ApprovalUserVerification::ItemSevenA(Some(uv)) if uv.binds(unsigned_envelope) => {}
+                ApprovalUserVerification::ItemSevenA(None)
+                    if requirement(unsigned_envelope) == Requirement::Declines => {}
+                ApprovalUserVerification::ItemSevenA(_) => {
+                    return Err(SignTrustTaskError::UserVerificationRequired {
+                        envelope_type: document_type.to_string(),
+                    });
+                }
+            },
+            VaultGate::Refused(reason) => {
+                return Err(AppError::Forbidden(format!("not signed: {reason}")).into());
             }
         }
     }
