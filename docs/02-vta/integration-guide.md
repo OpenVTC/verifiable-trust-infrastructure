@@ -453,6 +453,39 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
   an unrestricted administrator re-establishes it. See
   [When a writer departs](../05-design-notes/acl-writer-departure.md).
 
+### Key-agreement keys only: `context-messaging-release`
+
+A service that signs as a context's DID through the VTA (`keys/sign`, so its
+signing keys never leave the node) but must decrypt that DID's traffic itself
+needs only the DID's key-agreement keys. The additive capability
+`context-messaging-release` (VTI-CTX-044) releases exactly those:
+
+```sh
+pnm acl create --did <service-did> --role initiator --contexts <context> \
+  --capabilities context-messaging-release
+```
+
+- It is bound and granted exactly as `context-secrets-release` is (above):
+  unrestricted administrator to grant, one context, every widening change held
+  to the grant's authority, never carried by a hand-off, 2.0 over TSP or
+  DIDComm only, holder of record per DID, every refusal the one
+  `permissionDenied`.
+- It releases only a key the VTA's key-role record gives the `messaging` role
+  and whose only relationship in the DID's document is `keyAgreement` — never
+  an `operational`, `attestation` or `update` key, whatever the document
+  lists. Every other key is left out without refusing, so a level-1 identity
+  (which has no key-role record) is answered with an empty `secrets` array,
+  never `failedPrecondition`.
+- Where the entry also holds `context-secrets-release` the request is answered
+  under that; where it holds `key-export` for the context, under `key-export`.
+  Audit rows name the authority relied on (`authority=context-messaging-release`).
+- A holder of a `messaging` key can read everything encrypted to the DID and,
+  under DIDComm authcrypt, send messages that authenticate as the DID
+  (VTI-CTX-045 item 3, VTI-KEY-152). Grant it with that in mind.
+- Not implemented yet: the service-owner reach of VTI-CTX-040 (any context in
+  a service's subtree); today it reaches exactly the one context its entry
+  names.
+
 > **Operator note: conditions that refuse every release.** Three conditions
 > stop every release on the VTA, not one request, because each leaves a key
 > that cannot be ruled out. Each is logged at error level with

@@ -484,6 +484,21 @@ pub enum Capability {
     ///
     /// Appended last for the reason [`Capability::PcsTrustee`] gives.
     ContextSecretsRelease,
+    /// Releasing, through `vta/contexts/secrets` 2.0, the private `messaging`
+    /// keys alone of the DID recorded on a context the entry reaches — never a
+    /// key that signs (VTI-CTX-044, VTI-CTX-045).
+    ///
+    /// Registered as `context-messaging-release` *(additive)* in Appendix C.
+    /// For a service that decrypts the traffic of a context's DID while it
+    /// signs as that DID through the VTA (VTI-VTA-002). Bound exactly as
+    /// [`Capability::ContextSecretsRelease`] is (VTI-CTX-044 applies VTI-CTX-031
+    /// to it): additive, granted by name under unrestricted act authority,
+    /// held only by an entry acting in one context (outside a service), never
+    /// carried by a hand-off, and every change to a holding entry held to the
+    /// grant's authority. See [`RELEASE_CAPABILITIES`].
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    ContextMessagingRelease,
 }
 
 /// An explicit grant of [`Capability::SignAttestation`] to an
@@ -591,7 +606,28 @@ pub const ADDITIVE_CAPABILITIES: &[Capability] = &[
     Capability::PersonaHolder,
     Capability::ContextCreate,
     Capability::ContextSecretsRelease,
+    Capability::ContextMessagingRelease,
 ];
+
+/// The capabilities that release a context DID's keys without `key-export`
+/// (VTI-CTX-030, VTI-CTX-044). Each is bound to its entry and its context in
+/// the same way (VTI-CTX-031): the scope check, the change authority, the
+/// hand-off exclusion and the holder-of-record lifecycle treat them alike.
+pub const RELEASE_CAPABILITIES: &[Capability] = &[
+    Capability::ContextSecretsRelease,
+    Capability::ContextMessagingRelease,
+];
+
+/// Whether `entry`'s stored list names a release capability
+/// ([`RELEASE_CAPABILITIES`]). The list, not [`effective_capabilities`]: they
+/// are additive, so held exactly where the list names them.
+#[must_use]
+pub fn holds_release_capability(entry: &AclEntry) -> bool {
+    entry
+        .capabilities
+        .iter()
+        .any(|c| RELEASE_CAPABILITIES.contains(c))
+}
 
 /// Whether `cap` is granted on its own rather than derived from a role.
 #[must_use]
@@ -601,7 +637,7 @@ pub fn is_additive(cap: Capability) -> bool {
 
 /// Whether a hand-off rollover (VTI-ACL-054) may carry `cap` from the marked
 /// entry to its successor: the additive capabilities, which no role re-derives,
-/// except [`Capability::ContextSecretsRelease`].
+/// except the release capabilities ([`RELEASE_CAPABILITIES`]).
 ///
 /// A rollover writes a different entry, and VTI-CTX-031 item 4 binds that
 /// capability to the entry that holds it: it is never carried to a successor,
@@ -609,7 +645,7 @@ pub fn is_additive(cap: Capability) -> bool {
 /// for a grant of its own.
 #[must_use]
 pub fn is_carried_by_handoff(cap: Capability) -> bool {
-    is_additive(cap) && cap != Capability::ContextSecretsRelease
+    is_additive(cap) && !RELEASE_CAPABILITIES.contains(&cap)
 }
 
 /// Refuse an entry that would hold [`Capability::ContextSecretsRelease`] with
@@ -625,18 +661,23 @@ pub fn is_carried_by_handoff(cap: Capability) -> bool {
 /// Reads the stored list, not [`effective_capabilities`]: the capability is
 /// additive, so it is held exactly where the list names it.
 pub fn validate_context_secrets_release_scope(entry: &AclEntry) -> Result<(), AppError> {
-    if !entry
+    let Some(held) = entry
         .capabilities
-        .contains(&Capability::ContextSecretsRelease)
-    {
+        .iter()
+        .find(|c| RELEASE_CAPABILITIES.contains(c))
+    else {
         return Ok(());
-    }
+    };
+    let name = serde_json::to_value(held)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "a release capability".to_string());
     match entry.act_scope() {
         ActScope::Contexts(cs) if cs.len() == 1 => Ok(()),
         other => Err(AppError::Validation(format!(
-            "`context-secrets-release` is held only by an entry whose act scope is exactly one \
-             context (VTI-CTX-031); the entry for {} would act in {}. Name the one context, or \
-             remove the capability in the same change",
+            "`{name}` is held only by an entry whose act scope is exactly one \
+             context (VTI-CTX-031, VTI-CTX-044); the entry for {} would act in {}. Name the one \
+             context, or remove the capability in the same change",
             entry.did,
             match other {
                 ActScope::All => "every context".to_string(),

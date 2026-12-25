@@ -298,6 +298,7 @@ pub const ADDITIVE_CAPABILITIES: &[&str] = &[
     "persona-holder",
     "context-create",
     "context-secrets-release",
+    "context-messaging-release",
 ];
 
 /// The capability **ceiling** each VTA role carries, as kebab-case names —

@@ -3345,3 +3345,130 @@ async fn vti_acl_075_an_unrestricted_adopter_takes_over_a_holder_with_the_capabi
     assert_eq!(holder_rows(&h).await, rows_before, "holder rows kept");
     assert!(fetch(&h, &holder).await.0.is_ok(), "still released");
 }
+
+// ── context-messaging-release (VTI-CTX-044) ─────────────────────────────────
+
+/// [`CONTEXT`]'s DID set to `did`, and [`HOLDER`] granted `caps` for exactly
+/// [`CONTEXT`].
+async fn granted(h: &H, did: &str, caps: Vec<Capability>) -> AuthClaims {
+    set_context_did(h, did).await;
+    entry(h, HOLDER, &[CONTEXT], caps).await.unwrap();
+    auth_as(HOLDER, Role::Initiator, &[CONTEXT])
+}
+
+/// VTI-CTX-044 items 1, 2 and 4: under `context-messaging-release` a level-2
+/// identity's `messaging` keys alone are released — every `operational`,
+/// `attestation` and `update` key left out without refusing — the rows name
+/// that authority, and the entry is the DID's holder of record.
+#[tokio::test]
+async fn vti_ctx_044_only_messaging_keys_are_released() {
+    use crate::operations::context_secrets_release::MESSAGING_AUTHORITY;
+    let h = H::new().await;
+    let (did, _) = h.create(&Caller::super_admin()).await;
+    let holder = granted(&h, &did, vec![Capability::ContextMessagingRelease]).await;
+    let (admin, _) = fetch_v1(&h, &Caller::super_admin().auth).await;
+    let admin = admin.unwrap();
+    let (out, rows) = fetch(&h, &holder).await;
+    let out = out.unwrap();
+    assert!(!out.is_empty(), "a level-2 identity has messaging keys");
+    assert!(out.len() < admin.len(), "{out:?} vs {admin:?}");
+    assert_eq!(rows.released().await, out);
+    // Exactly the active `messaging` role keys of the identity, by method.
+    let mut messaging: Vec<String> = Vec::new();
+    for (_, raw) in h.state.keys_ks.prefix_iter_raw("key:").await.unwrap() {
+        let r: vta_sdk::keys::KeyRecord = serde_json::from_slice(&raw).unwrap();
+        if r.context_id.as_deref() != Some(CONTEXT) || r.status != vta_sdk::keys::KeyStatus::Active
+        {
+            continue;
+        }
+        let role = crate::operations::dids::role_keys::binding(&h.state.keys_ks, &r.key_id)
+            .await
+            .unwrap()
+            .map(|b| b.role);
+        if role.as_deref() == Some("messaging")
+            && let Some(kid) = vta_sdk::did_secrets::select_secret_kid(&did, &r.key_id, None)
+            && admin.contains(&kid)
+        {
+            messaging.push(kid);
+        }
+    }
+    messaging.sort();
+    assert_eq!(out, messaging);
+    for (resource, _, detail) in rows.exports().await {
+        assert!(
+            detail.contains(&format!("authority={MESSAGING_AUTHORITY}")),
+            "{resource}: {detail}"
+        );
+    }
+    let recorded = vti_common::acl::secrets_holders(&h.state.acl_ks, &did)
+        .await
+        .unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].subject, HOLDER);
+}
+
+/// VTI-CTX-044 item 2: a DID with no key the capability releases — a level-1
+/// identity, which has no key-role record — is answered empty, never
+/// `failedPrecondition` (which would tell the holder to destroy its keys) and
+/// never `notReleasable` for a key it would not release anyway.
+#[tokio::test]
+async fn vti_ctx_044_a_did_with_no_messaging_key_is_an_empty_answer() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = granted(&h, &did, vec![Capability::ContextMessagingRelease]).await;
+    let (out, _) = fetch(&h, &holder).await;
+    assert_eq!(out.unwrap(), Vec::<String>::new());
+}
+
+/// VTI-CTX-044 item 4: an entry holding both release capabilities is answered
+/// under `context-secrets-release`, with every key that one releases.
+#[tokio::test]
+async fn vti_ctx_044_context_secrets_release_takes_precedence() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = granted(
+        &h,
+        &did,
+        vec![
+            Capability::ContextMessagingRelease,
+            Capability::ContextSecretsRelease,
+        ],
+    )
+    .await;
+    let (out, rows) = fetch(&h, &holder).await;
+    assert_eq!(out.unwrap(), vec![vm(&did, "key-0"), vm(&did, "key-1")]);
+    for (resource, _, detail) in rows.exports().await {
+        assert!(
+            detail.contains(&format!("authority={AUTHORITY};")),
+            "{resource}: {detail}"
+        );
+    }
+}
+
+/// VTI-CTX-044 applies VTI-CTX-031 item 1 and item 4: held only on an entry
+/// acting in one context, and never carried by a hand-off.
+#[tokio::test]
+async fn vti_ctx_044_the_capability_is_bound_like_context_secrets_release() {
+    let h = H::new().await;
+    add_context(&h, "second", false).await;
+    let wide = entry(
+        &h,
+        HOLDER,
+        &[CONTEXT, "second"],
+        vec![Capability::ContextMessagingRelease],
+    )
+    .await;
+    assert!(matches!(wide, Err(AppError::Validation(_))), "{wide:?}");
+    assert!(!vti_common::acl::is_carried_by_handoff(
+        Capability::ContextMessagingRelease
+    ));
+}
+
+/// VTI-CTX-044 with VTI-CTX-030: without either capability, the one refusal.
+#[tokio::test]
+async fn vti_ctx_044_messaging_release_needs_its_grant() {
+    let h = H::new().await;
+    let (did, _) = h.create(&Caller::super_admin()).await;
+    let auth = granted(&h, &did, vec![Capability::ContextCreate]).await;
+    assert_refused(&h, &auth, fetch(&h, &auth).await, "capability-not-held").await;
+}

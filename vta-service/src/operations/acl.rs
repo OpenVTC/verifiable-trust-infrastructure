@@ -1934,7 +1934,7 @@ pub(crate) fn require_context_secrets_release_change_authority(
     before: &AclEntry,
     after: &AclEntry,
 ) -> Result<(), AppError> {
-    let holds = |e: &AclEntry| e.capabilities.contains(&Capability::ContextSecretsRelease);
+    let holds = vti_common::acl::holds_release_capability;
     if !holds(before) || !holds(after) || auth.is_super_admin() {
         return Ok(());
     }
@@ -1972,8 +1972,9 @@ pub(crate) fn require_context_secrets_release_change_authority(
         return Ok(());
     }
     Err(AppError::Forbidden(format!(
-        "this entry holds context-secrets-release, and a change to its {} is a new grant of it, \
-         which needs unrestricted act authority (VTI-CTX-031 item 2); remove the capability in \
+        "this entry holds a release capability (context-secrets-release or \
+         context-messaging-release), and a change to its {} is a new grant of it, which needs \
+         unrestricted act authority (VTI-CTX-031 item 2, VTI-CTX-044); remove the capability in \
          the same change, or have an unrestricted administrator make it",
         changed.join(", ")
     )))
@@ -1991,9 +1992,7 @@ pub(crate) async fn audit_context_secrets_release_change(
     after: Option<&AclEntry>,
     channel: &str,
 ) {
-    let holds = |e: Option<&AclEntry>| {
-        e.is_some_and(|e| e.capabilities.contains(&Capability::ContextSecretsRelease))
-    };
+    let holds = |e: Option<&AclEntry>| e.is_some_and(vti_common::acl::holds_release_capability);
     let (action, entry) = match (holds(before), holds(after)) {
         (false, true) => ("acl.context_secrets_release.granted", after),
         // A removal is recorded by the entry write itself, whatever the path
@@ -2013,14 +2012,23 @@ pub(crate) async fn audit_context_secrets_release_change(
     };
     let Some(entry) = entry else { return };
     let context = entry.allowed_contexts.first().map(String::as_str);
+    // Which release capabilities the entry holds (VTI-CTX-044 shares this
+    // record with VTI-CTX-030): the action names the grant, the detail which.
+    let held: Vec<String> = entry
+        .capabilities
+        .iter()
+        .filter(|c| vti_common::acl::RELEASE_CAPABILITIES.contains(c))
+        .filter_map(|c| serde_json::to_value(c).ok()?.as_str().map(str::to_string))
+        .collect();
     let detail = format!(
-        "entry={}; subject={}; context={}; granter={}",
+        "entry={}; subject={}; context={}; granter={}; capabilities={}",
         entry.entry_id.as_deref().unwrap_or("-"),
         entry.did,
         context.unwrap_or("-"),
-        granter.did
+        granter.did,
+        held.join(",")
     );
-    info!(channel, %detail, "{action} (VTI-CTX-032)");
+    info!(channel, %detail, "{action} (VTI-CTX-032, VTI-CTX-044)");
     audit::record_with_detail_best_effort(
         audit,
         action,
