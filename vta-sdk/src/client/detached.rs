@@ -185,6 +185,72 @@ impl DetachedTrustTasks {
                 .map_err(|e| VtaError::Protocol(format!("trust-task response decode: {e}")))?;
         Ok(body.into())
     }
+
+    /// A signed `vta/contexts/secrets/2.0` request for `context_id`, carrying
+    /// a fresh ML-KEM-1024 `sealingKey` made for it alone. The returned request
+    /// holds the key's decapsulation half in memory (zeroized on drop) for
+    /// [`open_context_secrets_sealed_reply`](Self::open_context_secrets_sealed_reply);
+    /// send [`DetachedContextSecretsRequest::request`]'s document, unchanged on
+    /// every resend.
+    #[cfg(feature = "sealed-transfer")]
+    pub async fn context_secrets_sealed_request(
+        &self,
+        context_id: &str,
+    ) -> Result<DetachedContextSecretsRequest, VtaError> {
+        let key = super::ContextSecretsSealingKey::generate();
+        let request = self
+            .request(
+                crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0,
+                key.payload(context_id)?,
+            )
+            .await?;
+        Ok(DetachedContextSecretsRequest { request, key })
+    }
+
+    /// The release in `reply` to a
+    /// [`context_secrets_sealed_request`](Self::context_secrets_sealed_request):
+    /// verified as [`open_reply`](Self::open_reply) verifies any reply, then
+    /// opened with the request's own key as
+    /// [`VtaClient::fetch_context_secrets_sealed`] opens it — v3 to that key
+    /// only, bound to the response's `did` and `bundleVersion`, to
+    /// `expected_did` when given, and to `bundleDigest`. A refusal comes back
+    /// typed: [`VtaError::ContextKeysWithdrawn`], [`VtaError::KeysNotReleasable`],
+    /// [`VtaError::NotFound`], …
+    #[cfg(feature = "sealed-transfer")]
+    pub async fn open_context_secrets_sealed_reply(
+        &self,
+        request: &DetachedContextSecretsRequest,
+        reply: serde_json::Value,
+        expected_did: Option<&str>,
+    ) -> Result<super::ContextSecretsRelease, VtaError> {
+        let payload = self.open_reply(&request.request, reply).await?;
+        request.key.open(payload, expected_did)
+    }
+}
+
+/// A signed `vta/contexts/secrets/2.0` request and the sealing key it carries:
+/// the key's decapsulation half stays here, in memory, until the reply is
+/// opened or this is dropped (zeroized then). Not `Clone`, so the key has one
+/// owner; `Debug` never prints it.
+#[cfg(feature = "sealed-transfer")]
+#[derive(Debug)]
+pub struct DetachedContextSecretsRequest {
+    request: DetachedRequest,
+    key: super::ContextSecretsSealingKey,
+}
+
+#[cfg(feature = "sealed-transfer")]
+impl DetachedContextSecretsRequest {
+    /// The signed request. Send its document unchanged; a resend is the same
+    /// document, so the same key.
+    pub fn request(&self) -> &DetachedRequest {
+        &self.request
+    }
+
+    /// The request's `sealingKey`.
+    pub fn sealing_key(&self) -> &str {
+        self.key.sealing_key()
+    }
 }
 
 #[cfg(all(test, feature = "session"))]
@@ -294,5 +360,111 @@ mod tests {
         let mut tampered = reply(&request, &vta, payload, |_| {}).await;
         tampered["payload"]["did"] = json!("did:example:someone-else");
         assert!(t.open_reply(&request, tampered).await.is_err());
+    }
+
+    /// A 2.0 release payload sealed to `sealing_key`, as the VTA builds one.
+    #[cfg(feature = "sealed-transfer")]
+    async fn sealed_release(sealing_key: &str, did: &str) -> Value {
+        use crate::sealed_transfer::{
+            AssertionProof, ContextSecretsSealed, InMemoryNonceStore, MlKem1024PublicKey,
+            ProducerAssertion, Recipient, SealedPayloadV1, armor, seal_payload_to,
+        };
+        use sha2::{Digest, Sha256};
+        let secrets = json!([{
+            "keyId": format!("{did}#key-0"),
+            "keyType": "ed25519",
+            "privateKeyMultibase": "z3u2en7t5LR2WtQH5PfFqMqtVcSdd7ELrcFtnP63HKq4KLg",
+            "state": "active",
+        }]);
+        let cleartext = serde_json::from_value(
+            json!({ "did": did, "bundleVersion": 1, "secrets": secrets.clone() }),
+        )
+        .unwrap();
+        let bundle = seal_payload_to(
+            &Recipient::MlKem1024(MlKem1024PublicKey::from_multibase(sealing_key).unwrap()),
+            *uuid::Uuid::new_v4().as_bytes(),
+            ProducerAssertion {
+                producer_did: did.to_string(),
+                proof: AssertionProof::PinnedOnly,
+            },
+            &SealedPayloadV1::ContextSecrets(Box::new(ContextSecretsSealed(cleartext))),
+            &InMemoryNonceStore::new(),
+        )
+        .await
+        .unwrap();
+        let digest = crate::hex::lower(
+            Sha256::digest(serde_json_canonicalizer::to_vec(&secrets).unwrap()).as_slice(),
+        );
+        json!({
+            "did": did,
+            "bundleVersion": 1,
+            "bundleDigest": digest,
+            "sealedSecrets": armor::encode(&bundle),
+        })
+    }
+
+    /// 2.0 detached: the request carries a fresh `sealingKey` and the VTA's
+    /// signed reply opens against the key the request holds; a reply sealed
+    /// for another request's key does not.
+    #[cfg(feature = "sealed-transfer")]
+    #[tokio::test]
+    async fn a_sealed_context_secrets_exchange_round_trips() {
+        let (client, vta) = (party(), party());
+        let t = tasks(&client, &vta);
+        let did = "did:example:mediator";
+        let request = t.context_secrets_sealed_request("mediator").await.unwrap();
+        let doc = request.request().document();
+        assert_eq!(
+            doc["type"],
+            json!(crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0)
+        );
+        assert_eq!(doc["payload"]["id"], json!("mediator"));
+        assert_eq!(doc["payload"]["sealingKey"], json!(request.sealing_key()));
+        assert!(
+            format!("{request:?}").contains("MlKem1024Secret(<redacted>)"),
+            "the decapsulation key is never shown"
+        );
+
+        let payload = sealed_release(request.sealing_key(), did).await;
+        let answer = reply(request.request(), &vta, payload, |_| {}).await;
+        let release = t
+            .open_context_secrets_sealed_reply(&request, answer, Some(did))
+            .await
+            .unwrap();
+        assert_eq!(release.did(), did);
+        assert_eq!(release.keys().count(), 1);
+
+        let other = t.context_secrets_sealed_request("mediator").await.unwrap();
+        assert_ne!(other.sealing_key(), request.sealing_key());
+        let payload = sealed_release(other.sealing_key(), did).await;
+        let answer = reply(request.request(), &vta, payload, |_| {}).await;
+        assert!(
+            t.open_context_secrets_sealed_reply(&request, answer, Some(did))
+                .await
+                .is_err(),
+            "sealed to another request's key"
+        );
+    }
+
+    /// A signed `failedPrecondition` comes back as its typed variant.
+    #[cfg(feature = "sealed-transfer")]
+    #[tokio::test]
+    async fn a_sealed_request_refused_failed_precondition_is_typed() {
+        let (client, vta) = (party(), party());
+        let t = tasks(&client, &vta);
+        let request = t.context_secrets_sealed_request("mediator").await.unwrap();
+        let refusal = json!({
+            "code": "vta/contexts/secrets:failedPrecondition",
+            "message": "vta/contexts/secrets: the context has no DID whose keys may be used",
+        });
+        let answer = reply(request.request(), &vta, refusal, |r| {
+            r.type_uri = trust_tasks_rs::trust_task_error_type_uri();
+        })
+        .await;
+        let err = t
+            .open_context_secrets_sealed_reply(&request, answer, None)
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, VtaError::ContextKeysWithdrawn(_)), "{err:?}");
     }
 }

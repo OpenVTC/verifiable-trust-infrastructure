@@ -405,6 +405,58 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > whose every held key is withdrawn, because it tells the holder to stop
 > operating as the DID and destroy its keys.
 
+From the SDK (features `client` and `sealed-transfer`):
+
+```rust,ignore
+use vta_sdk::client::ReleasedKeyState;
+use vta_sdk::error::VtaError;
+
+match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
+    // An empty release: no releasable key yet. An answer, not a failure.
+    Ok(release) if release.is_empty() => {}
+    Ok(release) => {
+        for key in release.keys() {
+            match key.state {
+                ReleasedKeyState::Active => { /* sign and decrypt */ }
+                ReleasedKeyState::Staged => { /* decrypt only, until told to switch */ }
+                ReleasedKeyState::Retiring { hold_until } => {
+                    /* decrypt only; destroy at hold_until */
+                }
+                _ => { /* a state this SDK does not know: do not install */ }
+            }
+        }
+    }
+    // `failedPrecondition`: stop operating as the DID and destroy its keys.
+    Err(VtaError::ContextKeysWithdrawn(_)) => {}
+    // `notReleasable`: the VTA releases this material to no caller.
+    Err(VtaError::KeysNotReleasable(_)) => {}
+    Err(e) => return Err(e.into()),
+}
+```
+
+Each call makes a fresh ML-KEM-1024 key pair, names its encapsulation key as
+`sealingKey`, keeps the decapsulation key in memory only until the answer is
+opened (zeroized after), and sends the request over the client's own transport
+(TSP, DIDComm, or HTTPS for a `key-export` holder). The reply is verified as
+the VTA's like every reply. The answer opens only as one sealed transfer v3
+bundle to that key: a v2 or v1 bundle, or one sealed to another key, is
+refused unopened. The SDK then refuses the whole bundle, installing nothing,
+unless its `did` and `bundleVersion` equal the response's, the DID is the one
+you name (pass `None` only when you do not know it yet), `bundleDigest` is the
+SHA-256 of the RFC 8785 form of the opened `secrets`, every `keyId` is a DID
+URL under the DID, and `holdUntil` is on exactly the `retiring` keys. Check
+each `keyId` against the DID's current document before you install it: the SDK
+does not resolve the DID. `notFound` arrives as `VtaError::NotFound`,
+`permissionDenied` as `VtaError::Forbidden`, and `sealingKeyInvalid` and
+`responseTooLarge` as `VtaError::Rejected` with their code. A transport's
+resend carries the same document, so the same key; never wrap the call in a
+retry loop of your own, which would ask again with a new key.
+
+A caller that carries the documents itself (a mediator self-mediating its VTA)
+uses `DetachedTrustTasks::context_secrets_sealed_request`, whose returned
+request holds the sealing key, and `open_context_secrets_sealed_reply`, which
+opens the reply against it with the same checks.
+
 - Granting it needs an unrestricted administrator, and it is held only by an
   entry acting in exactly one context. A later change to that entry's act
   scope, expiry, `stepUp`, key narrowing or role needs an unrestricted

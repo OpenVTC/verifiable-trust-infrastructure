@@ -232,6 +232,9 @@ sealed-transfer = [
   # gives us raw-bytes entry points (vs. the multikey-string shape in
   # `affinidi-crypto::ed25519`) that fit the HPKE key shapes directly.
   "dep:affinidi-crypto",
+  # `vta/contexts/secrets/2.0`'s `bundleDigest`: SHA-256 over the RFC 8785
+  # form of the opened `secrets`, recomputed by the holder before it installs.
+  "dep:serde_json_canonicalizer",
 ]
 # Provision-integration: VP-framed bootstrap requests + VC-issued admin
 # authorization + TemplateBootstrap payload. Pulls in `sealed-transfer` so
@@ -335,6 +338,7 @@ openapi = [
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_json_canonicalizer = { workspace = true, optional = true }
 affinidi-time = { workspace = true }
 # OID4VP (+ DCQL) and OID4VCI — the body formats wrapped by the
 # `protocols::credential_exchange` Trust Task family (Phase 3, always compiled).

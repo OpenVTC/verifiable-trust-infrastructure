@@ -543,6 +543,13 @@ pub use rooms_watch::{
     room_read_marker_moved, unsigned_room_request_v0_12,
 };
 pub use webs::webs_refusal_fix;
+#[cfg(feature = "sealed-transfer")]
+mod context_secrets;
+#[cfg(feature = "sealed-transfer")]
+pub use context_secrets::{
+    ContextSecretsRelease, ContextSecretsSealingKey, ReleasedKey, ReleasedKeyState,
+    open_context_secrets_response,
+};
 mod secrets;
 mod vault;
 mod vta_management;
@@ -3035,6 +3042,19 @@ impl VtaClient {
             return Some(VtaError::NotFound(message.to_string()));
         }
 
+        // `vta/contexts/secrets:failedPrecondition` tells the holder to stop
+        // operating as the DID and destroy its keys, and `:notReleasable` that
+        // no caller may take the material: two different things to do, so
+        // neither is left as a code to string-match (2.0 producer item 9). The
+        // exact codes only: another task's `failedPrecondition` means something
+        // else.
+        if code == crate::error::CONTEXT_SECRETS_FAILED_PRECONDITION {
+            return Some(VtaError::ContextKeysWithdrawn(message.to_string()));
+        }
+        if code == crate::error::CONTEXT_SECRETS_NOT_RELEASABLE {
+            return Some(VtaError::KeysNotReleasable(message.to_string()));
+        }
+
         // `<slug>:subjectRevoked` (`acl/grant/0.4`, `acl/update/0.4`,
         // `acl/swap-key/0.2`): the same refusal the `details.reason` marker
         // carries on the versions that declare no code for it (VTI-ACL-086).
@@ -3683,6 +3703,42 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(err.rejection_code(), Some("keys:invalidArgument"));
+    }
+
+    /// `vta/contexts/secrets/2.0`'s `failedPrecondition` and `notReleasable`
+    /// are typed (the first tells the holder to destroy its keys), keep their
+    /// code, and are the specification's own codes; the same local code of
+    /// another task stays a plain rejection, and `notFound` is `NotFound`.
+    #[test]
+    fn context_secrets_refusals_are_typed() {
+        use crate::specs::vta::contexts::secrets::v2_0::error_codes as codes;
+        assert_eq!(
+            crate::error::CONTEXT_SECRETS_FAILED_PRECONDITION,
+            codes::FAILED_PRECONDITION.code
+        );
+        assert_eq!(
+            crate::error::CONTEXT_SECRETS_NOT_RELEASABLE,
+            codes::NOT_RELEASABLE.code
+        );
+        let refusal = |code: &str| {
+            VtaClient::trust_task_error(&serde_json::json!({ "code": code, "message": "m" }))
+                .expect("an error")
+        };
+        let err = refusal(codes::FAILED_PRECONDITION.code);
+        assert!(matches!(err, VtaError::ContextKeysWithdrawn(_)), "{err:?}");
+        assert_eq!(err.rejection_code(), Some(codes::FAILED_PRECONDITION.code));
+        assert!(err.suggested_fix().is_some_and(|f| f.contains("destroy")));
+        let err = refusal(codes::NOT_RELEASABLE.code);
+        assert!(matches!(err, VtaError::KeysNotReleasable(_)), "{err:?}");
+        assert_eq!(err.rejection_code(), Some(codes::NOT_RELEASABLE.code));
+        assert!(matches!(
+            refusal(codes::NOT_FOUND.code),
+            VtaError::NotFound(_)
+        ));
+        assert!(matches!(
+            refusal("keys/sign:failedPrecondition"),
+            VtaError::Rejected { .. }
+        ));
     }
 
     /// Every other failure stays a plain rejection — the consent variant must

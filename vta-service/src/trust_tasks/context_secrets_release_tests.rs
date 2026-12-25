@@ -3162,3 +3162,115 @@ async fn vti_ctx_033_a_pending_messaging_retirement_past_overlap_is_not_withdraw
     .await;
     assert_eq!(code(&b), "vta/contexts/secrets:failedPrecondition", "{b}");
 }
+
+// ── The SDK's 2.0 client against the handler ──
+
+/// A release asked for with `vta_sdk`'s own sealing key and opened by its
+/// producer-side checks — the client of #3476's handler, end to end but for
+/// the transport.
+async fn sdk_release(
+    h: &H,
+    auth: &AuthClaims,
+    did: &str,
+) -> Result<vta_sdk::client::ContextSecretsRelease, vta_sdk::error::VtaError> {
+    let key = vta_sdk::client::ContextSecretsSealingKey::generate();
+    let b = serve_v2(h, auth, v2_doc(HOLDER, CONTEXT, key.sealing_key()), true).await;
+    assert_eq!(code(&b), "", "{b}");
+    // Another request's key opens nothing of it.
+    assert!(
+        vta_sdk::client::ContextSecretsSealingKey::generate()
+            .open(b["payload"].clone(), Some(did))
+            .is_err()
+    );
+    key.open(b["payload"].clone(), Some(did))
+}
+
+/// 2.0 producer rules over what the handler seals: the SDK opens the v3
+/// bundle with the request's key, binds it to the DID it expects and to
+/// `bundleVersion` / `bundleDigest`, and reports each key's state — a
+/// `messaging` predecessor in its hold as `retiring` with its `holdUntil`.
+#[tokio::test]
+async fn vti_ctx_035_the_sdk_client_opens_what_the_handler_seals() {
+    use vta_sdk::client::ReleasedKeyState;
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+
+    let first = sdk_release(&h, &holder, &did).await.expect("opens");
+    assert_eq!(first.did(), did);
+    let mut ids: Vec<String> = first.keys().map(|k| k.key_id().to_string()).collect();
+    ids.sort();
+    assert_eq!(ids, vec![vm(&did, "key-0"), vm(&did, "key-1")]);
+    assert!(first.keys().all(|k| k.state == ReleasedKeyState::Active));
+
+    // Now the holder of record: a `messaging` predecessor past its switch is
+    // released to it `retiring`, with its planned hold.
+    let key_id = vm(&did, "key-1");
+    bind_messaging(&h, &did, &key_id).await;
+    let now = crate::clock::now_secs();
+    let overlap_until = now + 600;
+    schedule(&h, &did, &key_id, "predecessor", now - 120, overlap_until).await;
+    let held = sdk_release(&h, &holder, &did).await.expect("opens");
+    assert!(held.bundle_version() > first.bundle_version());
+    let retiring = held
+        .keys()
+        .find(|k| k.key_id() == key_id)
+        .expect("released to the holder of record");
+    let hold_until = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(
+            (overlap_until + vta_key_roles::rotate::VERIFIER_CACHE_CAP_SECS) as u64,
+        );
+    assert_eq!(retiring.state, ReleasedKeyState::Retiring { hold_until });
+    assert!(!retiring.state.may_sign());
+
+    // A DID other than the one expected is refused, keys and all.
+    let key = vta_sdk::client::ContextSecretsSealingKey::generate();
+    let b = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, key.sealing_key()),
+        true,
+    )
+    .await;
+    assert!(
+        key.open(
+            b["payload"].clone(),
+            Some("did:webvh:QmOther:other.example")
+        )
+        .is_err()
+    );
+}
+
+/// What the SDK makes of the handler's empty answer: a release with no keys,
+/// not an error — distinct from `failedPrecondition`, which the SDK types as
+/// `ContextKeysWithdrawn` from the very code the handler sends.
+#[tokio::test]
+async fn vti_ctx_033_the_sdk_client_reads_an_empty_answer_as_a_release() {
+    let h = H::new().await;
+    let (did, holder, _) = removed_messaging_key_in(
+        &h,
+        0,
+        Some(crate::clock::now_secs() + 3_600),
+        Some(vec!["another-entry".into()]),
+    )
+    .await;
+    let release = sdk_release(&h, &holder, &did).await.expect("an answer");
+    assert!(release.is_empty());
+
+    let h = H::new().await;
+    let (_, holder, _) =
+        removed_messaging_key_in(&h, 0, Some(crate::clock::now_secs()), None).await;
+    let key = vta_sdk::client::ContextSecretsSealingKey::generate();
+    let b = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, key.sealing_key()),
+        true,
+    )
+    .await;
+    assert_eq!(
+        Some(code(&b).as_str()),
+        vta_sdk::error::VtaError::ContextKeysWithdrawn(String::new()).rejection_code(),
+        "{b}"
+    );
+}

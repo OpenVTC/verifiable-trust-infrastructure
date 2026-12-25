@@ -174,6 +174,28 @@ pub enum VtaError {
         details: Option<serde_json::Value>,
     },
 
+    /// `vta/contexts/secrets:failedPrecondition`: the context exists within
+    /// the caller's entitlement, but has no DID whose keys may be used — no DID
+    /// is recorded on it, the DID is deactivated, or every key the VTA holds
+    /// for it is withdrawn (revoked, retired, or retiring with its hold
+    /// passed).
+    ///
+    /// Typed because the holder must act on it, not retry: it **stops
+    /// operating as the DID and destroys the keys it holds for it**, rather
+    /// than wait for keys (2.0 producer item 9). The reply carrying it was
+    /// verified as the VTA's before it became this error. Distinct from a
+    /// release with no keys, which is an answer
+    /// ([`crate::client::ContextSecretsRelease::is_empty`]).
+    #[error("the context has no DID whose keys may be used: {0}")]
+    ContextKeysWithdrawn(String),
+
+    /// `vta/contexts/secrets:notReleasable`: the context's DID has key
+    /// material, but the VTA's policy marks it non-releasable. A refusal about
+    /// the key, the same for every caller: asking as a more privileged one
+    /// does not change it.
+    #[error("the key material is not releasable: {0}")]
+    KeysNotReleasable(String),
+
     /// The task needs a human approval that has not been given yet.
     ///
     /// Structured rather than folded into [`Self::Protocol`] because a caller
@@ -458,6 +480,12 @@ pub enum TypedErrorPayload {
     NoPriorMutation,
     UnsupportedTransport { detail: String },
 }
+
+/// The `vta/contexts/secrets` code typed as [`VtaError::ContextKeysWithdrawn`].
+pub(crate) const CONTEXT_SECRETS_FAILED_PRECONDITION: &str =
+    "vta/contexts/secrets:failedPrecondition";
+/// The `vta/contexts/secrets` code typed as [`VtaError::KeysNotReleasable`].
+pub(crate) const CONTEXT_SECRETS_NOT_RELEASABLE: &str = "vta/contexts/secrets:notReleasable";
 
 /// The message prefix every TSP reply-timeout carries. Shared between the
 /// producers (`DIDCommSession::await_tsp_reply` / `TspSession::await_reply`) and
@@ -795,6 +823,9 @@ impl VtaError {
     pub fn rejection_code(&self) -> Option<&str> {
         match self {
             Self::Rejected { code, .. } => Some(code),
+            // Typed from these codes alone, so the code is still answerable.
+            Self::ContextKeysWithdrawn(_) => Some(CONTEXT_SECRETS_FAILED_PRECONDITION),
+            Self::KeysNotReleasable(_) => Some(CONTEXT_SECRETS_NOT_RELEASABLE),
             _ => None,
         }
     }
@@ -958,6 +989,17 @@ impl VtaError {
             // The task is open, not failed: what to do depends on what it waits
             // on, which the next step names.
             Self::NextStep(_) => None,
+            Self::ContextKeysWithdrawn(_) => Some(
+                "Stop operating as this DID and destroy every key held for it: the VTA \
+                 holds no usable key for the context's DID (none recorded, deactivated, or \
+                 every key withdrawn). An administrator gives the context a DID with usable \
+                 keys before it is released again.",
+            ),
+            Self::KeysNotReleasable(_) => Some(
+                "The VTA's policy does not release this key material to any caller. Use the \
+                 key through the VTA (the signing oracle) instead, or ask an administrator \
+                 whether the key's exportability should change.",
+            ),
             Self::NotFound(_)
             | Self::DidcommRemote { .. }
             | Self::Protocol(_)

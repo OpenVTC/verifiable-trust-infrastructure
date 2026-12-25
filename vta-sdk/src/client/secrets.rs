@@ -65,6 +65,57 @@ impl VtaClient {
             .await?;
         Ok(body.into())
     }
+
+    /// The keys of `context_id`'s DID, released by `vta/contexts/secrets/2.0`
+    /// sealed with sealed transfer v3 to a fresh ML-KEM-1024 key made for this
+    /// call alone, and opened.
+    ///
+    /// The request goes over the client's Trust Task transport (TSP, DIDComm
+    /// or HTTPS, whichever it holds) and its reply is verified as the VTA's,
+    /// as every reply is. The answer opens only as a v3 bundle sealed to this
+    /// call's key; its `did` and `bundleVersion` must agree inside and outside
+    /// the seal, its `bundleDigest` must match the opened keys, and when
+    /// `expected_did` is given the DID must be it
+    /// ([`open_context_secrets_response`](super::open_context_secrets_response)).
+    /// The key is kept in memory until the answer is opened and zeroized after;
+    /// a transport's resend sends the same document, so the same key.
+    ///
+    /// The result carries each key's state, so the holder can honour a
+    /// `staged` key (decrypt only, no signing) and a `retiring` key's
+    /// `holdUntil` (decrypt only, destroyed after). An empty release is an
+    /// answer — the VTA holds no releasable key for the DID — never an error.
+    ///
+    /// The refusals a caller acts on are typed, whichever transport carried
+    /// them:
+    ///
+    /// - [`VtaError::ContextKeysWithdrawn`] (`failedPrecondition`): the context
+    ///   has no DID whose keys may be used — none recorded, deactivated, or
+    ///   every key withdrawn. The holder stops operating as the DID and
+    ///   destroys its keys rather than waiting for new ones.
+    /// - [`VtaError::KeysNotReleasable`] (`notReleasable`): the VTA's policy
+    ///   does not release this material, to any caller.
+    /// - [`VtaError::NotFound`] (`notFound`): no such context within the
+    ///   caller's entitlement.
+    /// - [`VtaError::Forbidden`] (`permissionDenied`): not entitled, or a
+    ///   condition of `context-secrets-release` failed.
+    /// - [`VtaError::Rejected`] for `sealingKeyInvalid` and
+    ///   `responseTooLarge`, with the code.
+    #[cfg(feature = "sealed-transfer")]
+    pub async fn fetch_context_secrets_sealed(
+        &self,
+        context_id: &str,
+        expected_did: Option<&str>,
+    ) -> Result<super::ContextSecretsRelease, VtaError> {
+        let key = super::ContextSecretsSealingKey::generate();
+        let answer = self
+            .dispatch_trust_task(
+                crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0,
+                key.payload(context_id)?,
+                super::context_secrets::CONTEXT_SECRETS_TIMEOUT,
+            )
+            .await?;
+        key.open(answer, expected_did)
+    }
 }
 
 #[cfg(all(test, feature = "test-loopback", feature = "client"))]

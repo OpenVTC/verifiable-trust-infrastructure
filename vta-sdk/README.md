@@ -70,6 +70,7 @@ Parts of the SDK that are there only with a family:
 | `protocols::join_requests` (with `didcomm`) | `specs-vtc` |
 | `VtaClient`'s `hcp/*` methods and `client::HoldPolicy` | `specs-hcp` |
 | `VtaClient`'s `rooms/*` methods and the `client::Room*` helpers | `specs-rooms` + `specs-vtc` |
+| `VtaClient::fetch_context_secrets_sealed`, `DetachedTrustTasks::context_secrets_sealed_request`, `client::ContextSecretsRelease` and the rest of the `vta/contexts/secrets/2.0` client | `client` + `sealed-transfer` |
 
 `trust_tasks`' URI constants are always there, whichever families are on.
 `specs::schema_index` covers only the families that are on: a Type URI from a
@@ -150,6 +151,45 @@ let key = client.create_key(
 // Sign a payload
 let sig = client.sign(&key.key_id, b"hello", "EdDSA").await?;
 ```
+
+### A context's keys, sealed (`vta/contexts/secrets/2.0`)
+
+With `client` and `sealed-transfer`, `fetch_context_secrets_sealed` asks for
+the keys of a context's DID with a fresh ML-KEM-1024 key made for the one
+request, over the client's own Trust Task transport, and opens the answer only
+as a sealed transfer v3 bundle to that key (a v2 or v1 bundle, or one sealed to
+another key, is refused). The bundle must agree with the signed response
+(`did`, `bundleVersion`, `bundleDigest`), and with the DID you expect when you
+name one:
+
+```rust,ignore
+use vta_sdk::client::ReleasedKeyState;
+
+match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
+    Ok(release) if release.is_empty() => { /* nothing releasable yet: not an error */ }
+    Ok(release) => {
+        for key in release.keys() {
+            match key.state {
+                ReleasedKeyState::Active => { /* sign and decrypt */ }
+                ReleasedKeyState::Staged => { /* decrypt only, until told to switch */ }
+                ReleasedKeyState::Retiring { hold_until } => { /* decrypt only; destroy at hold_until */ }
+                _ => { /* a state this build does not know: do not install */ }
+            }
+        }
+        // `release` is zeroized when it drops.
+    }
+    // failedPrecondition: stop operating as the DID and destroy its keys.
+    Err(VtaError::ContextKeysWithdrawn(_)) => { /* … */ }
+    // notReleasable: the VTA releases this material to no one.
+    Err(VtaError::KeysNotReleasable(_)) => { /* … */ }
+    Err(e) => return Err(e.into()),
+}
+```
+
+A caller that carries the documents itself uses
+`DetachedTrustTasks::context_secrets_sealed_request` and
+`open_context_secrets_sealed_reply`, which keep the sealing key with the
+request.
 
 ### Human Context Protocol (`hcp/*`)
 
