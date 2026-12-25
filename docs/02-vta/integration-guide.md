@@ -234,7 +234,11 @@ unsigned reply carrying a `code` is `VtaError::UnsignedReply` even under
 is refused. When the VTA's DID document lists an ML-DSA method under
 `authentication`, the reply's proof must include an ML-DSA proof by one of
 them; a classical proof alone is `VtaError::ClassicalReplyProof` (2.0
-producer item 4, applied to every version).
+producer item 4, applied to every version). Such a VTA signs every reply with
+a proof set — its operational key's proof and its ML-DSA key's (2.0
+Conformance item 10) — so an SDK client opens them unchanged; a verifier of
+VTA replies outside the SDK must accept a `proof` array and verify every
+member.
 
 A commit signer needs neither. `keys/sign-sshsig/0.1` signs an SSHSIG statement
 — the VTA builds the bytes from a digest and a namespace — so its result verifies

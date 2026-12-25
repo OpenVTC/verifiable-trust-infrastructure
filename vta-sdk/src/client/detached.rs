@@ -71,6 +71,17 @@ impl DetachedTrustTasks {
         }
     }
 
+    /// Verify replies with `resolver` ([`VtaClient::with_reply_resolver`]).
+    #[must_use]
+    pub fn with_reply_resolver(
+        self,
+        resolver: affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    ) -> Self {
+        Self {
+            client: self.client.with_reply_resolver(resolver),
+        }
+    }
+
     fn identity(&self) -> &ClientIdentity {
         self.client
             .identity

@@ -462,6 +462,79 @@ pub fn pq_tsp_keys_of(
     .collect()
 }
 
+/// The ML-DSA keys (ML-DSA-44, -65 or -87) the VTA's own document lists under
+/// `authentication`, in the order it lists them, named as [`pq_tsp_keys`]
+/// names its keys. A DID listing one has every Trust Task reply it signs
+/// carry an ML-DSA proof beside the classical one (`vta/contexts/secrets/2.0`
+/// *Conformance* item 10; `trust_tasks::sign_response`), and a client of that
+/// DID refuses a reply without it. Empty for a `did:key` VTA and for one whose
+/// document is not held locally.
+pub async fn ml_dsa_authentication_keys(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> Vec<SelfKey> {
+    if vta_did.starts_with("did:key:") {
+        return Vec::new();
+    }
+    let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
+    let Some(document) = own_document(&key_record_did, webvh_ks, webs_ks).await else {
+        return Vec::new();
+    };
+    ml_dsa_authentication_keys_of(vta_did, &key_record_did, &document)
+}
+
+/// [`ml_dsa_authentication_keys`] over a document already read.
+pub fn ml_dsa_authentication_keys_of(
+    vta_did: &str,
+    key_record_did: &str,
+    document: &serde_json::Value,
+) -> Vec<SelfKey> {
+    use serde_json::Value;
+    use vta_sdk::keys::KeyType;
+    let mut ids: Vec<String> = Vec::new();
+    // In the document's own order, whatever the parameter set.
+    let of_ml_dsa: Vec<String> = [KeyType::MlDsa44, KeyType::MlDsa65, KeyType::MlDsa87]
+        .into_iter()
+        .flat_map(|key_type| method_ids_of_type(document, "authentication", key_type))
+        .collect();
+    if let Some(listed) = document.get("authentication").and_then(Value::as_array) {
+        for entry in listed {
+            let id = match entry {
+                Value::String(reference) => Some(reference.as_str()),
+                Value::Object(_) => entry.get("id").and_then(Value::as_str),
+                _ => None,
+            };
+            if let Some(id) = id
+                && of_ml_dsa.iter().any(|m| m == id)
+                && !ids.iter().any(|known| known == id)
+            {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids.into_iter()
+        .filter_map(|id| node_keys::fragment(&id).map(str::to_string))
+        .filter(|fragment| !fragment.is_empty())
+        .map(|fragment| SelfKey {
+            record_id: format!("{key_record_did}#{fragment}"),
+            vm_id: format!("{vta_did}#{fragment}"),
+        })
+        .collect()
+}
+
+/// [`ml_dsa_authentication_keys`] for the running service.
+pub async fn ml_dsa_authentication_keys_from_state(
+    state: &crate::server::AppState,
+    vta_did: &str,
+) -> Vec<SelfKey> {
+    #[cfg(feature = "webvh")]
+    let webvh_ks = Some(&state.webvh_ks);
+    #[cfg(not(feature = "webvh"))]
+    let webvh_ks = None;
+    ml_dsa_authentication_keys(vta_did, webvh_ks, Some(&state.webs_ks)).await
+}
+
 /// The ids of the methods `document` lists under `relationship` whose
 /// Multikey is a `key_type` key: a reference is read from
 /// `verificationMethod` (a relative one, `#x`, matches an id ending in it),

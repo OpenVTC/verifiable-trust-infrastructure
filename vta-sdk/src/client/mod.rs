@@ -2834,6 +2834,23 @@ impl VtaClient {
             .map_err(|e| VtaError::Protocol(format!("trust-task reply decode: {e}")))
     }
 
+    /// Verify reply proofs — and read the VTA's DID document for the checks a
+    /// reply is held to — with `resolver`, in place of the one this client
+    /// otherwise builds from the environment on first use
+    /// (`PNM_RESOLVER_URL`). For a caller that already holds a resolver it
+    /// trusts: an embedding service with its own cache, or a test whose VTA's
+    /// document is seeded into one. Every check still runs; only where the
+    /// documents are read from changes.
+    #[must_use]
+    pub fn with_reply_resolver(
+        mut self,
+        resolver: affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    ) -> Self {
+        self.reply_resolver =
+            std::sync::Arc::new(tokio::sync::OnceCell::new_with(Some(Some(resolver))));
+        self
+    }
+
     /// Accept replies that carry no proof.
     ///
     /// **A staging control, not a preference.** 265 published specifications

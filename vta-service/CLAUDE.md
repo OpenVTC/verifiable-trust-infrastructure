@@ -1039,8 +1039,15 @@ When adding a flow, add it here and a line to the root index.
   leave an operator no way back. The
   operational ML-DSA-65 key (`PLAN_OPERATIONAL_ML_DSA`, on) is minted under
   `authentication` for **TSP signing only** (VTI-KEY-223), so `hybrid`
-  publishes the whole suite and declares `cryptoPosture`. VTA replies stay a
-  single Ed25519 proof; a request's ML-DSA proof is required only as above
+  publishes the whole suite and declares `cryptoPosture`. Once the VTA's
+  **own** DID lists an ML-DSA authentication key, every reply it signs is a
+  proof set — the operational key's proof and that key's
+  (`trust_tasks::own_reply_keys`, `sign_as_authentication_with`;
+  `vta/contexts/secrets/2.0` Conformance item 10) — because a client of that
+  DID refuses a reply without the ML-DSA proof; if that key cannot sign
+  (not resident, retired) a success is withheld as `cannot_sign`, never sent
+  with the classical proof alone. A classical own DID still signs one proof.
+  A request's ML-DSA proof is required only as above
   (`pq`), never elsewhere, and the published-algorithm rule (VTI-KEY-222,
   attestation only) is never applied to authentication proofs
   (`dids_posture_tests` holds this). Never change an existing attestation key's
