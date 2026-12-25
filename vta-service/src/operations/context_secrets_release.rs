@@ -728,11 +728,27 @@ pub async fn authorize(
     ) {
         return Err(refusal.deny("writer-departed", None).await);
     }
+    // A capability a sub-service delegation carries lasts only while the
+    // service owner that wrote it stands (VTI-CTX-042, VTI-ACL-071).
+    if !matches!(
+        vti_common::acl::service::delegation_stands(deps.acl_ks, &entry, now_secs()).await,
+        Ok(true)
+    ) {
+        return Err(refusal.deny("writer-departed", None).await);
+    }
     if !refusal.holds {
         return Err(refusal.deny("capability-not-held", None).await);
     }
+    // Within a service the capability reaches the context the act scope names
+    // and every descendant (VTI-CTX-040, VTI-CTX-044); elsewhere, exactly that
+    // one context (VTI-CTX-030).
+    let in_service = vti_common::acl::holds_service_owner(&entry) || entry.sub_service;
     match entry.act_scope() {
         ActScope::Contexts(cs) if cs.len() == 1 && cs[0] == context_id => {}
+        ActScope::Contexts(cs)
+            if cs.len() == 1
+                && in_service
+                && vti_common::context_path::is_ancestor_or_self(&cs[0], context_id) => {}
         _ => {
             return Err(refusal.deny("capability-for-another-context", None).await);
         }

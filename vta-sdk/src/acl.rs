@@ -299,6 +299,7 @@ pub const ADDITIVE_CAPABILITIES: &[&str] = &[
     "context-create",
     "context-secrets-release",
     "context-messaging-release",
+    "service-owner",
 ];
 
 /// The capability **ceiling** each VTA role carries, as kebab-case names —

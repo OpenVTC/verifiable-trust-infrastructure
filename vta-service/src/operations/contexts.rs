@@ -48,6 +48,10 @@ fn to_result_body(r: &ContextRecord) -> CreateContextResultBody {
 pub enum CreateAuthority {
     Admin,
     Provisioner,
+    /// A standing service owner creating a context beneath its service root,
+    /// which needs no `context-create` (VTI-CTX-041 item 1). Recorded as an
+    /// administrator's create: the owner's authority over it is its reach.
+    ServiceOwner,
 }
 
 /// The create gate: the caller must be an admin **or** hold
@@ -69,6 +73,16 @@ pub async fn ensure_may_create_context(
 ) -> Result<CreateAuthority, AppError> {
     if auth.require_admin().is_ok() {
         return Ok(CreateAuthority::Admin);
+    }
+    // A service owner creates contexts within its reach (VTI-CTX-041 item 1);
+    // `create_context` then requires the parent to be reached, which for a
+    // service owner is its service root or beneath it. A store read that fails
+    // refuses rather than falling through.
+    if crate::operations::acl_service::service_root_for(acl_ks, auth)
+        .await?
+        .is_some()
+    {
+        return Ok(CreateAuthority::ServiceOwner);
     }
     if crate::operations::acl::caller_has_capability(
         acl_ks,
@@ -185,7 +199,9 @@ pub async fn create_context(
     // The loser's counter slot stays as a gap — safe; record overwrite
     // would not be (it re-points the context's BIP-32 base path).
     let stored = match authority {
-        CreateAuthority::Admin => crate::contexts::store_new_context(contexts_ks, &record).await?,
+        CreateAuthority::Admin | CreateAuthority::ServiceOwner => {
+            crate::contexts::store_new_context(contexts_ks, &record).await?
+        }
         CreateAuthority::Provisioner => {
             crate::contexts::store_new_provisioned_context(contexts_ks, &record, &auth.did).await?
         }
@@ -3395,6 +3411,7 @@ mod tests {
             writer_entry: None,
             writer_subject: None,
             suspension: None,
+            sub_service: false,
         };
         vti_common::acl::store_acl_entry(acl_ks, &entry)
             .await
@@ -4512,5 +4529,108 @@ mod tests {
         drop_context_from_entry(&acl, did, "ctx-b").await.unwrap();
         let left = crate::acl::get_acl_entry(&acl, did).await.unwrap().unwrap();
         assert_eq!(left.allowed_contexts, vec!["ctx-c".to_string()]);
+    }
+
+    /// A standing service owner of `root` (VTI-CTX-039), stored.
+    async fn service_owner(acl_ks: &KeyspaceHandle, did: &str, root: &str) -> AuthClaims {
+        let entry = vti_common::acl::AclEntry::new(did, Role::Initiator, "test")
+            .with_contexts(vec![root.to_string()])
+            .with_capabilities(vec![vti_common::acl::Capability::ServiceOwner]);
+        vti_common::acl::store_acl_entry(acl_ks, &entry)
+            .await
+            .expect("store the service owner");
+        AuthClaims {
+            did: did.to_string(),
+            role: Role::Initiator,
+            allowed_contexts: vec![root.to_string()],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_041_a_service_owner_creates_contexts_beneath_its_root_only() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let acl = s.keyspace(crate::keyspaces::ACL).unwrap();
+        for top in ["svc", "other"] {
+            create_context(&ks, &acl, &super_admin(), top, top.into(), None, None, "t")
+                .await
+                .expect("super-admin seeds a top-level context");
+        }
+        let owner = service_owner(&acl_ks, "did:key:zOwner", "svc").await;
+        assert_eq!(
+            ensure_may_create_context(&acl_ks, &owner).await.unwrap(),
+            CreateAuthority::ServiceOwner
+        );
+        let a = create_context(
+            &ks,
+            &acl,
+            &owner,
+            "a",
+            "A".into(),
+            None,
+            Some("svc".into()),
+            "t",
+        )
+        .await
+        .expect("beneath its root, without context-create");
+        assert_eq!(a.id, "svc/a");
+        create_context(
+            &ks,
+            &acl,
+            &owner,
+            "b",
+            "B".into(),
+            None,
+            Some("svc/a".into()),
+            "t",
+        )
+        .await
+        .expect("and beneath a descendant");
+        assert!(
+            create_context(
+                &ks,
+                &acl,
+                &owner,
+                "x",
+                "X".into(),
+                None,
+                Some("other".into()),
+                "t"
+            )
+            .await
+            .is_err(),
+            "never beside its root (VTI-CTX-040)"
+        );
+        assert!(
+            create_context(&ks, &acl, &owner, "top", "T".into(), None, None, "t")
+                .await
+                .is_err(),
+            "never a top-level context"
+        );
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_040_an_owner_whose_capability_is_gone_creates_nothing() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let acl = s.keyspace(crate::keyspaces::ACL).unwrap();
+        create_context(
+            &ks,
+            &acl,
+            &super_admin(),
+            "svc",
+            "svc".into(),
+            None,
+            None,
+            "t",
+        )
+        .await
+        .unwrap();
+        let owner = service_owner(&acl_ks, "did:key:zOwner", "svc").await;
+        let narrowed = vti_common::acl::AclEntry::new("did:key:zOwner", Role::Initiator, "test")
+            .with_contexts(vec!["svc".into()]);
+        vti_common::acl::store_acl_entry(&acl_ks, &narrowed)
+            .await
+            .unwrap();
+        assert!(ensure_may_create_context(&acl_ks, &owner).await.is_err());
     }
 }

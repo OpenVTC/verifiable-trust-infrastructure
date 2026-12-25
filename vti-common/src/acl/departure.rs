@@ -800,8 +800,35 @@ pub async fn writer_departed(
     entry: &AclEntry,
     now: u64,
 ) -> Result<bool, AppError> {
+    Ok(match find_writer(acl, entry).await? {
+        Writer::NotRecorded => false,
+        Writer::Missing | Writer::Ambiguous => true,
+        Writer::Found(w) => w.is_expired(now),
+    })
+}
+
+/// The entry recorded as `entry`'s writer ([`AclEntry::writer_entry`]).
+#[derive(Debug)]
+pub(super) enum Writer {
+    /// No writer recorded.
+    NotRecorded,
+    /// No stored entry carries the recorded id.
+    Missing,
+    /// Two stored entries carry it: neither is the writer.
+    Ambiguous,
+    /// The writer as stored (live or not).
+    Found(Box<AclEntry>),
+}
+
+/// Find `entry`'s writer: first under [`AclEntry::writer_subject`] (one read),
+/// then by a scan for its entry id. Fails closed: an unreadable row that could
+/// be the writer is an error.
+pub(super) async fn find_writer(
+    acl: &KeyspaceHandle,
+    entry: &AclEntry,
+) -> Result<Writer, AppError> {
     let Some(id) = entry.writer_entry.as_deref() else {
-        return Ok(false);
+        return Ok(Writer::NotRecorded);
     };
     if let Some(hint) = entry.writer_subject.as_deref()
         && let Some(raw) = acl.get_raw(acl_key(hint)).await?
@@ -813,7 +840,7 @@ pub async fn writer_departed(
             ))
         })?;
         if writer.entry_id.as_deref() == Some(id) {
-            return Ok(writer.is_expired(now));
+            return Ok(Writer::Found(Box::new(writer)));
         }
     }
     let mut found: Option<AclEntry> = None;
@@ -832,12 +859,12 @@ pub async fn writer_departed(
                     writer_entry = id,
                     "two ACL entries carry one entry id; the entries it wrote confer nothing"
                 );
-                return Ok(true);
+                return Ok(Writer::Ambiguous);
             }
             found = Some(writer);
         }
     }
-    Ok(found.is_none_or(|w| w.is_expired(now)))
+    Ok(found.map_or(Writer::Missing, |w| Writer::Found(Box::new(w))))
 }
 
 /// Whether `entry` confers authority at `now`: [`AclEntry::confers_authority`]
@@ -848,9 +875,19 @@ pub async fn entry_stands(acl: &KeyspaceHandle, entry: &AclEntry, now: u64) -> b
         return false;
     }
     match writer_departed(acl, entry, now).await {
-        Ok(departed) => !departed,
+        Ok(false) => {}
+        Ok(true) => return false,
         Err(e) => {
             tracing::warn!(did = %entry.did, error = %e, "writer of an ACL entry unreadable; it confers nothing");
+            return false;
+        }
+    }
+    // A sub-service delegation also needs its service owner to stand
+    // (VTI-CTX-042 item 1, VTI-ACL-071).
+    match super::service::delegation_stands(acl, entry, now).await {
+        Ok(stands) => stands,
+        Err(e) => {
+            tracing::warn!(did = %entry.did, error = %e, "sub-service writer chain unreadable; it confers nothing");
             false
         }
     }

@@ -618,14 +618,30 @@ fn step_up_strictness(m: Option<StepUpMode>) -> u8 {
 ///   within the caller's (VTI-ACL-053, VTI-ACL-107).
 ///
 /// Widening who may write an entry widens who may adopt one: change it here.
+///
+/// `service_root` is the caller's standing service root, when it writes as a
+/// service owner (VTI-CTX-041): the entry must then lie wholly within that
+/// reach and never hold the administrator role, and the additive capabilities
+/// it carries are judged by VTI-CTX-042 rather than VTI-ACL-033.
 pub(crate) fn validate_entry_write(
     auth: &AuthClaims,
     me: &AclEntry,
     entry: &AclEntry,
+    service_root: Option<&str>,
 ) -> Result<(), AppError> {
     refuse_self_modification(auth, &entry.did, "write")?;
     auth.require_manage()?;
     refuse_unclaimed_writer(auth, me, &entry.did)?;
+    let service_root = service_root.filter(|_| !auth.is_super_admin());
+    if let Some(root) = service_root {
+        super::acl_service::validate_role_in_service(&entry.role)?;
+        if !super::acl_service::within_reach(root, entry) {
+            return Err(AppError::Forbidden(format!(
+                "a service owner writes only entries whose reach lies wholly within its service \
+                 root `{root}` and beneath it (VTI-CTX-040, VTI-CTX-041)"
+            )));
+        }
+    }
     validate_role_assignment(auth, &entry.role)?;
     validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
     super::attestation_grants::require_grants_admitted(&entry.role, &entry.attestation_grants)?;
@@ -640,8 +656,12 @@ pub(crate) fn validate_entry_write(
         )));
     }
     // Additive capabilities pass the check above by construction — no role
-    // carries them — so their gate is a privilege check on the granter.
-    validate_additive_capability_grant(auth, &entry.capabilities)?;
+    // carries them — so their gate is a privilege check on the granter: an
+    // unrestricted one, or a service owner delegating within its service.
+    match service_root {
+        Some(root) => super::acl_service::validate_additive_in_service(me, root, entry)?,
+        None => validate_additive_capability_grant(auth, &entry.capabilities)?,
+    }
     // Granting approve-authority is its own privilege check: `all` is
     // super-admin-only, a scoped grant requires the caller to hold each context.
     validate_approve_scope_grant(auth, &entry.approve_scope)?;
@@ -1378,8 +1398,17 @@ pub async fn create_acl(
     // The caller's write authority over the whole entry (VTI-ACL-052,
     // VTI-ACL-053), judged from its own stored row.
     let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
-    validate_entry_write(auth, &me, &entry)?;
+    let service_root = super::acl_service::service_root_for(acl_ks, auth).await?;
+    validate_entry_write(auth, &me, &entry, service_root.as_deref())?;
     require_contexts_exist(contexts_ks, &contexts_named).await?;
+    // Written by a service owner as a sub-service, the entry is a delegation
+    // that stands only while its writer holds the service (VTI-CTX-042).
+    let mut entry = entry;
+    if let Some(root) = service_root.as_deref()
+        && super::acl_service::is_sub_service_of(root, &entry)
+    {
+        entry.sub_service = true;
+    }
     if let ApproveScope::Contexts(cs) = &approve_named {
         require_contexts_exist(contexts_ks, cs).await?;
     }
@@ -1445,6 +1474,7 @@ pub async fn create_acl(
     )
     .await;
     audit_context_secrets_release_change(acl_ks, audit, auth, None, Some(&entry), channel).await;
+    super::acl_service::audit_service_change(audit, auth, None, Some(&entry), channel).await;
     Ok(to_result_body(&entry))
 }
 
@@ -1606,7 +1636,16 @@ async fn update_acl_as(
     // shrink their `allowed_contexts`. That's a privilege-tamper surface
     // — narrow it to Admin callers (creation still accepts Initiator via
     // `require_manage` so operators can grant Reader/Application access).
-    auth.require_admin()?;
+    // A service owner may modify entries whose reach lies wholly within its
+    // own (VTI-CTX-041 item 2) — never holding the administrator role itself
+    // (VTI-CTX-039 item 2), so it is the one non-administrator let through.
+    let service_root = match auth.require_admin() {
+        Ok(()) => None,
+        Err(refused) => match super::acl_service::service_root_for(acl_ks, auth).await? {
+            Some(root) => Some(root),
+            None => return Err(refused),
+        },
+    };
     refuse_self_modification(auth, did, "update")?;
 
     // The patch is applied to the entry as read and written only while the row
@@ -1632,12 +1671,20 @@ async fn update_acl_as(
         if !caller_covers_entry(auth, &entry) {
             return Err(not_covered(did, "update"));
         }
+        if let Some(root) = service_root.as_deref()
+            && !super::acl_service::within_reach(root, &entry)
+        {
+            return Err(not_covered(did, "update"));
+        }
         let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
         refuse_unclaimed_writer(auth, &me, did)?;
         let before = entry.clone();
 
         if let Some(ref role) = params.role {
             validate_role_assignment(auth, role)?;
+            if service_root.is_some() {
+                super::acl_service::validate_role_in_service(role)?;
+            }
             entry.role = role.clone();
         }
         if let Some(label) = params.label {
@@ -1661,8 +1708,11 @@ async fn update_acl_as(
                 )));
             }
             // Same gate as the create path, and needed independently: an update is
-            // the other way an entry could acquire holder authority.
-            validate_additive_capability_grant(auth, &capabilities)?;
+            // the other way an entry could acquire holder authority. A service
+            // owner's delegation is judged whole below (VTI-CTX-042).
+            if service_root.is_none() {
+                validate_additive_capability_grant(auth, &capabilities)?;
+            }
             entry.capabilities = capabilities;
         }
         let grants_stated = params.attestation_grants.is_some();
@@ -1810,9 +1860,20 @@ async fn update_acl_as(
         validate_role_assignment(auth, &entry.role)?;
         validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
         validate_within_caller(auth, &me, &entry)?;
-        // A change to an entry holding `context-secrets-release` that alters
-        // what the grant was decided over is a new grant (VTI-CTX-031 item 2).
-        require_context_secrets_release_change_authority(auth, &before, &entry)?;
+        if let Some(root) = service_root.as_deref() {
+            super::acl_service::validate_role_in_service(&entry.role)?;
+            if !super::acl_service::within_reach(root, &entry) {
+                return Err(not_covered(did, "update"));
+            }
+            super::acl_service::validate_additive_in_service(&me, root, &entry)?;
+            if super::acl_service::is_sub_service_of(root, &entry) {
+                entry.sub_service = true;
+            }
+        }
+        // A change to an entry holding an entry-bound capability that alters
+        // what the grant was decided over is a new grant (VTI-CTX-031 item 2,
+        // VTI-CTX-039 item 3).
+        require_entry_bound_change_authority(auth, service_root.as_deref(), &me, &before, &entry)?;
         // Whoever writes the grantee's entry must hold sign-attestation for
         // every grant it goes on carrying (VTI-ACL-053, VTI-ACL-112).
         super::attestation_grants::require_rewriter_holds_every_grant(
@@ -1918,6 +1979,14 @@ async fn update_acl_as(
         channel,
     )
     .await;
+    super::acl_service::audit_service_change(
+        audit,
+        auth,
+        Some(&landed_over),
+        Some(&entry),
+        channel,
+    )
+    .await;
     Ok(to_result_body(&entry))
 }
 
@@ -1934,7 +2003,7 @@ pub(crate) fn require_context_secrets_release_change_authority(
     before: &AclEntry,
     after: &AclEntry,
 ) -> Result<(), AppError> {
-    let holds = vti_common::acl::holds_release_capability;
+    let holds = vti_common::acl::holds_entry_bound_capability;
     if !holds(before) || !holds(after) || auth.is_super_admin() {
         return Ok(());
     }
@@ -1972,12 +2041,33 @@ pub(crate) fn require_context_secrets_release_change_authority(
         return Ok(());
     }
     Err(AppError::Forbidden(format!(
-        "this entry holds a release capability (context-secrets-release or \
-         context-messaging-release), and a change to its {} is a new grant of it, which needs \
-         unrestricted act authority (VTI-CTX-031 item 2, VTI-CTX-044); remove the capability in \
-         the same change, or have an unrestricted administrator make it",
+        "this entry holds an entry-bound capability (context-secrets-release, \
+         context-messaging-release or service-owner), and a change to its {} is a new grant of \
+         it, which needs the grant's authority (VTI-CTX-031 item 2, VTI-CTX-039 item 3, \
+         VTI-CTX-044): unrestricted act authority, or the service owner that delegated it \
+         (VTI-CTX-042); remove the capability in the same change, or have one of them make it",
         changed.join(", ")
     )))
+}
+
+/// [`require_context_secrets_release_change_authority`], where a service
+/// owner (`service_root`, the caller's standing service root) changing a
+/// sub-service it may write holds the grant's authority itself: it could
+/// grant every additive capability the entry ends up with (VTI-CTX-042).
+fn require_entry_bound_change_authority(
+    auth: &AuthClaims,
+    service_root: Option<&str>,
+    me: &AclEntry,
+    before: &AclEntry,
+    after: &AclEntry,
+) -> Result<(), AppError> {
+    if let Some(root) = service_root
+        && super::acl_service::is_sub_service_of(root, after)
+        && super::acl_service::validate_additive_in_service(me, root, after).is_ok()
+    {
+        return Ok(());
+    }
+    require_context_secrets_release_change_authority(auth, before, after)
 }
 
 /// Audit a grant or removal of `context-secrets-release` by `granter` between
@@ -2356,7 +2446,7 @@ impl RevokeError {
 pub(crate) fn could_write(adopter: &AclEntry, dependant: &AclEntry, now: u64) -> bool {
     adopter_standing(adopter, now)
         && holds_adopting_role(adopter)
-        && validate_entry_write(&claims_of(adopter), adopter, dependant).is_ok()
+        && validate_entry_write(&claims_of(adopter), adopter, dependant, None).is_ok()
 }
 
 /// VTI-ACL-075 item 1: the adopter is a live, unsuspended entry, recorded by
@@ -2499,7 +2589,7 @@ pub async fn revoke_entry(
     // re-judges.
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
-    let (removed_entry_id, outcomes) = loop {
+    let (removed_entry_id, removed_service, outcomes) = loop {
         let (entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
@@ -2607,7 +2697,9 @@ pub async fn revoke_entry(
             })
             .await?;
         if let Some(outcomes) = applied {
-            break (entry.entry_id.clone(), outcomes);
+            let removed_service =
+                vti_common::acl::holds_service_owner(&entry).then(|| entry.clone());
+            break (entry.entry_id.clone(), removed_service, outcomes);
         }
         if !retry.another() {
             return Err(retry.exhausted(did).into());
@@ -2623,6 +2715,11 @@ pub async fn revoke_entry(
             .map(|entry| (entry, auth.did.as_str())),
     )
     .await;
+    // A service owner's removal ends every delegation written under it
+    // (VTI-CTX-045 item 2): audited naming the entry and its service root.
+    if let Some(owner) = removed_service.as_ref() {
+        super::acl_service::audit_service_change(audit, auth, Some(owner), None, channel).await;
+    }
     // Every transfer and suspension, into the audit log (VTI-ACL-079); the
     // storage pass is the backstop for any left behind.
     let _ = crate::acl_sweeper::audit_departure_events(acl_ks, audit).await;
@@ -4428,6 +4525,315 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AppError::NotFound(_)), "got {err:?}");
+    }
+
+    // ── Services (VTI-CTX-039 – VTI-CTX-045) ────────────────────────
+
+    const OWNER: &str = "did:key:zServiceOwner";
+
+    /// A standing service owner of `svc`, holding `context-messaging-release`
+    /// besides, with its entry stored; and `svc`, `svc/a`, `other` seeded.
+    async fn service_fixture(acl_ks: &KeyspaceHandle, contexts_ks: &KeyspaceHandle) -> AuthClaims {
+        seed_contexts(contexts_ks, &["svc", "svc/a", "svc/a/b", "other"]).await;
+        store_acl_entry(
+            acl_ks,
+            &AclEntry::new(OWNER, Role::Initiator, "did:key:zRoot")
+                .with_contexts(vec!["svc".into()])
+                .with_capabilities(vec![
+                    Capability::ServiceOwner,
+                    Capability::ContextMessagingRelease,
+                ]),
+        )
+        .await
+        .unwrap();
+        AuthClaims {
+            did: OWNER.into(),
+            role: Role::Initiator,
+            allowed_contexts: vec!["svc".into()],
+            session_id: "test-session".into(),
+            ..Default::default()
+        }
+    }
+
+    fn delegation(did: &str, ctx: &str, caps: Vec<Capability>) -> CreateAclParams {
+        CreateAclParams {
+            attestation_grants: Vec::new(),
+            did: did.into(),
+            role: Role::Application,
+            allowed_contexts: vec![ctx.into()],
+            capabilities: caps,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_042_a_service_owner_delegates_what_it_holds_and_the_delegation_lapses_with_it()
+    {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&store),
+            &contexts_ks,
+            &owner,
+            delegation(sub, "svc/a", vec![Capability::ContextMessagingRelease]),
+            "test",
+        )
+        .await
+        .expect("a delegation carrying a release capability its writer holds");
+        let stored = get_acl_entry(&acl_ks, sub).await.unwrap().unwrap();
+        assert!(stored.sub_service, "marked as a sub-service delegation");
+        crate::auth::backend::current_authority(&acl_ks, sub)
+            .await
+            .expect("stands while its writer owns the service");
+
+        // The owner loses service-owner: the delegation ends with it
+        // (VTI-CTX-045 item 2, VTI-ACL-071).
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry {
+                capabilities: vec![Capability::ContextMessagingRelease],
+                ..get_acl_entry(&acl_ks, OWNER).await.unwrap().unwrap()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            crate::auth::backend::current_authority(&acl_ks, sub)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_042_a_delegation_never_exceeds_its_writer() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let refusals = [
+            (
+                "a capability the writer does not hold",
+                delegation(
+                    "did:key:z1",
+                    "svc/a",
+                    vec![Capability::ContextSecretsRelease],
+                ),
+            ),
+            (
+                "an additive capability no delegation carries",
+                delegation("did:key:z2", "svc/a", vec![Capability::PersonaHolder]),
+            ),
+            (
+                "a release capability at the service root itself",
+                delegation(
+                    "did:key:z3",
+                    "svc",
+                    vec![Capability::ContextMessagingRelease],
+                ),
+            ),
+            (
+                "outside its reach",
+                delegation("did:key:z4", "other", vec![]),
+            ),
+            (
+                "the administrator role",
+                CreateAclParams {
+                    role: Role::Admin,
+                    ..delegation("did:key:z5", "svc/a", vec![])
+                },
+            ),
+        ];
+        for (why, params) in refusals {
+            let err = create_acl(
+                &acl_ks,
+                &audit,
+                &keys_ks_of(&store),
+                &contexts_ks,
+                &owner,
+                params,
+                "test",
+            )
+            .await
+            .expect_err(why);
+            assert!(matches!(err, AppError::Forbidden(_)), "{why}: got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_039_service_owner_is_never_held_beside_administration() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["svc", "other"]).await;
+        let root = seeded(&acl_ks, super_admin("did:key:zRoot")).await;
+        let owner =
+            |did: &str, role: Role, ctxs: Vec<String>, caps: Vec<Capability>| CreateAclParams {
+                attestation_grants: Vec::new(),
+                did: did.into(),
+                role,
+                allowed_contexts: ctxs,
+                capabilities: caps,
+                ..Default::default()
+            };
+        let refusals = [
+            (
+                "the administrator role",
+                owner(
+                    "did:key:zA",
+                    Role::Admin,
+                    vec!["svc".into()],
+                    vec![Capability::ServiceOwner],
+                ),
+            ),
+            (
+                "two contexts",
+                owner(
+                    "did:key:zB",
+                    Role::Initiator,
+                    vec!["svc".into(), "other".into()],
+                    vec![Capability::ServiceOwner],
+                ),
+            ),
+            (
+                "no context",
+                owner(
+                    "did:key:zC",
+                    Role::Initiator,
+                    vec![],
+                    vec![Capability::ServiceOwner],
+                ),
+            ),
+        ];
+        for (why, params) in refusals {
+            create_acl(
+                &acl_ks,
+                &audit,
+                &keys_ks_of(&store),
+                &contexts_ks,
+                &root,
+                params,
+                "test",
+            )
+            .await
+            .expect_err(why);
+        }
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&store),
+            &contexts_ks,
+            &root,
+            owner(
+                "did:key:zD",
+                Role::Initiator,
+                vec!["svc".into()],
+                vec![Capability::ServiceOwner],
+            ),
+            "test",
+        )
+        .await
+        .expect("one context, initiator, granted under unrestricted act authority");
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_041_a_service_owner_modifies_entries_within_its_reach_only() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&store),
+            &contexts_ks,
+            &owner,
+            delegation(sub, "svc/a", vec![]),
+            "test",
+        )
+        .await
+        .unwrap();
+        update_acl(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &owner,
+            sub,
+            UpdateAclParams {
+                capabilities: Some(vec![Capability::ContextMessagingRelease]),
+                ..no_change()
+            },
+            "test",
+        )
+        .await
+        .expect("a service owner, though no administrator, updates its sub-service");
+        let err = update_acl(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &owner,
+            sub,
+            UpdateAclParams {
+                allowed_contexts: Some(vec!["other".into()]),
+                ..no_change()
+            },
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)), "got {err:?}");
+
+        seed_target(&acl_ks, "did:key:zOutside", &["other"]).await;
+        assert!(
+            update_acl(
+                &acl_ks,
+                &audit,
+                &contexts_ks,
+                &owner,
+                "did:key:zOutside",
+                UpdateAclParams {
+                    label: Some("x".into()),
+                    ..no_change()
+                },
+                "test",
+            )
+            .await
+            .is_err(),
+            "never an entry outside its reach"
+        );
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_039_an_initiator_without_service_owner_still_cannot_update() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["svc", "svc/a"]).await;
+        let caller = AuthClaims {
+            did: "did:key:zPlain".into(),
+            role: Role::Initiator,
+            allowed_contexts: vec!["svc".into()],
+            ..Default::default()
+        };
+        seed_caller(&acl_ks, &caller).await;
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry::new("did:key:zT", Role::Application, "seed")
+                .with_contexts(vec!["svc/a".into()]),
+        )
+        .await
+        .unwrap();
+        assert!(
+            update_acl(
+                &acl_ks,
+                &audit,
+                &contexts_ks,
+                &caller,
+                "did:key:zT",
+                UpdateAclParams {
+                    label: Some("x".into()),
+                    ..no_change()
+                },
+                "test",
+            )
+            .await
+            .is_err()
+        );
     }
 
     // ── Additive capability grants ──────────────────────────────────

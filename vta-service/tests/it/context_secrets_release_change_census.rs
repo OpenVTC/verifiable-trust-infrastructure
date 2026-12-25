@@ -36,6 +36,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const CHECK: &str = "require_context_secrets_release_change_authority(";
+/// The same check, through the wrapper that first lets a service owner change
+/// a sub-service it may write (VTI-CTX-042) and otherwise calls [`CHECK`].
+const CHECK_IN_SERVICE: &str = "require_entry_bound_change_authority(";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rule {
@@ -294,7 +297,7 @@ fn vti_ctx_031_every_acl_entry_writer_is_held_to_the_grants_authority_or_listed(
                     .iter()
                     .find(|(f, n, _)| *f == rel && *n == name)
                     .map(|(_, _, r)| *r);
-                if listed == Some(Check) && !calls(body, CHECK) {
+                if listed == Some(Check) && !calls(body, CHECK) && !calls(body, CHECK_IN_SERVICE) {
                     missing_check.push(format!("{rel}::{name}"));
                 }
                 found.insert((rel.clone(), name.to_string()));
