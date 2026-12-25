@@ -996,7 +996,11 @@ When adding a flow, add it here and a line to the root index.
   subject's read takes the row atomically, is answered at most once, and
   every unanswerable handle (never minted, read, expired, step-up already
   answered, someone else's reading) is the one `notFound`; reading is no part of an approval — the step-up is recorded
-  only from an approve-response as before; no hand-off on an enrolment
+  only from an approve-response as before: 0.8 signed for `authentication`, or
+  0.7 signed for `assertionMethod` by a level-1 approver (show 0.2 consumer
+  item 6), and every step-up refusal's `details.expects` names 0.7 then 0.8,
+  each with the inline request as `hint` (`refusal_details`; approve-response
+  0.8 item 6a); no hand-off on an enrolment
   step-up (it reaches only its requester) or a passkey-only subject.
 - **Code**: `vtc-service/src/acl/{bound_step_up,approver}.rs`,
   `vtc-service/src/step_up_approver.rs`,

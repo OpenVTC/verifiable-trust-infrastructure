@@ -10,7 +10,12 @@
 //! back the step-up request as a document this community signs, addressed to
 //! the subject, and the operation exactly as received, so it can show the
 //! operation itself and recompute the binding (VTI-LNK-130). The answer is the
-//! ordinary `auth/step-up/approve-response`, signed by the subject.
+//! ordinary `auth/step-up/approve-response`, signed by the subject (show 0.2
+//! producer item 5, consumer item 6; VTI-KEY-089): 0.8, signed for
+//! `authentication`, or 0.7, signed for `assertionMethod` by an approver at key
+//! level 1. Both are served by the one approve-response handler, whose proof
+//! check picks the relationship by version, and the refusal's `expects` names
+//! both ([`bound_step_up::refusal_details`]).
 //!
 //! | task | signed by | authority |
 //! |---|---|---|
@@ -28,9 +33,10 @@
 //! that task's own checks.
 //!
 //! The hand-off itself still rides in the refusal's `details.stepUpHandoff`
-//! and names 0.1, as every producer here reads it; carrying it as an
-//! `expects` entry of a `trust-task-next-step` (show 0.2, approve-request 0.7
-//! *Inline delivery*) moves with the inline request, not with this read.
+//! and names 0.1, as every producer here reads it; the handle is the same for
+//! both versions. Carrying it as an `expects` entry naming 0.2 belongs to a
+//! `trust-task-next-step` hold (show 0.2 relying-party item 1 forbids it in an
+//! error response), so it moves when the hold does, not with this read.
 
 // approve-request 0.5 is what approvers accept (vta-mobile-core matches it exactly);
 // 0.6 differs only in its framework version, and moves with the approvers.

@@ -485,7 +485,10 @@ must come from the actor's **own additional factor**, one of:
   `step-up` code in the confirmation; the wallet scans it, reads the step-up
   and the operation from the community (`auth/step-up/requests/show/0.2`, or
   `0.1`) **signed as the administrator** — the step-up's subject — shows the
-  administrator what will be done and answers as them. The VTC answers the
+  administrator what will be done and answers as them — with
+  `auth/step-up/approve-response/0.8`, signed for `authentication`, or, for
+  an administrator whose DID is a single `did:key` (key level 1), with 0.7,
+  signed for `assertionMethod`. The VTC records either. The VTC answers the
   code only to a reading signed by the administrator's own DID for
   `authentication`; anyone else who saw it, the delegated key that asked
   included, gets the reply an unknown code gets, and the code stays live for
@@ -495,7 +498,8 @@ must come from the actor's **own additional factor**, one of:
   VTC refuses that again with a fresh hand-off and the console shows the new
   code. A code works for at most 300 seconds.
 
-The refusal says which the VTC will take (`accepts`). Once an administrator
+The refusal says which the VTC will take (`accepts`), and names both
+approve-response versions it records from, 0.7 and 0.8, in `details.expects`. Once an administrator
 holds a dedicated step-up factor — an approver or a step-up passkey — their
 ordinary session passkeys stop counting for step-up. An administrator who
 holds no factor at all is told the two routes that work for them: another
