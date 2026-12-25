@@ -275,9 +275,7 @@ pub async fn seal_payload_to(
     let mut chunks = Vec::new();
     for plaintext in chunk_plaintexts(version, payload, bundle_id, &producer)? {
         let aad = plaintext.aad(DEFAULT_DIGEST_ALGO);
-        let mut pt_cbor = Vec::new();
-        ciborium::ser::into_writer(&plaintext, &mut pt_cbor)
-            .map_err(|e| SealedTransferError::CborEncode(e.to_string()))?;
+        let pt_cbor = cbor_zeroizing(&plaintext)?;
         let mut sealed_cbor = Vec::new();
         match recipient {
             Recipient::X25519(pk) => {
@@ -306,6 +304,31 @@ pub async fn seal_payload_to(
     })
 }
 
+/// `value`'s CBOR encoding in a buffer zeroized on drop and sized exactly,
+/// by a counting pass first, so no reallocation leaves a copy of a
+/// key-bearing cleartext behind.
+fn cbor_zeroizing<T: serde::Serialize>(
+    value: &T,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, SealedTransferError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let encode =
+        |e: ciborium::ser::Error<std::io::Error>| SealedTransferError::CborEncode(e.to_string());
+    let mut count = Count(0);
+    ciborium::ser::into_writer(value, &mut count).map_err(encode)?;
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(count.0));
+    ciborium::ser::into_writer(value, &mut *out).map_err(encode)?;
+    Ok(out)
+}
+
 /// Split `payload`'s CBOR encoding into the chunk plaintexts [`seal_payload`]
 /// seals, one HPKE call each; chunk 0 carries the producer.
 fn chunk_plaintexts(
@@ -314,9 +337,7 @@ fn chunk_plaintexts(
     bundle_id: [u8; 16],
     producer: &ProducerAssertion,
 ) -> Result<Vec<ChunkPlaintext>, SealedTransferError> {
-    let mut payload_bytes = zeroize::Zeroizing::new(Vec::new());
-    ciborium::ser::into_writer(payload, &mut *payload_bytes)
-        .map_err(|e| SealedTransferError::CborEncode(e.to_string()))?;
+    let payload_bytes = cbor_zeroizing(payload)?;
 
     let total_chunks_usize = payload_bytes.len().div_ceil(MAX_PAYLOAD_FRAGMENT).max(1);
     let total_chunks: u16 = total_chunks_usize
@@ -379,9 +400,7 @@ pub fn sealed_armor_len_bound_for(
     let widest_id = [0xff; 16];
     let mut chunks = Vec::new();
     for plaintext in chunk_plaintexts(version, payload, widest_id, producer)? {
-        let mut pt_cbor = Vec::new();
-        ciborium::ser::into_writer(&plaintext, &mut pt_cbor)
-            .map_err(|e| SealedTransferError::CborEncode(e.to_string()))?;
+        let pt_cbor = cbor_zeroizing(&plaintext)?;
         let mut sealed_cbor = Vec::new();
         if let Some(encap_len) = pq_encap_len {
             let widest = HpkeSealedV2 {

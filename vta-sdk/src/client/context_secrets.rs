@@ -264,7 +264,8 @@ impl ContextSecretsRelease {
     /// for every key whose `keyId` the document names — every `active` key, and
     /// a `staged` or `retiring` one the document still or already lists — the
     /// public key derived from the released private key is that method's
-    /// (`publicKeyMultibase`, or `publicKeyJwk`'s coordinates). A `staged` key
+    /// (`publicKeyMultibase`, or a `publicKeyJwk` naming the key's own
+    /// algorithm: `OKP` Ed25519 / X25519, `EC` P-256, `AKP` ML-DSA). A `staged` key
     /// is delivered ahead of the change that publishes it and a `retiring` one
     /// may already be gone from the document, so only those two may be absent.
     ///
@@ -338,8 +339,13 @@ fn find_verification_method<'d>(
 }
 
 /// Whether the public key derived from `key`'s private key is `method`'s.
+///
+/// One derivation, by the rule the key's `keyType` names: an `x25519` key is
+/// its X25519 scalar, never an Ed25519 seed read as one, so what is checked is
+/// exactly what the holder installs.
 fn public_key_matches(key: &ReleasedKey<'_>, method: &serde_json::Value) -> Result<(), VtaError> {
-    use affinidi_secrets_resolver::secrets::Secret;
+    use affinidi_secrets_resolver::secrets::{KeyType, Secret};
+    use base64::Engine as _;
 
     let refuse = |why: &str| {
         VtaError::Protocol(format!(
@@ -352,15 +358,12 @@ fn public_key_matches(key: &ReleasedKey<'_>, method: &serde_json::Value) -> Resu
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default();
     let private = key.private_key_multibase();
-    // Each candidate is a derivation from the released private key.
-    let mut derived: Vec<Secret> = Vec::with_capacity(2);
-    if key_type == "mlkem768x25519" {
+    let derived = if key_type == "mlkem768x25519" {
         // A bare 32-byte seed under base64url, chosen by `keyType`, never by
         // prefix (2.0 Definitions).
         let seed = private
             .strip_prefix('u')
             .and_then(|b| {
-                use base64::Engine as _;
                 base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(b)
                     .ok()
@@ -368,39 +371,18 @@ fn public_key_matches(key: &ReleasedKey<'_>, method: &serde_json::Value) -> Resu
             .map(zeroize::Zeroizing::new)
             .filter(|s| s.len() == 32)
             .ok_or_else(|| refuse("an mlkem768x25519 key is not a 32-byte base64url seed"))?;
-        derived.push(
-            Secret::from_mlkem768_x25519_seed(None, seed.as_slice())
-                .map_err(|e| refuse(&format!("cannot derive its public key ({e})")))?,
-        );
+        Secret::from_mlkem768_x25519_seed(None, seed.as_slice())
     } else {
-        derived.push(
-            Secret::from_multibase(private, None)
-                .map_err(|e| refuse(&format!("cannot derive its public key ({e})")))?,
-        );
-        // An `x25519` key a VTA derives from an Ed25519 seed may carry that
-        // seed under the X25519 codec; its key-agreement key is the converted
-        // scalar, so that derivation is tried too.
-        if key_type == "x25519"
-            && let Ok(raw) = crate::did_key::decode_private_key_multibase(private)
-        {
-            let raw = zeroize::Zeroizing::new(raw);
-            let mut scalar =
-                zeroize::Zeroizing::new(affinidi_crypto::ed25519::ed25519_private_to_x25519(&raw));
-            if let Ok(s) = Secret::generate_x25519(None, Some(&scalar)) {
-                derived.push(s);
-            }
-            zeroize::Zeroize::zeroize(&mut *scalar);
-        }
+        Secret::from_multibase(private, None)
     }
+    .map_err(|e| refuse(&format!("cannot derive its public key ({e})")))?;
 
     if let Some(published) = method
         .get("publicKeyMultibase")
         .and_then(serde_json::Value::as_str)
     {
-        let matches = derived.iter().any(|s| {
-            s.get_public_keymultibase().ok().as_deref() == Some(published)
-                || s.get_public_multikey().ok().as_deref() == Some(published)
-        });
+        let matches = derived.get_public_keymultibase().ok().as_deref() == Some(published)
+            || derived.get_public_multikey().ok().as_deref() == Some(published);
         return if matches {
             Ok(())
         } else {
@@ -410,34 +392,61 @@ fn public_key_matches(key: &ReleasedKey<'_>, method: &serde_json::Value) -> Resu
         };
     }
     if let Some(jwk) = method.get("publicKeyJwk") {
-        use base64::Engine as _;
+        let member = |k: &str| jwk.get(k).and_then(serde_json::Value::as_str);
         let coord = |k: &str| {
-            jwk.get(k)
-                .and_then(serde_json::Value::as_str)
-                .and_then(|c| {
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(c)
-                        .ok()
-                })
+            member(k).and_then(|c| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(c)
+                    .ok()
+            })
         };
-        let Some(mut want) = coord("x") else {
-            return Err(refuse("its method's publicKeyJwk has no `x`"));
+        let public = derived.get_public_bytes();
+        // The JWK must name the key's own algorithm (`kty`, and `crv` or
+        // `alg`), not merely carry the same bytes.
+        let matches = match derived.get_key_type() {
+            KeyType::Ed25519 | KeyType::X25519 => {
+                let crv = if derived.get_key_type() == KeyType::Ed25519 {
+                    "Ed25519"
+                } else {
+                    "X25519"
+                };
+                member("kty") == Some("OKP")
+                    && member("crv") == Some(crv)
+                    && coord("x").as_deref() == Some(public)
+            }
+            KeyType::P256 => {
+                // The public bytes are the uncompressed point, `04 ‖ x ‖ y`.
+                let xy = public.strip_prefix(&[0x04]).unwrap_or(public);
+                member("kty") == Some("EC")
+                    && member("crv") == Some("P-256")
+                    && match (coord("x"), coord("y")) {
+                        (Some(x), Some(y)) => [x, y].concat() == xy,
+                        _ => false,
+                    }
+            }
+            kt @ (KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87) => {
+                // An `AKP` JWK (draft-ietf-cose-dilithium): `alg` names the
+                // parameter set, `pub` carries the key.
+                let alg = match kt {
+                    KeyType::MlDsa44 => "ML-DSA-44",
+                    KeyType::MlDsa65 => "ML-DSA-65",
+                    _ => "ML-DSA-87",
+                };
+                member("kty") == Some("AKP")
+                    && member("alg") == Some(alg)
+                    && coord("pub").as_deref() == Some(public)
+            }
+            // No JWK form is read for the KEM keys: a refusal, never a pass.
+            _ => false,
         };
-        if let Some(y) = coord("y") {
-            want.extend_from_slice(&y);
-        }
-        let matches = derived.iter().any(|s| {
-            let public = s.get_public_bytes();
-            // An EC key's public bytes are its uncompressed point.
-            let public = public
-                .strip_prefix(&[0x04])
-                .filter(|_| want.len() + 1 == public.len());
-            public.unwrap_or(s.get_public_bytes()) == want.as_slice()
-        });
         return if matches {
             Ok(())
         } else {
-            Err(refuse("its public key is not the method's publicKeyJwk"))
+            Err(refuse(
+                "its public key is not the method's publicKeyJwk (or the JWK names another \
+                 algorithm, or one this check does not read: ML-KEM keys are compared only \
+                 by publicKeyMultibase)",
+            ))
         };
     }
     Err(refuse(
@@ -864,10 +873,13 @@ mod tests {
     fn every_contexts_secrets_version_is_bound() {
         use crate::client::{ReplyBinding, VtaClient};
         let spec = "https://trusttasks.org/spec/vta/contexts/secrets";
-        assert_eq!(
-            VtaClient::reply_binding_for(&format!("{spec}/2.0")),
-            Some(ReplyBinding::Strict)
-        );
+        for v in ["2.0", "2.1", "3.0"] {
+            assert_eq!(
+                VtaClient::reply_binding_for(&format!("{spec}/{v}")),
+                Some(ReplyBinding::Strict),
+                "{v}"
+            );
+        }
         for v in ["1.0", "1.1"] {
             assert_eq!(
                 VtaClient::reply_binding_for(&format!("{spec}/{v}")),
@@ -937,6 +949,14 @@ mod tests {
             "publicKeyJwk": { "kty": "OKP", "crv": "Ed25519", "x": x },
         }]});
         release.check_against(&doc).expect("publicKeyJwk");
+        let doc = json!({ "id": DID, "verificationMethod": [{
+            "id": format!("{DID}#key-0"), "type": "JsonWebKey", "controller": DID,
+            "publicKeyJwk": { "kty": "OKP", "crv": "X25519", "x": x },
+        }]});
+        assert!(
+            release.check_against(&doc).is_err(),
+            "the same bytes under another algorithm"
+        );
 
         let (_, other_pub) = real_entry("key-0", "active", 9);
         let doc = json!({
@@ -1003,6 +1023,75 @@ mod tests {
             OneDotZeroWithKeys,
             /// A `failedPrecondition` payload under a 1.0 `#response` type.
             OddTypedRefusal,
+            /// A `failedPrecondition` payload under the request's own
+            /// `#response` type.
+            RefusalAsResponse,
+        }
+
+        /// Who the stand-in VTA is, and how it signs.
+        #[derive(Clone)]
+        enum Signer {
+            /// An Ed25519 `did:key`.
+            Classical { did: String, seed: String },
+            /// A hybrid `did:peer` (Ed25519 and ML-DSA-65 under
+            /// `authentication`), signing with both keys when `pq`, with its
+            /// Ed25519 key alone otherwise.
+            Hybrid {
+                bundle: Arc<crate::did_secrets::DidSecretsBundle>,
+                pq: bool,
+            },
+        }
+
+        impl Signer {
+            fn classical() -> Self {
+                let p = party();
+                Self::Classical {
+                    did: p.did,
+                    seed: p.seed,
+                }
+            }
+
+            fn hybrid(pq: bool) -> Self {
+                Self::Hybrid {
+                    bundle: Arc::new(crate::did_peer::mint_pq_client_peer(None).unwrap()),
+                    pq,
+                }
+            }
+
+            fn did(&self) -> String {
+                match self {
+                    Self::Classical { did, .. } => did.clone(),
+                    Self::Hybrid { bundle, .. } => bundle.did.clone(),
+                }
+            }
+
+            fn key(&self) -> crate::trust_task_sign::HolderKey {
+                match self {
+                    Self::Classical { did, seed } => {
+                        let fragment = did.trim_start_matches("did:key:");
+                        crate::trust_task_sign::HolderKey::new(
+                            format!("{did}#{fragment}"),
+                            seed.clone(),
+                        )
+                        .unwrap()
+                    }
+                    Self::Hybrid { bundle, pq: true } => {
+                        crate::did_peer::pq_client_holder_key(bundle).unwrap()
+                    }
+                    Self::Hybrid { bundle, pq: false } => {
+                        let ed = bundle
+                            .secrets
+                            .iter()
+                            .find(|e| e.key_type == crate::keys::KeyType::Ed25519)
+                            .unwrap();
+                        crate::trust_task_sign::HolderKey::new(
+                            &ed.key_id,
+                            &ed.private_key_multibase,
+                        )
+                        .unwrap()
+                    }
+                }
+            }
         }
 
         #[derive(Clone, Copy, Default)]
@@ -1010,11 +1099,11 @@ mod tests {
             unsigned: bool,
             thread: bool,
             recipient: bool,
+            no_issued_at: bool,
         }
 
         struct Vta {
-            did: String,
-            seed: String,
+            signer: Signer,
             answer: Answer,
             tamper: Tamper,
             keys: Arc<Mutex<Vec<String>>>,
@@ -1026,7 +1115,7 @@ mod tests {
                 if let Some(k) = request["payload"]["sealingKey"].as_str() {
                     self.keys.lock().unwrap().push(k.to_string());
                 }
-                let (did, seed) = (self.did.clone(), self.seed.clone());
+                let signer = self.signer.clone();
                 let (answer, tamper) = (self.answer, self.tamper);
                 // Sealing and signing are async; the responder is not.
                 let (status, body) = std::thread::spawn(move || {
@@ -1034,7 +1123,7 @@ mod tests {
                         .enable_all()
                         .build()
                         .unwrap()
-                        .block_on(reply(request, did, seed, answer, tamper))
+                        .block_on(reply(request, signer, answer, tamper))
                 })
                 .join()
                 .unwrap();
@@ -1044,11 +1133,11 @@ mod tests {
 
         async fn reply(
             request: Value,
-            did: String,
-            seed: String,
+            signer: Signer,
             answer: Answer,
             tamper: Tamper,
         ) -> (u16, Value) {
+            let did = signer.did();
             let req: trust_tasks_rs::TrustTask<Value> =
                 serde_json::from_value(request.clone()).unwrap();
             let one_zero = format!("{}#response", crate::trust_tasks::TASK_CONTEXTS_SECRETS_1_0);
@@ -1082,6 +1171,11 @@ mod tests {
                     json!({ "code": FAILED_PRECONDITION, "message": "destroy your keys" }),
                     Some(one_zero),
                 ),
+                Answer::RefusalAsResponse => (
+                    200,
+                    json!({ "code": FAILED_PRECONDITION, "message": "destroy your keys" }),
+                    None,
+                ),
             };
             let mut resp = serde_json::to_value(
                 req.respond_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload),
@@ -1097,10 +1191,11 @@ mod tests {
             if tamper.recipient {
                 resp["recipient"] = json!(party().did);
             }
+            if tamper.no_issued_at {
+                resp.as_object_mut().unwrap().remove("issuedAt");
+            }
             let mut resp: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(resp).unwrap();
-            let fragment = did.trim_start_matches("did:key:");
-            let key =
-                crate::trust_task_sign::HolderKey::new(format!("{did}#{fragment}"), seed).unwrap();
+            let key = signer.key();
             crate::trust_task_sign::sign_in_place_with(&mut resp, &key)
                 .await
                 .unwrap();
@@ -1121,14 +1216,27 @@ mod tests {
             Arc<Mutex<Vec<String>>>,
             MockServer,
         ) {
-            let (me, vta) = (party(), party());
+            client_of(Signer::classical(), answer, tamper).await
+        }
+
+        /// [`client`], of a VTA that is `signer`.
+        async fn client_of(
+            signer: Signer,
+            answer: Answer,
+            tamper: Tamper,
+        ) -> (
+            crate::client::VtaClient,
+            Arc<Mutex<Vec<String>>>,
+            MockServer,
+        ) {
+            let me = party();
+            let vta_did = signer.did();
             let keys = Arc::new(Mutex::new(Vec::new()));
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/trust-tasks"))
                 .respond_with(Vta {
-                    did: vta.did.clone(),
-                    seed: vta.seed,
+                    signer,
                     answer,
                     tamper,
                     keys: keys.clone(),
@@ -1138,7 +1246,7 @@ mod tests {
             let identity = crate::client::ClientIdentity {
                 client_did: me.did,
                 private_key_multibase: me.seed,
-                vta_did: vta.did,
+                vta_did,
                 verification_method: None,
                 ml_dsa_65: None,
             };
@@ -1221,6 +1329,140 @@ mod tests {
             let (client, _, _server) = client(Answer::OneDotZeroWithKeys, Tamper::default()).await;
             let err = fetch(&client).await.expect_err("1.x");
             assert!(matches!(err, VtaError::KeysExposed(_)), "{err:?}");
+        }
+
+        /// A 1.x pull as a did-hosting service makes it, through
+        /// `dispatch_trust_task_document`.
+        async fn pull_v(
+            client: &crate::client::VtaClient,
+            type_uri: &str,
+        ) -> Result<Value, VtaError> {
+            let reply = client
+                .dispatch_trust_task_document(type_uri, json!({ "id": "services/mediator" }), 30)
+                .await?;
+            crate::client::VtaClient::extract_trust_task_payload(reply)
+        }
+
+        const ONE_ONE: &str = "https://trusttasks.org/spec/vta/contexts/secrets/1.1";
+
+        /// Under `trusting_unsigned_replies`, no unsigned refusal of a 1.x
+        /// pull is believed, whatever type it wears: not under the request's
+        /// own `#response` type, not as a `trust-task-error`, not under another
+        /// version's type. And a `#response` whose payload is an error is not a
+        /// refusal even when the VTA signed it.
+        #[tokio::test]
+        async fn no_one_dot_x_refusal_is_believed_unsigned_or_misdressed() {
+            let unsigned = Tamper {
+                unsigned: true,
+                ..Tamper::default()
+            };
+            for type_uri in [crate::trust_tasks::TASK_CONTEXTS_SECRETS_1_0, ONE_ONE] {
+                for (answer, tamper, what) in [
+                    (
+                        Answer::RefusalAsResponse,
+                        unsigned,
+                        "unsigned, as its #response",
+                    ),
+                    (
+                        Answer::Refuse(FAILED_PRECONDITION),
+                        unsigned,
+                        "unsigned trust-task-error",
+                    ),
+                    (
+                        Answer::OddTypedRefusal,
+                        unsigned,
+                        "unsigned, as 1.0's #response",
+                    ),
+                    (
+                        Answer::RefusalAsResponse,
+                        Tamper::default(),
+                        "signed, as its #response",
+                    ),
+                ] {
+                    let (vta_client, _, _server) = client(answer, tamper).await;
+                    let vta_client = vta_client.trusting_unsigned_replies();
+                    let err = pull_v(&vta_client, type_uri)
+                        .await
+                        .expect_err(&format!("{type_uri}: {what}"));
+                    assert!(
+                        matches!(err, VtaError::Protocol(_) | VtaError::UnsignedReply(_)),
+                        "{type_uri}: {what}: {err:?}"
+                    );
+                }
+            }
+        }
+
+        /// 2.0 producer item 3 before item 2: an unsigned reply of another type
+        /// carrying keys is anyone's bytes, so a protocol error — only a
+        /// VTA-signed one is `KeysExposed`.
+        #[tokio::test]
+        async fn unproven_exposed_keys_are_a_protocol_error() {
+            let unsigned = Tamper {
+                unsigned: true,
+                ..Tamper::default()
+            };
+            let (vta_client, _, _server) = client(Answer::OneDotZeroWithKeys, unsigned).await;
+            for c in [vta_client.clone(), vta_client.trusting_unsigned_replies()] {
+                let err = fetch(&c).await.expect_err("unsigned 1.x");
+                assert!(matches!(err, VtaError::Protocol(_)), "{err:?}");
+            }
+        }
+
+        /// A 2.0 `#response` must carry `issuedAt`.
+        #[tokio::test]
+        async fn a_response_without_issued_at_is_refused() {
+            let (vta_client, _, _server) = client(
+                Answer::Release,
+                Tamper {
+                    no_issued_at: true,
+                    ..Tamper::default()
+                },
+            )
+            .await;
+            let err = fetch(&vta_client).await.expect_err("no issuedAt");
+            assert!(matches!(err, VtaError::Protocol(_)), "{err:?}");
+        }
+
+        /// 2.0 producer item 4, for 2.0 and 1.x alike: a VTA whose DID lists an
+        /// ML-DSA authentication key — a hybrid one, which the generic proof
+        /// check holds to nothing more than the proofs it sent — must sign
+        /// with it. An Ed25519 proof alone is refused; with the ML-DSA proof
+        /// beside it the answer is accepted.
+        #[tokio::test]
+        async fn a_hybrid_vta_must_sign_with_its_ml_dsa_key() {
+            let (vta_client, _, _server) =
+                client_of(Signer::hybrid(false), Answer::Release, Tamper::default()).await;
+            let err = fetch(&vta_client).await.expect_err("classical only");
+            assert!(matches!(err, VtaError::ClassicalReplyProof(_)), "{err:?}");
+
+            let (vta_client, _, _server) = client_of(
+                Signer::hybrid(false),
+                Answer::Refuse(FAILED_PRECONDITION),
+                Tamper::default(),
+            )
+            .await;
+            let err = pull_v(&vta_client, crate::trust_tasks::TASK_CONTEXTS_SECRETS_1_0)
+                .await
+                .expect_err("classical only");
+            assert!(matches!(err, VtaError::ClassicalReplyProof(_)), "{err:?}");
+
+            let (vta_client, _, _server) =
+                client_of(Signer::hybrid(true), Answer::Release, Tamper::default()).await;
+            let release = fetch(&vta_client)
+                .await
+                .expect("an ML-DSA proof is accepted");
+            assert_eq!(release.keys().count(), 1);
+
+            let (vta_client, _, _server) = client_of(
+                Signer::hybrid(true),
+                Answer::Refuse(FAILED_PRECONDITION),
+                Tamper::default(),
+            )
+            .await;
+            let err = pull_v(&vta_client, crate::trust_tasks::TASK_CONTEXTS_SECRETS_1_0)
+                .await
+                .expect_err("refused");
+            assert!(matches!(err, VtaError::ContextKeysWithdrawn(_)), "{err:?}");
         }
 
         /// The 1.0 pull a did-hosting service makes with

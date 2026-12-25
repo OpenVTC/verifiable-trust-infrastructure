@@ -228,7 +228,13 @@ must be the request's `id` and its `recipient` this client, so a VTA-signed
 refusal to another request or client — a `failedPrecondition` that would make
 a holder destroy its keys — cannot be replayed into this call. This holds for
 a caller using `dispatch_trust_task_document`, which never sees the request's
-id itself.
+id itself. A refusal is believed only from a signed `trust-task-error`: an
+unsigned reply carrying a `code` is `VtaError::UnsignedReply` even under
+`trusting_unsigned_replies`, and a `#response` whose payload reads as an error
+is refused. When the VTA's DID document lists an ML-DSA method under
+`authentication`, the reply's proof must include an ML-DSA proof by one of
+them; a classical proof alone is `VtaError::ClassicalReplyProof` (2.0
+producer item 4, applied to every version).
 
 A commit signer needs neither. `keys/sign-sshsig/0.1` signs an SSHSIG statement
 — the VTA builds the bytes from a digest and a namespace — so its result verifies
@@ -473,8 +479,9 @@ own transport (TSP, DIDComm, or HTTPS for a `key-export` holder). The reply is
 bound to that request on every transport before anything in it is read: its
 `threadId` is the request's `id`, its `recipient` is this client, its type is
 the 2.0 `#response` or a `trust-task-error`, and it carries the VTA's proof. A
-reply of another type is a failure even when signed, and one carrying keys in
-the clear (a 1.x response) is `VtaError::KeysExposed`. An unsigned reply,
+reply of another type is a failure even when signed; one carrying keys in the
+clear (a 1.x response) is `VtaError::KeysExposed` once its proof verifies as
+the VTA's, and a protocol error before that. An unsigned reply,
 result or `vta/contexts/secrets:*` refusal, is `VtaError::UnsignedReply` even
 under `trusting_unsigned_replies`, since that proof is the sealed bundle's only
 anchor and the only thing that makes a `failedPrecondition` worth acting on; a

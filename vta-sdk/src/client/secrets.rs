@@ -83,9 +83,11 @@ impl VtaClient {
     /// anything in it is read, on every transport: its `threadId` must be the
     /// request's `id`, it must name this client as `recipient`, its type must
     /// be the 2.0 `#response` or a `trust-task-error` (anything else is a
-    /// failure even when signed, and one carrying keys is
-    /// [`VtaError::KeysExposed`]), and it must carry a proof that verifies as
-    /// the VTA's — even under
+    /// failure even when signed, and one carrying keys whose proof verifies
+    /// is [`VtaError::KeysExposed`]), and it must carry a proof that verifies
+    /// as the VTA's — including an ML-DSA proof by one of its `authentication`
+    /// methods when its DID document lists any
+    /// ([`VtaError::ClassicalReplyProof`] otherwise, producer item 4) — even under
     /// [`trusting_unsigned_replies`](Self::trusting_unsigned_replies), because
     /// that proof is the sealed bundle's only anchor and the only thing that
     /// makes a `failedPrecondition` worth acting on. The answer opens only as a

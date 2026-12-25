@@ -126,12 +126,14 @@ impl DetachedTrustTasks {
         request: &DetachedRequest,
         reply: serde_json::Value,
     ) -> Result<serde_json::Value, VtaError> {
-        VtaClient::check_reply_answers(
-            &request.document,
-            &reply,
-            VtaClient::reply_binding_for(request.type_uri()).unwrap_or(super::ReplyBinding::Loose),
-        )?;
-        self.client.verify_reply(&reply).await?;
+        self.client
+            .accept_bound_reply(
+                &request.document,
+                &reply,
+                VtaClient::reply_binding_for(request.type_uri())
+                    .unwrap_or(super::ReplyBinding::Loose),
+            )
+            .await?;
         VtaClient::extract_trust_task_payload(reply)
     }
 
@@ -206,8 +208,9 @@ impl DetachedTrustTasks {
     /// that key only, bound to the response's `did` and `bundleVersion`, to
     /// `expected_did` when given, and to `bundleDigest`. A refusal comes back
     /// typed: [`VtaError::ContextKeysWithdrawn`], [`VtaError::KeysNotReleasable`],
-    /// [`VtaError::NotFound`], …; a reply of another type carrying keys is
-    /// [`VtaError::KeysExposed`].
+    /// [`VtaError::NotFound`], …; a VTA-signed reply of another type carrying
+    /// keys is [`VtaError::KeysExposed`], and a classical proof from a VTA with
+    /// ML-DSA authentication keys is [`VtaError::ClassicalReplyProof`].
     ///
     /// **A reply shown to be the VTA's answer ends the request**: the
     /// decapsulation key is destroyed then — whether the bundle opens, fails
@@ -227,12 +230,13 @@ impl DetachedTrustTasks {
         reply: serde_json::Value,
         expected_did: Option<&str>,
     ) -> Result<super::ContextSecretsRelease, VtaError> {
-        VtaClient::check_reply_answers(
-            &request.request.document,
-            &reply,
-            super::ReplyBinding::Strict,
-        )?;
-        self.client.verify_reply(&reply).await?;
+        self.client
+            .accept_bound_reply(
+                &request.request.document,
+                &reply,
+                super::ReplyBinding::Strict,
+            )
+            .await?;
         let key = request.key.take().ok_or_else(|| {
             VtaError::Protocol(
                 "this request has already been answered and its sealing key destroyed; send a \

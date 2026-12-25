@@ -165,7 +165,10 @@ in it is read: its `threadId` is the request's `id`, its `recipient` is this
 client, its type is the 2.0 `#response` or a `trust-task-error`, and it carries
 the VTA's proof — even under `trusting_unsigned_replies`. A reply of any other
 type is a failure even when signed; one that carries keys in the clear (a 1.x
-response) is `VtaError::KeysExposed`: install nothing, and rotate those keys.
+response) and whose proof verifies as the VTA's is `VtaError::KeysExposed`:
+install nothing, and rotate those keys. When the VTA's DID document lists an
+ML-DSA `authentication` method, its reply must carry an ML-DSA proof by one;
+a classical proof alone is `VtaError::ClassicalReplyProof`.
 
 > **Call `release.check_against(&did_document)` with the DID's resolved
 > document before installing any key** (producer item 6). It checks every

@@ -203,12 +203,21 @@ pub enum VtaError {
 
     /// A reply to a `vta/contexts/secrets/2.0` request that is neither its
     /// `#response` nor a `trust-task-error`, and carries key material — a 1.x
-    /// response, say. Nothing was installed. The keys crossed the wire outside
+    /// response, say — whose proof verified as the VTA's (an unproven one is
+    /// [`Self::Protocol`]). Nothing was installed. The keys crossed the wire outside
     /// the seal, so the holder **treats them as exposed** (2.0 producer item
     /// 2): it rotates them out rather than use them, and does not ask again
     /// with a 1.x request.
     #[error("key material arrived outside the seal and must be treated as exposed: {0}")]
     KeysExposed(String),
+
+    /// A `vta/contexts/secrets` reply whose proof verified, from a VTA whose DID
+    /// document lists an ML-DSA method under `authentication`, carried no
+    /// ML-DSA proof by one of them: a classical proof alone. Refused unread
+    /// (2.0 producer item 4) — the request may have been answered, but this
+    /// answer is not one the holder may act on.
+    #[error("the reply's proof is classical only, from a VTA with ML-DSA authentication keys: {0}")]
+    ClassicalReplyProof(String),
 
     /// The task needs a human approval that has not been given yet.
     ///
@@ -1013,6 +1022,11 @@ impl VtaError {
                 "The VTA's policy does not release this key material to any caller. Use the \
                  key through the VTA (the signing oracle) instead, or ask an administrator \
                  whether the key's exportability should change.",
+            ),
+            Self::ClassicalReplyProof(_) => Some(
+                "The VTA publishes an ML-DSA authentication key but signed this reply with a \
+                 classical key alone. Upgrade the VTA so it signs replies with its ML-DSA key, \
+                 or check that the reply came from it.",
             ),
             Self::KeysExposed(_) => Some(
                 "Do not install these keys: they crossed the wire outside the seal. Rotate \
