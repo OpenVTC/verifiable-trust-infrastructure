@@ -2319,6 +2319,12 @@ type_uri = "https://trusttasks.org/spec/voting/ballot/cast/0.1"
 digest = "sha256:614a6788f9ae5db7089476663eaa9dda416f4b876b3a558c045839f75b9a3c72"
 
 [[task]]
+slug = "voting/ballot/cast"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/voting/ballot/cast/0.2"
+digest = "sha256:2d9e7f3cc8f305d66e7776e29a34280c566e481115f5b479f63c4d2613f5fd74"
+
+[[task]]
 slug = "voting/ballot/cast-encrypted"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1"
@@ -2331,10 +2337,22 @@ type_uri = "https://trusttasks.org/spec/voting/board/consistency/0.1"
 digest = "sha256:35e14577d1a5dde1d43901b3108139b140307fd71e1b8ea22a16ef00f29de5b3"
 
 [[task]]
+slug = "voting/board/consistency"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/voting/board/consistency/0.2"
+digest = "sha256:f08e965322d32937b0a4d178c81a2d673c11aa1f537b56af10d2e592b48d6ce2"
+
+[[task]]
 slug = "voting/board/head"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/voting/board/head/0.1"
 digest = "sha256:bd3e7fa9132f9a86b59167071f07703f2d5aa6897c339f005bb2c20092f59544"
+
+[[task]]
+slug = "voting/board/head"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/voting/board/head/0.2"
+digest = "sha256:3ffc6edd4d77fe678e12fbbe750fa215635ab1fc7096ead86ed6ef82facc32fc"
 
 [[task]]
 slug = "voting/board/inclusion"
@@ -2349,6 +2367,12 @@ type_uri = "https://trusttasks.org/spec/voting/board/read/0.2"
 digest = "sha256:fc4bea7242248f244756dd55e955ae640e4ea3768c605590181ff14fb72e3ed8"
 
 [[task]]
+slug = "voting/board/read"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/voting/board/read/0.3"
+digest = "sha256:fa6e93fc3a1cd3927b4d9e17e019f1bd7f0b21870c50e4311e72411df742dcb5"
+
+[[task]]
 slug = "voting/election/cancel"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/voting/election/cancel/0.1"
@@ -2359,6 +2383,12 @@ slug = "voting/election/close"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/voting/election/close/0.1"
 digest = "sha256:225f2f149ddfa60555584d6aafc77a31ba97f2dfc2bfc604dd7db331051db80f"
+
+[[task]]
+slug = "voting/election/close"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/voting/election/close/0.2"
+digest = "sha256:62775f6de64a6fb3f16fff7b3ef2b909bb4210945798648a494407d211270617"
 
 [[task]]
 slug = "voting/election/register"
@@ -2379,6 +2409,12 @@ type_uri = "https://trusttasks.org/spec/voting/election/register/0.4"
 digest = "sha256:18a941417cd47fa6a9e687208343f2365851854883df4997c18e3eb463090061"
 
 [[task]]
+slug = "voting/election/register"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/voting/election/register/0.5"
+digest = "sha256:f286615b44a3bc2e06990f726dc34646072808b9c481e8ac6afe09da8d8e9779"
+
+[[task]]
 slug = "voting/election/show"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/voting/election/show/0.2"
@@ -2397,10 +2433,28 @@ type_uri = "https://trusttasks.org/spec/voting/election/show/0.4"
 digest = "sha256:441a542816ac75fc4acc142e5cdd967a42aef6ecd1cf8783e032a8d8d4baec1f"
 
 [[task]]
+slug = "voting/election/show"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/voting/election/show/0.5"
+digest = "sha256:88056865debf4dc527e1c48b17bb4da86b9b8f8b791e43e7dd0af6bc7fffdb6c"
+
+[[task]]
+slug = "voting/election/ticket-count"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/voting/election/ticket-count/0.1"
+digest = "sha256:00d50d28c3cf19dfe656c42376c73136f0d95668162d7b46a35eee8afd9dacee"
+
+[[task]]
 slug = "voting/result/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/voting/result/show/0.1"
 digest = "sha256:53d612cd395a8bc9847060ac3ed3a7fe7b154255913a3ff8c139619c4a9105b2"
+
+[[task]]
+slug = "voting/result/show"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/voting/result/show/0.2"
+digest = "sha256:e0b99403f783a2737f45ac56c9ed90fffedfb7438cdd3eabdaa01020717ce83c"
 
 [[task]]
 slug = "voting/trustees/authorize"
@@ -2427,6 +2481,12 @@ type_uri = "https://trusttasks.org/spec/voting/trustees/decrypt/0.1"
 digest = "sha256:4985115fd2e2d9d73ad9ca641372f6c2debc731c8277c6258639f7d30c29c10c"
 
 [[task]]
+slug = "voting/trustees/decrypt"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/voting/trustees/decrypt/0.2"
+digest = "sha256:b63889883cc04fd8c7128b760cdc00b9b358677e552c3ebedb0f1fe1859a8f69"
+
+[[task]]
 slug = "voting/trustees/enrol"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/voting/trustees/enrol/0.1"
@@ -2443,6 +2503,12 @@ slug = "voting/trustees/status"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/voting/trustees/status/0.1"
 digest = "sha256:53937b71a858ad6accbd72c030f092f5e00824fce25f97eec74487bf83a68d5a"
+
+[[task]]
+slug = "voting/trustees/status"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/voting/trustees/status/0.2"
+digest = "sha256:5c7ecc53229fd602fe47ad1cee2a0e7808d74ccd795962fcacae3389aad1010d"
 
 [[task]]
 slug = "witness/session"

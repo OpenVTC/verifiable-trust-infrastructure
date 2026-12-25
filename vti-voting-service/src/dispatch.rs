@@ -919,9 +919,25 @@ fn registration_refused(
 mod tests {
     use super::*;
 
+    /// The `voting/*` versions pinned for `vti_voting` to be built against and not served yet.
+    /// Remove an entry when its version is routed.
+    const PINNED_NOT_SERVED: [&str; 11] = [
+        uri!(ballot::cast::v0_2),
+        uri!(board::consistency::v0_2),
+        uri!(board::head::v0_2),
+        uri!(board::read::v0_3),
+        uri!(election::close::v0_2),
+        uri!(election::register::v0_5),
+        uri!(election::show::v0_5),
+        uri!(election::ticket_count::v0_1),
+        uri!(result::show::v0_2),
+        uri!(trustees::decrypt::v0_2),
+        uri!(trustees::status::v0_2),
+    ];
+
     /// Every served Type URI is a version VTI pins (so its policy comes from its own
     /// specification, never "nothing to check"), and every pinned `voting/*` version is served
-    /// here — the routing table and the pin cannot drift apart.
+    /// here or named in [`PINNED_NOT_SERVED`] — the routing table and the pin cannot drift apart.
     #[test]
     fn the_served_versions_are_exactly_the_pinned_voting_versions() {
         for uri in served_uris() {
@@ -935,7 +951,9 @@ mod tests {
             .filter(|u| !u.ends_with("#response"))
             .collect();
         let routed: std::collections::BTreeSet<&str> = served_uris().collect();
-        assert_eq!(pinned, routed);
+        assert!(PINNED_NOT_SERVED.iter().all(|uri| !routed.contains(uri)));
+        let known = routed.into_iter().chain(PINNED_NOT_SERVED).collect();
+        assert_eq!(pinned, known);
     }
 
     #[test]
