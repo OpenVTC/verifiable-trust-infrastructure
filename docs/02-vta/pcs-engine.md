@@ -125,7 +125,7 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
 | 3 | client → VTA | `vta/pcs/voter/accept` — unblinded and kept wrapped |
 | 4 | client → VTA | `vta/pcs/vote` — the ballot checked against the manifest, the cast built, and the `voting/ballot/cast` document returned **signed by a key made for that cast alone** and never kept: neither the ballot nor the response is recorded, so if the answer is lost the client asks again in a new document |
 | 5 | client → ballot box | the cast document, from the client's own connection, after a pause; resent unchanged if the answer is lost |
-| 6 | client → VTA | `vta/pcs/voter/receipt` — the ballot box's signed receipt kept, and checked for inclusion in a head the community kept |
+| 6 | client → VTA | `vta/pcs/voter/receipt` — the ballot box's signed receipt kept, and checked for inclusion in a head the community kept; a head that omits the cast is kept with it, and its proof, as evidence |
 | 7 | client → VTA → ballot box → VTA | after close (VTI-VOT-053): `vta/pcs/voter/receipts/list` returns the receipts kept and the ballot box; the client reads the head the community kept at close from `show` — or, once the election's board is deleted, from `vtc/elections/tombstones/show` (VTI-BRD-009) — fetches each cast's `voting/board/inclusion` from the ballot box over its own connection, unsigned, with the receipt's token, and hands both to `voter/receipt`, which answers `included` or `notIncluded`. A head smaller than the cast's leaf omits it, with no path to fetch |
 
 **Versions.** The voter and trustee tasks that carry the manifest take voting/_shared/0.4's,
@@ -229,7 +229,7 @@ could collect the shares or decrypt a single voter's ballot (CONVENTIONS §9.6).
 | 3 | `vta/pcs/trustee/keys` — each share dealt to this trustee in a signed dealing opened and checked; the dealers whose shares fail are the complaints | `voting/trustees/confirm` |
 | 4 | `vta/pcs/trustee/justify`, with the manifest, only for a complaint in the complainant's own signed confirm (else `noComplaint`) — the share dealt to the complainant, in the clear | `voting/trustees/justify` |
 | 5 | `vta/pcs/trustee/keys` again — the key formed from the steps, the trustee's share computed, checked against its verification key, and kept. A held share is never replaced (`keyMismatch`) | — |
-| 6 | after close, `vta/pcs/trustee/decrypt` with the `targets` and the community's signed `authorization` of them (`voting/trustees/authorize`, a `decryptionAuthorized` entry) — one partial decryption per target, each with its proof. Refused without a valid authorization (`authorizationInvalid`), and once per election (`alreadyDecrypted`) | `voting/trustees/decrypt` |
+| 6 | after close, `vta/pcs/trustee/decrypt` with the `targets` and the community's signed `authorization` of them (`voting/trustees/authorize`, a `decryptionAuthorized` entry) — one partial decryption per target, each with its proof. Refused without a valid authorization, or one that says voting closed before it opened (`authorizationInvalid`), and once per election (`alreadyDecrypted`) | `voting/trustees/decrypt` |
 
 Every step reads the ballot box first: `voting/election/show` for the manifest and
 `voting/trustees/status` for where the ceremony stands. A private board answers those only to
