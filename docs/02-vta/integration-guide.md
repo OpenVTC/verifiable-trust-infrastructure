@@ -222,6 +222,14 @@ export to be gated by a capability separate from the one to *use* the key.
 Both are gated on `key-export`, which **only `admin` derives**. The signing
 oracle (`sign`) is the use-the-key path and needs only `sign`.
 
+The SDK binds every `vta/contexts/secrets` reply (1.0, 1.1 and 2.0) to the
+request it answers, on every transport, before reading it: its `threadId`
+must be the request's `id` and its `recipient` this client, so a VTA-signed
+refusal to another request or client — a `failedPrecondition` that would make
+a holder destroy its keys — cannot be replayed into this call. This holds for
+a caller using `dispatch_trust_task_document`, which never sees the request's
+id itself.
+
 A commit signer needs neither. `keys/sign-sshsig/0.1` signs an SSHSIG statement
 — the VTA builds the bytes from a digest and a namespace — so its result verifies
 as an SSHSIG signature and as nothing else, and it is gated on its own narrow
@@ -407,9 +415,11 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 
 From the SDK (features `client` and `sealed-transfer`):
 
-> **Check every `keyId` against the DID's current document before installing
-> the key.** The SDK checks only that each `keyId` is a DID URL under the DID,
-> named once; it does not resolve the DID.
+> **Call `release.check_against(&did_document)` with the DID's resolved
+> document before installing any key** (producer item 6). It checks every
+> active key's `keyId` is a verification method of the DID and that each key's
+> public half, derived from the released private key, is that method's.
+> Opening the bundle does not resolve the DID.
 
 ```rust,ignore
 use vta_sdk::client::ReleasedKeyState;
@@ -419,8 +429,9 @@ match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
     // An empty release: no releasable key yet. An answer, not a failure.
     Ok(release) if release.is_empty() => {}
     Ok(release) => {
+        // Producer item 6, against the DID's resolved document.
+        release.check_against(&did_document)?;
         for key in release.keys() {
-            // key.key_id() checked against the DID's current document first.
             match key.state() {
                 ReleasedKeyState::Active => { /* sign and decrypt */ }
                 ReleasedKeyState::Staged => { /* decrypt only, until told to switch */ }
@@ -435,18 +446,40 @@ match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
     Err(VtaError::ContextKeysWithdrawn(_)) => {}
     // `notReleasable`: the VTA releases this material to no caller.
     Err(VtaError::KeysNotReleasable(_)) => {}
+    // A reply of another type carried keys in the clear: rotate them.
+    Err(VtaError::KeysExposed(_)) => {}
     Err(e) => return Err(e.into()),
 }
 ```
 
+Two duties stay with the holder, because the SDK does not keep your keys:
+
+- **A newer bundle supersedes the older one** (producer item 7). On loading a
+  release whose `bundle_version()` is higher than the one you hold, destroy
+  every key of the DID it does not carry, at once, whatever `holdUntil` an
+  earlier bundle or a `vta/contexts/secrets/changed` notice gave: a key the VTA
+  no longer releases is withdrawn, and refused for every use, decryption
+  included.
+- **Install, then drop** (producer item 8). Copy the keys into your key
+  storage and drop the release, which zeroizes its cleartext; never keep the
+  cleartext or write it anywhere else. `ContextSecretsSealed` implements
+  `Serialize` for the sealing side, and serializing one writes every private
+  key in the clear.
+
 Each call makes a fresh ML-KEM-1024 key pair, names its encapsulation key as
 `sealingKey`, keeps the decapsulation key in memory only until the answer is
-opened (zeroized after), and sends the request over the client's own transport
-(TSP, DIDComm, or HTTPS for a `key-export` holder). The reply must carry the
-VTA's proof: an unsigned 2.0 result, or an unsigned `vta/contexts/secrets:*`
-refusal, is `VtaError::UnsignedReply` even under `trusting_unsigned_replies`,
-since that proof is the sealed bundle's only anchor and the only thing that
-makes a `failedPrecondition` worth acting on. The answer opens only as one sealed transfer v3
+opened (destroyed and zeroized then), and sends the request over the client's
+own transport (TSP, DIDComm, or HTTPS for a `key-export` holder). The reply is
+bound to that request on every transport before anything in it is read: its
+`threadId` is the request's `id`, its `recipient` is this client, its type is
+the 2.0 `#response` or a `trust-task-error`, and it carries the VTA's proof. A
+reply of another type is a failure even when signed, and one carrying keys in
+the clear (a 1.x response) is `VtaError::KeysExposed`. An unsigned reply,
+result or `vta/contexts/secrets:*` refusal, is `VtaError::UnsignedReply` even
+under `trusting_unsigned_replies`, since that proof is the sealed bundle's only
+anchor and the only thing that makes a `failedPrecondition` worth acting on; a
+VTA-signed reply to another request or another client is refused, so a
+refusal cannot be replayed into this one. The answer opens only as one sealed transfer v3
 bundle to that key: a v2 or v1 bundle, or one sealed to another key, is
 refused unopened. The SDK then refuses the whole bundle, installing nothing,
 unless its `did` and `bundleVersion` equal the response's, the DID is the one
@@ -462,7 +495,10 @@ retry loop of your own, which would ask again with a new key.
 A caller that carries the documents itself (a mediator self-mediating its VTA)
 uses `DetachedTrustTasks::context_secrets_sealed_request`, whose returned
 request holds the sealing key, and `open_context_secrets_sealed_reply`, which
-opens the reply against it with the same checks.
+opens the reply against it with the same checks. A reply shown to be the VTA's
+answer — a release or a refusal — ends the request and destroys the key, so a
+second answer to the same request is refused; one that is not (another
+request's, unsigned, another signer's) leaves the key for the genuine reply.
 
 - Granting it needs an unrestricted administrator, and it is held only by an
   entry acting in exactly one context. A later change to that entry's act

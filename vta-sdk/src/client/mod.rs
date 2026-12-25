@@ -293,6 +293,19 @@ impl std::fmt::Display for SurfaceTransport {
     }
 }
 
+/// How tightly a reply is bound to the request it answers
+/// ([`VtaClient::check_reply_answers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyBinding {
+    /// `threadId`, a type that answers the request or a next step, and a
+    /// `recipient` that is this client when one is named.
+    Loose,
+    /// [`Self::Loose`], with a `recipient` required and no next step.
+    Bound,
+    /// [`Self::Bound`], with a proof and `issuedAt` required.
+    Strict,
+}
+
 /// The `type` prefix of the framework's refusal document, at any version.
 const TRUST_TASK_ERROR_TYPE_PREFIX: &str = "https://trusttasks.org/spec/trust-task-error/";
 
@@ -2412,6 +2425,26 @@ impl VtaClient {
         timeout: u64,
         thread: Option<&str>,
     ) -> Result<serde_json::Value, VtaError> {
+        let doc = self.signed_task_document(type_uri, payload, thread).await?;
+        self.exchange_signed_document(type_uri, doc, timeout).await
+    }
+
+    /// Send an already-signed `type_uri` request document on this client's
+    /// transport and answer the reply document, verified as
+    /// [`exchange_trust_task_in`](Self::exchange_trust_task_in) verifies it.
+    ///
+    /// For a caller that must hold the request it sent — its `id`, to bind the
+    /// reply to it (`vta/contexts/secrets/2.0`). A transport resend sends `doc`
+    /// unchanged.
+    pub(crate) async fn exchange_signed_document(
+        &self,
+        type_uri: &str,
+        doc: serde_json::Value,
+        timeout: u64,
+    ) -> Result<serde_json::Value, VtaError> {
+        // The request a reply to this task is bound to
+        // ([`Self::check_reply_answers`]), kept before the transport takes `doc`.
+        let request = Self::reply_binding_for(type_uri).map(|b| (doc.clone(), b));
         // Raise the budget to clear the VTA's own worst case when this is a
         // task it answers by calling a third party (`budget::RELAYS_ONWARD`).
         //
@@ -2434,7 +2467,6 @@ impl VtaClient {
         )]
         let timeout = crate::budget::client_budget_secs(type_uri, timeout);
 
-        let doc = self.signed_task_document(type_uri, payload, thread).await?;
         match &self.transport {
             Transport::Rest {
                 client,
@@ -2492,7 +2524,7 @@ impl VtaClient {
                         && let Some(payload) = doc.get("payload")
                         && Self::trust_task_error(payload).is_some()
                     {
-                        return self.verified_reply(doc).await;
+                        return self.accept_reply(request.as_ref(), doc).await;
                     }
                     if status == reqwest::StatusCode::CONFLICT {
                         return Err(VtaError::Conflict(text));
@@ -2503,7 +2535,7 @@ impl VtaClient {
                     ));
                 }
                 let response_doc: serde_json::Value = resp.json().await?;
-                self.verified_reply(response_doc).await
+                self.accept_reply(request.as_ref(), response_doc).await
             }
             // The whole typed VTA surface over TSP. The VTA's inbound
             // dispatcher opens the TSP binding envelope and hands the document
@@ -2539,7 +2571,7 @@ impl VtaClient {
                         || async { session.force_relate(vta_did).await.is_ok() },
                     )
                     .await?;
-                self.verified_reply(Self::decode_trust_task_reply(&reply)?)
+                self.accept_reply(request.as_ref(), Self::decode_trust_task_reply(&reply)?)
                     .await
             }
             #[cfg(feature = "session")]
@@ -2595,7 +2627,7 @@ impl VtaClient {
                         }
                     };
                     return self
-                        .verified_reply(Self::decode_trust_task_reply(&reply)?)
+                        .accept_reply(request.as_ref(), Self::decode_trust_task_reply(&reply)?)
                         .await;
                 }
 
@@ -2604,9 +2636,22 @@ impl VtaClient {
                 let response_doc = session
                     .send_and_wait_trust_task(TRUST_TASK_ENVELOPE_TYPE, doc, timeout)
                     .await?;
-                self.verified_reply(response_doc).await
+                self.accept_reply(request.as_ref(), response_doc).await
             }
         }
+    }
+
+    /// [`Self::verified_reply`], after [`Self::check_reply_answers`] binds
+    /// `reply` to `request` when there is one.
+    async fn accept_reply(
+        &self,
+        request: Option<&(serde_json::Value, ReplyBinding)>,
+        reply: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        if let Some((request, binding)) = request {
+            Self::check_reply_answers(request, &reply, *binding)?;
+        }
+        self.verified_reply(reply).await
     }
 
     /// Address a trust-task document for a **mediator** transport and serialize
@@ -2811,6 +2856,130 @@ impl VtaClient {
             )));
         }
         Ok(())
+    }
+
+    /// Whether `reply` answers `request`, checked on the documents as
+    /// received, before the reply's proof is verified or its payload read:
+    /// its `threadId` is the request's `id` (SPEC §4.9), its type is the
+    /// request's `#response` or a `trust-task-error` (or, when
+    /// [`ReplyBinding::Loose`], a next step), and a `recipient` it carries is
+    /// the request's `issuer`.
+    ///
+    /// [`ReplyBinding::Bound`] (every `vta/contexts/secrets/*` version) also
+    /// requires the `recipient` and refuses a next step: a caller acts on these
+    /// replies by installing or destroying keys. [`ReplyBinding::Strict`]
+    /// (`vta/contexts/secrets/2.0`, producer items 2, 3 and 9) further requires
+    /// a `proof` whatever `trusting_unsigned_replies` says, and `issuedAt` on
+    /// the `#response`, and reports a reply of another type carrying keys as
+    /// [`VtaError::KeysExposed`]. Without the binding a VTA-signed reply to another request —
+    /// an older one, another context's, another client's — could be replayed
+    /// into this one by anyone on the path. The proof itself is checked by
+    /// `verify_reply`, which binds its signer to the VTA.
+    pub(crate) fn check_reply_answers(
+        request: &serde_json::Value,
+        reply: &serde_json::Value,
+        binding: ReplyBinding,
+    ) -> Result<(), VtaError> {
+        let strict = binding == ReplyBinding::Strict;
+        let bound = binding != ReplyBinding::Loose;
+        let str_of = |doc: &serde_json::Value, k: &str| {
+            doc.get(k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        let request_id = str_of(request, "id").unwrap_or_default();
+        let request_type = str_of(request, "type").unwrap_or_default();
+        let thread = str_of(reply, "threadId");
+        if thread.as_deref() != Some(request_id.as_str()) {
+            return Err(VtaError::Protocol(format!(
+                "the reply is not to this request: its threadId is {thread:?}, the request's \
+                 id is `{request_id}`"
+            )));
+        }
+        let reply_type = str_of(reply, "type").unwrap_or_default();
+        let is_error = reply_type.starts_with(TRUST_TASK_ERROR_TYPE_PREFIX);
+        let is_response = reply_type == format!("{request_type}#response");
+        let next_step = !bound && crate::next_step::NextStep::is_next_step(reply);
+        if !(is_error || is_response || next_step) {
+            if strict && Self::carries_key_material(reply.get("payload")) {
+                return Err(VtaError::KeysExposed(format!(
+                    "a `{reply_type}` reply to `{request_type}` carries key material outside \
+                     the seal; nothing was installed"
+                )));
+            }
+            return Err(VtaError::Protocol(format!(
+                "the reply's type `{reply_type}` does not answer `{request_type}`"
+            )));
+        }
+        let issuer = str_of(request, "issuer");
+        match (str_of(reply, "recipient"), bound) {
+            (Some(recipient), _) if Some(&recipient) != issuer.as_ref() => {
+                return Err(VtaError::Protocol(format!(
+                    "the reply is addressed to `{recipient}`, not to this client"
+                )));
+            }
+            (None, true) => {
+                return Err(VtaError::Protocol(
+                    "the reply names no recipient, so it is not shown to be for this client".into(),
+                ));
+            }
+            _ => {}
+        }
+        if strict {
+            if reply.get("proof").is_none_or(serde_json::Value::is_null) {
+                return Err(VtaError::UnsignedReply(format!(
+                    "the reply to `{request_type}` is unsigned, so it is not believed: its \
+                     proof is the only anchor of what it carries, and an unsigned refusal \
+                     could have been written by anyone on the path"
+                )));
+            }
+            if is_response && str_of(reply, "issuedAt").is_none() {
+                return Err(VtaError::Protocol(format!(
+                    "the `{request_type}` response carries no issuedAt, which it must"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// How tightly a reply to `type_uri` is bound to its request on the
+    /// connected path ([`Self::check_reply_answers`]); `None` for a task whose
+    /// replies are not bound there yet.
+    ///
+    /// Every `vta/contexts/secrets/*` version is bound: a verified
+    /// `failedPrecondition` makes its holder destroy its keys, so a VTA-signed
+    /// refusal to another request or another client must not be replayable
+    /// into this one. 2.0 is [`ReplyBinding::Strict`].
+    pub(crate) fn reply_binding_for(type_uri: &str) -> Option<ReplyBinding> {
+        const SECRETS: &str = "https://trusttasks.org/spec/vta/contexts/secrets/";
+        if type_uri == crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0 {
+            return Some(ReplyBinding::Strict);
+        }
+        type_uri
+            .strip_prefix(SECRETS)
+            .is_some_and(|version| !version.contains('/'))
+            .then_some(ReplyBinding::Bound)
+    }
+
+    /// Whether `payload` carries key material in the clear: a `secrets` member
+    /// (the 1.x response's shape) or a `privateKeyMultibase` at any depth.
+    fn carries_key_material(payload: Option<&serde_json::Value>) -> bool {
+        fn walk(v: &serde_json::Value, depth: usize) -> bool {
+            if depth > 16 {
+                return false;
+            }
+            match v {
+                serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+                    k == "privateKeyMultibase"
+                        || k == "private_key_multibase"
+                        || (depth == 0 && k == "secrets" && v.is_array())
+                        || walk(v, depth + 1)
+                }),
+                serde_json::Value::Array(items) => items.iter().any(|v| walk(v, depth + 1)),
+                _ => false,
+            }
+        }
+        payload.is_some_and(|p| walk(p, 0))
     }
 
     /// Replies whose proof is the whole point of the task, so an unsigned one

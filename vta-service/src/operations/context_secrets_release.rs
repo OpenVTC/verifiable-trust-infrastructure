@@ -2434,7 +2434,7 @@ fn sealed_payload(
             .map_err(|e: t::error::ConversionError| e.to_string())?,
     );
     // The one computation the holder checks against (`vta_sdk`).
-    let digest = payload.bundle_digest()?;
+    let digest = payload.bundle_digest().map_err(|e| e.to_string())?;
     Ok((payload, digest))
 }
 

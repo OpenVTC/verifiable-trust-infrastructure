@@ -160,13 +160,29 @@ request, over the client's own Trust Task transport, and opens the answer only
 as a sealed transfer v3 bundle to that key (a v2 or v1 bundle, or one sealed to
 another key, is refused). The bundle must agree with the signed response
 (`did`, `bundleVersion`, `bundleDigest`), and with the DID you expect when you
-name one. The VTA's proof on that response is required: an unsigned result, or
-an unsigned `vta/contexts/secrets:*` refusal, is refused even under
-`trusting_unsigned_replies`.
+name one. The reply is bound to the request on every transport before anything
+in it is read: its `threadId` is the request's `id`, its `recipient` is this
+client, its type is the 2.0 `#response` or a `trust-task-error`, and it carries
+the VTA's proof — even under `trusting_unsigned_replies`. A reply of any other
+type is a failure even when signed; one that carries keys in the clear (a 1.x
+response) is `VtaError::KeysExposed`: install nothing, and rotate those keys.
 
-> **Check every `keyId` against the DID's current document before installing
-> the key.** The SDK checks only that each `keyId` is a DID URL under the DID,
-> named once; it does not resolve the DID.
+> **Call `release.check_against(&did_document)` with the DID's resolved
+> document before installing any key** (producer item 6). It checks every
+> active key's `keyId` is a verification method of the DID and that each key's
+> public half, derived from the released private key, is its method's. Opening
+> the bundle does not resolve the DID.
+
+Two duties stay with the holder:
+
+- **A newer bundle supersedes the older one.** On loading a release whose
+  `bundle_version()` is higher than the one you hold, destroy every key of the
+  DID it does not carry, at once — whatever `holdUntil` an earlier bundle or a
+  `vta/contexts/secrets/changed` notice gave (producer item 7).
+- **Install, then drop.** Copy the keys into your key storage and drop the
+  release (it zeroizes); never keep the cleartext or write it anywhere else —
+  `ContextSecretsSealed`'s `Serialize` writes every private key in the clear
+  (producer item 8).
 
 ```rust,ignore
 use vta_sdk::client::ReleasedKeyState;
@@ -174,8 +190,9 @@ use vta_sdk::client::ReleasedKeyState;
 match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
     Ok(release) if release.is_empty() => { /* nothing releasable yet: not an error */ }
     Ok(release) => {
+        // Producer item 6: against the DID's resolved document, before installing.
+        release.check_against(&did_document)?;
         for key in release.keys() {
-            // key.key_id() checked against the DID's current document first.
             match key.state() {
                 ReleasedKeyState::Active => { /* sign and decrypt */ }
                 ReleasedKeyState::Staged => { /* decrypt only, until told to switch */ }
@@ -183,12 +200,15 @@ match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
                 _ => { /* a state this build does not know: do not install */ }
             }
         }
-        // `release` is zeroized when it drops.
+        // Item 7: a higher bundle_version() destroys every held key it omits.
+        // Item 8: `release` is zeroized when it drops; keep no copy of it.
     }
     // failedPrecondition: stop operating as the DID and destroy its keys.
     Err(VtaError::ContextKeysWithdrawn(_)) => { /* … */ }
     // notReleasable: the VTA releases this material to no one.
     Err(VtaError::KeysNotReleasable(_)) => { /* … */ }
+    // A reply of another type carried keys in the clear: rotate them.
+    Err(VtaError::KeysExposed(_)) => { /* … */ }
     Err(e) => return Err(e.into()),
 }
 ```
@@ -196,7 +216,8 @@ match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
 A caller that carries the documents itself uses
 `DetachedTrustTasks::context_secrets_sealed_request` and
 `open_context_secrets_sealed_reply`, which keep the sealing key with the
-request.
+request and destroy it once a reply shown to be the VTA's answer arrives (a
+second answer to the same request is refused).
 
 ### Human Context Protocol (`hcp/*`)
 

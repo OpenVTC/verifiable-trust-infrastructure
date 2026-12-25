@@ -201,6 +201,15 @@ pub enum VtaError {
     #[error("the key material is not releasable: {0}")]
     KeysNotReleasable(String),
 
+    /// A reply to a `vta/contexts/secrets/2.0` request that is neither its
+    /// `#response` nor a `trust-task-error`, and carries key material — a 1.x
+    /// response, say. Nothing was installed. The keys crossed the wire outside
+    /// the seal, so the holder **treats them as exposed** (2.0 producer item
+    /// 2): it rotates them out rather than use them, and does not ask again
+    /// with a 1.x request.
+    #[error("key material arrived outside the seal and must be treated as exposed: {0}")]
+    KeysExposed(String),
+
     /// The task needs a human approval that has not been given yet.
     ///
     /// Structured rather than folded into [`Self::Protocol`] because a caller
@@ -1004,6 +1013,11 @@ impl VtaError {
                 "The VTA's policy does not release this key material to any caller. Use the \
                  key through the VTA (the signing oracle) instead, or ask an administrator \
                  whether the key's exportability should change.",
+            ),
+            Self::KeysExposed(_) => Some(
+                "Do not install these keys: they crossed the wire outside the seal. Rotate \
+                 the DID's keys (an administrator, through the VTA) and treat the old ones \
+                 as exposed; do not retry with vta/contexts/secrets 1.x.",
             ),
             Self::NotFound(_)
             | Self::DidcommRemote { .. }

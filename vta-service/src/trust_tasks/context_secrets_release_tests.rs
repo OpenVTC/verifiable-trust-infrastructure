@@ -37,6 +37,14 @@ fn deps(h: &H) -> ExportDeps<'_> {
 
 /// A level-1 did:webvh in [`CONTEXT`] with `pre_rotation_count` pre-rotation keys.
 async fn level1(h: &H, pre_rotation_count: u32) -> String {
+    level1_created(h, pre_rotation_count).await.did
+}
+
+/// [`level1`], with everything its creation answered (its document included).
+async fn level1_created(
+    h: &H,
+    pre_rotation_count: u32,
+) -> vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody {
     use crate::operations::did_webvh::{
         CreateDidWebvhDeps, CreateDidWebvhParams, create_did_webvh,
     };
@@ -76,7 +84,6 @@ async fn level1(h: &H, pre_rotation_count: u32) -> String {
     )
     .await
     .expect("a level-1 identity")
-    .did
 }
 
 /// Record `did` as [`CONTEXT`]'s DID.
@@ -3224,7 +3231,7 @@ async fn sdk_release(
 ) -> Result<vta_sdk::client::ContextSecretsRelease, vta_sdk::error::VtaError> {
     let vta = sdk_party();
     let tasks = sdk_tasks(&vta);
-    let request = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
+    let mut request = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
     let b = serve_v2(
         h,
         auth,
@@ -3234,17 +3241,17 @@ async fn sdk_release(
     .await;
     assert_eq!(code(&b), "", "{b}");
     // Another request's key opens nothing of it.
-    let other = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
+    let mut other = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
     let misdirected = signed_reply_to(other.request(), &vta, &b).await;
     assert!(
         tasks
-            .open_context_secrets_sealed_reply(&other, misdirected, Some(did))
+            .open_context_secrets_sealed_reply(&mut other, misdirected, Some(did))
             .await
             .is_err()
     );
     let reply = signed_reply_to(request.request(), &vta, &b).await;
     tasks
-        .open_context_secrets_sealed_reply(&request, reply, Some(did))
+        .open_context_secrets_sealed_reply(&mut request, reply, Some(did))
         .await
 }
 
@@ -3256,11 +3263,18 @@ async fn sdk_release(
 async fn vti_ctx_035_the_sdk_client_opens_what_the_handler_seals() {
     use vta_sdk::client::ReleasedKeyState;
     let h = H::new().await;
-    let did = level1(&h, 1).await;
+    let created = level1_created(&h, 1).await;
+    let did = created.did.clone();
     let holder = holder_of(&h, &did).await;
 
     let first = sdk_release(&h, &holder, &did).await.expect("opens");
     assert_eq!(first.did(), did);
+    // Producer item 6 against the document the VTA published: each released
+    // key's public half, derived from what was released, is its method's.
+    let document = created.did_document.expect("the created document");
+    first
+        .check_against(&document)
+        .expect("the released keys are the published ones");
     let mut ids: Vec<String> = first.keys().map(|k| k.key_id().to_string()).collect();
     ids.sort();
     assert_eq!(ids, vec![vm(&did, "key-0"), vm(&did, "key-1")]);
@@ -3315,7 +3329,7 @@ async fn vti_ctx_033_the_sdk_client_reads_an_empty_answer_as_a_release() {
         removed_messaging_key_in(&h, 0, Some(crate::clock::now_secs()), None).await;
     let vta = sdk_party();
     let tasks = sdk_tasks(&vta);
-    let request = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
+    let mut request = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
     let b = serve_v2(
         &h,
         &holder,
@@ -3326,7 +3340,7 @@ async fn vti_ctx_033_the_sdk_client_reads_an_empty_answer_as_a_release() {
     assert_eq!(code(&b), "vta/contexts/secrets:failedPrecondition", "{b}");
     let reply = signed_reply_to(request.request(), &vta, &b).await;
     let err = tasks
-        .open_context_secrets_sealed_reply(&request, reply, None)
+        .open_context_secrets_sealed_reply(&mut request, reply, None)
         .await
         .expect_err("refused");
     assert!(

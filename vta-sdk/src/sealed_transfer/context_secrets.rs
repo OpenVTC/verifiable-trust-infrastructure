@@ -16,6 +16,12 @@ pub use crate::specs::vta::contexts::secrets::v2_0::ContextSecretsPayload;
 /// gives each key as a [`SealedSecret`], whose `Debug` redacts it), so neither a
 /// `{:?}` nor a clone of the generated entries can carry a key out of the
 /// zeroizing wrapper.
+///
+/// **`Serialize` writes every private key in the clear.** It is there because
+/// the producer seals the cleartext ([`super::SealedPayloadV1::ContextSecrets`]
+/// is serialized into the sealed bundle); a holder never needs it. Serializing
+/// one anywhere else — to a log, a file, a cache — puts the keys there, which
+/// 2.0 producer item 8 forbids: install the keys in key storage and drop this.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ContextSecretsSealed(ContextSecretsPayload);
@@ -55,16 +61,23 @@ impl ContextSecretsSealed {
     /// `secrets`, the canonical bytes held in a buffer zeroized on drop. The
     /// one computation of it, for the VTA that seals and the holder that
     /// checks.
-    pub fn bundle_digest(&self) -> Result<String, String> {
+    pub fn bundle_digest(&self) -> Result<String, BundleDigestError> {
         use sha2::{Digest, Sha256};
         let canonical = zeroize::Zeroizing::new(
-            serde_json_canonicalizer::to_vec(&self.0.secrets).map_err(|e| e.to_string())?,
+            serde_json_canonicalizer::to_vec(&self.0.secrets)
+                .map_err(|e| BundleDigestError(e.to_string()))?,
         );
         Ok(crate::hex::lower(
             Sha256::digest(canonical.as_slice()).as_slice(),
         ))
     }
 }
+
+/// `bundleDigest` could not be computed: the `secrets` array has no RFC 8785
+/// form. The message names the cause, never a key.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("bundleDigest: the secrets have no canonical form: {0}")]
+pub struct BundleDigestError(String);
 
 /// One key of a [`ContextSecretsSealed`], borrowed. `Debug` names the key and
 /// its state, never the private key; the private key is read only through

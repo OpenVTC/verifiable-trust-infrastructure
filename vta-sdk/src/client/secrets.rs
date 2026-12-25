@@ -70,23 +70,38 @@ impl VtaClient {
     /// sealed with sealed transfer v3 to a fresh ML-KEM-1024 key made for this
     /// call alone, and opened.
     ///
-    /// **Before installing any key, check its `keyId` is a verification method
-    /// of the DID's current document** (2.0 producer rules). This method checks
-    /// only that each `keyId` is a DID URL under the DID, named once; it does
-    /// not resolve the DID.
+    /// **Before installing any key, call
+    /// [`ContextSecretsRelease::check_against`](super::ContextSecretsRelease::check_against)
+    /// with the DID's resolved document** (2.0 producer item 6): it checks each
+    /// `keyId` is a verification method of the DID and that each key's public
+    /// half, derived from the released private key, is that method's. This
+    /// method does not resolve the DID; it checks only that each `keyId` is a
+    /// DID URL under the DID, named once.
     ///
     /// The request goes over the client's Trust Task transport (TSP, DIDComm
-    /// or HTTPS, whichever it holds) and its reply must be signed by the VTA:
-    /// an unsigned 2.0 result, or an unsigned `vta/contexts/secrets:*` refusal,
-    /// is [`VtaError::UnsignedReply`] even under
+    /// or HTTPS, whichever it holds), and the reply is bound to it before
+    /// anything in it is read, on every transport: its `threadId` must be the
+    /// request's `id`, it must name this client as `recipient`, its type must
+    /// be the 2.0 `#response` or a `trust-task-error` (anything else is a
+    /// failure even when signed, and one carrying keys is
+    /// [`VtaError::KeysExposed`]), and it must carry a proof that verifies as
+    /// the VTA's — even under
     /// [`trusting_unsigned_replies`](Self::trusting_unsigned_replies), because
     /// that proof is the sealed bundle's only anchor and the only thing that
     /// makes a `failedPrecondition` worth acting on. The answer opens only as a
     /// v3 bundle sealed to this call's key; its `did` and `bundleVersion` must
     /// agree inside and outside the seal, its `bundleDigest` must match the
     /// opened keys, and when `expected_did` is given the DID must be it.
-    /// The key is kept in memory until the answer is opened and zeroized after;
-    /// a transport's resend sends the same document, so the same key.
+    /// The key is kept in memory until the answer is opened and destroyed
+    /// (zeroized) then; a transport's resend sends the same document, so the
+    /// same key.
+    ///
+    /// Then the caller's own duties (producer items 7 and 8): on loading a
+    /// release whose [`bundle_version`](super::ContextSecretsRelease::bundle_version)
+    /// is higher than the one it holds, destroy every key of the DID the new
+    /// release does not carry — at once, whatever `holdUntil` an earlier
+    /// bundle or notice gave; and install the keys in key storage, then drop
+    /// the release, never keeping or writing its cleartext anywhere else.
     ///
     /// The result carries each key's state, so the holder can honour a
     /// `staged` key (decrypt only, no signing) and a `retiring` key's
@@ -108,20 +123,34 @@ impl VtaClient {
     ///   condition of `context-secrets-release` failed.
     /// - [`VtaError::Rejected`] for `sealingKeyInvalid` and
     ///   `responseTooLarge`, with the code.
+    /// - [`VtaError::KeysExposed`]: a reply of another type carried keys in
+    ///   the clear; nothing was installed, and the keys are to be rotated out.
     #[cfg(feature = "sealed-transfer")]
     pub async fn fetch_context_secrets_sealed(
         &self,
         context_id: &str,
         expected_did: Option<&str>,
     ) -> Result<super::ContextSecretsRelease, VtaError> {
+        use crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0;
         let key = super::context_secrets::ContextSecretsSealingKey::generate();
-        let answer = self
-            .dispatch_trust_task(
-                crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0,
-                key.payload(context_id)?,
+        let payload = key.payload(context_id)?;
+        Self::check_payload_conforms(TASK_CONTEXTS_SECRETS_2_0, &payload)?;
+        // Never through `dispatch_trust_task`: the reply is bound to this
+        // document — its `threadId`, its `recipient`, a type that answers 2.0
+        // and a proof by the VTA — before anything in it is read, on every
+        // transport (producer items 2, 3 and 9). The binding is decided by
+        // the request's type, never the reply's.
+        let request = self
+            .signed_task_document(TASK_CONTEXTS_SECRETS_2_0, payload, None)
+            .await?;
+        let reply = self
+            .exchange_signed_document(
+                TASK_CONTEXTS_SECRETS_2_0,
+                request,
                 super::context_secrets::CONTEXT_SECRETS_TIMEOUT,
             )
             .await?;
+        let answer = Self::extract_trust_task_payload(reply)?;
         key.open(answer, expected_did)
     }
 }
