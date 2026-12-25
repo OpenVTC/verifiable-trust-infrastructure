@@ -351,6 +351,15 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"acl-departure:",
             segments: &[Segment::hidden_rest()],
         },
+        // `acl-ctx-creator:<context id>`: which entry created a context under
+        // `context-create` (VTI-CTX-029). Beside the entries so that a
+        // departure transfers or suspends it in its own batch (VTI-ACL-075);
+        // scanned whole for an entry's dependants.
+        Family {
+            name: "acl_ctx_creator",
+            head: b"acl-ctx-creator:",
+            segments: &[Segment::hidden_rest()],
+        },
         Family {
             name: "sealed",
             head: b"vta:sealed",
@@ -393,6 +402,9 @@ pub const CONTEXTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"ctx:",
             segments: &[Segment::hidden_rest()],
         },
+        // `ctx_provisioner:<context id>` → a DID: the creator record as written
+        // before it named an entry. Read only by the boot migration, which
+        // moves it to the ACL keyspace's `acl-ctx-creator:` and removes it.
         Family {
             name: "ctx_prov",
             head: b"ctx_provisioner:",
