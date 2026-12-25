@@ -1029,10 +1029,22 @@ When adding a flow, add it here and a line to the root index.
   the granter's departure from the community, never on a narrowing. `acl/swap-key/0.1` is the only self-modification: same authority,
   link proof from the new key, audited before the atomic move, delegations
   re-pointed.
-- **Code**: `vtc-service/src/acl/{capability,roles,granting,delegation,admin_consent}.rs`,
-  `vtc-service/src/trust_tasks/{acl_tasks,role_tasks}.rs`,
+- **Writer departure** (VTI-ACL-074 – 079, VTI-VTC-055): every entry has an
+  `entryId`; its writer (`writerEntry`, following `delegated_by`) and each
+  appointment's or grant's appointer (`delegatorEntry`) are recorded by id.
+  Every path that removes an ACL entry goes through `acl::departure`
+  (`depart`, or `remove_offline` without a daemon), which transfers or
+  suspends the dependants in the **same batch** — never a bare delete of an
+  entry that may have written something. A suspended dependant, and anything
+  standing on a writer that is gone or expired, confers nothing. A departed
+  writer's dependants are the departure's, not the delegation or appointment
+  review's. `acl/revoke/0.2` refuses an entry with dependants (0.4 states the
+  disposition). Lapse and withdrawal: `acl::suspended::sweep`.
+- **Code**: `vtc-service/src/acl/{capability,roles,granting,delegation,admin_consent,lineage,departure,suspended}.rs`,
+  `vtc-service/src/trust_tasks/{acl_tasks,acl_departure_tasks,role_tasks}.rs`,
   `vtc-service/src/admin_actions/`.
-- **Docs**: `docs/03-vtc/admin-access.md`, `docs/05-design-notes/vtc-admin-roles.md`.
+- **Docs**: `docs/03-vtc/admin-access.md`, `docs/05-design-notes/vtc-admin-roles.md`,
+  `docs/05-design-notes/vtc-writer-departure.md`.
 
 ### VTC admin console live channel (`vtc/admin/events/*`)
 - **What**: An open admin console learns *when* to re-read — the action list,

@@ -550,6 +550,7 @@ async fn a_resend_delivers_the_live_grant_credential_again() {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -654,6 +655,7 @@ async fn a_resend_reissues_a_grant_that_names_a_retired_status_list_url() {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -822,6 +824,7 @@ async fn kernel_community() -> Community {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -1146,6 +1149,7 @@ async fn seed_member_row(vtc: &TestVtc, did: &str, days_ago: i64) {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )

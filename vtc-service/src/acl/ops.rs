@@ -269,6 +269,9 @@ pub(crate) async fn reader_entry(state: &AppState, did: &str) -> Result<VtcAclEn
     match get_acl_entry(&state.acl_ks, did).await? {
         // A suspended entry reads nothing privileged (`vtc-action-list.md`
         // §8.2): it sees only its action and its notice.
+        Some(e) if e.confers_nothing_by_departure() => {
+            Err(e.departure_refusal().expect("confers nothing"))
+        }
         Some(e) if e.is_administrator() && e.suspension.is_some() => {
             Err(e.suspension.as_ref().expect("checked").refusal(did))
         }
@@ -1653,9 +1656,10 @@ pub(crate) async fn remove_entry(
     did: &str,
     reason: Option<&str>,
     op: crate::acl::admin_consent::Operation<'_>,
-    not_present_code: &'static str,
-    last_authority_code: &'static str,
-) -> Result<(), TaskError> {
+    removal: Removal,
+) -> Result<Vec<crate::acl::departure::DependantOutcome>, TaskError> {
+    let not_present_code = removal.codes.not_present;
+    let last_authority_code = removal.codes.last_authority;
     let did = did.to_string();
     if actor_did == did {
         return Err(AppError::Conflict("cannot delete your own ACL entry".into()).into());
@@ -1695,6 +1699,55 @@ pub(crate) async fn remove_entry(
         other => TaskError::App(other),
     };
     let now = now_epoch();
+
+    // VTI-ACL-076: what the entry wrote — entries, appointments, grants, group
+    // bindings — needs a stated disposition, or the removal is refused.
+    let infos = crate::acl::departure::binding_infos(state).await?;
+    let dependants = crate::acl::departure::dependants_of(&acl, &prior, &infos).await?;
+    if !dependants.is_empty()
+        && matches!(removal.disposition, Disposition::Unstated)
+        && !removal.compromised
+    {
+        let e = AppError::Conflict(format!(
+            "{did} wrote {} dependant(s) — entries, appointments or group bindings — that must \
+             be transferred to an adopting administrator or suspended when it is removed \
+             (VTI-ACL-075, VTI-ACL-076); nothing was removed. Send acl/revoke/0.4 with \
+             `disposition` {{\"kind\": \"adopt\", \"adopter\": <DID>}} or {{\"kind\": \"suspend\"}}",
+            dependants.len()
+        ));
+        return Err(match removal.codes.disposition_required {
+            Some(code) => TaskError::declared(code, e),
+            None => TaskError::App(e),
+        });
+    }
+    let adopter_did = match &removal.disposition {
+        Disposition::Adopt(a) if !removal.compromised => Some(a.clone()),
+        _ => None,
+    };
+    let adopter_not_entry = |m: String| {
+        let e = AppError::Conflict(m);
+        match removal.codes.adopter_not_entry {
+            Some(code) => TaskError::declared(code, e),
+            None => TaskError::App(e),
+        }
+    };
+    if let Some(a) = &adopter_did {
+        let eligible = match get_acl_entry(&acl, a).await? {
+            Some(e) => {
+                a != &did
+                    && crate::acl::departure::holds_adopting_role(&e)
+                    && (e.lineage.writer_entry.is_none()
+                        || e.lineage.writer_entry != prior.lineage.entry_id)
+            }
+            None => false,
+        };
+        if !eligible {
+            return Err(adopter_not_entry(format!(
+                "{a} holds no live, unsuspended entry with an administrative role here, or is \
+                 the entry being removed or one of its dependants; nothing was removed"
+            )));
+        }
+    }
     if crate::acl::admin_consent::is_live_role_assigner(&prior, now) {
         crate::acl::admin_consent::check_attrition(state, &did)
             .await
@@ -1735,16 +1788,29 @@ pub(crate) async fn remove_entry(
     let actor_bytes = crate::acl::bytes_if_still(&acl, &actor)
         .await?
         .ok_or_else(changed)?;
-    if !crate::acl::delete_acl_entry_if_unchanged(
-        &acl,
+    let adopter = match &adopter_did {
+        Some(a) => Some(
+            crate::acl::get_acl_entry_with_bytes(&acl, a)
+                .await?
+                .ok_or_else(changed)?,
+        ),
+        None => None,
+    };
+    // One batch (VTI-ACL-075): the entry goes, and every dependant is
+    // transferred to the adopter where it could write it or suspended.
+    let departure = crate::acl::departure::Departure::new(
         &did,
-        &bytes,
-        Some((actor_did, actor_bytes)),
+        bytes,
+        crate::acl::departure::DepartureKind::Revocation {
+            compromised: removal.compromised,
+        },
+        actor_did,
     )
-    .await?
-    {
+    .with_bound(Some((actor_did, actor_bytes)))
+    .with_adopter(adopter);
+    let Some(outcomes) = crate::acl::departure::depart(state, departure).await? else {
         return Err(changed());
-    }
+    };
     crate::admin_actions::record_effect(state).await;
     drop(_admin_set);
     // Whatever admissions to the community's rooms the entry's holder still has are owed a
@@ -1799,7 +1865,37 @@ pub(crate) async fn remove_entry(
         reason = reason.unwrap_or(""),
         "ACL entry revoked",
     );
-    Ok(())
+    Ok(outcomes)
+}
+
+/// What becomes of a removed entry's dependants (`acl/revoke/0.4`
+/// `disposition`, VTI-ACL-076).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Disposition {
+    /// None stated: refused when the entry has any (`acl/revoke/0.2` can state
+    /// none).
+    Unstated,
+    Suspend,
+    Adopt(String),
+}
+
+/// The declared codes of the revoke task answered; `None` where it declares
+/// none, which then answers as a conflict.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RevokeCodes {
+    pub not_present: &'static str,
+    pub last_authority: &'static str,
+    pub disposition_required: Option<&'static str>,
+    pub adopter_not_entry: Option<&'static str>,
+}
+
+/// A removal's request: its disposition, whether the entry is stated
+/// compromised, and the codes to refuse in.
+#[derive(Debug, Clone)]
+pub(crate) struct Removal {
+    pub disposition: Disposition,
+    pub compromised: bool,
+    pub codes: RevokeCodes,
 }
 
 /// `acl/revoke/0.2` with `{kind: act}`: narrow the act scope. At a community
@@ -2164,6 +2260,7 @@ mod tests {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         }
     }
@@ -2273,6 +2370,9 @@ mod tests {
                 break_glass: None,
                 review: None,
                 single_admin: None,
+                delegator_entry: None,
+                suspension: None,
+                delegator_departed: false,
             });
         let v = render_v0_2(&e, None);
         let g = &v["ext"]["org.openvtc"]["resourceGrants"][0];

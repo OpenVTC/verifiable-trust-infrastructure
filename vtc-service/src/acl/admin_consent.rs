@@ -2137,6 +2137,7 @@ mod tests {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         }
     }
@@ -2316,6 +2317,7 @@ mod tests {
             (Act::GrantUnrestricted, tt::member_role_tasks::ROLE_SET_TYPE),
             (Act::GrantUnrestricted, tt::admin_tasks::INVITES_CREATE_TYPE),
             (Act::ReduceUnrestricted, tt::ACL_REVOKE_TYPE),
+            (Act::ReduceUnrestricted, tt::ACL_REVOKE_V0_4_TYPE),
             (Act::ReduceUnrestricted, tt::ACL_CHANGE_ROLE_TYPE),
             (
                 Act::ReduceUnrestricted,

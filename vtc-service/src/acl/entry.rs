@@ -103,6 +103,12 @@ pub struct VtcAclEntry {
     /// [`crate::admin_actions`]).
     #[serde(skip)]
     pub suspension: Option<Suspension>,
+    /// The entry's id, the entry it was written under, its write counter and
+    /// whether it is a suspended dependant of a departed writer
+    /// (**VTI-ACL-074 – 079**, [`super::lineage`]). A suspended dependant, or
+    /// one whose writer has departed unswept, confers nothing.
+    #[serde(flatten)]
+    pub lineage: super::lineage::Lineage,
 }
 
 /// A suspension pending a reduction's cooling-off (`vtc-action-list.md` §8.2):
@@ -169,6 +175,7 @@ impl VtcAclEntry {
             group_grants: Vec::new(),
             label_set_by_subject: false,
             suspension: None,
+            lineage: Default::default(),
         }
     }
 
@@ -184,6 +191,7 @@ impl VtcAclEntry {
     /// (phase C3, **VTI-VTC-020**).
     pub fn can(&self, cap: Capability, resource: Option<&ResourceQualifier>) -> bool {
         self.suspension.is_none()
+            && self.lineage.confers()
             && !self.is_expired(vti_common::auth::session::now_epoch())
             && (self.admin.can(cap, resource)
                 || self.resource_grant_confers(cap, resource)
@@ -223,7 +231,7 @@ impl VtcAclEntry {
         let now = SystemTime::now();
         self.resource_grants
             .iter()
-            .any(|g| g.is_live(now) && g.confers(cap, resource))
+            .any(|g| g.stands(now) && g.confers(cap, resource))
     }
 
     /// Whether this is a non-member's entry: the `application` community role,
@@ -238,6 +246,7 @@ impl VtcAclEntry {
     pub fn can_any(&self, cap: Capability) -> bool {
         let now = SystemTime::now();
         self.suspension.is_none()
+            && self.lineage.confers()
             && !self.is_expired(vti_common::auth::session::now_epoch())
             && (self.admin.can_any(cap)
                 || super::group_grant::effective(&self.admin, &self.group_grants)
@@ -246,7 +255,7 @@ impl VtcAclEntry {
                 || self
                     .resource_grants
                     .iter()
-                    .any(|g| g.is_live(now) && g.confers(cap, Some(&g.resource))))
+                    .any(|g| g.stands(now) && g.confers(cap, Some(&g.resource))))
     }
 
     /// Whether this live entry holds `wanted` at a covering qualifier.
@@ -258,6 +267,7 @@ impl VtcAclEntry {
     /// (**VTI-ACL-040**)? Independent of what it may do.
     pub fn can_approve(&self, wanted: &CapRef) -> bool {
         self.suspension.is_none()
+            && self.lineage.confers()
             && !self.is_expired(vti_common::auth::session::now_epoch())
             && self.admin.can_approve(wanted)
     }
@@ -269,10 +279,37 @@ impl VtcAclEntry {
     }
 
     /// Whether this live entry holds an administrative role of any kind —
-    /// what console sign-in admits. A suspended entry still does: it signs in
-    /// to see why, and every act it would take is refused by [`Self::can`].
+    /// what console sign-in admits. An entry suspended by a cooling-off
+    /// reduction still does: it signs in to see why, and every act it would
+    /// take is refused by [`Self::can`]. A suspended dependant of a departed
+    /// writer, or one standing on a writer that has departed, does not: it
+    /// confers nothing at all (VTI-ACL-075).
     pub fn is_administrator(&self) -> bool {
-        !self.is_expired(vti_common::auth::session::now_epoch()) && self.admin.is_administrator()
+        !self.is_expired(vti_common::auth::session::now_epoch())
+            && self.lineage.confers()
+            && self.admin.is_administrator()
+    }
+
+    /// Whether this entry, as stored, is a suspended dependant of a departed
+    /// writer, or stands on a writer that has departed unswept — and so
+    /// confers nothing (VTI-ACL-075).
+    pub fn confers_nothing_by_departure(&self) -> bool {
+        !self.lineage.confers()
+    }
+
+    /// The refusal of an entry that confers nothing by departure.
+    pub fn departure_refusal(&self) -> Option<AppError> {
+        if let Some(s) = &self.lineage.suspension {
+            return Some(AppError::Forbidden(s.message(&self.did)));
+        }
+        self.lineage.writer_departed.then(|| {
+            AppError::Forbidden(format!(
+                "{} stands on a writer that has departed (its entry was removed or has \
+                 expired), so it confers nothing until the departure is carried out and an \
+                 administrator re-establishes it (VTI-ACL-075)",
+                self.did
+            ))
+        })
     }
 
     /// Whether this is a live `community-admin` holding `vtc.roles.assign`
@@ -292,6 +329,9 @@ impl VtcAclEntry {
     /// included as `cap/grade@resource` so a display never reads one as the
     /// capability in full.
     pub fn capability_list(&self) -> Vec<String> {
+        if !self.lineage.confers() {
+            return Vec::new();
+        }
         let mut out: Vec<String> = if self.admin.act.is_all() {
             self.admin.effective().iter().map(CapRef::display).collect()
         } else {
@@ -306,7 +346,7 @@ impl VtcAclEntry {
         out.extend(
             self.resource_grants
                 .iter()
-                .filter(|g| g.is_live(now))
+                .filter(|g| g.stands(now))
                 .map(|g| match g.grade {
                     Some(super::resource_grant::RepoGrade::Own) | None => g.cap_ref().display(),
                     Some(_) => g.display(),
@@ -481,6 +521,7 @@ mod tests {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         }
     }

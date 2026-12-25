@@ -67,6 +67,7 @@ async fn seed(state: &AppState, did: &str, admin: AdminAuthority) {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )

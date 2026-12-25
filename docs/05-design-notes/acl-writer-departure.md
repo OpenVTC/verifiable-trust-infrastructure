@@ -1,7 +1,7 @@
 # When a writer departs
 
-**Status:** implemented in the VTA (VTI-ACL-074 – VTI-ACL-079). The VTC is
-not yet covered; see [VTC](#vtc).
+**Status:** implemented in the VTA (VTI-ACL-074 – VTI-ACL-079). The VTC's
+implementation is described separately; see [VTC](#vtc).
 
 An ACL entry that writes another entry, or a `sign-attestation` grant on one,
 stands behind it. When the writer **departs** — it is revoked, it lapses at
@@ -147,5 +147,5 @@ suspended, never standing.
 ## VTC
 
 VTI-VTC-055 applies these rules to the VTC's own ACL, appointments and group
-bindings. The VTC keeps a separate ACL (`vtc-service/src/acl`) and is not
-changed here.
+bindings. The VTC keeps a separate ACL (`vtc-service/src/acl`); its
+implementation is [When a writer departs, at a community](vtc-writer-departure.md).

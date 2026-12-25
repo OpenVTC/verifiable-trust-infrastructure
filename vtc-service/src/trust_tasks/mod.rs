@@ -80,6 +80,7 @@ mod discovery;
 
 // The canonical `acl/{show,list,update,revoke}` tasks, and the operation-bound
 // gate `acl/grant` shares with `acl/update`.
+mod acl_departure_tasks;
 mod acl_tasks;
 // The administrator action list: `vtc/admin/actions/*` and the
 // `task-consent/decision` that completes a parked operation (VTI-APV-017).
@@ -976,6 +977,11 @@ pub(crate) const DID_HOSTING_ERR_KEY_HOLDER_REFUSED: &str =
 pub(crate) const ACL_REVOKE_TYPE: &str =
     <vti_specs::acl::revoke::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `acl/revoke/0.4` — remove an entry stating what becomes of its dependants
+/// (VTI-ACL-076).
+pub(crate) const ACL_REVOKE_V0_4_TYPE: &str =
+    <vti_specs::acl::revoke::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `auth/step-up/approve-response/0.7` — the answer to an operation-bound
 /// step-up: a passkey assertion (`webauthn`) — unsigned from the admin
 /// console, whose only key is a delegation, or beside the subject's own proof
@@ -1553,6 +1559,7 @@ mod tests {
                     resource_grants: Vec::new(),
                     group_grants: Vec::new(),
                     label_set_by_subject: false,
+                    lineage: Default::default(),
                     suspension: None,
                 },
             )

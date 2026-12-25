@@ -159,6 +159,9 @@ const ACL_GRANT_V0_2: &str = "https://trusttasks.org/spec/acl/grant/0.2";
 const ACL_UPDATE_V0_2: &str = "https://trusttasks.org/spec/acl/update/0.2";
 const ACL_CHANGE_ROLE_V0_2: &str = "https://trusttasks.org/spec/acl/change-role/0.2";
 const ACL_REVOKE_V0_2: &str = "https://trusttasks.org/spec/acl/revoke/0.2";
+/// `acl/revoke/0.4` — a removal stating its dependants' disposition
+/// (VTI-ACL-076).
+const ACL_REVOKE_V0_4: &str = crate::trust_tasks::ACL_REVOKE_V0_4_TYPE;
 /// `vtc/operator/offline-write/0.2` — the record type an operator's offline
 /// write is named by (VTI-VTC-023). Never sent; see
 /// [`super::OPERATOR_OFFLINE_WRITE_URI`].
@@ -564,6 +567,17 @@ pub const TEMPLATES: &[Template] = &[
     Template {
         kind: KIND_REDUCE_AUTHORITY,
         type_uri: ACL_REVOKE_V0_2,
+        title: "Revoke {subject}",
+        effect: REDUCE_CAPABILITY_EFFECT,
+        fields: &[
+            f("subject", "/subject", "did"),
+            f("revocation", "/revocation", "text"),
+            f("reason", "/reason", "text"),
+        ],
+    },
+    Template {
+        kind: KIND_REDUCE_AUTHORITY,
+        type_uri: ACL_REVOKE_V0_4,
         title: "Revoke {subject}",
         effect: REDUCE_CAPABILITY_EFFECT,
         fields: &[
@@ -1328,6 +1342,11 @@ pub const PINNED: &[(&str, &str, &str)] = &[
         KIND_REDUCE_AUTHORITY,
         ACL_REVOKE_V0_2,
         "zQmfJss7J6uNUdyZPUC64BoJ971CdnTfgd6BVEQd7aFjYwD",
+    ),
+    (
+        KIND_REDUCE_AUTHORITY,
+        ACL_REVOKE_V0_4,
+        "zQmVaCUmy3N7wVQzue2V83SUe7tGyfdEzN1Hf2JtZNQN48D",
     ),
     (
         KIND_REDUCE_AUTHORITY,

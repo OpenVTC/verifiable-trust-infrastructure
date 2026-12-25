@@ -34,8 +34,75 @@ use vti_common::store::{Batch, KeyspaceHandle};
 
 use super::entry::{Suspension, VtcAclEntry, decode, iter};
 
-fn acl_key(did: &str) -> String {
+pub(crate) fn acl_key(did: &str) -> String {
     format!("acl:{did}")
+}
+
+/// `entry` as a write of it stores it (`super::lineage`): with the id of the
+/// row it replaces (`prior`), or a fresh one, and a version above `prior`'s;
+/// and with its writer recorded by entry id wherever `delegated_by` names one.
+///
+/// - `delegated_by` as `prior` had it: the writer, and any suspension, are
+///   `prior`'s (an entry built afresh from a request carries neither).
+/// - `delegated_by` set to another subject: an administrator wrote the entry
+///   anew under its own authority (`granting::check_write` bounds the whole
+///   entry), so that subject's entry is its writer, and a suspension it stood
+///   under is ended — the entry has been written anew (VTI-ACL-077).
+/// - no `delegated_by`: no writer.
+pub(crate) async fn stamp(
+    ks: &KeyspaceHandle,
+    entry: &VtcAclEntry,
+    prior: Option<&VtcAclEntry>,
+) -> Result<VtcAclEntry, AppError> {
+    let mut out = entry.clone();
+    if out.lineage.entry_id.is_none() {
+        out.lineage.entry_id = Some(
+            prior
+                .and_then(|p| p.lineage.entry_id.clone())
+                .unwrap_or_else(super::lineage::new_entry_id),
+        );
+    }
+    let floor = prior.map_or(0, |p| p.lineage.version);
+    if out.lineage.version <= floor {
+        out.lineage.version = floor + 1;
+    }
+    match (out.delegated_by.clone(), prior) {
+        (None, _) => {
+            out.lineage.writer_entry = None;
+        }
+        (Some(d), Some(p)) if p.delegated_by.as_deref() == Some(d.as_str()) => {
+            if out.lineage.writer_entry.is_none() {
+                out.lineage.writer_entry = p.lineage.writer_entry.clone();
+            }
+            if out.lineage.suspension.is_none() {
+                out.lineage.suspension = p.lineage.suspension.clone();
+            }
+        }
+        (Some(d), _) => {
+            let writer = if d == out.did {
+                None
+            } else {
+                super::departure::entry_id_of(ks, &d).await?
+            };
+            // The same writer under a new subject (a rotation re-pointing
+            // `delegated_by`) is no new write.
+            let same = writer.is_some() && prior.is_some_and(|p| p.lineage.writer_entry == writer);
+            if same {
+                if out.lineage.suspension.is_none() {
+                    out.lineage.suspension = prior.and_then(|p| p.lineage.suspension.clone());
+                }
+            } else {
+                out.lineage.suspension = None;
+            }
+            out.lineage.writer_entry = writer;
+        }
+    }
+    Ok(out)
+}
+
+/// The entry stored in `bytes`, if they decode.
+fn decoded(bytes: &[u8]) -> Option<VtcAclEntry> {
+    decode(bytes).ok()
 }
 
 /// Map a stored entry to the `vti_common::acl::Role` the JWT/session layer
@@ -54,6 +121,11 @@ fn acl_key(did: &str) -> String {
 /// message carries neither serde internals nor the role name (this is consumed
 /// on the unauthenticated `/auth/challenge` path).
 pub fn auth_role_for(entry: &VtcAclEntry) -> Result<Role, AppError> {
+    // A suspended dependant of a departed writer — or one standing on a writer
+    // that has departed — confers nothing, sign-in included (VTI-ACL-075).
+    if let Some(refusal) = entry.departure_refusal() {
+        return Err(refusal);
+    }
     if entry.admin.is_administrator() {
         Ok(Role::Admin)
     } else {
@@ -107,6 +179,9 @@ pub async fn require_capability(
     resource: Option<&super::ResourceQualifier>,
 ) -> Result<VtcAclEntry, AppError> {
     let entry = get_acl_entry(acl_ks, did).await?;
+    if let Some(refusal) = entry.as_ref().and_then(VtcAclEntry::departure_refusal) {
+        return Err(refusal);
+    }
     match entry {
         Some(e) if e.can(cap, resource) => Ok(e),
         Some(VtcAclEntry {
@@ -124,6 +199,9 @@ pub async fn require_any_capability(
     cap: super::Capability,
 ) -> Result<VtcAclEntry, AppError> {
     let entry = get_acl_entry(acl_ks, did).await?;
+    if let Some(refusal) = entry.as_ref().and_then(VtcAclEntry::departure_refusal) {
+        return Err(refusal);
+    }
     match entry {
         Some(e) if e.can_any(cap) => Ok(e),
         Some(VtcAclEntry {
@@ -165,6 +243,7 @@ pub async fn get_acl_entry(
             // (VTI-ACL-011: none stored, nothing conferred).
             super::roles::resolve(ks, &mut entry).await?;
             entry.suspension = get_suspension(ks, did).await?;
+            super::departure::resolve_writers(ks, std::slice::from_mut(&mut entry)).await;
             Ok(Some(entry))
         }
         None => Ok(None),
@@ -244,7 +323,9 @@ pub(crate) async fn resolve_entries(
     entries: &mut [VtcAclEntry],
 ) -> Result<(), AppError> {
     super::roles::resolve_all(ks, entries).await?;
-    apply_suspensions(ks, entries).await
+    apply_suspensions(ks, entries).await?;
+    super::departure::resolve_writers(ks, entries).await;
+    Ok(())
 }
 
 async fn apply_suspensions(
@@ -283,7 +364,7 @@ async fn apply_suspensions(
 /// (VTI-APV-009), so nothing may write an entry without its row.
 const AUTHORITY_PREFIX: &str = "acladmin:";
 
-fn authority_key(did: &str) -> String {
+pub(crate) fn authority_key(did: &str) -> String {
     format!("{AUTHORITY_PREFIX}{did}")
 }
 
@@ -305,7 +386,7 @@ pub fn holds_authority(entry: &VtcAclEntry) -> bool {
 
 /// Put `entry`'s index rows (authority and git grant holder) into `batch`
 /// beside the entry itself.
-fn index_rows(batch: &mut Batch, entry: &VtcAclEntry) {
+pub(crate) fn index_rows(batch: &mut Batch, entry: &VtcAclEntry) {
     if holds_authority(entry) {
         batch.insert_raw(authority_key(&entry.did), b"1".to_vec());
     } else {
@@ -338,6 +419,7 @@ pub async fn list_authority_entries(ks: &KeyspaceHandle) -> Result<Vec<VtcAclEnt
     }
     super::roles::resolve_all(ks, &mut entries).await?;
     apply_suspensions(ks, &mut entries).await?;
+    super::departure::resolve_writers(ks, &mut entries).await;
     Ok(entries)
 }
 
@@ -382,6 +464,16 @@ pub async fn move_acl_entry(
     use vti_common::store::{BatchOutcome, MoveOutcome};
     let old_key = acl_key(old_did);
     let new_key = acl_key(&successor.did);
+    // The entry keeps its id across a rotation: what it wrote names that id.
+    let prior = match &expected {
+        Some(b) => decoded(b),
+        None => ks
+            .get_raw(old_key.as_bytes())
+            .await?
+            .as_deref()
+            .and_then(decoded),
+    };
+    let successor = &stamp(ks, successor, prior.as_ref()).await?;
     let mut batch = Batch::new();
     // Check 0: the source is there.
     batch.require_present(old_key.clone());
@@ -425,6 +517,12 @@ pub async fn move_acl_entry(
 /// store is for a writer that owns the row outright (a restore, test
 /// fixtures).
 pub async fn store_acl_entry(ks: &KeyspaceHandle, entry: &VtcAclEntry) -> Result<(), AppError> {
+    let prior = ks
+        .get_raw(acl_key(&entry.did).as_bytes())
+        .await?
+        .as_deref()
+        .and_then(decoded);
+    let entry = &stamp(ks, entry, prior.as_ref()).await?;
     let mut batch = Batch::new();
     batch.insert(acl_key(&entry.did), entry)?;
     index_rows(&mut batch, entry);
@@ -467,6 +565,7 @@ pub async fn get_acl_entry_with_bytes(
     let mut entry = decode(&bytes)?;
     super::roles::resolve(ks, &mut entry).await?;
     entry.suspension = get_suspension(ks, did).await?;
+    super::departure::resolve_writers(ks, std::slice::from_mut(&mut entry)).await;
     Ok(Some((entry, bytes)))
 }
 
@@ -505,6 +604,7 @@ pub async fn create_acl_entry_if_absent(
     granter: BoundRow<'_>,
 ) -> Result<Result<(), CreateRefused>, AppError> {
     use vti_common::store::BatchOutcome;
+    let entry = &stamp(ks, entry, None).await?;
     let mut batch = Batch::new();
     batch.require_absent(acl_key(&entry.did));
     if let Some((did, bytes)) = granter {
@@ -548,6 +648,7 @@ pub async fn replace_acl_entry_if_unchanged(
     bound: BoundRow<'_>,
 ) -> Result<bool, AppError> {
     let key = acl_key(&entry.did);
+    let entry = &stamp(ks, entry, decoded(&expected).as_ref()).await?;
     let mut batch = Batch::new();
     batch.require_unchanged(key.clone(), expected);
     if let Some((did, bytes)) = bound {
@@ -616,6 +717,7 @@ where
         if stored_form(&entry)? == before {
             return Ok(Some((entry, out)));
         }
+        let entry = stamp(ks, &entry, decoded(&expected).as_ref()).await?;
         if replace_acl_entry_if_unchanged(ks, expected, &entry, None).await? {
             return Ok(Some((entry, out)));
         }
@@ -665,8 +767,24 @@ where
             Some(_) if before.as_ref() == Some(&stored_form(&next)?) => {
                 return Ok((Some(next), out));
             }
-            Some(bytes) => replace_acl_entry_if_unchanged(ks, bytes, &next, None).await?,
-            None => create_acl_entry_if_absent(ks, &next, None).await?.is_ok(),
+            Some(bytes) => {
+                let stamped = stamp(ks, &next, decoded(&bytes).as_ref()).await?;
+                let ok = replace_acl_entry_if_unchanged(ks, bytes, &stamped, None).await?;
+                if ok {
+                    return Ok((Some(stamped), out));
+                }
+                false
+            }
+            None => {
+                let stamped = stamp(ks, &next, None).await?;
+                if create_acl_entry_if_absent(ks, &stamped, None)
+                    .await?
+                    .is_ok()
+                {
+                    return Ok((Some(stamped), out));
+                }
+                false
+            }
         };
         if written {
             return Ok((Some(next), out));
@@ -755,6 +873,38 @@ async fn try_delete(
     Ok(false)
 }
 
+/// Put the removal of `did`'s row, stored as `bytes`, into `batch` exactly as
+/// [`delete_acl_entry`] removes it: its resource grants kept aside for the
+/// git-namespace lifecycle, and its index rows removed. The caller adds the
+/// row's own precondition. For a departure ([`super::departure`]), which removes
+/// the entry in the batch that transfers or suspends what it wrote.
+pub(crate) async fn removal_into_batch(
+    ks: &KeyspaceHandle,
+    batch: &mut Batch,
+    did: &str,
+    bytes: &[u8],
+) -> Result<(), AppError> {
+    let departed_key = super::resource_grant::departed_key(did);
+    let grants = decode(bytes).map(|e| e.resource_grants).unwrap_or_default();
+    if !grants.is_empty() {
+        let kept_raw = ks.get_raw(departed_key.as_bytes()).await?;
+        let mut kept: Vec<super::resource_grant::ResourceGrant> = match &kept_raw {
+            Some(raw) => serde_json::from_slice(raw)?,
+            None => Vec::new(),
+        };
+        match kept_raw {
+            Some(raw) => batch.require_unchanged(departed_key.clone(), raw),
+            None => batch.require_absent(departed_key.clone()),
+        };
+        kept.extend(grants);
+        batch.insert(departed_key, &kept)?;
+    }
+    batch.remove(acl_key(did));
+    batch.remove(super::resource_grant::holder_key(did));
+    batch.remove(authority_key(did));
+    Ok(())
+}
+
 /// Delete an ACL entry by DID. Idempotent — `Ok(())` whether the
 /// row existed or not.
 ///
@@ -815,6 +965,7 @@ pub async fn list_acl_entries(ks: &KeyspaceHandle) -> Result<Vec<VtcAclEntry>, A
     let mut entries = iter(ks).await?;
     super::roles::resolve_all(ks, &mut entries).await?;
     apply_suspensions(ks, &mut entries).await?;
+    super::departure::resolve_writers(ks, &mut entries).await;
     Ok(entries)
 }
 
@@ -885,6 +1036,7 @@ mod tests {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         }
     }
@@ -898,6 +1050,11 @@ mod tests {
             .await
             .unwrap()
             .expect("entry present");
+        // The store stamps an id and a version (VTI-ACL-074); the rest is as written.
+        assert!(got.lineage.entry_id.is_some());
+        assert_eq!(got.lineage.version, 1);
+        let mut e = e;
+        e.lineage = got.lineage.clone();
         assert_eq!(got, e);
     }
 
@@ -929,6 +1086,9 @@ mod tests {
             break_glass: None,
             review: None,
             single_admin: None,
+            delegator_entry: None,
+            suspension: None,
+            delegator_departed: false,
         }];
         e
     }
