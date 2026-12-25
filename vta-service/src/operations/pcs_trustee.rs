@@ -103,6 +103,15 @@ pub struct TrusteeRecord {
     pub ballot_box: String,
     #[serde(with = "affinidi_time::serde_rfc3339")]
     pub voting_closes: SystemTime,
+    /// When the manifest opens voting: no authorization may say voting closed before it
+    /// (decrypt/0.2 item 4). `None` on a record enrolled before this was kept, until `keys`
+    /// reads the manifest again.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub voting_opens: Option<SystemTime>,
     pub path: String,
     pub seed_id: u32,
     /// The published transport key, as the wire carries it.
@@ -348,6 +357,7 @@ pub async fn enrol(
                 manifest_digest: digest_text,
                 ballot_box: manifest.ballot_box.as_str().to_string(),
                 voting_closes: manifest.voting_closes_at.system_time(),
+                voting_opens: Some(manifest.voting_opens_at.system_time()),
                 path,
                 seed_id,
                 transport_key: Value::Null,
@@ -626,6 +636,8 @@ pub async fn keys(
     )
     .await?;
     rec.key_held = true;
+    rec.voting_opens
+        .get_or_insert(manifest.voting_opens_at.system_time());
     state.pcs.pcs_engine_ks.insert(key, &rec).await?;
     Ok(json!({ "complaints": complaints, "keyHeld": true }))
 }
@@ -681,8 +693,8 @@ pub async fn justify(
 }
 
 /// The community's `voting/trustees/authorize` request (CONVENTIONS §9.7), checked here: its
-/// proof the community's, for this election and manifest, closed no later than now, pinning
-/// exactly `targets`. Returns the `targetsDigest` it pins.
+/// proof the community's, for this election and manifest, closed no later than now and no earlier
+/// than voting opened, pinning exactly `targets`. Returns the `targetsDigest` it pins.
 async fn authorized(
     state: &TrusteeDeps<'_>,
     rec: &TrusteeRecord,
@@ -715,6 +727,9 @@ async fn authorized(
         .ok_or_else(|| bad("closedAt"))?;
     if closed_at > now {
         return Err(bad("voting has not closed"));
+    }
+    if rec.voting_opens.is_some_and(|opens| closed_at < opens) {
+        return Err(bad("closedAt is before voting opened"));
     }
     let list = targets.as_array().ok_or_else(|| malformed("targets"))?;
     let digest = vti_voting::audit::targets_digest(list).map_err(|e| malformed(e.to_string()))?;

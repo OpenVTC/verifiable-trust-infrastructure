@@ -50,6 +50,16 @@ pub struct Presenting<'a> {
     pub member_of: Option<&'a str>,
 }
 
+/// The pauses between the attempts to send one cast when its answer is lost.
+const CAST_RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// The largest answer to a cast that is read: far above a signed receipt.
+const MAX_RECEIPT_BYTES: usize = 64 * 1024;
+
 /// The longest pause before a cast is sent, so its arrival is not timed to the ticket's.
 const MAX_CAST_DELAY: Duration = Duration::from_secs(20);
 
@@ -536,6 +546,111 @@ pub async fn cmd_ticket_presenting(
     Ok(())
 }
 
+/// What became of one attempt to send a cast.
+enum CastAnswer {
+    /// The ballot box's receipt.
+    Receipt(Value),
+    /// The ballot box answered, and refused it: why.
+    Refused(String),
+    /// Nobody can tell whether it arrived: what happened instead of an answer.
+    Lost(String),
+}
+
+/// Post one cast document to the ballot box at `url`, once.
+async fn post_cast(url: &str, body: &str) -> CastAnswer {
+    let sent = vta_sdk::http::foreign_fetch_client()
+        .post(format!("{}/trust-tasks", url.trim_end_matches('/')))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await;
+    let resp = match sent {
+        Ok(resp) => resp,
+        Err(e) => return CastAnswer::Lost(e.to_string()),
+    };
+    let status = resp.status();
+    let answer: Value = vta_sdk::http::read_body_capped(resp, MAX_RECEIPT_BYTES)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let why = || match answer["payload"]["code"].as_str() {
+        Some(code) => code.to_string(),
+        None => format!("HTTP {status}"),
+    };
+    if status.is_server_error() {
+        CastAnswer::Lost(why())
+    } else if !status.is_success() {
+        CastAnswer::Refused(why())
+    } else if answer["payload"]["entryHash"].is_string() {
+        CastAnswer::Receipt(answer)
+    } else {
+        // A `202` while the first attempt still runs, or a receipt cut short.
+        CastAnswer::Lost("its receipt could not be read".into())
+    }
+}
+
+/// Send `cast_doc` to the ballot box at `url` and return its receipt, sending the same document
+/// again after each of `pauses` while the answer is lost (VTI-VOT-042): the ballot box counts a
+/// cast once however often it arrives, and only this document can carry it, since the key that
+/// signed it is gone. A refusal is an answer, and is never retried.
+///
+/// The cast lives in this call alone. It is never written to disk, so once every attempt is
+/// lost it cannot be sent again; the error says so, and what voting again does under the
+/// manifest's `revote` rule.
+async fn send_cast(
+    url: &str,
+    cast_doc: &Value,
+    revote: &Value,
+    pauses: &[Duration],
+) -> CliResult<Value> {
+    let body = serde_json::to_string(cast_doc)?;
+    let mut pauses = pauses.iter();
+    let mut attempts = 1;
+    loop {
+        let lost = match post_cast(url, &body).await {
+            CastAnswer::Receipt(receipt) => return Ok(receipt),
+            CastAnswer::Refused(why) if attempts == 1 => {
+                return Err(format!("the ballot box refused the cast: {why}").into());
+            }
+            CastAnswer::Refused(why) => {
+                return Err(format!(
+                    "the ballot box refused the cast when it was sent again: {why}. An earlier \
+                     attempt got no answer, so your vote may or may not have arrived then"
+                )
+                .into());
+            }
+            CastAnswer::Lost(why) => why,
+        };
+        let Some(pause) = pauses.next() else {
+            return Err(cast_lost(attempts, &lost, revote).into());
+        };
+        if !is_json_output() {
+            println!(
+                "{DIM}no answer from the ballot box ({lost}); sending the same cast again{RESET}"
+            );
+        }
+        tokio::time::sleep(*pause).await;
+        attempts += 1;
+    }
+}
+
+/// What a member is told when no attempt to send their cast was answered.
+fn cast_lost(attempts: u32, why: &str, revote: &Value) -> String {
+    let again = if *revote == "replace" {
+        "In this election a later vote replaces an earlier one: if the first arrived, the new one \
+         replaces the first, and if it did not, the new one is counted."
+    } else {
+        "This election refuses a second vote: if the first arrived, the new one is refused and \
+         the first one counts, and if it did not, the new one is counted."
+    };
+    format!(
+        "the ballot box did not answer in {attempts} attempts to send your cast ({why}).\n\n\
+         Your vote may or may not have arrived. Running this command again does not resend it: \
+         it makes a new vote. {again}"
+    )
+}
+
 /// `pnm elections vote <id>`: read, vote with the ticket the VTA holds, keep the receipt. With no
 /// ticket held, take one and stop — or, with `now`, cast in the same run.
 pub async fn cmd_vote(
@@ -607,7 +722,8 @@ pub async fn cmd_vote(
     };
     let cast_doc = &cast["castDocument"];
 
-    // 4. To the ballot box, from this connection, after a pause.
+    // 4. To the ballot box, from this connection, after a pause — the same document again if its
+    //    answer is lost.
     if !no_delay {
         let ms = rand::rng().random_range(0..MAX_CAST_DELAY.as_millis() as u64);
         if !is_json_output() {
@@ -618,23 +734,7 @@ pub async fn cmd_vote(
         }
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
-    let http = vta_sdk::http::foreign_fetch_client();
-    let resp = http
-        .post(format!("{}/trust-tasks", url.trim_end_matches('/')))
-        .header("content-type", "application/json")
-        .body(serde_json::to_string(cast_doc)?)
-        .send()
-        .await
-        .map_err(|e| format!("the ballot box did not answer ({e}); run the same command again to resend the same cast"))?;
-    let status = resp.status();
-    let receipt: Value = resp.json().await?;
-    if !status.is_success() {
-        return Err(format!(
-            "the ballot box refused the cast: {}",
-            receipt["payload"]["code"].as_str().unwrap_or("unknown")
-        )
-        .into());
-    }
+    let receipt = send_cast(&url, cast_doc, &manifest["revote"], &CAST_RETRY_PAUSES).await?;
 
     // 5. The receipt, kept and checked by the VTA.
     let mut keep = base;
@@ -988,5 +1088,166 @@ mod tests {
         assert!(text.contains("run the same command again"), "{text}");
         let other = community_refusal("did:c", "electionUnknown").to_string();
         assert!(!other.contains("run the same command again"));
+    }
+
+    /// What a scripted ballot box does with one request.
+    enum Answer {
+        /// Reads it and closes the connection: the cast arrived, the answer did not.
+        HangUp,
+        /// Answers this status and body.
+        Http(u16, String),
+        /// Promises a longer body than it sends.
+        CutShort,
+    }
+
+    /// A ballot box on loopback that answers each request in turn as `script` says, and gives
+    /// back the bodies it received.
+    async fn ballot_box(script: Vec<Answer>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for answer in script {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let body = loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "the request was cut short");
+                    buf.extend_from_slice(&chunk[..n]);
+                    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap();
+                    if buf.len() >= head_end + 4 + len {
+                        break String::from_utf8(buf[head_end + 4..].to_vec()).unwrap();
+                    }
+                };
+                bodies.push(body);
+                let (status, body, promised) = match answer {
+                    Answer::HangUp => continue,
+                    Answer::Http(status, body) => (status, body.clone(), body.len()),
+                    Answer::CutShort => (200, "{".to_string(), 500),
+                };
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                             Content-Length: {promised}\r\nConnection: close\r\n\r\n{body}"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+            bodies
+        });
+        (url, served)
+    }
+
+    fn receipt(task: &str) -> Value {
+        json!({
+            "type": format!("https://trusttasks.org/spec/voting/ballot/{task}/0.1#response"),
+            "payload": { "outcome": "counted", "leafIndex": 3, "entryHash": "zEntry" },
+        })
+    }
+
+    fn refusal(code: &str) -> String {
+        json!({ "payload": { "code": code } }).to_string()
+    }
+
+    const NO_PAUSE: [Duration; 3] = [Duration::ZERO; 3];
+
+    /// VTI-VOT-042: a lost answer is answered by the same document again, byte for byte, whatever
+    /// lost it — a dropped connection, a 5xx, an empty answer, a body cut short — for a cast and
+    /// an encrypted cast alike.
+    #[tokio::test]
+    async fn vti_vot_042_a_lost_answer_resends_the_same_cast() {
+        for task in ["cast", "cast-encrypted"] {
+            let cast = json!({
+                "id": "urn:uuid:1",
+                "type": format!("https://trusttasks.org/spec/voting/ballot/{task}/0.1#request"),
+                "payload": { "cast": { "tag": "zTag" } },
+            });
+            for lost in [
+                Answer::HangUp,
+                Answer::Http(503, refusal("unavailable")),
+                Answer::Http(502, "<html>bad gateway</html>".into()),
+                Answer::Http(202, "null".into()),
+                Answer::CutShort,
+            ] {
+                let (url, served) =
+                    ballot_box(vec![lost, Answer::Http(200, receipt(task).to_string())]).await;
+                let got = send_cast(&url, &cast, &json!("refuse"), &NO_PAUSE)
+                    .await
+                    .unwrap();
+                assert_eq!(got, receipt(task));
+                let bodies = served.await.unwrap();
+                assert_eq!(bodies, vec![cast.to_string(); 2]);
+            }
+        }
+    }
+
+    /// A refusal is an answer: it is reported, and the cast is not sent again.
+    #[tokio::test]
+    async fn a_refused_cast_is_not_resent() {
+        for (status, body, says) in [
+            (
+                409,
+                refusal("voting/ballot/cast:alreadyVoted"),
+                "alreadyVoted",
+            ),
+            (429, "slow down".to_string(), "429"),
+        ] {
+            let (url, served) = ballot_box(vec![Answer::Http(status, body)]).await;
+            let text = send_cast(&url, &json!({ "id": "1" }), &json!("refuse"), &NO_PAUSE)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(text.contains("refused") && text.contains(says), "{text}");
+            assert!(!text.contains("may or may not"), "{text}");
+            assert_eq!(served.await.unwrap().len(), 1);
+        }
+        // Refused only on the resend: the attempt whose answer was lost may still have counted.
+        let (url, _served) = ballot_box(vec![
+            Answer::HangUp,
+            Answer::Http(422, refusal("voting/ballot/cast:notOpen")),
+        ])
+        .await;
+        let text = send_cast(&url, &json!({ "id": "1" }), &json!("refuse"), &NO_PAUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("notOpen"), "{text}");
+        assert!(text.contains("may or may not have arrived"), "{text}");
+    }
+
+    /// With every attempt lost, the member is told that nobody knows whether the vote arrived,
+    /// and what voting again does under this election's rule — never that it resends this cast.
+    #[tokio::test]
+    async fn a_cast_never_answered_says_what_voting_again_does() {
+        for (revote, says) in [
+            ("replace", "replaces the first"),
+            ("refuse", "the first one counts"),
+        ] {
+            let lost = (0..=NO_PAUSE.len()).map(|_| Answer::HangUp).collect();
+            let (url, served) = ballot_box(lost).await;
+            let cast = json!({ "id": "1", "payload": { "cast": { "tag": "zSecretTag" } } });
+            let text = send_cast(&url, &cast, &json!(revote), &NO_PAUSE)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(text.contains("may or may not have arrived"), "{text}");
+            assert!(text.contains(says), "{text}");
+            assert!(!text.contains("resend the same cast"), "{text}");
+            assert!(!text.contains("zSecretTag"), "{text}");
+            assert_eq!(served.await.unwrap().len(), 1 + NO_PAUSE.len());
+        }
     }
 }
