@@ -21,6 +21,12 @@
 //! result, the roots — is rebuilt by replaying the board ([`BallotBox::restore`]), so there is
 //! one record of what happened and no second copy to disagree with it. A receipt token is
 //! journalled before its cast's entry; a token without an entry is never answered.
+//!
+//! Entries that mean something only together — a replacing cast and its `replaced` entry, a
+//! trustee's step and the key it forms — are one write ([`Journal::entries`]), and nothing
+//! changes in memory until it has succeeded. Where a crash still leaves only the first of them at
+//! the board's end, [`BallotBox::restore`] appends the other before the election takes anything
+//! else.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -249,6 +255,19 @@ pub trait Journal: Send + Sync {
         index: u64,
         bytes: &[u8],
     ) -> Result<(), String>;
+    /// Board entries `first`, `first + 1`, … of an election, as one write: when it fails, none
+    /// of them is in the journal. A crash during it may leave the entries' first few, whole and
+    /// in order, and no more; [`BallotBox::restore`] completes the board from there.
+    ///
+    /// # Errors
+    /// The store's reason.
+    fn entries(
+        &self,
+        community: &str,
+        election_id: &str,
+        first: u64,
+        entries: &[Vec<u8>],
+    ) -> Result<(), String>;
     /// The receipt token of the cast at `leaf`.
     ///
     /// # Errors
@@ -271,6 +290,9 @@ impl Journal for NoJournal {
         Ok(())
     }
     fn entry(&self, _: &str, _: &str, _: u64, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn entries(&self, _: &str, _: &str, _: u64, _: &[Vec<u8>]) -> Result<(), String> {
         Ok(())
     }
     fn receipt(&self, _: &str, _: &str, _: u64, _: &str) -> Result<(), String> {
@@ -301,12 +323,15 @@ impl Journal for MemoryJournal {
         Ok(())
     }
     fn entry(&self, c: &str, id: &str, index: u64, bytes: &[u8]) -> Result<(), String> {
+        self.entries(c, id, index, &[bytes.to_vec()])
+    }
+    fn entries(&self, c: &str, id: &str, first: u64, entries: &[Vec<u8>]) -> Result<(), String> {
         let mut m = self.0.lock().map_err(|e| e.to_string())?;
         let r = m.entry((c.into(), id.into())).or_default();
-        if r.entries.len() as u64 != index {
-            return Err(format!("entry {index} out of order"));
+        if r.entries.len() as u64 != first {
+            return Err(format!("entry {first} out of order"));
         }
-        r.entries.push(bytes.to_vec());
+        r.entries.extend_from_slice(entries);
         Ok(())
     }
     fn receipt(&self, c: &str, id: &str, leaf: u64, token: &str) -> Result<(), String> {
@@ -435,6 +460,13 @@ struct ElectionRecord {
     state: State,
     board: Board,
     entries: Vec<Vec<u8>>,
+    /// While replaying: the `replaced` entry the board's last entry calls for, with that
+    /// entry's index. Left over at the end, it is what a crash cut off, and
+    /// [`Self::resume`] appends it.
+    owed: Option<(u64, Value)>,
+    /// The first entry replayed that breaks the pairing of a replacing cast with its `replaced`
+    /// entry where nothing appended can mend it: the audit will refuse this board.
+    unpaired: Option<u64>,
     /// Exact casts already on the board, by the digest of the cast's JCS form.
     exact: HashMap<[u8; 32], Admitted>,
     /// The counted cast under each tag.
@@ -457,6 +489,8 @@ struct ElectionRecord {
     ctx: Vec<u8>,
     /// The trustees' key ceremony, at the encrypted levels.
     ceremony: Option<Ceremony>,
+    /// Whether the key it formed is on the board, as its `electionKey` entry.
+    key_entered: bool,
     /// The decryption round, once an encrypted election has closed with its key formed.
     decryption: Option<Decryption<Target>>,
     result: Option<Value>,
@@ -642,6 +676,92 @@ impl ElectionRecord {
         Ok(index)
     }
 
+    /// Append `entries` in order as one write, all of them or none; the first one's leaf.
+    fn append_all(&mut self, entries: &[Value]) -> Result<u64, Failure> {
+        let bytes = entries.iter().map(jcs).collect::<Result<Vec<_>, _>>()?;
+        let first = self.board.len() as u64;
+        self.journal
+            .entries(
+                &self.community,
+                self.manifest.election_id.as_str(),
+                first,
+                &bytes,
+            )
+            .map_err(journal_failure)?;
+        for b in bytes {
+            self.board.append(&b);
+            self.entries.push(b);
+        }
+        Ok(first)
+    }
+
+    /// Put a proven cast on the board as an entry of `kind`, with its `replaced` entry when a
+    /// ballot was counted under its tag (VTI-VOT-041): both or, on an error, neither. Returns
+    /// what its receipt names, and the outcome.
+    fn admit(
+        &mut self,
+        kind: &str,
+        cast_value: &Value,
+        tag: &str,
+        ballot_digest: [u8; 32],
+        held: Option<&Admitted>,
+    ) -> Result<(Admitted, &'static str), Failure> {
+        let mut token = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut token);
+        let receipt_token = multibase::encode(multibase::Base::Base58Btc, token);
+        let leaf = self.board.len() as u64;
+        self.journal
+            .receipt(
+                &self.community,
+                self.manifest.election_id.as_str(),
+                leaf,
+                &receipt_token,
+            )
+            .map_err(journal_failure)?;
+        let entry = json!({ "kind": kind, "cast": cast_value });
+        let outcome = match held {
+            Some(prev) => {
+                self.append_all(&[entry, replaced_entry(tag, prev.leaf, leaf)])?;
+                "replaced"
+            }
+            None => {
+                self.append(&entry)?;
+                "counted"
+            }
+        };
+        Ok((
+            Admitted {
+                leaf,
+                ballot_digest,
+                receipt_token,
+            },
+            outcome,
+        ))
+    }
+
+    /// A replayed cast at `leaf` under a tag whose counted cast was at `earlier`: the next entry
+    /// is its `replaced` one.
+    fn owe_replacement(&mut self, tag: &str, earlier: u64, leaf: u64) {
+        if self.manifest.revote == register::Revote::Replace {
+            self.owed = Some((leaf, replaced_entry(tag, earlier, leaf)));
+        }
+    }
+
+    /// Hold a replayed entry to the replacement the one before it calls for; whether it was a
+    /// `replaced` entry. A mismatch is noted, not refused: such a board still answers its
+    /// readers, and its community learns from the audit that it cannot be certified.
+    fn replay_replaced(&mut self, entry: &Value, leaf: u64) -> bool {
+        let owed = self.owed.take();
+        let is_replaced = entry["kind"] == "replaced";
+        let broken = match owed {
+            Some((_, wanted)) if is_replaced => (wanted != *entry).then_some(leaf),
+            Some((by, _)) => Some(by),
+            None => is_replaced.then_some(leaf),
+        };
+        self.unpaired = self.unpaired.or(broken);
+        is_replaced
+    }
+
     /// Rebuild state from entries already journalled, journalling nothing.
     fn replay(
         &mut self,
@@ -655,7 +775,9 @@ impl ElectionRecord {
             if let Some(why) = crate::rules::v0_1_lifecycle_entry(leaf, &entry) {
                 return Err(journal_failure(why));
             }
-            if self.replay_encrypted(&entry, leaf, receipts)? {
+            if self.replay_replaced(&entry, leaf)
+                || self.replay_encrypted(&entry, leaf, receipts)?
+            {
                 self.entries.push(bytes);
                 continue;
             }
@@ -678,8 +800,12 @@ impl ElectionRecord {
                         receipt_token: receipts.get(&leaf).cloned().unwrap_or_default(),
                     };
                     self.exact.insert(cast_digest, admitted.clone());
-                    self.counted
-                        .insert(typed.tag.as_str().to_string(), (admitted, typed.ballot));
+                    let tag = typed.tag.as_str().to_string();
+                    if let Some((earlier, _)) =
+                        self.counted.insert(tag.clone(), (admitted, typed.ballot))
+                    {
+                        self.owe_replacement(&tag, earlier.leaf, leaf);
+                    }
                 }
                 Some("closed" | "closedEarly") => {
                     self.state = State::Closed;
@@ -694,7 +820,18 @@ impl ElectionRecord {
                     self.state = State::Tallied;
                 }
                 Some("cancelled") => self.state = State::Cancelled,
-                _ => {}
+                // Every kind this build appends is read above or by `replay_encrypted`. One
+                // it does not know may carry what the election's state depends on — a vote, a
+                // rule — so it is never passed over.
+                Some(kind) => {
+                    return Err(journal_failure(format!(
+                        "entry {leaf}: unknown entry kind {kind:?}; this journal may have been \
+                         written by a later release"
+                    )));
+                }
+                None => {
+                    return Err(journal_failure(format!("entry {leaf}: no kind")));
+                }
             }
             self.entries.push(bytes);
         }
@@ -852,8 +989,9 @@ impl BallotBox {
                 .build_record(stored.manifest, stored.parameters)
                 .map_err(in_journal)?;
             record.replay(r.entries, &r.receipts).map_err(in_journal)?;
-            // A close, or a last partial, whose result never reached the board: finish it now,
-            // as the step that was cut short would have.
+            // An entry whose other half never reached the board — a replacing cast without its
+            // `replaced`, a close or a last partial without the result — is finished now, as
+            // the step that was cut short would have, and before any other entry can follow.
             record.resume().map_err(in_journal)?;
             let key = (record.community.clone(), record.id().to_string());
             bb.elections.insert(key, record);
@@ -912,6 +1050,8 @@ impl BallotBox {
             state: State::Registered,
             board: Board::new(),
             entries: Vec::new(),
+            owed: None,
+            unpaired: None,
             exact: HashMap::new(),
             counted: HashMap::new(),
             encrypted: HashMap::new(),
@@ -922,6 +1062,7 @@ impl BallotBox {
             settled: BTreeMap::new(),
             ctx,
             ceremony,
+            key_entered: false,
             decryption: None,
             result: None,
             provisional: None,
@@ -930,6 +1071,31 @@ impl BallotBox {
 
     pub fn did(&self) -> &str {
         &self.did
+    }
+
+    /// The restored elections, but for cancelled ones, whose board the audit will refuse
+    /// whatever is appended to it, each named with the entry at fault: a replacing cast
+    /// followed by something other than its
+    /// `replaced` entry, which releases before the two were one write could leave behind. For
+    /// the operator's log: the board is served as it is, never rewritten, and its community has
+    /// to cancel the election or run it again.
+    #[must_use]
+    pub fn uncertifiable(&self) -> Vec<String> {
+        self.elections
+            .values()
+            .filter(|e| e.state != State::Cancelled)
+            .filter_map(|e| {
+                e.unpaired.map(|leaf| {
+                    format!(
+                        "election {} / {}: board entry {leaf} breaks the pairing of a replacing \
+                         cast with its `replaced` entry (VTI-VOT-041), so the election cannot \
+                         be certified",
+                        e.community,
+                        e.id()
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Whether `community`'s election `election_id` is registered here.
@@ -983,8 +1149,9 @@ impl BallotBox {
     ///
     /// # Errors
     /// `permissionDenied` unless the signer is the community; `manifestMismatch`,
-    /// `invalidManifest`, `unsupportedSecrecy`; `conflict` for the identifier with another
-    /// manifest or key.
+    /// `invalidManifest` (also for a new election whose `votingClosesAt` has passed),
+    /// `unsupportedSecrecy`; `alreadyRegistered` for the identifier with another manifest or
+    /// key.
     pub fn register(
         &mut self,
         signer: &str,
@@ -1052,6 +1219,9 @@ impl BallotBox {
                 "this election is registered with another manifest or key (VTI-VOT-013)",
             ));
         }
+        // Consumer item 5, for a new election only: a repeat of one registered in time is
+        // answered as it now stands, however late.
+        rules::check_not_closed(&p.manifest, now)?;
         let mut record = self.build_record(manifest_value.clone(), parameters.clone())?;
         self.journal
             .election(
@@ -1282,36 +1452,8 @@ impl BallotBox {
         if let Some(a) = held.as_ref().filter(|a| a.ballot_digest == ballot_digest) {
             return receipt(e, a, "alreadyCounted", now);
         }
-        let cast_value = &payload["cast"];
-        let mut token = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut token);
-        let receipt_token = multibase::encode(multibase::Base::Base58Btc, token);
-        e.journal
-            .receipt(
-                &e.community,
-                e.manifest.election_id.as_str(),
-                e.board.len() as u64,
-                &receipt_token,
-            )
-            .map_err(journal_failure)?;
-        let leaf = e.append(&json!({ "kind": "cast", "cast": cast_value }))?;
-        let admitted = Admitted {
-            leaf,
-            ballot_digest,
-            receipt_token,
-        };
-        let outcome = match held {
-            Some(prev) => {
-                e.append(&json!({
-                    "kind": "replaced",
-                    "tag": tag,
-                    "replaces": prev.leaf,
-                    "by": leaf,
-                }))?;
-                "replaced"
-            }
-            None => "counted",
-        };
+        let (admitted, outcome) =
+            e.admit("cast", &payload["cast"], &tag, ballot_digest, held.as_ref())?;
         e.exact.insert(cast_digest, admitted.clone());
         e.counted.insert(tag, (admitted.clone(), p.cast.ballot));
         receipt(e, &admitted, outcome, now)
@@ -1458,6 +1600,11 @@ impl BallotBox {
             "state": e.state.wire(),
         }))
     }
+}
+
+/// The board entry for the cast at `by` replacing the one at `replaces`, both under `tag`.
+fn replaced_entry(tag: &str, replaces: u64, by: u64) -> Value {
+    json!({ "kind": "replaced", "tag": tag, "replaces": replaces, "by": by })
 }
 
 fn receipt(
