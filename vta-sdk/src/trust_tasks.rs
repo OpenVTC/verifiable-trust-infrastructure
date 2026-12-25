@@ -366,6 +366,26 @@ pub const TASK_ACL_CHANGE_ROLE_0_3: &str = "https://trusttasks.org/spec/acl/chan
 /// Auth: Admin or Initiator.
 pub const TASK_ACL_REVOKE_0_3: &str = "https://trusttasks.org/spec/acl/revoke/0.3";
 
+/// `acl/revoke/0.4` — remove an entry, stating whether everything it wrote is
+/// transferred to a named adopting administrator or suspended (or stating it
+/// compromised, which suspends everything), or narrow its act scope
+/// (VTI-ACL-074 – 076). Auth: Admin or Initiator.
+pub const TASK_ACL_REVOKE_0_4: &str = "https://trusttasks.org/spec/acl/revoke/0.4";
+
+/// `acl/show/0.5` — read one entry as AclEntry 0.5: with its `writer`,
+/// `version`, `claimBy` and any `suspension`.
+pub const TASK_ACL_SHOW_0_5: &str = "https://trusttasks.org/spec/acl/show/0.5";
+
+/// `acl/suspended/list/0.1` — the suspended dependants of departed
+/// administrators the caller's act scope covers, earliest deadline first
+/// (VTI-ACL-078).
+pub const TASK_ACL_SUSPENDED_LIST_0_1: &str = "https://trusttasks.org/spec/acl/suspended/list/0.1";
+
+/// `acl/suspended/re-establish/0.1` — the caller adopts one suspended
+/// dependant, unchanged, so it confers authority again (VTI-ACL-077).
+pub const TASK_ACL_SUSPENDED_REESTABLISH_0_1: &str =
+    "https://trusttasks.org/spec/acl/suspended/re-establish/0.1";
+
 /// `spec/acl/swap-key/0.1` — self-service rotation of the caller's own ACL
 /// entry onto a new subject DID, proven by a `link_proof` VP-JWT. Payload:
 /// [`crate::protocols::acl_management::swap::SwapKeyBody`]. Auth: any
@@ -5736,6 +5756,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ACL_UPDATE_0_3,
     TASK_ACL_CHANGE_ROLE_0_3,
     TASK_ACL_REVOKE_0_3,
+    TASK_ACL_REVOKE_0_4,
+    TASK_ACL_SHOW_0_5,
+    TASK_ACL_SUSPENDED_LIST_0_1,
+    TASK_ACL_SUSPENDED_REESTABLISH_0_1,
     TASK_ACL_SWAP_KEY_0_1,
     // Contexts slice
     TASK_CONTEXTS_LIST_1_0,

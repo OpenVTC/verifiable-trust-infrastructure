@@ -828,7 +828,7 @@ async fn is_administrator(state: &AppState, did: &str) -> Result<bool, HcpError>
         .await
         .map_err(|e| HcpError::Internal(format!("acl: {e}")))?
         .into_iter()
-        .any(|e| e.role == crate::acl::Role::Admin && e.did == did && !e.is_expired(now)))
+        .any(|e| e.role == crate::acl::Role::Admin && e.did == did && e.confers_authority(now)))
 }
 
 /// The Management Client in effect (the suite's `hcp/management-client/set`,

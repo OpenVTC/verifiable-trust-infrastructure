@@ -2007,7 +2007,7 @@ pub async fn feed_contexts(state: &AppState, feed: &Feed) -> Result<Vec<String>,
         return Ok(Vec::new());
     };
     let now = vti_common::auth::session::now_epoch();
-    if entry.is_expired(now) {
+    if !entry.confers_authority(now) {
         return Ok(Vec::new());
     }
     let scope = entry.act_scope();

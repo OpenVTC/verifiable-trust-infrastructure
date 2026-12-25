@@ -3387,6 +3387,8 @@ mod tests {
             purposes: Default::default(),
             attestation_grants: Vec::new(),
             entry_id: Some(vti_common::acl::new_entry_id()),
+            writer_entry: None,
+            suspension: None,
         };
         vti_common::acl::store_acl_entry(acl_ks, &entry)
             .await

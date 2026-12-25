@@ -874,6 +874,43 @@ fn external_account() -> Value {
     rec.to_wire(&egress)
 }
 
+/// A dependant's outcome as `acl/revoke/0.4` renders it.
+fn departed_outcome(transferred: bool) -> vti_common::acl::DependantOutcome {
+    let entry = suspended_entry();
+    let dependant = vti_common::acl::Dependant::entry(entry.did.clone());
+    let outcome = if transferred {
+        vti_common::acl::Outcome::Transferred
+    } else {
+        vti_common::acl::Outcome::Suspended(entry.suspension.clone().expect("suspended"))
+    };
+    vti_common::acl::DependantOutcome::new(dependant, outcome)
+}
+
+/// A stored entry suspended by its writer's departure.
+fn suspended_entry() -> crate::acl::AclEntry {
+    let mut e = crate::acl::AclEntry::new(
+        "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        crate::acl::Role::Admin,
+        "did:key:z6MkDeparted",
+    )
+    .with_contexts(vec!["ctx-a".into()]);
+    e.suspension = Some(
+        serde_json::from_value(json!({
+            "departed": "did:key:z6MkDeparted",
+            "cause": "adopterIneligible",
+            "suspended_at": 1_780_000_000u64,
+            "withdraw_after": 1_782_592_000u64,
+        }))
+        .expect("a suspension"),
+    );
+    e
+}
+
+/// [`suspended_entry`] as AclEntry 0.5.
+fn suspended_entry_v0_5() -> serde_json::Value {
+    crate::operations::acl_departure::render_v0_5(&suspended_entry(), &Default::default())
+}
+
 /// One entry per URI in [`resolved_uris`] — the coverage assertion below
 /// holds the two in lockstep, in both directions.
 ///
@@ -1255,6 +1292,80 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     Some("offboarding"),
                 ),
                 json!({ "entry": acl_entry_v0_2() })
+            ),
+        ),
+        // ─── when a writer departs (VTI-ACL-074 – 079) ─────────────
+        //
+        // The responses are the ones the handlers render, from a stored
+        // entry suspended by its writer's departure.
+        (
+            uris::TASK_ACL_REVOKE_0_4,
+            checked!(
+                specs::acl::revoke::v0_4::Payload,
+                specs::acl::revoke::v0_4::Response,
+                json!({
+                    "subject": SUBJECT,
+                    "revocation": {
+                        "kind": "entry",
+                        "disposition": {"kind": "adopt", "adopter": "did:key:z6MkAdopter"},
+                    },
+                    "reason": "offboarding",
+                }),
+                json!({
+                    "entry": null,
+                    "adopter": "did:key:z6MkAdopter",
+                    "dependants": [
+                        crate::operations::acl_departure::outcome_json(&departed_outcome(true)),
+                        crate::operations::acl_departure::outcome_json(&departed_outcome(false)),
+                    ],
+                })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SHOW_0_5,
+            checked!(
+                specs::acl::show::v0_5::Payload,
+                specs::acl::show::v0_5::Response,
+                json!({ "subject": SUBJECT }),
+                json!({ "entry": suspended_entry_v0_5() })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SUSPENDED_LIST_0_1,
+            checked!(
+                specs::acl::suspended::list::v0_1::Payload,
+                specs::acl::suspended::list::v0_1::Response,
+                json!({ "departed": "did:key:z6MkDeparted", "kind": "entry", "limit": 10 }),
+                json!({
+                    "dependants": [{
+                        "dependant": {"kind": "entry", "subject": SUBJECT},
+                        "suspension": suspended_entry_v0_5()["suspension"].clone(),
+                        "entry": suspended_entry_v0_5(),
+                    }],
+                    "nextCursor": "abc:10",
+                })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+            checked!(
+                specs::acl::suspended::re_establish::v0_1::Payload,
+                specs::acl::suspended::re_establish::v0_1::Response,
+                json!({
+                    "dependant": {"kind": "entry", "subject": SUBJECT},
+                    "departed": "did:key:z6MkDeparted",
+                    "expectedVersion": 2,
+                    "reason": "re-adopted",
+                }),
+                json!({
+                    "dependant": {"kind": "entry", "subject": SUBJECT},
+                    "adopter": "did:key:z6MkAdopter",
+                    "entry": crate::operations::acl_departure::render_v0_5(
+                        &crate::acl::AclEntry::new(SUBJECT, crate::acl::Role::Admin, "did:key:z6MkAdopter")
+                            .with_contexts(vec!["ctx-a".into()]),
+                        &Default::default(),
+                    ),
+                })
             ),
         ),
         (

@@ -466,7 +466,7 @@ pub(crate) async fn answer_collected(
         .await
         .ok()
         .flatten()
-        .is_some_and(|e| !e.is_expired(now_unix));
+        .is_some_and(|e| e.confers_authority(now_unix));
     // VTI-PEV-021: an invitee's operation is charged to the budget for senders without
     // standing, whatever the invitee's relationship with the principal.
     let invitee = is_invitee_task(&type_uri);

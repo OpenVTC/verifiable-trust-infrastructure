@@ -3162,3 +3162,186 @@ async fn vti_ctx_033_a_pending_messaging_retirement_past_overlap_is_not_withdraw
     .await;
     assert_eq!(code(&b), "vta/contexts/secrets:failedPrecondition", "{b}");
 }
+
+// ── When a writer departs (VTI-ACL-074 – 077) ────────────────────────────
+
+/// A stored administrator entry for `caller`, returned as stored.
+async fn admin_entry(h: &H, caller: &Caller) -> crate::acl::AclEntry {
+    let e = crate::acl::AclEntry::new(&caller.auth.did, Role::Admin, "did:key:zRoot")
+        .with_contexts(caller.auth.allowed_contexts.clone());
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &e)
+        .await
+        .unwrap();
+    e
+}
+
+/// [`HOLDER`] granted the capability for [`CONTEXT`] by `writer`'s entry, and
+/// `did` released to it once, so it is a holder of record.
+async fn holder_written_by(h: &H, did: &str, writer: &crate::acl::AclEntry) -> AuthClaims {
+    set_context_did(h, did).await;
+    vti_common::acl::store_acl_entry(
+        &h.state.acl_ks,
+        &crate::acl::AclEntry::new(HOLDER, Role::Initiator, &writer.did)
+            .with_contexts(vec![CONTEXT.into()])
+            .with_capabilities(vec![Capability::ContextSecretsRelease])
+            .written_by(writer),
+    )
+    .await
+    .unwrap();
+    let holder = auth_as(HOLDER, Role::Initiator, &[CONTEXT]);
+    assert!(fetch(h, &holder).await.0.is_ok(), "released before");
+    holder
+}
+
+async fn holder_rows(h: &H) -> usize {
+    vti_common::acl::list_secrets_holders(&h.state.acl_ks)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.subject == HOLDER)
+        .count()
+}
+
+async fn stored(h: &H, did: &str) -> crate::acl::AclEntry {
+    crate::acl::get_acl_entry(&h.state.acl_ks, did)
+        .await
+        .unwrap()
+        .expect("stored")
+}
+
+/// Revoke `writer` naming `adopter`, as the super-admin.
+async fn revoke_adopting(
+    h: &H,
+    writer: &str,
+    adopter: &str,
+) -> Vec<vti_common::acl::DependantOutcome> {
+    let sa = Caller::super_admin();
+    crate::operations::acl::revoke_entry(
+        &h.state.acl_ks,
+        &h.state.audit_sink,
+        &sa.auth,
+        writer,
+        crate::operations::acl::RevokeRequest {
+            disposition: crate::operations::acl::Disposition::Adopt(adopter.into()),
+            ..Default::default()
+        },
+        None,
+        "test",
+    )
+    .await
+    .expect("revoked")
+}
+
+async fn reestablish_holder(
+    h: &H,
+    by: &Caller,
+    departed: &str,
+) -> Result<serde_json::Value, crate::operations::acl_departure::SuspendedError> {
+    let grants = crate::operations::acl_v0_3::AttestationGrantWriter::from_state(&h.state).await;
+    crate::operations::acl_departure::reestablish(
+        &h.state.acl_ks,
+        &h.state.audit_sink,
+        &by.auth,
+        &grants,
+        &vti_common::acl::Dependant::entry(HOLDER),
+        departed,
+        None,
+        None,
+        "test",
+    )
+    .await
+}
+
+/// VTI-ACL-075 item 1 with VTI-ACL-033: an adopter that could not itself
+/// grant `context-secrets-release` (an administrator of the one context, not
+/// unrestricted) is ineligible, so the holder is suspended `adopterIneligible`
+/// with the capability and its holder-of-record rows kept; while suspended a
+/// `vta/contexts/secrets/2.0` release is refused; the same scoped
+/// administrator cannot re-establish it, and an unrestricted one can, after
+/// which the same release succeeds.
+#[tokio::test]
+async fn vti_acl_075_a_holder_whose_adopter_cannot_grant_the_capability_is_suspended_and_refused() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let sa = Caller::super_admin();
+    admin_entry(&h, &sa).await;
+    let scoped = Caller::context_admin();
+    admin_entry(&h, &scoped).await;
+    let writer_sk = SigningKey::from_bytes(&[0x74; 32]);
+    let writer = Caller {
+        auth: auth_as(&did_key(&writer_sk).0, Role::Admin, &[]),
+        sk: writer_sk,
+    };
+    let writer_entry = admin_entry(&h, &writer).await;
+    let holder = holder_written_by(&h, &did, &writer_entry).await;
+    let rows_before = holder_rows(&h).await;
+    assert!(rows_before > 0, "a holder of record");
+
+    let outcomes = revoke_adopting(&h, &writer.auth.did, &scoped.auth.did).await;
+    assert_eq!(outcomes.len(), 1);
+    let vti_common::acl::Outcome::Suspended(s) = &outcomes[0].outcome else {
+        panic!("suspended, not transferred: {outcomes:?}");
+    };
+    assert_eq!(s.cause, vti_common::acl::SuspensionCause::AdopterIneligible);
+    assert_eq!(s.departed, writer.auth.did);
+
+    let e = stored(&h, HOLDER).await;
+    assert!(e.is_suspended());
+    assert!(
+        e.capabilities.contains(&Capability::ContextSecretsRelease),
+        "the capability is kept, not dropped"
+    );
+    assert_eq!(holder_rows(&h).await, rows_before, "holder rows kept");
+    assert_refused(&h, &holder, fetch(&h, &holder).await, "entry-suspended").await;
+
+    // The scoped administrator could not write it, so cannot re-establish it.
+    match reestablish_holder(&h, &scoped, &writer.auth.did).await {
+        Err(crate::operations::acl_departure::SuspendedError::AdopterIneligible(_)) => {}
+        other => panic!("adopterIneligible, got {other:?}"),
+    }
+    assert!(stored(&h, HOLDER).await.is_suspended());
+
+    let out = reestablish_holder(&h, &sa, &writer.auth.did)
+        .await
+        .expect("an unrestricted administrator re-establishes it");
+    assert_eq!(out["adopter"], sa.auth.did);
+    let e = stored(&h, HOLDER).await;
+    assert!(!e.is_suspended());
+    assert_eq!(
+        e.writer_entry,
+        stored(&h, &sa.auth.did).await.entry_id,
+        "the re-establishing administrator is its writer"
+    );
+    assert!(fetch(&h, &holder).await.0.is_ok(), "released again");
+}
+
+/// VTI-ACL-075 item 1: an adopter with unrestricted act authority could write
+/// the holder as it stands, so it is transferred with the capability, and its
+/// release goes on succeeding.
+#[tokio::test]
+async fn vti_acl_075_an_unrestricted_adopter_takes_over_a_holder_with_the_capability() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let sa = Caller::super_admin();
+    let sa_entry = admin_entry(&h, &sa).await;
+    let writer_sk = SigningKey::from_bytes(&[0x74; 32]);
+    let writer = Caller {
+        auth: auth_as(&did_key(&writer_sk).0, Role::Admin, &[]),
+        sk: writer_sk,
+    };
+    let writer_entry = admin_entry(&h, &writer).await;
+    let holder = holder_written_by(&h, &did, &writer_entry).await;
+    let rows_before = holder_rows(&h).await;
+
+    let outcomes = revoke_adopting(&h, &writer.auth.did, &sa.auth.did).await;
+    assert!(
+        matches!(outcomes[0].outcome, vti_common::acl::Outcome::Transferred),
+        "{outcomes:?}"
+    );
+    let e = stored(&h, HOLDER).await;
+    assert!(!e.is_suspended());
+    assert_eq!(e.writer_entry, sa_entry.entry_id);
+    assert!(e.capabilities.contains(&Capability::ContextSecretsRelease));
+    assert_eq!(holder_rows(&h).await, rows_before, "holder rows kept");
+    assert!(fetch(&h, &holder).await.0.is_ok(), "still released");
+}

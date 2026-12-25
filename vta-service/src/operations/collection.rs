@@ -1212,7 +1212,7 @@ pub async fn renewable(state: &AppState, claim: &ClaimRecord) -> Result<bool, Ap
     Ok(
         vti_common::acl::get_acl_entry(&state.acl_ks, &claim.claimant)
             .await?
-            .is_some_and(|e| !e.is_expired(now_unix) && e.can_act_in(&claim.context_id)),
+            .is_some_and(|e| e.confers_authority(now_unix) && e.can_act_in(&claim.context_id)),
     )
 }
 

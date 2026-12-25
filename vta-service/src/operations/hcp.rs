@@ -764,7 +764,7 @@ pub(crate) async fn management_candidates_in(
         .filter(|e| {
             e.role == crate::acl::Role::Admin
                 && e.act_scope().is_unrestricted()
-                && !e.is_expired(now)
+                && e.confers_authority(now)
         })
         .map(|e| Vid::new(e.did))
         .collect();

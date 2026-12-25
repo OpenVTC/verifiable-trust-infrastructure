@@ -705,7 +705,7 @@ async fn authorize(
         };
     };
     let now = crate::auth::session::now_epoch();
-    if entry.is_expired(now) {
+    if !entry.confers_authority(now) {
         return deny(denial(own));
     }
     match entry.role {
@@ -722,7 +722,12 @@ async fn authorize(
             Ok(HeldBy::Role)
         }
         ref role if attestation_grants::role_admits_grant(role) => {
-            let Some(grant) = entry.attestation_grant_for(did) else {
+            // A suspended grant confers nothing until it is re-established
+            // (VTI-ACL-075 item 2).
+            let Some(grant) = entry
+                .attestation_grant_for(did)
+                .filter(|g| g.suspension.is_none())
+            else {
                 return deny(denial(own));
             };
             // VTI-ACL-112, checked at every use and for every identity: the
