@@ -1191,11 +1191,24 @@ mod hybrid_replies {
     #[tokio::test]
     async fn the_reply_after_an_in_place_raise_is_never_classical_only() {
         use crate::operations::own_identity::ReplyPqKey;
+        crate::operations::did_webvh::key_roles_posture::AT_INSTALL
+            .with(|at| at.borrow_mut().take());
         let (h, ml_dsa) = H::raised_in_place().await;
         assert_eq!(
             h.state.own_keys.snapshot().reply_pq,
             ReplyPqKey::MlDsa65(ml_dsa.clone()),
             "set by the raise itself"
+        );
+        // Set before the keys loaded: as the install began, the reply key was
+        // already named and not yet held, so a reply then was withheld.
+        let at_install = crate::operations::did_webvh::key_roles_posture::AT_INSTALL
+            .with(|at| at.borrow_mut().take())
+            .expect("the raise installed its keys");
+        assert_eq!(at_install.reply_pq, ReplyPqKey::MlDsa65(ml_dsa.clone()));
+        assert!(
+            !at_install.held.contains(&ml_dsa),
+            "not yet held: {:?}",
+            at_install.held
         );
         let out = signed_now(&h.state).await;
         let b: Value = serde_json::from_slice(&out.body).unwrap();
@@ -1207,21 +1220,114 @@ mod hybrid_replies {
         }
     }
 
-    /// A refresh whose document read a newer store overtook leaves the newer
-    /// value: compare-and-set against the ids read first.
+    /// A refresh whose document read is overtaken — by a switch's `store`, by
+    /// a posture change's set, or by `note_held` as keys are installed — leaves
+    /// what overtook it: compare-and-set against the ids read first.
     #[tokio::test]
     async fn a_stale_reply_key_read_never_overwrites_a_newer_one() {
         use crate::operations::own_identity::ReplyPqKey;
         let (h, ml_dsa) = H::hybrid().await;
         let live = &h.state.own_keys;
+        let want = ReplyPqKey::MlDsa65(ml_dsa.clone());
+
+        // `note_held`: keys installed while the read is in flight.
         let before = live.snapshot();
-        // A posture change (or a switch) stores while the read is in flight.
-        live.set_reply_pq(ReplyPqKey::MlDsa65(ml_dsa.clone()));
+        let secret = h.held(&ml_dsa).await.expect("held");
+        crate::operations::own_identity::replace_own_secrets(&h.state, &[], &[secret], false).await;
+        assert!(!live.set_reply_pq_if_current(&before, ReplyPqKey::None));
+        assert_eq!(live.snapshot().reply_pq, want);
+
+        // `store`: a switch stores ids while the read is in flight.
+        let before = live.snapshot();
+        live.store((*before).clone());
+        assert!(!live.set_reply_pq_if_current(&before, ReplyPqKey::None));
+        assert_eq!(live.snapshot().reply_pq, want);
+
+        // A posture change's set.
+        let before = live.snapshot();
         live.set_reply_pq(ReplyPqKey::NotSignable);
         assert!(!live.set_reply_pq_if_current(&before, ReplyPqKey::None));
         assert_eq!(live.snapshot().reply_pq, ReplyPqKey::NotSignable);
+
+        // Not overtaken: set.
         let current = live.snapshot();
-        assert!(live.set_reply_pq_if_current(&current, ReplyPqKey::MlDsa65(ml_dsa.clone())));
-        assert_eq!(live.snapshot().reply_pq, ReplyPqKey::MlDsa65(ml_dsa));
+        assert!(live.set_reply_pq_if_current(&current, want.clone()));
+        assert_eq!(live.snapshot().reply_pq, want);
+    }
+
+    /// A switch whose keys were loaded from a document older than the stored
+    /// one — before a posture change published and installed its ML-DSA key —
+    /// is refused under the lock with nothing changed: the key just installed
+    /// is neither taken out nor retired, and replies still carry its proof.
+    #[tokio::test]
+    async fn a_stale_switch_never_retires_a_just_installed_ml_dsa_key() {
+        use crate::operations::own_identity::{
+            OwnKeyIds, OwnKeySwitch, SwitchRefused, switch_own_keys_rereading,
+        };
+        let (h, ml_dsa) = H::hybrid().await;
+        let now = h.state.own_keys.snapshot();
+        // What a switch reading the pre-raise document would load: every key
+        // held but the ML-DSA ones.
+        let mut secrets = Vec::new();
+        for id in now
+            .held
+            .iter()
+            .filter(|id| !id.ends_with(ml_dsa.split('#').nth(1).unwrap()))
+        {
+            secrets.push(h.held(id).await.unwrap_or_else(|| panic!("{id} held")));
+        }
+        assert!(secrets.len() < now.held.len(), "the ML-DSA key is left out");
+        let next = OwnKeySwitch {
+            ids: OwnKeyIds::new(
+                now.signing.clone(),
+                now.key_agreement.clone(),
+                secrets.iter().map(|s| s.id.clone()),
+            ),
+            secrets,
+        };
+        let (did, webvh) = (h.did.clone(), h.state.webvh_ks.clone());
+        let refused = switch_own_keys_rereading(&h.state, next, || async move {
+            Some(crate::self_keys::reply_pq_key(&did, Some(&webvh), None).await)
+        })
+        .await;
+        assert_eq!(refused, Err(SwitchRefused::Stale(ml_dsa.clone())));
+        assert!(
+            h.held(&ml_dsa).await.is_some(),
+            "neither taken out nor retired"
+        );
+        assert_eq!(h.state.own_keys.snapshot(), now, "nothing changed");
+        let b: Value = serde_json::from_slice(&signed_now(&h.state).await.body).unwrap();
+        assert_dual_signed(&b, &h.operational(), &ml_dsa);
+    }
+
+    /// A change to the own document committed by a path other than the apply
+    /// — the reconciler completing a stalled posture change, a restart between
+    /// publish and install — leaves the ML-DSA key the replies require not
+    /// held: successes are withheld, and the periodic own-key pass loads it.
+    #[tokio::test]
+    async fn the_periodic_pass_holds_a_named_ml_dsa_key_that_is_not() {
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let (h, ml_dsa) = H::raised_in_place().await;
+        for resolver in crate::operations::own_identity::OwnSecretHolders::holders(&h.state) {
+            for id in crate::operations::own_identity::self_secret_ids(
+                &h.did,
+                ml_dsa.split('#').nth(1).unwrap(),
+            ) {
+                resolver.remove_secret(&id).await;
+            }
+        }
+        assert!(h.held(&ml_dsa).await.is_none(), "not held");
+        let out = signed_now(&h.state).await;
+        assert_eq!(out.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+
+        let stores = crate::server::own_key_stores(&h.state);
+        crate::operations::own_key_switch::switch_if_listed_ids_changed(
+            &h.did, &stores, &h.state, "test",
+        )
+        .await
+        .expect("the pass runs");
+        assert!(h.held(&ml_dsa).await.is_some(), "held again");
+        let b: Value = serde_json::from_slice(&signed_now(&h.state).await.body).unwrap();
+        assert_dual_signed(&b, &h.operational(), &ml_dsa);
     }
 }

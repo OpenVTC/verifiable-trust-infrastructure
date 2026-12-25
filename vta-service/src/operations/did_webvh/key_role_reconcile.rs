@@ -1339,6 +1339,19 @@ pub(super) async fn complete(
     }
     plans.forget_observation(&preview_id).await?;
     super::refresh_resolver_doc_from_log(deps.did_resolver, &did, full_log, "reconciler").await;
+    // A change to this VTA's own identity (a posture change whose publish
+    // stalled): the running VTA takes it up as the apply would have, so its
+    // replies carry the ML-DSA proof the document now requires.
+    match super::key_roles_rotate::is_own_identity(deps, &did, &did).await {
+        Ok(true) => super::key_roles_posture::after_own_document_change(deps).await,
+        Ok(false) => {}
+        Err(e) => warn!(
+            did = %did,
+            error = %e,
+            "whether a completed key-role change was to this VTA's own identity cannot be read; \
+             the periodic own-key pass takes up its keys"
+        ),
+    }
     Ok(Reconciled::Completed {
         version_id: entry.version_id.clone(),
     })

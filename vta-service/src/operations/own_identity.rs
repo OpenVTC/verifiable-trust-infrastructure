@@ -1394,6 +1394,12 @@ pub enum SwitchRefused {
     /// ([`RETIRED_OWN_SECRETS`]): a retired key is never brought back, under
     /// any id (VTI-KEY-125). Names the id it was offered under.
     Retired(String),
+    /// The keys were loaded from a document older than the one stored now:
+    /// the ML-DSA authentication key every reply must carry a proof by
+    /// (named) is held, listed now, and missing from them, so a switch to
+    /// them would take out — and retire for good — a key just installed. The
+    /// caller reads the document again; nothing held is changed.
+    Stale(String),
 }
 
 impl std::fmt::Display for SwitchRefused {
@@ -1402,6 +1408,11 @@ impl std::fmt::Display for SwitchRefused {
             Self::NoLiveKeys => f.write_str("no running VTA's live key ids are held here"),
             Self::Incomplete(why) => write!(f, "the new keys are incomplete: {why}"),
             Self::Retired(id) => write!(f, "the key offered as {id} is retired"),
+            Self::Stale(id) => write!(
+                f,
+                "the keys were read from an older document: {id}, held and listed now, is not \
+                 among them"
+            ),
         }
     }
 }
@@ -1447,6 +1458,28 @@ pub async fn switch_own_keys(
     holders: &dyn OwnSecretHolders,
     next: OwnKeySwitch,
 ) -> Result<SwitchedOwnKeys, SwitchRefused> {
+    switch_own_keys_rereading(holders, next, || async { None }).await
+}
+
+/// [`switch_own_keys`], reading what replies' post-quantum proof is read from
+/// (`OwnKeyIds::reply_pq`) again with `reread` under [`OWN_SECRETS_LOCK`],
+/// just before the ids are stored, rather than taking it from when the keys
+/// were loaded: a posture change that published and installed its ML-DSA key
+/// meanwhile is never undone by a switch that read the document before it.
+/// When the document now names an ML-DSA authentication key that is held,
+/// not retired and missing from `next`, the keys were loaded from an older
+/// document and the switch is refused ([`SwitchRefused::Stale`]) with nothing
+/// changed, so that key is neither taken out nor retired. `reread` answering
+/// `None` keeps `next.ids.reply_pq`.
+pub async fn switch_own_keys_rereading<F, Fut>(
+    holders: &dyn OwnSecretHolders,
+    mut next: OwnKeySwitch,
+    reread: F,
+) -> Result<SwitchedOwnKeys, SwitchRefused>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<ReplyPqKey>>,
+{
     let Some(live) = holders.live_keys() else {
         return Err(SwitchRefused::NoLiveKeys);
     };
@@ -1469,6 +1502,17 @@ pub async fn switch_own_keys(
     let _serialised = OWN_SECRETS_LOCK.lock().await;
     let before = live.snapshot();
     let resolvers = holders.holders();
+    if let Some(reply_pq) = reread().await {
+        if let ReplyPqKey::MlDsa65(id) = &reply_pq
+            && before.held.contains(id)
+            && !next.ids.held.contains(id)
+            && let Some(held) = held_secret(&resolvers, id).await
+            && !own_secret_retired_for_good(&held)
+        {
+            return Err(SwitchRefused::Stale(id.clone()));
+        }
+        next.ids.reply_pq = reply_pq;
+    }
     // Ids held before and not held from now on; an id kept whose material
     // changed is replaced in place (step 1 overwrites it) and its old
     // material retired with the rest.

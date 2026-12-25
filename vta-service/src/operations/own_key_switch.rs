@@ -246,7 +246,9 @@ pub async fn load_own_live_keys(
         secrets.push(secret);
     }
     // What replies' post-quantum proof is read from, swapped with the ids
-    // (2.0 Conformance item 10): never read per reply.
+    // (2.0 Conformance item 10): never read per reply. Provisional: a switch
+    // reads it again under the lock, just before it stores the ids
+    // (`own_identity::switch_own_keys_rereading`).
     let reply_pq = crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await;
     let ids = OwnKeyIds::new(
         Some(self_keys.authentication.vm_id.clone()),
@@ -318,7 +320,18 @@ pub async fn switch_to_own_document(
     let refused =
         match own_identity::admitting_withdrawn(load_own_live_keys(vta_did, stores, channel)).await
         {
-            Ok(next) => match own_identity::switch_own_keys(holders, next).await {
+            Ok(next) => match own_identity::switch_own_keys_rereading(holders, next, || async {
+                Some(crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await)
+            })
+            .await
+            {
+                // Loaded from a document older than the stored one: nothing
+                // was changed, and nothing is withdrawn or retired on the
+                // strength of the older read. The retry reads the new one.
+                Err(e @ own_identity::SwitchRefused::Stale(_)) => {
+                    mark_owed(vta_did);
+                    return Err(e.to_string());
+                }
                 Ok(switched) => {
                     clear_owed(vta_did);
                     if let Some(material) = &listed_material {
@@ -434,6 +447,7 @@ pub async fn switch_if_listed_ids_changed(
             if reply_pq != own_identity::ReplyPqKey::Unreadable {
                 live.set_reply_pq_if_current(&now, reply_pq);
             }
+            hold_reply_pq_key(vta_did, stores, holders, &live, channel).await;
             return Ok(None);
         }
     }
@@ -456,6 +470,57 @@ pub(crate) async fn refresh_reply_pq(
     let before = live.snapshot();
     let reply_pq = crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await;
     live.set_reply_pq_if_current(&before, reply_pq);
+}
+
+/// When the live ids name an ML-DSA key every reply must carry a proof by
+/// (`OwnKeyIds::reply_pq`) whose secret is not held — a change to the own
+/// document that a path other than the apply committed, such as a restart
+/// between publish and install — load the post-quantum TSP keys the document
+/// lists through the loader boot uses and hold them, as the posture change's
+/// own install does. Until then successes are withheld, never classical-only.
+pub(crate) async fn hold_reply_pq_key(
+    vta_did: &str,
+    stores: &OwnKeyStores<'_>,
+    holders: &dyn OwnSecretHolders,
+    live: &own_identity::LiveOwnKeys,
+    channel: &str,
+) {
+    let own_identity::ReplyPqKey::MlDsa65(id) = live.snapshot().reply_pq.clone() else {
+        return;
+    };
+    let Some(resolver) = holders.holders().into_iter().next() else {
+        return;
+    };
+    if !matches!(own_identity::own_secret(&resolver, &id).await, Ok(None)) {
+        // Held, or refused (retired): a retired key is never loaded again.
+        return;
+    }
+    let secrets = crate::server::load_own_pq_tsp_secrets(
+        vta_did,
+        &crate::self_keys::pq_tsp_keys(vta_did, stores.webvh_ks, stores.webs_ks).await,
+        stores.contexts_ks,
+        stores.keys_ks,
+        stores.engine,
+        stores.audit,
+        channel,
+    )
+    .await
+    .into_iter()
+    .filter(|s| !own_identity::own_secret_retired_for_good(s))
+    .collect::<Vec<_>>();
+    if secrets.is_empty() {
+        tracing::error!(
+            did = %vta_did, key_id = %id, security_alert = true,
+            "this VTA's own document names an ML-DSA authentication key its replies must carry \
+             a proof by, and it cannot be loaded: successes are withheld until it is"
+        );
+        return;
+    }
+    own_identity::replace_own_secrets(holders, &[], &secrets, false).await;
+    tracing::info!(
+        did = %vta_did, key_id = %id,
+        "the ML-DSA key this VTA's replies carry a proof by is held again"
+    );
 }
 
 /// [`switch_to_own_document`] after the caller took the keys a published

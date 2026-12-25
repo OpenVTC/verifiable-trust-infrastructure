@@ -563,6 +563,10 @@ async fn install_own_posture_keys(deps: &AppendDeps<'_>) {
     let Some(vta_did) = deps.config.vta_did.as_deref() else {
         return;
     };
+    #[cfg(test)]
+    if let Some(live) = deps.own_keys {
+        AT_INSTALL.with(|at| *at.borrow_mut() = Some(live.snapshot()));
+    }
     let webvh_ks = Some(deps.webvh_ks);
     let mut secrets = crate::server::load_own_ml_kem_secrets(
         vta_did,
@@ -613,7 +617,32 @@ async fn set_own_reply_pq(deps: &AppendDeps<'_>) {
     let (Some(vta_did), Some(live)) = (deps.config.vta_did.as_deref(), deps.own_keys) else {
         return;
     };
+    // Read and set under the lock a switch stores the ids under, so neither
+    // overtakes the other between the read and the write.
+    let _serialised = crate::operations::own_identity::OWN_SECRETS_LOCK
+        .lock()
+        .await;
     live.set_reply_pq(crate::self_keys::reply_pq_key(vta_did, Some(deps.webvh_ks), None).await);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The live own ids as `install_own_posture_keys` began: what a test reads
+    /// to pin that replies' post-quantum key was set before the keys loaded.
+    pub(crate) static AT_INSTALL: std::cell::RefCell<
+        Option<std::sync::Arc<crate::operations::own_identity::OwnKeyIds>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// What the running VTA does once a change to its own identity's document is
+/// committed, by the apply or by the reconciler completing it
+/// (`key_role_reconcile::complete`): set what replies' post-quantum proof is
+/// read from, then hold the post-quantum keys the document lists. In that
+/// order, so no success is signed classical-only in between
+/// (2.0 Conformance item 10).
+pub(super) async fn after_own_document_change(deps: &AppendDeps<'_>) {
+    set_own_reply_pq(deps).await;
+    install_own_posture_keys(deps).await;
 }
 
 /// Whether the change's plan is held for a bound step-up: as any of the
@@ -1008,8 +1037,7 @@ async fn apply(
         // is held, `own_reply_keys` finds it not resident and withholds
         // successes; once `install_own_posture_keys` holds it, replies carry
         // both proofs.
-        set_own_reply_pq(deps).await;
-        install_own_posture_keys(deps).await;
+        after_own_document_change(deps).await;
     }
     let did = &appended.entry.did;
     let protection = derived_protection(deps.config);

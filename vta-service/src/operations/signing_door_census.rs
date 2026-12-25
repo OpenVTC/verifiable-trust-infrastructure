@@ -383,24 +383,6 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
          found by its own pattern",
     ),
     (
-        "src/trust_tasks/conformance.rs",
-        "hcp_pq_did",
-        "a test-only module (`#[cfg(test)] mod conformance`): the public key of a fixed \
-         test seed; signs nothing",
-    ),
-    (
-        "src/trust_tasks/conformance.rs",
-        "ml_dsa_87_did_key",
-        "a test-only module (`#[cfg(test)] mod conformance`): the public key of a fixed \
-         test seed; signs nothing",
-    ),
-    (
-        "src/trust_tasks/conformance.rs",
-        "table",
-        "a test-only module (`#[cfg(test)] mod conformance`): the public key of a fixed \
-         test seed; signs nothing",
-    ),
-    (
         "src/trust_tasks/mod.rs",
         "sign_as_authentication_with",
         "this VTA's own responses, as its own DID",
@@ -475,6 +457,81 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+/// Every `.rs` file under `dir` that is compiled outside tests: a file whose
+/// module is declared `#[cfg(test)] mod name;` — and every file under that
+/// module — is test code, read no more than a `#[cfg(test)]` item inside a
+/// file is. A module given a `#[path]` is not followed, so it stays scanned.
+fn production_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    rust_files(dir, &mut files);
+    let test_only = test_only_modules(&files);
+    files
+        .into_iter()
+        .filter(|f| {
+            !test_only
+                .iter()
+                .any(|m| f == m || f.starts_with(m.with_extension("")))
+        })
+        .collect()
+}
+
+/// The files (`name.rs`, or a `name` directory's `mod.rs`) of every module
+/// declared `#[cfg(test)] mod name;` in `files`.
+fn test_only_modules(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in files {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let code = blank_comments_and_literals(&src);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let module_dir = if ["mod", "lib", "main"].contains(&stem) {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        let mut from = 0;
+        while let Some(n) = code[from..].find("#[cfg(test)]") {
+            from += n + "#[cfg(test)]".len();
+            let mut rest = code[from..].trim_start();
+            let mut has_path = false;
+            // Further attributes, then visibility.
+            while rest.starts_with("#[") {
+                has_path |= rest[2..].trim_start().starts_with("path");
+                let Some(close) = rest.find(']') else { break };
+                rest = rest[close + 1..].trim_start();
+            }
+            if let Some(after) = rest.strip_prefix("pub") {
+                rest = after.trim_start();
+                if rest.starts_with('(')
+                    && let Some(close) = rest.find(')')
+                {
+                    rest = rest[close + 1..].trim_start();
+                }
+            }
+            let Some(after) = rest.strip_prefix("mod ") else {
+                continue;
+            };
+            let name: String = after
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let declared = after.trim_start()[name.len()..].trim_start();
+            if name.is_empty() || has_path || !declared.starts_with(';') {
+                continue;
+            }
+            out.push(module_dir.join(format!("{name}.rs")));
+            out.push(module_dir.join(&name).join("mod.rs"));
+        }
+    }
+    out
 }
 
 /// `src` with comments and the contents of string and character literals
@@ -758,8 +815,7 @@ fn rel(crate_dir: &Path, path: &Path) -> String {
 /// `(file relative to the crate, innermost enclosing function)` for every
 /// pattern found in production code.
 fn signing_sites(crate_dir: &Path) -> BTreeSet<(String, String)> {
-    let mut files = Vec::new();
-    rust_files(&crate_dir.join("src"), &mut files);
+    let files = production_files(&crate_dir.join("src"));
     let mut sites = BTreeSet::new();
     for path in files {
         let Some(code) = production_code(&path) else {
@@ -807,8 +863,7 @@ fn signing_sites(crate_dir: &Path) -> BTreeSet<(String, String)> {
 
 /// The `impl … Signer for T` types in production code.
 fn signer_impls(crate_dir: &Path) -> BTreeSet<String> {
-    let mut files = Vec::new();
-    rust_files(&crate_dir.join("src"), &mut files);
+    let files = production_files(&crate_dir.join("src"));
     let mut types = BTreeSet::new();
     for path in files {
         let Some(code) = production_code(&path) else {
@@ -999,6 +1054,30 @@ fn a_test_only_field_hides_only_itself() {
             .unwrap();
         assert_eq!(name, want);
     }
+}
+
+/// A file whose module is declared `#[cfg(test)] mod name;` is test code and
+/// is not read, nor any file under it; a module declared without the
+/// attribute is.
+#[test]
+fn a_test_only_module_file_is_not_read() {
+    let dir = std::env::temp_dir().join(format!("door-census-mod-{}", std::process::id()));
+    let src = dir.join("src");
+    std::fs::create_dir_all(src.join("fixtures")).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "#[cfg(test)]\nmod sweep;\n#[cfg(test)]\n#[allow(dead_code)]\npub(crate) mod fixtures;\nmod live;\n",
+    )
+    .unwrap();
+    let signs = "fn f() { let _ = derive_record_key_offline(); }\n";
+    std::fs::write(src.join("sweep.rs"), signs).unwrap();
+    std::fs::write(src.join("fixtures/mod.rs"), "mod deep;\n").unwrap();
+    std::fs::write(src.join("fixtures/deep.rs"), signs).unwrap();
+    std::fs::write(src.join("live.rs"), signs).unwrap();
+    let found = signing_sites(&dir);
+    std::fs::remove_dir_all(&dir).ok();
+    let files: BTreeSet<&str> = found.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(files, BTreeSet::from(["src/live.rs"]), "{found:?}");
 }
 
 /// A pattern outside any function is listed, not skipped.
