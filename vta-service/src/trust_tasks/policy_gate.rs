@@ -63,8 +63,9 @@ fn gate_now_secs() -> u64 {
 // own authority — and the other one refused it. See that module's header.
 use super::ceremony::is_ceremony_task;
 
-/// The ACR a satisfied step-up reaches. Mirrors `step_up::STEP_UP_TARGET_ACR`.
-const STEP_UP_TARGET_ACR: &str = "aal2";
+/// The ACR a satisfied step-up reaches: the step-up ceremony's own, shared
+/// with `context-secrets-release`'s entry check.
+use super::step_up::STEP_UP_TARGET_ACR;
 
 /// Evaluate the gate for a task about to be dispatched.
 ///

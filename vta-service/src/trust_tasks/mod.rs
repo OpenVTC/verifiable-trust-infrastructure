@@ -99,6 +99,7 @@ mod config;
 mod conformance;
 mod consent;
 mod consent_request;
+mod context_secrets_v2;
 mod contexts;
 mod cred_vault;
 pub(crate) mod credential_exchange;
@@ -247,6 +248,7 @@ mod witness;
 /// Re-exported so both transports (`routes`-mounted REST handler + DIDComm
 /// `messaging::handlers::handle_trust_task`) can name `crate::trust_tasks::
 /// TrustTaskOutcome`.
+pub(crate) use context_secrets_v2::sweep_sealing_keys;
 pub(crate) use helpers::TrustTaskOutcome;
 /// The one `trust-task-error` version this service emits — named by the
 /// transport tests that assert a refusal is one (Keyring VTI-27).
@@ -1097,6 +1099,11 @@ fn carries_token(type_uri: &str) -> bool {
 /// ([`hcp::reissued_on_redelivery`]: a re-delivered `hcp/grants/request` is
 /// answered with a newly minted token for the same grant).
 fn reissued_on_redelivery(type_uri: &str) -> bool {
+    // `vta/contexts/secrets/2.0` *Retries*: a duplicate re-checks entitlement
+    // and answers the DID's current keys, never a stored copy.
+    if type_uri == vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0 {
+        return true;
+    }
     #[cfg(feature = "hcp")]
     {
         hcp::reissued_on_redelivery(type_uri)
@@ -3261,6 +3268,10 @@ dispatch_table! {
     // single most disclosing task in the surface. `None` side effects is right: it reads
     // existing keys and mints, rotates and revokes nothing.
     vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_1_0 => contexts::handle_secrets
+        [ None Secret false ],
+    // 2.0: sealed v3 to the request's `sealingKey`, under
+    // `context-secrets-release` (VTI-CTX-030 – 038).
+    vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0 => context_secrets_v2::handle_secrets
         [ None Secret false ],
     // 1.1 lets `did` be `null` (clear it).
     vta_sdk::trust_tasks::TASK_CONTEXTS_UPDATE_DID_1_2 => contexts::handle_update_did

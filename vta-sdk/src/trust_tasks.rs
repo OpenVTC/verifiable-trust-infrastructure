@@ -424,6 +424,15 @@ pub const TASK_CONTEXTS_GET_1_0: &str = "https://trusttasks.org/spec/vta/context
 /// assembling a bundle made one Admin-gated call per key.
 pub const TASK_CONTEXTS_SECRETS_1_0: &str = "https://trusttasks.org/spec/vta/contexts/secrets/1.0";
 
+/// `spec/vta/contexts/secrets/2.0` — the private keys of a context's own DID,
+/// sealed with sealed transfer v3 to the request's single-use ML-KEM-1024
+/// `sealingKey` (`ContextSecretsPayload`, never in the clear).
+///
+/// Served under the additive capability `context-secrets-release` (VTI-CTX-030
+/// – 037): an entry acting in exactly the named context, over TSP or DIDComm.
+/// Payload and response: `vti_specs::vta::contexts::secrets::v2_0`.
+pub const TASK_CONTEXTS_SECRETS_2_0: &str = "https://trusttasks.org/spec/vta/contexts/secrets/2.0";
+
 /// `spec/vta/contexts/update/1.0` — update name/did/description.
 /// Payload: [`crate::protocols::context_management::update::UpdateContextBody`].
 /// Auth: Super Admin only.
@@ -5735,6 +5744,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_CONTEXTS_UPDATE_1_0,
     TASK_CONTEXTS_UPDATE_DID_1_2,
     TASK_CONTEXTS_SECRETS_1_0,
+    TASK_CONTEXTS_SECRETS_2_0,
     TASK_CONTEXTS_PREVIEW_DELETE_2_0,
     TASK_CONTEXTS_DELETE_1_2,
     // Method-neutral DIDs (spec/vta/dids/*)

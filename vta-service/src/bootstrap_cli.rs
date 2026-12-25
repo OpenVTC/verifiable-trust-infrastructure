@@ -881,6 +881,7 @@ pub async fn run_keys_bundle(
         imported_ks: &state.imported_ks,
         audit: &state.audit_sink,
         acl_ks: &state.acl_ks,
+        plans_ks: &state.dids_plans_ks,
         #[cfg(feature = "webvh")]
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,
@@ -1429,6 +1430,7 @@ pub async fn run_context_reprovision(
         imported_ks: &state.imported_ks,
         audit: &state.audit_sink,
         acl_ks: &state.acl_ks,
+        plans_ks: &state.dids_plans_ks,
         #[cfg(feature = "webvh")]
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,

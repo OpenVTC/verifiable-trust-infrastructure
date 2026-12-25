@@ -1007,6 +1007,21 @@ async fn prepare_claim_rotation(
     }
     validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
     validate_within_caller(auth, &me, &entry)?;
+    // A claim rotation writes the entry under a different subject, and
+    // `context-secrets-release` is bound to the entry that holds it: never
+    // carried to the long-term administrator, whatever the bootstrap entry
+    // held (VTI-CTX-031 item 4). The successor asks for a grant of its own.
+    if let Some(c) = entry
+        .capabilities
+        .iter()
+        .find(|c| !vti_common::acl::is_carried_by_handoff(**c) && vti_common::acl::is_additive(**c))
+    {
+        return Err(AppError::Forbidden(format!(
+            "a claimed successor never holds {c:?}: it is bound to the entry that was granted \
+             it, and a claim writes a different entry (VTI-CTX-031). Grant it to the \
+             successor separately"
+        )));
+    }
     if let Some(c) = entry
         .capabilities
         .iter()
@@ -1378,6 +1393,7 @@ pub async fn create_acl(
         None,
     )
     .await;
+    audit_context_secrets_release_change(acl_ks, audit, auth, None, Some(&entry), channel).await;
     Ok(to_result_body(&entry))
 }
 
@@ -1743,6 +1759,9 @@ async fn update_acl_as(
         validate_role_assignment(auth, &entry.role)?;
         validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
         validate_within_caller(auth, &me, &entry)?;
+        // A change to an entry holding `context-secrets-release` that alters
+        // what the grant was decided over is a new grant (VTI-CTX-031 item 2).
+        require_context_secrets_release_change_authority(auth, &before, &entry)?;
         // Whoever writes the grantee's entry must hold sign-attestation for
         // every grant it goes on carrying (VTI-ACL-053, VTI-ACL-112).
         super::attestation_grants::require_rewriter_holds_every_grant(
@@ -1825,7 +1844,129 @@ async fn update_acl_as(
         detail.as_deref(),
     )
     .await;
+    audit_context_secrets_release_change(
+        acl_ks,
+        audit,
+        auth,
+        Some(&landed_over),
+        Some(&entry),
+        channel,
+    )
+    .await;
     Ok(to_result_body(&entry))
+}
+
+/// Refuse a change to an entry that holds `context-secrets-release` before and
+/// after it, unless made under unrestricted act authority, where the change
+/// alters the entry's act scope (another single context included), extends or
+/// removes its expiry, changes or removes its `stepUp` (mode or approver), widens its key
+/// narrowing or changes its role (VTI-CTX-031 item 2): the person who granted it decided over one
+/// context, one expiry and one step-up requirement. A change removing the
+/// capability in the same write is not refused here. Consent, where a rule
+/// requires it, is the policy gate's, as for the grant (VTI-CTX-032).
+pub(crate) fn require_context_secrets_release_change_authority(
+    auth: &AuthClaims,
+    before: &AclEntry,
+    after: &AclEntry,
+) -> Result<(), AppError> {
+    let holds = |e: &AclEntry| e.capabilities.contains(&Capability::ContextSecretsRelease);
+    if !holds(before) || !holds(after) || auth.is_super_admin() {
+        return Ok(());
+    }
+    let mut changed: Vec<&str> = Vec::new();
+    if before.allowed_contexts != after.allowed_contexts {
+        changed.push("act scope");
+    }
+    match (before.expires_at, after.expires_at) {
+        (Some(_), None) => changed.push("expiry removed"),
+        (Some(a), Some(b)) if b > a => changed.push("expiry extended"),
+        (None, Some(_)) | (None, None) | (Some(_), Some(_)) => {}
+    }
+    // Any change to `stepUp` — its mode or its approver — may remove or weaken
+    // it, so every one is held to the grant's authority.
+    if before.step_up_require != after.step_up_require
+        || before.step_up_approver != after.step_up_approver
+    {
+        changed.push("stepUp");
+    }
+    let widened = match (&before.allowed_keys, &after.allowed_keys) {
+        (Some(_), None) => true,
+        (Some(b), Some(a)) => !a.is_subset(b),
+        (None, _) => false,
+    };
+    if widened {
+        changed.push("key narrowing widened");
+    }
+    if before.role != after.role {
+        changed.push("role");
+    }
+    if before.did != after.did {
+        changed.push("subject");
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(format!(
+        "this entry holds context-secrets-release, and a change to its {} is a new grant of it, \
+         which needs unrestricted act authority (VTI-CTX-031 item 2); remove the capability in \
+         the same change, or have an unrestricted administrator make it",
+        changed.join(", ")
+    )))
+}
+
+/// Audit a grant or removal of `context-secrets-release` by `granter` between
+/// `before` and `after`, naming the entry, the context and the granter
+/// (VTI-CTX-032). Nothing is written when neither side holds it, or both do.
+/// Best effort: the write it reports has already landed.
+pub(crate) async fn audit_context_secrets_release_change(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    granter: &AuthClaims,
+    before: Option<&AclEntry>,
+    after: Option<&AclEntry>,
+    channel: &str,
+) {
+    let holds = |e: Option<&AclEntry>| {
+        e.is_some_and(|e| e.capabilities.contains(&Capability::ContextSecretsRelease))
+    };
+    let (action, entry) = match (holds(before), holds(after)) {
+        (false, true) => ("acl.context_secrets_release.granted", after),
+        // A removal is recorded by the entry write itself, whatever the path
+        // (`vti_common::acl::CapabilityRemoval`); audit it now rather than at
+        // the next sweep.
+        (true, false) => {
+            let removed_from = before.and_then(|e| e.entry_id.as_deref());
+            let _ = crate::operations::context_secrets_release::audit_capability_removals(
+                acl_ks,
+                audit,
+                removed_from.map(|entry| (entry, granter.did.as_str())),
+            )
+            .await;
+            return;
+        }
+        _ => return,
+    };
+    let Some(entry) = entry else { return };
+    let context = entry.allowed_contexts.first().map(String::as_str);
+    let detail = format!(
+        "entry={}; subject={}; context={}; granter={}",
+        entry.entry_id.as_deref().unwrap_or("-"),
+        entry.did,
+        context.unwrap_or("-"),
+        granter.did
+    );
+    info!(channel, %detail, "{action} (VTI-CTX-032)");
+    audit::record_with_detail_best_effort(
+        audit,
+        action,
+        &granter.did,
+        Some(&entry.did),
+        "success",
+        Some(channel),
+        context,
+        Some(&detail),
+    )
+    .await;
 }
 
 /// [`change_role_as`] with no attestation-grant writer (tests).
@@ -1949,6 +2090,9 @@ async fn change_role_as(
         let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
         refuse_unclaimed_writer(auth, &me, subject)?;
         validate_within_caller(auth, &me, &entry)?;
+        // VTI-CTX-031 item 2: a role change of an entry holding
+        // `context-secrets-release` is a new grant of it.
+        require_context_secrets_release_change_authority(auth, &before, &entry)?;
         // A change of the grantee's role is a write of its entry by another
         // party, held to every grant the entry keeps (VTI-ACL-112).
         super::attestation_grants::require_rewriter_holds_every_grant(
@@ -2064,7 +2208,7 @@ pub async fn delete_acl(
     // re-reads and re-judges.
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
-    loop {
+    let removed_entry_id = loop {
         let (entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
@@ -2103,12 +2247,22 @@ pub async fn delete_acl(
         if vti_common::acl::revoke_acl_entry_if_unchanged(acl_ks, did, expected, bound, &auth.did)
             .await?
         {
-            break;
+            break entry.entry_id.clone();
         }
         if !retry.another() {
             return Err(retry.exhausted(did));
         }
-    }
+    };
+    // A removal of `context-secrets-release` the revocation recorded, audited
+    // now with its remover (VTI-CTX-032); the storage pass is the backstop.
+    let _ = crate::operations::context_secrets_release::audit_capability_removals(
+        acl_ks,
+        audit,
+        removed_entry_id
+            .as_deref()
+            .map(|entry| (entry, auth.did.as_str())),
+    )
+    .await;
 
     info!(channel, caller = %auth.did, did = %did, "ACL entry revoked; revocation record written");
     audit!(

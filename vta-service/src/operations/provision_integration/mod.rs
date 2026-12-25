@@ -2029,7 +2029,9 @@ fn additive_to_carry(ephemeral: &[Capability], successor: &[Capability]) -> Vec<
     ephemeral
         .iter()
         .copied()
-        .filter(|cap| vti_common::acl::is_additive(*cap))
+        // Never `context-secrets-release`: bound to the entry that holds it,
+        // and a rollover writes a different one (VTI-CTX-031 item 4).
+        .filter(|cap| vti_common::acl::is_carried_by_handoff(*cap))
         .filter(|cap| !successor.contains(cap))
         .collect()
 }

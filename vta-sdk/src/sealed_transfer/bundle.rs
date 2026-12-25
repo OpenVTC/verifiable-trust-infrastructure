@@ -159,6 +159,14 @@ pub enum SealedPayloadV1 {
     /// requires its `credential`. See
     /// [`crate::context_provision::ContextAdminGrantBundle`].
     ContextAdminGrant(Box<crate::context_provision::ContextAdminGrantBundle>),
+    /// A context DID's released keys, sealed v3 to the `sealingKey` of a
+    /// `vta/contexts/secrets/2.0` request: the specification's
+    /// `ContextSecretsPayload`, carried whole. Additive variant — no existing
+    /// variant changes. See [`super::context_secrets::ContextSecretsSealed`].
+    /// Present only with the `specs-vta` feature, whose generated type it
+    /// carries; without it such a bundle does not decode.
+    #[cfg(feature = "specs-vta")]
+    ContextSecrets(Box<super::context_secrets::ContextSecretsSealed>),
 }
 
 /// The payload of [`SealedPayloadV1::SeedMnemonic`].

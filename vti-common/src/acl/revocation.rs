@@ -299,9 +299,12 @@ pub async fn revoke_acl_entry_if_unchanged(
     require_record_as_read(&mut batch, did, read);
     batch.remove(key);
     batch.insert(revocation_key(did), &record)?;
+    let withdrawn =
+        super::secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&entry), None).await?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Ok(false);
     }
+    super::secrets_holder::alert_withdrawn(&withdrawn);
     crate::integrity::reseal_if_active().await?; // P0.2a
     Ok(true)
 }
@@ -350,9 +353,12 @@ pub async fn undo_revocation(
         None => batch.remove(revocation_key(&entry.did)),
     };
     batch.insert(acl_key(&entry.did), entry)?;
+    let withdrawn =
+        super::secrets_holder::withdraw_in_batch(acl, &mut batch, None, Some(entry)).await?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Ok(false);
     }
+    super::secrets_holder::alert_withdrawn(&withdrawn);
     crate::integrity::reseal_if_active().await?;
     Ok(true)
 }

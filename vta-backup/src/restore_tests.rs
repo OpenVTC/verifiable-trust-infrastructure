@@ -418,6 +418,78 @@ async fn hcp_10_a_round_trip_keeps_tombstones_and_drops_token_hashes() {
     );
 }
 
+/// VTI-CTX-035: a holder of record under `context-secrets-release` survives a
+/// round trip, beside the entry that took delivery, so the restored node's
+/// held-key guard still waits on it.
+#[tokio::test]
+async fn vti_ctx_035_holder_rows_survive_a_round_trip() {
+    use vti_common::acl::{AclEntry, Capability, Role, SecretsHolder};
+
+    let source = open_test_store().await;
+    let source_target = target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED);
+    let acl = source_target.keyspace(vta_keyspaces::ACL).unwrap();
+    let mut entry = AclEntry::new("did:key:z6MkHolder", Role::Initiator, "did:key:z6MkRoot")
+        .with_contexts(vec!["ctx".into()])
+        .with_capabilities(vec![Capability::ContextSecretsRelease]);
+    entry.entry_id = Some("entry-1".into());
+    vti_common::acl::store_acl_entry(&acl, &entry)
+        .await
+        .unwrap();
+    let (_, bytes) = vti_common::acl::get_acl_entry_with_bytes(&acl, &entry.did)
+        .await
+        .unwrap()
+        .unwrap();
+    let holder = SecretsHolder::new("entry-1", &entry.did, "did:webvh:scid:example.org");
+    assert!(
+        vti_common::acl::mark_secrets_holder(&acl, &holder, bytes)
+            .await
+            .unwrap()
+    );
+    let config = test_app_config(source.data_dir.clone());
+    let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
+
+    let target = open_test_store().await;
+    let (after, _, _) = restore_into(&target, BackupEnvironment::Plain, payload, None, false).await;
+    let restored = after.keyspace(vta_keyspaces::ACL).unwrap();
+    assert_eq!(
+        vti_common::acl::list_secrets_holders(&restored)
+            .await
+            .unwrap(),
+        vec![holder]
+    );
+}
+
+/// VTI-CTX-031 item 1 on restore: an entry holding `context-secrets-release`
+/// for no single context is refused before anything is staged, as every entry
+/// write refuses it.
+#[test]
+fn vti_ctx_031_a_restored_entry_out_of_scope_is_refused() {
+    use vti_common::acl::{AclEntry, Capability, Role};
+    let entry = AclEntry::new("did:key:z6MkHolder", Role::Initiator, "did:key:z6MkRoot")
+        .with_contexts(vec!["a".into(), "b".into()])
+        .with_capabilities(vec![Capability::ContextSecretsRelease]);
+    let value = serde_json::to_vec(&entry).unwrap();
+    assert!(
+        crate::ops::check_restored_acl_row(vta_keyspaces::ACL, b"acl:did:key:z6MkHolder", &value)
+            .is_err()
+    );
+    assert!(
+        crate::ops::check_restored_acl_row(
+            vta_keyspaces::ACL,
+            b"acl:did:key:z6MkHolder",
+            br#"{"capabilities":["context-secrets-release"]}"#
+        )
+        .is_err()
+    );
+    let mut ok = entry.clone();
+    ok.allowed_contexts = vec!["a".into()];
+    let value = serde_json::to_vec(&ok).unwrap();
+    assert!(
+        crate::ops::check_restored_acl_row(vta_keyspaces::ACL, b"acl:did:key:z6MkHolder", &value)
+            .is_ok()
+    );
+}
+
 /// Plain → hardened: the restore lands under the storage key the *restored*
 /// seed yields, and the JWT key goes where a hardened VTA looks for it.
 #[tokio::test]

@@ -28,6 +28,8 @@ mod authcrypt_only_census;
 mod authenticate_trust_task;
 mod client_round_trip;
 mod context_reprovision;
+mod context_secrets_release_change_census;
+mod decryption_hold_census;
 mod delegated_consent_e2e;
 mod did_resolve_trust_task;
 mod embedded_vta;

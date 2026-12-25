@@ -1922,7 +1922,7 @@ fn request_sealing_key(
 /// with a classical key a quantum adversary could forge. A `did:key` is one
 /// key, the one that signed, and needs no resolution. A document that cannot
 /// be resolved refuses the request: the check is not skipped.
-async fn require_post_quantum_signer(
+pub(super) async fn require_post_quantum_signer(
     state: &AppState,
     doc: &TrustTask<Value>,
     signer: &str,

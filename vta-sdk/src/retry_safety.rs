@@ -288,6 +288,11 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // response body is stored — the same protection, reached by the
     // classification actually being true rather than by a stronger one.
     (trust_tasks::TASK_CONTEXTS_SECRETS_1_0, ReadOnly),
+    // 2.0: the keys sealed v3 to the request's `sealingKey`. A retry resends
+    // the same document, so the same key; the VTA evaluates a duplicate anew
+    // (entitlement and the DID's current keys) and keeps no response. Its one
+    // durable effect, the holder-of-record row, converges.
+    (trust_tasks::TASK_CONTEXTS_SECRETS_2_0, RetrySafe),
     // ── Audit ───────────────────────────────────────────────────────────
     (trust_tasks::TASK_AUDIT_LIST_0_2, ReadOnly),
     (trust_tasks::TASK_AUDIT_VERIFY_0_1, ReadOnly),

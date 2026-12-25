@@ -453,6 +453,37 @@ pub enum Capability {
     ///
     /// Appended last for the reason [`Capability::PcsTrustee`] gives.
     SignAttestation,
+    /// Releasing, through `vta/contexts/secrets`, the private keys of the DID
+    /// recorded on the **one** context the entry's act scope names, without
+    /// `key-export` and whatever the entry's role (VTI-CTX-030 – VTI-CTX-036).
+    ///
+    /// Registered as `context-secrets-release` *(additive)* in the
+    /// specification's capability registry (Appendix C). The holder is the
+    /// process that fetches a context DID's keys at every start for the service
+    /// that operates as that DID — the narrowest grant that lets it do so,
+    /// because `key-export` reaches every key in the entry's act scope and the
+    /// `administrator` role that implies it can rewrite entries.
+    ///
+    /// - **Never implied** (VTI-CTX-030): no role derives it, `context-create`
+    ///   does not, having created the context does not, and it satisfies no
+    ///   other operation (`keys/export-secret`, provisioning). It is in
+    ///   [`ADDITIVE_CAPABILITIES`], so it is held only where it was granted by
+    ///   name, and granting it needs unrestricted act authority
+    ///   ([`validate_additive_capability_grant`], VTI-CTX-032).
+    /// - **Bound to its entry and to exactly one context** (VTI-CTX-031): held
+    ///   only on an entry whose act scope is a list of exactly one context —
+    ///   every write of an entry is refused that would leave it held otherwise
+    ///   ([`validate_context_secrets_release_scope`]); a rotation moves the
+    ///   entry and so the capability; no separately written entry holds it
+    ///   without its own grant — not a hand-off rollover's successor
+    ///   ([`is_carried_by_handoff`]), not an administrator's replacement
+    ///   (VTI-CTX-031 item 4); and an entry removed takes it with it.
+    ///
+    /// What it releases, and the refusals, are `vta-service`'s
+    /// `operations::context_secrets_release`.
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    ContextSecretsRelease,
 }
 
 /// An explicit grant of [`Capability::SignAttestation`] to an
@@ -548,13 +579,64 @@ impl AttestationGrant {
 /// "a role is an upper bound on its entries", so each has to be argued for
 /// individually and be visible in one place to a reviewer asking what can exceed
 /// a role.
-pub const ADDITIVE_CAPABILITIES: &[Capability] =
-    &[Capability::PersonaHolder, Capability::ContextCreate];
+pub const ADDITIVE_CAPABILITIES: &[Capability] = &[
+    Capability::PersonaHolder,
+    Capability::ContextCreate,
+    Capability::ContextSecretsRelease,
+];
 
 /// Whether `cap` is granted on its own rather than derived from a role.
 #[must_use]
 pub fn is_additive(cap: Capability) -> bool {
     ADDITIVE_CAPABILITIES.contains(&cap)
+}
+
+/// Whether a hand-off rollover (VTI-ACL-054) may carry `cap` from the marked
+/// entry to its successor: the additive capabilities, which no role re-derives,
+/// except [`Capability::ContextSecretsRelease`].
+///
+/// A rollover writes a different entry, and VTI-CTX-031 item 4 binds that
+/// capability to the entry that holds it: it is never carried to a successor,
+/// whatever the granter's recorded authority. The successor that needs it asks
+/// for a grant of its own.
+#[must_use]
+pub fn is_carried_by_handoff(cap: Capability) -> bool {
+    is_additive(cap) && cap != Capability::ContextSecretsRelease
+}
+
+/// Refuse an entry that would hold [`Capability::ContextSecretsRelease`] with
+/// an act scope other than a list of exactly one context (VTI-CTX-031 item 1).
+///
+/// Called by every write of an entry in this module — create, replace, move
+/// (rotation and hand-off), store — so a grant to an entry whose act scope is
+/// `all`, `none` or several contexts is refused when it is written, and so is a
+/// later change that would leave the holder with such a scope. A write that
+/// removes the capability in the same change is not refused: the entry it
+/// writes no longer holds it.
+///
+/// Reads the stored list, not [`effective_capabilities`]: the capability is
+/// additive, so it is held exactly where the list names it.
+pub fn validate_context_secrets_release_scope(entry: &AclEntry) -> Result<(), AppError> {
+    if !entry
+        .capabilities
+        .contains(&Capability::ContextSecretsRelease)
+    {
+        return Ok(());
+    }
+    match entry.act_scope() {
+        ActScope::Contexts(cs) if cs.len() == 1 => Ok(()),
+        other => Err(AppError::Validation(format!(
+            "`context-secrets-release` is held only by an entry whose act scope is exactly one \
+             context (VTI-CTX-031); the entry for {} would act in {}. Name the one context, or \
+             remove the capability in the same change",
+            entry.did,
+            match other {
+                ActScope::All => "every context".to_string(),
+                ActScope::None => "no context".to_string(),
+                ActScope::Contexts(cs) => format!("{} contexts", cs.len()),
+            }
+        ))),
+    }
 }
 
 /// Returns true if `role` is granted `cap` by the default capability mapping.
@@ -1483,10 +1565,16 @@ fn acl_key(did: &str) -> String {
 }
 
 mod revocation;
+mod secrets_holder;
 pub use revocation::{
     REVOCATION_PREFIX, Reach, RevocationEvent, RevocationRecord, get_revocation_record,
     get_revocation_record_with_bytes, lift_revocation_record_if_unchanged, list_revocation_records,
     revoke_acl_entry_if_unchanged, subject_revoked, undo_revocation,
+};
+pub use secrets_holder::{
+    CAPABILITY_REMOVAL_PREFIX, CapabilityRemoval, HOLDER_GENERATION_PREFIX, SECRETS_HOLDER_PREFIX,
+    SecretsHolder, clear_capability_removal, is_secrets_holder, list_capability_removals,
+    list_secrets_holders, mark_secrets_holder, remove_secrets_holders_of_entry, secrets_holders,
 };
 
 /// Retrieve an ACL entry by DID.
@@ -1522,6 +1610,7 @@ pub async fn move_acl_entry_if_unchanged(
     successor: &AclEntry,
 ) -> Result<crate::store::MoveOutcome, AppError> {
     use crate::store::{BatchOutcome, MoveOutcome};
+    validate_context_secrets_release_scope(successor)?;
     for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
         let record = get_revocation_record_with_bytes(acl, &successor.did).await?;
         let read = record.as_ref().map(|(_, b)| b.clone());
@@ -1537,8 +1626,13 @@ pub async fn move_acl_entry_if_unchanged(
         revocation::require_record_as_read(&mut batch, &successor.did, read);
         batch.remove(acl_key(old_did));
         batch.insert(acl_key(&successor.did), successor)?;
+        let previous: AclEntry = serde_json::from_slice(&expected)?;
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&previous), Some(successor))
+                .await?;
         match acl.apply_batch(batch).await? {
             BatchOutcome::Applied => {
+                secrets_holder::alert_withdrawn(&withdrawn);
                 crate::integrity::reseal_if_active().await?;
                 return Ok(MoveOutcome::Moved);
             }
@@ -1583,6 +1677,7 @@ pub async fn create_acl_entry_if_absent(
     entry: &AclEntry,
     granter: Option<(&str, Vec<u8>)>,
 ) -> Result<Result<(), CreateRefused>, AppError> {
+    validate_context_secrets_release_scope(entry)?;
     for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
         // VTI-ACL-086: a revoked subject is not enrolled again within the
         // scope it was revoked from. A live entry is still `Exists` first, so
@@ -1603,16 +1698,24 @@ pub async fn create_acl_entry_if_absent(
         revocation::require_record_as_read(&mut batch, &entry.did, read);
         let record_check = 1 + usize::from(granter_check.is_some());
         batch.insert(acl_key(&entry.did), entry)?;
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, None, Some(entry)).await?;
         match acl.apply_batch(batch).await? {
             crate::store::BatchOutcome::Applied => {
+                secrets_holder::alert_withdrawn(&withdrawn);
                 crate::integrity::reseal_if_active().await?; // P0.2a
                 return Ok(Ok(()));
             }
             crate::store::BatchOutcome::Refused { check: 0 } => {
                 return Ok(Err(CreateRefused::Exists));
             }
-            // The record changed meanwhile: judge it again.
-            crate::store::BatchOutcome::Refused { check } if check == record_check => continue,
+            // The record changed meanwhile, or a delivery marked a holder of
+            // a stale row this create clears (VTI-CTX-032): judge it again.
+            crate::store::BatchOutcome::Refused { check }
+                if check == record_check || withdrawn.lost_race(check) =>
+            {
+                continue;
+            }
             crate::store::BatchOutcome::Refused { .. } => {
                 return Ok(Err(CreateRefused::GranterChanged));
             }
@@ -1740,6 +1843,7 @@ pub async fn replace_acl_entry_if_unchanged(
     entry: &AclEntry,
     bound: BoundRow<'_>,
 ) -> Result<bool, AppError> {
+    validate_context_secrets_release_scope(entry)?;
     // VTI-ACL-086: an amendment never widens an entry back into a scope its
     // subject was revoked from. One that stays within what the entry already
     // reached is not refused, so a heartbeat or a label edit never is.
@@ -1759,9 +1863,12 @@ pub async fn replace_acl_entry_if_unchanged(
     // re-reads and re-judges, as for any other lost race.
     revocation::require_record_as_read(&mut batch, &entry.did, read);
     batch.insert(key, entry)?;
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&previous), Some(entry)).await?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Ok(false);
     }
+    secrets_holder::alert_withdrawn(&withdrawn);
     crate::integrity::reseal_if_active().await?; // P0.2a
     Ok(true)
 }
@@ -1776,15 +1883,19 @@ pub async fn delete_acl_entry_if_unchanged(
     bound: BoundRow<'_>,
 ) -> Result<bool, AppError> {
     let key = acl_key(did);
+    let previous: Option<AclEntry> = serde_json::from_slice(&expected).ok();
     let mut batch = Batch::new();
     batch.require_unchanged(key.clone(), expected);
     if let Some((other, bytes)) = bound {
         batch.require_unchanged(acl_key(other), bytes);
     }
     batch.remove(key);
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Ok(false);
     }
+    secrets_holder::alert_withdrawn(&withdrawn);
     crate::integrity::reseal_if_active().await?; // P0.2a
     Ok(true)
 }
@@ -1870,15 +1981,30 @@ where
 /// This raw store is for a writer that owns the row outright (a restore, a
 /// first-boot seed retried after a torn write, test fixtures).
 pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(), AppError> {
+    validate_context_secrets_release_scope(entry)?;
     // A batch rather than a plain insert, so it is ordered against
     // `update_acl_entry_versioned`'s conditional write: a plain insert could
-    // land between that write's check and its commit and be overwritten.
-    let mut batch = Batch::new();
-    batch.insert(acl_key(&entry.did), entry)?;
-    acl.apply_batch(batch).await?;
-    // Re-seal the TEE integrity manifest so this ACL change is reflected in the
-    // sealed snapshot (P0.2a). No-op unless running in a TEE.
-    crate::integrity::reseal_if_active().await
+    // land between that write's check and its commit and be overwritten. It
+    // still overwrites whatever is there, but under the row as read and the
+    // holder generation (VTI-CTX-032): the entry it judges the capability's
+    // removal by is the one it replaces, and a write or a delivery landing
+    // meanwhile is read again, never left behind.
+    for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
+        let mut batch = Batch::new();
+        let previous = read_as_condition(acl, &mut batch, &entry.did).await?;
+        batch.insert(acl_key(&entry.did), entry)?;
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), Some(entry))
+                .await?;
+        if !acl.apply_batch(batch).await?.is_applied() {
+            continue;
+        }
+        secrets_holder::alert_withdrawn(&withdrawn);
+        // Re-seal the TEE integrity manifest so this ACL change is reflected in the
+        // sealed snapshot (P0.2a). No-op unless running in a TEE.
+        return crate::integrity::reseal_if_active().await;
+    }
+    Err(AclWriteRetry::attempts().exhausted(&entry.did))
 }
 
 /// Optimistic-concurrency-checked write.
@@ -1913,6 +2039,7 @@ pub async fn update_acl_entry_versioned(
     mut new_entry: AclEntry,
     expected_version: u32,
 ) -> Result<u32, AppError> {
+    validate_context_secrets_release_scope(&new_entry)?;
     let key = acl_key(&new_entry.did);
     let current_raw = acl.get_raw(key.clone()).await?;
     let current: Option<AclEntry> = current_raw
@@ -1937,9 +2064,13 @@ pub async fn update_acl_entry_versioned(
     let new_version = expected_version + 1;
     new_entry.version = new_version;
     batch.insert(key, &new_entry)?;
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, current.as_ref(), Some(&new_entry))
+            .await?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Err(conflict());
     }
+    secrets_holder::alert_withdrawn(&withdrawn);
     crate::integrity::reseal_if_active().await?; // P0.2a
     Ok(new_version)
 }
@@ -2251,16 +2382,48 @@ pub async fn bind_attestation_grant_writers(
     Ok(report)
 }
 
+/// Read `did`'s row and require it unchanged (or still absent) in `batch`,
+/// returning it parsed. An unreadable row is required as its bytes and judged
+/// as no entry: overwriting or deleting it is what an unconditional write did.
+async fn read_as_condition(
+    acl: &KeyspaceHandle,
+    batch: &mut Batch,
+    did: &str,
+) -> Result<Option<AclEntry>, AppError> {
+    let key = acl_key(did);
+    match acl.get_raw(key.clone()).await? {
+        Some(bytes) => {
+            let previous = serde_json::from_slice::<AclEntry>(&bytes).ok();
+            batch.require_unchanged(key, bytes);
+            Ok(previous)
+        }
+        None => {
+            batch.require_absent(key);
+            Ok(None)
+        }
+    }
+}
+
 /// Delete an ACL entry by DID.
 pub async fn delete_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
     // A batch, for the same ordering as `store_acl_entry`: a versioned update
     // racing this delete either lands first (and is deleted) or finds no row.
-    let mut batch = Batch::new();
-    batch.remove(acl_key(did));
-    acl.apply_batch(batch).await?;
-    // Re-seal so the deletion is reflected in the manifest (P0.2a). No-op
-    // outside a TEE.
-    crate::integrity::reseal_if_active().await
+    // Conditioned on the row as read, as `store_acl_entry` is.
+    for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
+        let mut batch = Batch::new();
+        let previous = read_as_condition(acl, &mut batch, did).await?;
+        batch.remove(acl_key(did));
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
+        if !acl.apply_batch(batch).await?.is_applied() {
+            continue;
+        }
+        secrets_holder::alert_withdrawn(&withdrawn);
+        // Re-seal so the deletion is reflected in the manifest (P0.2a). No-op
+        // outside a TEE.
+        return crate::integrity::reseal_if_active().await;
+    }
+    Err(AclWriteRetry::attempts().exhausted(did))
 }
 
 /// List all ACL entries.
