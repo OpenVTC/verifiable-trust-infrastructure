@@ -76,7 +76,9 @@
 //!
 //! `keys/sign-document` signs any document whose `issuer` is the signer's DID,
 //! so it would sign these three documents with none of the checks above. It
-//! refuses them ([`gated_document_slug`]); a persona signs them here only.
+//! refuses them, as every type
+//! [`crate::operations::signing_classification`] classifies `MemberOnly`; a
+//! persona signs them here only.
 //!
 //! # Every gated document
 //!
@@ -674,22 +676,22 @@ fn classify_with(envelope: &Value, grant_v0_5: bool) -> Result<Option<OobDocumen
     }
 }
 
-/// The slug of a document `keys/sign-document` must not sign, when `document`
-/// is one: an `auth/oob/identify`, an `auth/oob/grant` or an
-/// `auth/signing-key/authorize`, of any version and under any registry host.
-///
-/// Each carries the member's authority, and a persona signs one only through
-/// `vault/sign-trust-task`, where [`authorize`] holds it to the member's
-/// approval. Matched by slug, not by exact Type URI, so that no spelling of
-/// one reaches the general signer.
+/// The slug of a document the general signing doors (`keys/sign-document`,
+/// `keys/derive-and-sign-document`) must not sign, when `document` is one: a
+/// type [`crate::operations::signing_classification`] classifies
+/// `UserVerified` or `MemberOnly`, of any version and under any registry host.
+/// Derived from that registry; the doors themselves call
+/// [`crate::operations::signing_classification::general_signer_refusal`],
+/// which also refuses unclassified registry types.
 pub fn gated_document_slug(document: &Value) -> Option<&'static str> {
     let type_uri = document
         .get("type")
         .and_then(Value::as_str)
         .and_then(|t| t.parse::<TypeUri>().ok())?;
-    [IDENTIFY_SLUG, GRANT_SLUG, KEY_AUTHORIZE_SLUG]
-        .into_iter()
-        .find(|slug| type_uri.slug() == *slug)
+    crate::operations::signing_classification::REGISTRY
+        .iter()
+        .find(|r| r.slug == type_uri.slug() && r.class.refused_by_general_signers())
+        .map(|r| r.slug)
 }
 
 /// The digest a UV decision must approve: SHA-256 over the RFC 8785 (JCS)
