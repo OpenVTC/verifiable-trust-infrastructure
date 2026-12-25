@@ -133,6 +133,17 @@ pub async fn sign_envelope(
         return Err(SignTrustTaskError::AlreadyProofed);
     }
 
+    // An approval-bearing document is signed only as the signing
+    // classification allows (VTI-KEY-089, item 7a): this version of the vault
+    // cannot carry the principal's user verification, so an approval is signed
+    // only when it declines, a wallet sign-in document goes to the sign-in
+    // gate, and the member's own-device documents are not signed here.
+    if let Some(reason) =
+        crate::operations::signing_classification::vault_refusal(unsigned_envelope)
+    {
+        return Err(AppError::Forbidden(format!("not signed: {reason}")).into());
+    }
+
     // Strict issuer match: refuse to silently rewrite the consumer's issuer.
     let envelope_issuer = envelope_obj
         .get("issuer")

@@ -758,6 +758,12 @@ pub(super) const DOCUMENT_CREATED_WINDOW: chrono::Duration = chrono::Duration::m
 /// apply. The audit row names the signer, the method, the purpose, the
 /// document's `id` and `type`, and the SHA-256 of the hash data — never the
 /// document.
+///
+/// It never signs a document that carries a person's decision
+/// ([`signing_classification::GATED`](crate::operations::signing_classification::GATED)):
+/// an approval or a sign-in is signed only through `vault/sign-trust-task`
+/// (VTI-KEY-089). Refused as `permissionDenied`, after the capability gate. Nor
+/// does it sign a document whose `expiresAt` has passed.
 #[allow(clippy::too_many_arguments)]
 pub async fn sign_document(
     keys_ks: &KeyspaceHandle,
@@ -792,6 +798,18 @@ pub async fn sign_document(
         "sign-document",
     )
     .await?;
+    // A document that carries a person's decision (an approval, a sign-in) is
+    // signed only through `vault/sign-trust-task` (VTI-KEY-089).
+    if let Some(slug) = crate::operations::signing_classification::gated_slug(document) {
+        return Err(AppError::Forbidden(format!(
+            "keys/sign-document does not sign {slug} documents; a persona signs them through \
+             vault/sign-trust-task, with the member's approval"
+        ))
+        .into());
+    }
+    // An expired document is not signed, as `vault/sign-trust-task` refuses one.
+    crate::operations::signing_classification::refuse_expired(document)
+        .map_err(FormatRefusal::InvalidArgument)?;
     // Items 3 – 4: the document alone.
     let signer = document_signer(document)?;
     // Items 5 – 7: the key — in scope, active, and Ed25519 (the one key type
@@ -1074,6 +1092,15 @@ pub async fn derive_and_sign_document(
     // `Sign`, as for `derive_and_sign`: the document is the caller's, and any
     // JSON object is accepted, so this is a general signing request.
     ensure_may_sign(acl_ks, auth, "keys/derive-and-sign-document").await?;
+    // Never a document that carries a person's decision (see [`sign_document`]),
+    // whatever key signs it.
+    if let Some(slug) = crate::operations::signing_classification::gated_slug(&document) {
+        return Err(AppError::Forbidden(format!(
+            "keys/derive-and-sign-document does not sign {slug} documents"
+        )));
+    }
+    crate::operations::signing_classification::refuse_expired(&document)
+        .map_err(AppError::Validation)?;
     // A proof no verifier accepts is refused before any key is derived: the
     // purpose must name a signing relationship (VTI-KEY-022), never
     // `keyAgreement` or an arbitrary string. A did:key's key is listed under
