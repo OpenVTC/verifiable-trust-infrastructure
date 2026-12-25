@@ -13,7 +13,8 @@
 //!
 //! A `https://trusttasks.org` Type URI, bare or `#request`, whose slug is
 //! `auth/oob/grant`, `auth/step-up/approve-response` or `task-consent/decision`
-//! — in any version, an unknown one included, so it fails closed
+//! (the rows of [`crate::operations::signing_classification::REGISTRY`] that
+//! name a declining value) — in any version, an unknown one included, so it fails closed
 //! ([`declining_value`]). For these types, and only these, the vault reads
 //! `payload.decision`; unless it is exactly the task's declining value
 //! (`decline`, `denied`, `deny`) the envelope needs user verification
@@ -84,13 +85,6 @@ use crate::store::KeyspaceHandle;
 /// `vault/sign-trust-task/0.4`.
 pub const SIGN_TRUST_TASK_0_4: &str = "https://trusttasks.org/spec/vault/sign-trust-task/0.4";
 
-/// The slugs item 7a covers, each with its declining `decision` value.
-const COVERED: [(&str, &str); 3] = [
-    ("auth/oob/grant", "decline"),
-    ("auth/step-up/approve-response", "denied"),
-    ("task-consent/decision", "deny"),
-];
-
 /// The decision slug a form-1 user verification is a document of.
 const DECISION_SLUG: &str = "task-consent/decision";
 
@@ -124,10 +118,11 @@ pub fn declining_value(type_uri: &TypeUri) -> Option<&'static str> {
     if !on_registry {
         return None;
     }
-    COVERED
-        .iter()
-        .find(|(slug, _)| *slug == type_uri.slug())
-        .map(|(_, declining)| *declining)
+    // The slugs item 7a covers, each with its declining `decision` value, come
+    // from the one signing classification, which the general signing doors
+    // read too.
+    crate::operations::signing_classification::class_of_slug(type_uri.slug())
+        .and_then(|class| class.item_7a_declining())
 }
 
 /// What item 7a asks of an envelope.

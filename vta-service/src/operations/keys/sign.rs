@@ -1057,6 +1057,24 @@ pub async fn sign_csr(
     Ok((pem, record.public_key))
 }
 
+/// Refuse a document whose `expiresAt` is not an RFC 3339 time or has passed,
+/// as `vault/sign-trust-task` does: a proof over an expired document serves
+/// only a verifier that does not read times.
+fn refuse_expired(document: &serde_json::Value) -> Result<(), String> {
+    let Some(expires) = document.get("expiresAt") else {
+        return Ok(());
+    };
+    let text = expires
+        .as_str()
+        .ok_or_else(|| "expiresAt is not an RFC 3339 time".to_string())?;
+    let at = affinidi_time::parse_rfc3339(text)
+        .map_err(|e| format!("expiresAt is not an RFC 3339 time: {e}"))?;
+    if at < crate::clock::now() {
+        return Err(format!("the document expired at {text}; it is not signed"));
+    }
+    Ok(())
+}
+
 /// What [`sign_document`] returns: the document with its proof, the proof on
 /// its own, and the DID it was signed as.
 #[derive(Debug, Clone)]
@@ -1118,12 +1136,14 @@ pub(crate) const SIGNER_DID_MAX_CHARS_THROUGH_0_4: usize = 2048;
 /// document's `id` and `type`, and the SHA-256 of the hash data — never the
 /// document.
 ///
-/// It never signs a document that carries the member's authority — an
-/// `auth/oob/identify`, an `auth/oob/grant` or an `auth/signing-key/authorize`
-/// ([`oob_sign_in::gated_document_slug`](crate::operations::vault::oob_sign_in::gated_document_slug)):
-/// those are signed only through `vault/sign-trust-task`, which holds them to
-/// the member's approval. Refused as `permissionDenied`, after the capability
-/// gate.
+/// It never signs a document whose type
+/// [`signing_classification`](crate::operations::signing_classification)
+/// keeps to `vault/sign-trust-task` — an approval (`task-consent/decision`,
+/// `auth/step-up/approve-response`, item 7a's user verification), a sign-in
+/// (`auth/oob/identify`, `auth/oob/grant`, `auth/signing-key/authorize`) — nor
+/// a registry type it does not classify (VTI-KEY-089). Refused as
+/// `permissionDenied`, after the capability gate. Nor does it sign a document
+/// whose `expiresAt` has passed.
 #[allow(clippy::too_many_arguments)]
 pub async fn sign_document(
     keys_ks: &KeyspaceHandle,
@@ -1161,15 +1181,17 @@ pub async fn sign_document(
         "sign-document",
     )
     .await?;
-    // A document that carries the member's authority is signed only through
-    // `vault/sign-trust-task`, which asks for the member's approval first.
-    if let Some(slug) = crate::operations::vault::oob_sign_in::gated_document_slug(document) {
-        return Err(AppError::Forbidden(format!(
-            "keys/sign-document does not sign {slug} documents; a persona signs them through \
-             vault/sign-trust-task, with the member's approval"
-        ))
-        .into());
+    // A document the signing classification keeps to `vault/sign-trust-task`
+    // (an approval, a sign-in) or does not classify is never signed here
+    // (VTI-KEY-089, `vault/sign-trust-task/0.4` item 7a).
+    if let Some(refusal) =
+        crate::operations::signing_classification::general_signer_refusal(document)
+    {
+        return Err(AppError::Forbidden(refusal.message("keys/sign-document")).into());
     }
+    // An expired document is not signed, as `vault/sign-trust-task` refuses
+    // one: a proof over it serves only a verifier that does not read times.
+    refuse_expired(document).map_err(FormatRefusal::InvalidArgument)?;
     // Items 3 – 4: the document alone.
     let signer = document_signer(document)?;
     // Items 5 – 7: the key — in scope and active (item 5); a signer DID the
@@ -1467,13 +1489,17 @@ pub async fn derive_and_sign_document(
     // `Sign`, as for `derive_and_sign`: the document is the caller's, and any
     // JSON object is accepted, so this is a general signing request.
     ensure_may_sign(acl_ks, auth, "keys/derive-and-sign-document").await?;
-    // Never a document that carries a member's authority (see
-    // [`sign_document`]), whatever key signs it.
-    if let Some(slug) = crate::operations::vault::oob_sign_in::gated_document_slug(&document) {
-        return Err(AppError::Forbidden(format!(
-            "keys/derive-and-sign-document does not sign {slug} documents"
-        )));
+    // Never a document the signing classification keeps to
+    // `vault/sign-trust-task` or does not classify (see [`sign_document`]),
+    // whatever key signs it.
+    if let Some(refusal) =
+        crate::operations::signing_classification::general_signer_refusal(&document)
+    {
+        return Err(AppError::Forbidden(
+            refusal.message("keys/derive-and-sign-document"),
+        ));
     }
+    refuse_expired(&document).map_err(AppError::Validation)?;
     // A proof no verifier accepts is refused before any key is derived: the
     // purpose must name a signing relationship (VTI-KEY-022), never
     // `keyAgreement` or an arbitrary string. A did:key's key is listed under

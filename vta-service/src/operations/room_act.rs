@@ -282,6 +282,14 @@ pub async fn sign_as(
     did: &str,
     mut document: Value,
 ) -> Result<Value, AppError> {
+    // The document is the caller's: never one the signing classification keeps
+    // to the vault or does not classify (VTI-KEY-089), whatever table of room
+    // types the caller passed first.
+    if let Some(refusal) =
+        crate::operations::signing_classification::general_signer_refusal(&document)
+    {
+        return Err(AppError::Forbidden(refusal.message("rooms/keys/act")));
+    }
     let key = authentication_key(state, auth, did).await?;
     let obj = document
         .as_object_mut()
