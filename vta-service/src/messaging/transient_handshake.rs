@@ -252,6 +252,8 @@ async fn prove_on(
     );
     let outbox: Arc<dyn OutboxStore> = Arc::new(InMemoryOutboxStore::new());
     // Single transport → it is the primary; `send` (the pong) routes through it.
+    // No receipt policy: the only peer is this VTA pinging itself, and without
+    // one the service sends no receipts (VTI-TRN-061).
     let service = Arc::new(MessagingService::with_receipts(
         transport,
         outbox,

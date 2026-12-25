@@ -22,6 +22,31 @@ use crate::session_inbound::{self, Next, PumpTask, PushQueue, Sinks};
 // mediators and keeps Ctrl-C responsive.
 const MEDIATOR_OP_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The receipt policy of a client session (VTI-TRN-061): a receipt goes only
+/// to the peer node the session is for — the VTA or VTC it was connected to —
+/// compared as an identity (no fragment, no `did:scid` `src`). A client holds
+/// no access control list, and that node is the party it holds a relationship
+/// with; every other sender is sent none. No resource bound of its own: the
+/// session talks to one peer.
+struct PeerReceiptPolicy {
+    peer: String,
+}
+
+impl PeerReceiptPolicy {
+    fn new(peer: &str) -> Self {
+        Self {
+            peer: crate::did_scid::identity(peer),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl affinidi_messaging_delivery::ReceiptPolicy for PeerReceiptPolicy {
+    async fn has_standing(&self, sender: &str) -> bool {
+        crate::did_scid::identity(sender) == self.peer
+    }
+}
+
 /// Client-side DIDComm session for request-response messaging via ATM.
 ///
 /// Uses WebSocket streaming to receive responses from the mediator.
@@ -659,21 +684,26 @@ impl DIDCommSession {
         // deleting each message from the mediator exactly once (the F5 fix),
         // and it receipts a push that asks for one — a VTA's consent request,
         // a VTC's credential — so its sender's outbox settles `Delivered`
-        // across mediators (VTI-TRN-061).
+        // across mediators (VTI-TRN-061). Only the peer this session is for
+        // has standing (`PeerReceiptPolicy`): the client holds no access
+        // control list, and that node is the one it holds a relationship with.
         let transport: Arc<dyn MessageTransport> = Arc::new(
             DidCommTransport::new((**atm).clone(), profile.clone())
                 .await
                 .map_err(|e| format!("bind DidComm transport: {e}"))?,
         );
         let outbox: Arc<dyn OutboxStore> = Arc::new(InMemoryOutboxStore::new());
-        let service = Arc::new(MessagingService::with_receipts(
-            transport,
-            outbox,
-            Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-                (**atm).clone(),
-                profile.clone(),
-            )),
-        ));
+        let service = Arc::new(
+            MessagingService::with_receipts(
+                transport,
+                outbox,
+                Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
+                    (**atm).clone(),
+                    profile.clone(),
+                )),
+            )
+            .with_receipt_policy(Arc::new(PeerReceiptPolicy::new(vta_did))),
+        );
         // ONE subscriber for the whole session, taken now (a later one would
         // miss anything delivered before it) and read all the time by the
         // inbound pump, which routes each frame to its consumer. Never one

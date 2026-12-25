@@ -402,6 +402,75 @@ async fn has_standing(state: &AppState, party: &str, now: SystemTime) -> Result<
     Ok(counterparties.iter().any(|d| identity(d) == party))
 }
 
+/// Who is sent the delivery receipts it asks for (VTI-TRN-061): a sender with standing under
+/// the stated policy (VTI-NTF-034, [`has_standing`]), charged to the operation budget
+/// (VTI-TRN-029) — the lookup for a sender the access control list does not know to the bound
+/// of senders without standing, the receipt itself to the sender's own share. A refused charge
+/// declines the receipt, which VTI-TRN-061 permits. Installed on the VTC's messaging service;
+/// without a policy the delivery layer sends no receipts.
+#[derive(Clone)]
+pub(crate) struct VtcReceiptPolicy {
+    state: AppState,
+}
+
+impl VtcReceiptPolicy {
+    pub(crate) fn shared(
+        state: &AppState,
+    ) -> std::sync::Arc<dyn affinidi_messaging_delivery::ReceiptPolicy> {
+        std::sync::Arc::new(Self {
+            state: state.clone(),
+        })
+    }
+}
+
+/// Whether `sender` has standing for a receipt (VTI-TRN-061). A store failure is no standing:
+/// a receipt is a courtesy, never owed.
+pub(crate) async fn receipt_standing(state: &AppState, sender: &str) -> bool {
+    use vti_trust_task_server::budget::Caller;
+    let party = identity(sender);
+    let now = SystemTime::now();
+    if let Ok(Some(entry)) = crate::acl::storage::get_acl_entry(&state.acl_ks, &party).await
+        && !entry.is_expired(u64::try_from(clock::unix_secs(now)).unwrap_or(0))
+    {
+        return true;
+    }
+    if state
+        .operation_budget
+        .charge(
+            Caller::Unauthenticated,
+            affinidi_messaging_delivery::RECEIPT_TASK_TYPE,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    match has_standing(state, &party, now).await {
+        Ok(standing) => standing,
+        Err(e) => {
+            tracing::warn!(error = %e, "receipt standing lookup failed; no receipt (VTI-TRN-061)");
+            false
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl affinidi_messaging_delivery::ReceiptPolicy for VtcReceiptPolicy {
+    async fn has_standing(&self, sender: &str) -> bool {
+        receipt_standing(&self.state, sender).await
+    }
+
+    async fn charge(&self, sender: &str) -> bool {
+        let party = identity(sender);
+        self.state
+            .operation_budget
+            .charge(
+                vti_trust_task_server::budget::Caller::Client(&party),
+                affinidi_messaging_delivery::RECEIPT_TASK_TYPE,
+            )
+            .is_ok()
+    }
+}
+
 /// What [`receive`] did — for logs and tests only; the answer never says (VTI-NTF-023).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Disposition {
@@ -882,6 +951,23 @@ mod tests {
         crate::acl::storage::store_acl_entry(&state.acl_ks, &entry)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn vti_trn_061_a_receipt_goes_only_to_a_party_with_standing() {
+        use affinidi_messaging_delivery::ReceiptPolicy;
+        let own = party();
+        let tv = vtc(&own).await;
+        let member = party();
+        let stranger = party();
+        admit_acl(&tv.state, &member.did).await;
+        let policy = VtcReceiptPolicy {
+            state: tv.state.clone(),
+        };
+        assert!(policy.has_standing(&member.did).await);
+        assert!(policy.has_standing(&format!("{}#key-0", member.did)).await);
+        assert!(policy.charge(&member.did).await);
+        assert!(!policy.has_standing(&stranger.did).await);
     }
 
     async fn deliver(state: &AppState, doc: &Value) -> Disposition {

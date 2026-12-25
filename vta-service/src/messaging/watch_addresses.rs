@@ -190,15 +190,22 @@ async fn open_session(
         }
     };
     // A host's `rooms/changed` may ask for a receipt; it is answered as the
-    // watch address, whose session this is (VTI-TRN-061).
-    let service = Arc::new(MessagingService::with_receipts(
-        transport,
-        Arc::new(InMemoryOutboxStore::new()),
-        Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-            (*atm).clone(),
-            profile.clone(),
+    // watch address, whose session this is, only to a host with standing with
+    // the principal (VTI-TRN-061). A room host is not one by hosting the room:
+    // its signal settles unconfirmed, which a receiver may choose.
+    let service = Arc::new(
+        MessagingService::with_receipts(
+            transport,
+            Arc::new(InMemoryOutboxStore::new()),
+            Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
+                (*atm).clone(),
+                profile.clone(),
+            )),
+        )
+        .with_receipt_policy(crate::messaging::receipt_policy::VtaReceiptPolicy::shared(
+            state,
         )),
-    ));
+    );
     let cancel = CancellationToken::new();
     tokio::spawn(inbound_loop(
         state.clone(),

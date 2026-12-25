@@ -501,15 +501,21 @@ async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaS
     #[cfg(feature = "tsp")]
     let tsp = crate::messaging::tsp_transport::TspTransport::new((*atm).clone(), profile.clone());
     // A notify / relay pushed to the persona may ask for a receipt; it is
-    // answered as the persona, whose session this is (VTI-TRN-061).
-    let service = Arc::new(MessagingService::with_receipts(
-        transport.clone(),
-        Arc::new(InMemoryOutboxStore::new()),
-        Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-            (*atm).clone(),
-            profile.clone(),
+    // answered as the persona, whose session this is, to a sender with standing
+    // with the principal (VTI-TRN-061).
+    let service = Arc::new(
+        MessagingService::with_receipts(
+            transport.clone(),
+            Arc::new(InMemoryOutboxStore::new()),
+            Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
+                (*atm).clone(),
+                profile.clone(),
+            )),
+        )
+        .with_receipt_policy(crate::messaging::receipt_policy::VtaReceiptPolicy::shared(
+            state,
         )),
-    ));
+    );
 
     let cancel = CancellationToken::new();
     let me = Arc::new(CollectedIdentity {
