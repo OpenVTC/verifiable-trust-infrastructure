@@ -1061,7 +1061,10 @@ When adding a flow, add it here and a line to the root index.
   (not resident, retired) a success is withheld as `cannot_sign`, never sent
   with the classical proof alone. Which key that is is read with the own key
   ids (`OwnKeyIds::reply_pq`, `self_keys::reply_pq_key`) at boot, at a switch
-  and after an in-place posture change — never per reply — and an unreadable
+  and by an in-place posture change as soon as it publishes, before its keys
+  load (so successes are withheld until they do) — never per reply; a
+  periodic or no-op refresh sets it only by compare-and-set against the ids
+  it read first (`LiveOwnKeys::set_reply_pq_if_current`) — and an unreadable
   key-role document reads as `Unreadable` (successes withheld), never as
   classical. Only ML-DSA-65 is minted for and loaded into the own identity; a
   document listing only an ML-DSA-44 or -87 authentication key is

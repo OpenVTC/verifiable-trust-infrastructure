@@ -426,11 +426,13 @@ pub async fn switch_if_listed_ids_changed(
             && now.key_agreement == listed.key_agreement.as_ref().map(|k| k.vm_id.clone())
         {
             // As for the keys: a read that fails here changes nothing, so a
-            // transient error never withholds a healthy VTA's replies.
+            // transient error never withholds a healthy VTA's replies. Set
+            // only over the ids read before the document was (`now`), so a
+            // switch or posture change that overtook this read stands.
             let reply_pq =
                 crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await;
             if reply_pq != own_identity::ReplyPqKey::Unreadable {
-                live.set_reply_pq(reply_pq);
+                live.set_reply_pq_if_current(&now, reply_pq);
             }
             return Ok(None);
         }
@@ -440,17 +442,20 @@ pub async fn switch_if_listed_ids_changed(
 
 /// Read again what the own document says about replies' post-quantum proof
 /// (`self_keys::reply_pq_key`) and set it on the live ids, the method ids
-/// unchanged: after an in-place posture change, which keeps them. A read that
-/// fails for a key-role identity sets `Unreadable`, so successes are withheld
-/// rather than signed classical-only.
+/// unchanged, when a switch finds the ids already current. A read that fails
+/// for a raised identity sets `Unreadable`, so successes are withheld rather
+/// than signed classical-only. Compare-and-set against the ids read first, so
+/// a switch or posture change that stores newer ids meanwhile stands.
 pub(crate) async fn refresh_reply_pq(
     vta_did: &str,
     stores: &OwnKeyStores<'_>,
     live: &own_identity::LiveOwnKeys,
 ) {
-    live.set_reply_pq(
-        crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await,
-    );
+    // The ids before the read: a switch or posture change that stores ids
+    // while the document is read is newer than this read, and stands.
+    let before = live.snapshot();
+    let reply_pq = crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await;
+    live.set_reply_pq_if_current(&before, reply_pq);
 }
 
 /// [`switch_to_own_document`] after the caller took the keys a published

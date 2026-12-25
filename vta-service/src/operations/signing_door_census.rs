@@ -377,6 +377,30 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
         "this VTA's own responses and requests, as its own DID",
     ),
     (
+        "src/operations/room_issuance.rs",
+        "<outside fn> signer::Signer;",
+        "the trait `RoomKeySigner` and `VtaKeySigner` implement; each construction is \
+         found by its own pattern",
+    ),
+    (
+        "src/trust_tasks/conformance.rs",
+        "hcp_pq_did",
+        "a test-only module (`#[cfg(test)] mod conformance`): the public key of a fixed \
+         test seed; signs nothing",
+    ),
+    (
+        "src/trust_tasks/conformance.rs",
+        "ml_dsa_87_did_key",
+        "a test-only module (`#[cfg(test)] mod conformance`): the public key of a fixed \
+         test seed; signs nothing",
+    ),
+    (
+        "src/trust_tasks/conformance.rs",
+        "table",
+        "a test-only module (`#[cfg(test)] mod conformance`): the public key of a fixed \
+         test seed; signs nothing",
+    ),
+    (
         "src/trust_tasks/mod.rs",
         "sign_as_authentication_with",
         "this VTA's own responses, as its own DID",
@@ -397,9 +421,15 @@ const PATTERNS: &[&str] = &[
     "di::prepare_document(",
     // `prepare_proof_set(` and `prepare_proof_set_for(` alike.
     "prepare_proof_set",
-    // A raw signature by a resident key through the Data Integrity signer
-    // trait (`Signer::sign` on a `Secret`), as a proof set's members are made.
+    // A raw signature by a resident key through a signer trait (`Signer::sign`
+    // on a `Secret`, as a proof set's members are made): the trait brought
+    // into scope however it is named — `as _`, a plain `use` at module level,
+    // or `vta_signing`'s own — and the qualified call.
     "signer::Signer as _",
+    "signer::Signer;",
+    "signer::{",
+    "vta_signing::Signer",
+    "Signer::sign(",
     "prepare_jws(",
     "sign_payload_bytes(",
     "sign_payload_recorded(",

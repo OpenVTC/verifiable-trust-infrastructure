@@ -965,9 +965,12 @@ pub enum ReplyPqKey {
     /// and loads: a reply cannot carry the proof its clients require, so a
     /// success is withheld rather than signed short.
     NotSignable,
-    /// A key-role own identity whose document could not be read: whether its
-    /// replies need an ML-DSA proof is unknown, so a success is withheld
-    /// rather than signed classical-only.
+    /// A raised did:webvh own identity (its raise marker set, or unreadable)
+    /// whose document could not be read: whether its replies need an ML-DSA
+    /// proof is unknown, so a success is withheld rather than signed
+    /// classical-only. A did:webs or level-1 own identity whose document
+    /// cannot be read is `None`: neither can list an ML-DSA key, since only a
+    /// posture change of a did:webvh key-role identity adds one.
     Unreadable,
 }
 
@@ -1047,8 +1050,8 @@ impl LiveOwnKeys {
     }
 
     /// Replace what replies' post-quantum proof is read from, the other ids
-    /// unchanged: after an in-place posture change, which keeps the method
-    /// ids, or when a periodic read finds the document says otherwise.
+    /// unchanged: after an in-place posture change of the own identity, which
+    /// keeps the method ids and is the newest word on it.
     pub(crate) fn set_reply_pq(&self, reply_pq: ReplyPqKey) {
         let mut guard = self.0.write().unwrap_or_else(|p| p.into_inner());
         if guard.reply_pq != reply_pq {
@@ -1056,6 +1059,28 @@ impl LiveOwnKeys {
             ids.reply_pq = reply_pq;
             *guard = std::sync::Arc::new(ids);
         }
+    }
+
+    /// [`Self::set_reply_pq`], only if the ids are still `before`, the
+    /// snapshot taken before the document `reply_pq` came from was read: a
+    /// compare-and-set, so a read that a switch ([`Self::store`]), a posture
+    /// change or another refresh overtook never overwrites what they stored.
+    /// Whether it was set.
+    pub(crate) fn set_reply_pq_if_current(
+        &self,
+        before: &std::sync::Arc<OwnKeyIds>,
+        reply_pq: ReplyPqKey,
+    ) -> bool {
+        let mut guard = self.0.write().unwrap_or_else(|p| p.into_inner());
+        if !std::sync::Arc::ptr_eq(&guard, before) {
+            return false;
+        }
+        if guard.reply_pq != reply_pq {
+            let mut ids = (**guard).clone();
+            ids.reply_pq = reply_pq;
+            *guard = std::sync::Arc::new(ids);
+        }
+        true
     }
 
     /// Record that `removed` left the holders and `added` joined them, the

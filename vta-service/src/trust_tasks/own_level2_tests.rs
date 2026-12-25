@@ -787,6 +787,26 @@ mod hybrid_replies {
         /// restart loads it: it holds the ML-DSA-65 key its document now lists
         /// under `authentication`. That key's method.
         async fn hybrid() -> (Self, String) {
+            let (mut h, ml_dsa) = Self::raised_in_place().await;
+            crate::operations::own_key_switch::mark_owed(&h.did);
+            crate::operations::own_key_switch::switch_to_own_document(
+                &h.did,
+                &crate::server::own_key_stores(&h.state),
+                &h.state,
+                "test",
+            )
+            .await
+            .expect("the keys load");
+            let operational = h.operational();
+            h.doc = Self::document_of(&h.state, &h.did).await;
+            assert_eq!(h.operational(), operational, "still first: {}", h.doc);
+            assert_eq!(ml_dsa_65(&h.doc), ml_dsa);
+            (h, ml_dsa)
+        }
+
+        /// The booted level-2 VTA moved to `hybrid` through
+        /// `vta/dids/posture/set` alone: no switch, no restart.
+        async fn raised_in_place() -> (Self, String) {
             let mut h = Self::booted().await;
             let reply: Value = serde_json::from_slice(&signed_now(&h.state).await.body).unwrap();
             assert!(
@@ -799,15 +819,6 @@ mod hybrid_replies {
             Admin::new()
                 .set_posture(&h, json!({ "did": h.did, "posture": "hybrid" }))
                 .await;
-            crate::operations::own_key_switch::mark_owed(&h.did);
-            crate::operations::own_key_switch::switch_to_own_document(
-                &h.did,
-                &crate::server::own_key_stores(&h.state),
-                &h.state,
-                "test",
-            )
-            .await
-            .expect("the keys load");
             let operational = h.operational();
             h.doc = Self::document_of(&h.state, &h.did).await;
             assert_eq!(h.doc["cryptoPosture"], "hybrid", "{}", h.doc);
@@ -1171,5 +1182,46 @@ mod hybrid_replies {
         });
         assert!(crate::trust_tasks::sign_outbound_response(&h.state, &mut doc).await);
         assert_dual_signed(&doc, &h.operational(), &ml_dsa);
+    }
+
+    /// The in-place raise alone — `vta/dids/posture/set`, no switch and no
+    /// restart — makes the very next reply carry the ML-DSA proof, or withhold
+    /// a success while the key is not yet held: never one classical proof from
+    /// a DID that now lists an ML-DSA authentication key.
+    #[tokio::test]
+    async fn the_reply_after_an_in_place_raise_is_never_classical_only() {
+        use crate::operations::own_identity::ReplyPqKey;
+        let (h, ml_dsa) = H::raised_in_place().await;
+        assert_eq!(
+            h.state.own_keys.snapshot().reply_pq,
+            ReplyPqKey::MlDsa65(ml_dsa.clone()),
+            "set by the raise itself"
+        );
+        let out = signed_now(&h.state).await;
+        let b: Value = serde_json::from_slice(&out.body).unwrap();
+        if out.status.is_success() {
+            assert_dual_signed(&b, &h.operational(), &ml_dsa);
+        } else {
+            assert_eq!(out.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(b.get("proof").is_none(), "{b}");
+        }
+    }
+
+    /// A refresh whose document read a newer store overtook leaves the newer
+    /// value: compare-and-set against the ids read first.
+    #[tokio::test]
+    async fn a_stale_reply_key_read_never_overwrites_a_newer_one() {
+        use crate::operations::own_identity::ReplyPqKey;
+        let (h, ml_dsa) = H::hybrid().await;
+        let live = &h.state.own_keys;
+        let before = live.snapshot();
+        // A posture change (or a switch) stores while the read is in flight.
+        live.set_reply_pq(ReplyPqKey::MlDsa65(ml_dsa.clone()));
+        live.set_reply_pq(ReplyPqKey::NotSignable);
+        assert!(!live.set_reply_pq_if_current(&before, ReplyPqKey::None));
+        assert_eq!(live.snapshot().reply_pq, ReplyPqKey::NotSignable);
+        let current = live.snapshot();
+        assert!(live.set_reply_pq_if_current(&current, ReplyPqKey::MlDsa65(ml_dsa.clone())));
+        assert_eq!(live.snapshot().reply_pq, ReplyPqKey::MlDsa65(ml_dsa));
     }
 }

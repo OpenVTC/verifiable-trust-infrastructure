@@ -586,17 +586,7 @@ async fn install_own_posture_keys(deps: &AppendDeps<'_>) {
         )
         .await,
     );
-    // What replies' post-quantum proof is read from: the published document
-    // now lists the ML-DSA-65 key, so every reply carries its proof once the
-    // key is held (2.0 Conformance item 10). Set after the keys, so no reply
-    // asks for a key not yet held; until a key loads, successes are withheld
-    // (`trust_tasks::own_reply_keys`), never signed classical-only.
-    let reply_pq = crate::self_keys::reply_pq_key(vta_did, webvh_ks, None).await;
-    let live = crate::operations::own_identity::OwnSecretHolders::live_keys(&**deps.didcomm_bridge);
     if secrets.is_empty() {
-        if let Some(live) = &live {
-            live.set_reply_pq(reply_pq);
-        }
         return;
     }
     let held = secrets.len();
@@ -607,14 +597,23 @@ async fn install_own_posture_keys(deps: &AppendDeps<'_>) {
         false,
     )
     .await;
-    if let Some(live) = &live {
-        live.set_reply_pq(reply_pq);
-    }
     tracing::info!(
         did = %vta_did,
         secrets = held,
         "the VTA's own post-quantum keys are held after its posture change"
     );
+}
+
+/// Set the live `OwnKeyIds::reply_pq` from the own document just published
+/// (`self_keys::reply_pq_key`), unconditionally: this change is the newest
+/// word on it, so a periodic pass that read the document before it does not
+/// overwrite it (`LiveOwnKeys::set_reply_pq_if_current`). On the running
+/// VTA's own ids (`AppState::own_keys`), so REST-only builds are covered too.
+async fn set_own_reply_pq(deps: &AppendDeps<'_>) {
+    let (Some(vta_did), Some(live)) = (deps.config.vta_did.as_deref(), deps.own_keys) else {
+        return;
+    };
+    live.set_reply_pq(crate::self_keys::reply_pq_key(vta_did, Some(deps.webvh_ks), None).await);
 }
 
 /// Whether the change's plan is held for a bound step-up: as any of the
@@ -1002,6 +1001,14 @@ async fn apply(
             Err(e) => return Err(apply_error(e, request.did)),
         };
     if own {
+        // What replies' post-quantum proof is read from, set as soon as the
+        // document listing it is published and before its key is loaded: no
+        // success is ever signed classical-only by a DID whose clients now
+        // require the ML-DSA proof (2.0 Conformance item 10). Until the key
+        // is held, `own_reply_keys` finds it not resident and withholds
+        // successes; once `install_own_posture_keys` holds it, replies carry
+        // both proofs.
+        set_own_reply_pq(deps).await;
         install_own_posture_keys(deps).await;
     }
     let did = &appended.entry.did;

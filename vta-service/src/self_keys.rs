@@ -483,6 +483,11 @@ pub async fn reply_pq_key(
     let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
     match own_document(&key_record_did, webvh_ks, webs_ks).await {
         Some(document) => reply_pq_key_of(vta_did, &document),
+        // Only a raised did:webvh own identity can list an ML-DSA key: a
+        // posture change is a did:webvh operation, and a did:webs own
+        // identity takes no key role it could carry one under. So only the
+        // did:webvh raise marker decides that an unreadable document fails
+        // closed.
         None if own_identity_raised(&key_record_did, webvh_ks).await => {
             tracing::error!(
                 did = %key_record_did, security_alert = true,
@@ -679,9 +684,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A did:webs key-role identity (affinidi-did-webs `key_roles`): its keys
-    /// are found by role, under the ids its document gives them.
-    #[cfg(feature = "webs")]
     /// What replies' post-quantum proof is read from: the first ML-DSA-65
     /// authentication key; an ML-DSA-44 or -87 one alone, which this VTA
     /// neither mints for nor loads into its own identity, is `NotSignable`,
@@ -730,6 +732,9 @@ pub(crate) mod tests {
         }
     }
 
+    /// A did:webs key-role identity (affinidi-did-webs `key_roles`): its keys
+    /// are found by role, under the ids its document gives them.
+    #[cfg(feature = "webs")]
     #[test]
     fn a_did_webs_key_role_document_is_read_by_role() {
         use affinidi_did_webs::key_roles::{KeyRoles, VerificationKey};
