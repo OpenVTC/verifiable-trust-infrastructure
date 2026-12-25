@@ -133,6 +133,24 @@ impl VtaClient {
         context_id: &str,
         expected_did: Option<&str>,
     ) -> Result<super::ContextSecretsRelease, VtaError> {
+        self.fetch_context_secrets_sealed_within(
+            context_id,
+            expected_did,
+            std::time::Duration::from_secs(super::context_secrets::CONTEXT_SECRETS_TIMEOUT),
+        )
+        .await
+    }
+
+    /// [`Self::fetch_context_secrets_sealed`], waiting up to `timeout` for the
+    /// reply rather than the default 30 seconds, in whole seconds (at least
+    /// one). Everything else is the same.
+    #[cfg(feature = "sealed-transfer")]
+    pub async fn fetch_context_secrets_sealed_within(
+        &self,
+        context_id: &str,
+        expected_did: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> Result<super::ContextSecretsRelease, VtaError> {
         use crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0;
         let key = super::context_secrets::ContextSecretsSealingKey::generate();
         let payload = key.payload(context_id)?;
@@ -146,11 +164,7 @@ impl VtaClient {
             .signed_task_document(TASK_CONTEXTS_SECRETS_2_0, payload, None)
             .await?;
         let reply = self
-            .exchange_signed_document(
-                TASK_CONTEXTS_SECRETS_2_0,
-                request,
-                super::context_secrets::CONTEXT_SECRETS_TIMEOUT,
-            )
+            .exchange_signed_document(TASK_CONTEXTS_SECRETS_2_0, request, timeout.as_secs().max(1))
             .await?;
         let answer = Self::extract_trust_task_payload(reply)?;
         key.open(answer, expected_did)

@@ -182,9 +182,27 @@ impl<'a> ReleasedKey<'a> {
         self.state
     }
 
+    /// What the key is, as the SDK's own [`KeyType`](crate::keys::KeyType):
+    /// the same names as [`Self::key_type`]. `None` for a type a later
+    /// version of the task declares that this build does not know.
+    pub fn sdk_key_type(&self) -> Option<crate::keys::KeyType> {
+        serde_json::to_value(self.key_type())
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+    }
+
     /// The private key, multibase as sealed: copy it only into key storage.
+    /// Borrowed from the release, which zeroizes it on drop; prefer
+    /// [`Self::private_key_zeroizing`] for a copy that must outlive it.
     pub fn private_key_multibase(&self) -> &'a str {
         self.secret.private_key_multibase()
+    }
+
+    /// The private key, multibase as sealed, as an owned copy that is zeroized
+    /// when it drops: for handing to key storage without leaving an unzeroized
+    /// `String` behind.
+    pub fn private_key_zeroizing(&self) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(self.secret.private_key_multibase().to_owned())
     }
 }
 
@@ -215,6 +233,15 @@ impl std::fmt::Debug for ReleasedKey<'_> {
 /// every key of the DID this release does not carry (item 7); install the keys
 /// in key storage and drop this, never keeping or writing the cleartext
 /// elsewhere (item 8).
+///
+/// **Holder of record.** The answer does not say whether this caller is the
+/// DID's holder of record: the VTA releases `staged` and `retiring` keys to the
+/// holder of record only, and `active` keys alone to any other entitled caller.
+/// A release carrying a `staged` or `retiring` key was made to the holder of
+/// record; one carrying only `active` keys may have been made to either. So
+/// item 7 applied to an answer made to a caller that is not (or is no longer)
+/// the holder of record destroys any key it held that is no longer `active` —
+/// a `retiring` key included, before its `holdUntil`.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ContextSecretsRelease {
@@ -224,6 +251,24 @@ pub struct ContextSecretsRelease {
 }
 
 impl ContextSecretsRelease {
+    /// A release of `secrets` as though a VTA had sealed and signed it: for a
+    /// consumer's own tests of what it does with a release (feature
+    /// `test-support`, never in production). The cleartext is held to every
+    /// rule opening holds it to that needs no seal or response: each `keyId`
+    /// a DID URL under the DID, named once, and `holdUntil` on exactly the
+    /// `retiring` keys. Nothing here was verified, so nothing built this way
+    /// is evidence of a VTA's answer.
+    ///
+    /// The route without the feature: `DetachedTrustTasks` with a VTA key of
+    /// the test's own, its reply signed with it (see this crate's tests).
+    #[cfg(feature = "test-support")]
+    pub fn from_cleartext_for_tests(secrets: ContextSecretsSealed) -> Result<Self, VtaError> {
+        let digest = secrets
+            .bundle_digest()
+            .map_err(|e| VtaError::Protocol(format!("bundleDigest: {e}")))?;
+        release_of(secrets, digest)
+    }
+
     /// The DID the keys belong to.
     pub fn did(&self) -> &str {
         self.secrets.did()
@@ -538,6 +583,17 @@ pub(crate) fn open_context_secrets_response(
         ));
     }
 
+    release_of(secrets, digest)
+}
+
+/// The release of an opened, bound cleartext whose digest is `digest`: every
+/// `keyId` a DID URL under the DID and named once, and each key's state read
+/// with its `holdUntil` rule.
+fn release_of(
+    secrets: ContextSecretsSealed,
+    digest: String,
+) -> Result<ContextSecretsRelease, VtaError> {
+    let did = secrets.did().to_string();
     let prefix = format!("{did}#");
     let mut seen = std::collections::HashSet::with_capacity(secrets.len());
     let mut states = Vec::with_capacity(secrets.len());
@@ -719,6 +775,61 @@ mod tests {
             "destroyed at the hold"
         );
         assert!(keys[0].private_key_multibase().starts_with("z3u2en7t5LR2"));
+        assert_eq!(
+            keys[0].private_key_zeroizing().as_str(),
+            keys[0].private_key_multibase()
+        );
+        assert_eq!(keys[0].sdk_key_type(), Some(crate::keys::KeyType::Ed25519));
+    }
+
+    /// Every key type the 2.0 schema names reads as the SDK's own
+    /// [`crate::keys::KeyType`].
+    #[test]
+    fn every_released_key_type_is_an_sdk_key_type() {
+        for name in [
+            "ed25519",
+            "x25519",
+            "p256",
+            "mldsa44",
+            "mldsa65",
+            "mldsa87",
+            "mlkem1024",
+            "mlkem768x25519",
+        ] {
+            let generated: t::SecretEntryKeyType = serde_json::from_value(json!(name)).unwrap();
+            let sdk: crate::keys::KeyType =
+                serde_json::from_value(serde_json::to_value(&generated).unwrap())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(serde_json::to_value(&sdk).unwrap(), json!(name));
+        }
+    }
+
+    /// A consumer's test release: the opening rules that need no seal still
+    /// hold (`test-support`).
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_test_release_is_held_to_the_cleartext_rules() {
+        let payload = |secrets: Value| {
+            ContextSecretsSealed::new(
+                serde_json::from_value(json!({
+                    "did": DID, "bundleVersion": 2, "secrets": secrets,
+                }))
+                .unwrap(),
+            )
+        };
+        let release = ContextSecretsRelease::from_cleartext_for_tests(payload(json!([
+            entry("key-0", "active", None),
+            entry("key-1", "retiring", Some("2027-01-31T00:00:00Z")),
+        ])))
+        .expect("a test release");
+        assert_eq!(release.bundle_version(), 2);
+        assert_eq!(release.keys().count(), 2);
+        assert!(
+            ContextSecretsRelease::from_cleartext_for_tests(payload(json!([entry(
+                "key-0", "retiring", None
+            ),])))
+            .is_err()
+        );
     }
 
     /// An empty `secrets` array is an answer — no releasable material — not an

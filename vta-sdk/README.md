@@ -182,10 +182,21 @@ Two duties stay with the holder:
   `bundle_version()` is higher than the one you hold, destroy every key of the
   DID it does not carry, at once — whatever `holdUntil` an earlier bundle or a
   `vta/contexts/secrets/changed` notice gave (producer item 7).
-- **Install, then drop.** Copy the keys into your key storage and drop the
+  The answer does not say whether you are the DID's holder of record: only
+  the holder of record is sent `staged` and `retiring` keys, so applied to an
+  answer made to another caller, this rule destroys a held `retiring` key
+  before its `holdUntil`.
+- **Install, then drop.** Copy the keys into your key storage
+  (`key.private_key_zeroizing()` gives a copy that is zeroized on drop, and
+  `key.sdk_key_type()` the type as `vta_sdk::keys::KeyType`) and drop the
   release (it zeroizes); never keep the cleartext or write it anywhere else —
   `ContextSecretsSealed`'s `Serialize` writes every private key in the clear
   (producer item 8).
+
+`fetch_context_secrets_sealed_within` takes a timeout in place of the default
+30 seconds. For your own tests, `ContextSecretsRelease::from_cleartext_for_tests`
+(feature `test-support`) builds a release from a cleartext you make, held to
+the same cleartext rules.
 
 ```rust,ignore
 use vta_sdk::client::ReleasedKeyState;

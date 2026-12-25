@@ -316,7 +316,8 @@ vetting = [
 ]
 # Expose in-memory test fixtures for downstream integration tests.
 # Currently gates: `SessionBackend` mocks (always); `provision_client::test_helpers`
-# (when `provision-client` is also on). Additive, zero-cost when off.
+# (when `provision-client` is also on); `ContextSecretsRelease::from_cleartext_for_tests`
+# (when `client` and `sealed-transfer` are on). Additive, zero-cost when off.
 test-support = ["session"]
 # Structure-aware fuzzing support: derives `arbitrary::Arbitrary` on the
 # sealed-transfer wire structs (`SealedBundle`, `ArmoredChunk`, the producer
