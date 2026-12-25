@@ -6223,10 +6223,20 @@ pub(crate) enum AclCommands {
     Delete {
         /// DID of the entry to delete
         did: String,
-        /// Optional rationale, recorded in the audit log (`acl/revoke/0.3`
+        /// Optional rationale, recorded in the audit log (`acl/revoke`
         /// `reason`).
         #[arg(long)]
         reason: Option<String>,
+        /// Transfer the entries and grants this entry wrote to the
+        /// administrator `<DID>` where it could write them, suspending the
+        /// rest (`acl/revoke/0.4`, VTI-ACL-075). Needed, or
+        /// `--suspend-dependants`, when the entry wrote any.
+        #[arg(long, value_name = "DID", conflicts_with = "suspend_dependants")]
+        adopt: Option<String>,
+        /// Suspend the entries and grants this entry wrote until an
+        /// administrator re-establishes them (`acl/revoke/0.4`, VTI-ACL-075).
+        #[arg(long)]
+        suspend_dependants: bool,
         /// Delete without asking.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -7272,6 +7282,34 @@ mod bootstrap_connect_flag_tests {
             "arn:aws:kms:us-east-1:111122223333:key/abcd",
         ]);
         assert!(parsed.is_ok(), "{:?}", parsed.err());
+    }
+
+    /// VTI-ACL-076: `pnm acl delete` states a disposition with `--adopt` or
+    /// `--suspend-dependants`, never both.
+    #[test]
+    fn acl_delete_states_a_disposition() {
+        for extra in [
+            &["--adopt", "did:key:zAdmin"][..],
+            &["--suspend-dependants"],
+            &[],
+        ] {
+            let mut args = vec!["pnm", "acl", "delete", "did:key:zGone", "--yes"];
+            args.extend_from_slice(extra);
+            let parsed = Cli::try_parse_from(&args);
+            assert!(parsed.is_ok(), "{args:?}: {:?}", parsed.err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "pnm",
+                "acl",
+                "delete",
+                "did:key:zGone",
+                "--adopt",
+                "did:key:zAdmin",
+                "--suspend-dependants",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

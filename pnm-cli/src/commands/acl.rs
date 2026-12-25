@@ -160,8 +160,23 @@ pub(crate) async fn run(
             };
             acl::cmd_acl_rooms(client, &did, change).await
         }
-        AclCommands::Delete { did, reason, yes } => {
-            acl::cmd_acl_delete(client, &did, reason.as_deref(), yes).await
+        AclCommands::Delete {
+            did,
+            reason,
+            adopt,
+            suspend_dependants,
+            yes,
+        } => {
+            use vta_sdk::protocols::acl_management::revoke::RevokeDisposition;
+            let disposition = match (adopt, suspend_dependants) {
+                (Some(a), false) => Some(RevokeDisposition::Adopt(a)),
+                (None, true) => Some(RevokeDisposition::Suspend),
+                (None, false) => None,
+                (Some(_), true) => {
+                    return Err("name one of --adopt or --suspend-dependants".into());
+                }
+            };
+            acl::cmd_acl_delete(client, &did, reason.as_deref(), disposition, yes).await
         }
     }
 }
