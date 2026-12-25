@@ -245,11 +245,15 @@ pub async fn load_own_live_keys(
         }
         secrets.push(secret);
     }
+    // What replies' post-quantum proof is read from, swapped with the ids
+    // (2.0 Conformance item 10): never read per reply.
+    let reply_pq = crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await;
     let ids = OwnKeyIds::new(
         Some(self_keys.authentication.vm_id.clone()),
         Some(ka_key.vm_id.clone()),
         secrets.iter().map(|s| s.id.clone()),
-    );
+    )
+    .with_reply_pq(reply_pq);
     Ok(OwnKeySwitch { ids, secrets })
 }
 
@@ -306,6 +310,9 @@ pub async fn switch_to_own_document(
         && now.signing.as_deref() == Some(listed.authentication.vm_id.as_str())
         && now.key_agreement == listed_ka
     {
+        // The ids stand, but an in-place posture change may have changed
+        // what replies' post-quantum proof is read from.
+        refresh_reply_pq(vta_did, stores, &live).await;
         return Ok(None);
     }
     let refused =
@@ -418,10 +425,32 @@ pub async fn switch_if_listed_ids_changed(
         if now.signing.as_deref() == Some(listed.authentication.vm_id.as_str())
             && now.key_agreement == listed.key_agreement.as_ref().map(|k| k.vm_id.clone())
         {
+            // As for the keys: a read that fails here changes nothing, so a
+            // transient error never withholds a healthy VTA's replies.
+            let reply_pq =
+                crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await;
+            if reply_pq != own_identity::ReplyPqKey::Unreadable {
+                live.set_reply_pq(reply_pq);
+            }
             return Ok(None);
         }
     }
     switch_to_own_document(vta_did, stores, holders, channel).await
+}
+
+/// Read again what the own document says about replies' post-quantum proof
+/// (`self_keys::reply_pq_key`) and set it on the live ids, the method ids
+/// unchanged: after an in-place posture change, which keeps them. A read that
+/// fails for a key-role identity sets `Unreadable`, so successes are withheld
+/// rather than signed classical-only.
+pub(crate) async fn refresh_reply_pq(
+    vta_did: &str,
+    stores: &OwnKeyStores<'_>,
+    live: &own_identity::LiveOwnKeys,
+) {
+    live.set_reply_pq(
+        crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await,
+    );
 }
 
 /// [`switch_to_own_document`] after the caller took the keys a published

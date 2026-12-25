@@ -1059,7 +1059,13 @@ When adding a flow, add it here and a line to the root index.
   `vta/contexts/secrets/2.0` Conformance item 10) — because a client of that
   DID refuses a reply without the ML-DSA proof; if that key cannot sign
   (not resident, retired) a success is withheld as `cannot_sign`, never sent
-  with the classical proof alone. A classical own DID still signs one proof.
+  with the classical proof alone. Which key that is is read with the own key
+  ids (`OwnKeyIds::reply_pq`, `self_keys::reply_pq_key`) at boot, at a switch
+  and after an in-place posture change — never per reply — and an unreadable
+  key-role document reads as `Unreadable` (successes withheld), never as
+  classical. Only ML-DSA-65 is minted for and loaded into the own identity; a
+  document listing only an ML-DSA-44 or -87 authentication key is
+  `NotSignable`. A classical own DID still signs one proof.
   A request's ML-DSA proof is required only as above
   (`pq`), never elsewhere, and the published-algorithm rule (VTI-KEY-222,
   attestation only) is never applied to authentication proofs

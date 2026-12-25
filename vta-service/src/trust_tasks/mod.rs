@@ -1252,8 +1252,8 @@ pub(crate) struct ReplyKeyRefusal {
 
 /// The keys every Trust Task reply this VTA signs is signed with: its
 /// operational key (`signing_vm_id`) alone when its DID is classical, and
-/// with an ML-DSA key its DID lists under `authentication` beside it when
-/// there is one — a proof set of both (`vta/contexts/secrets/2.0`
+/// with the ML-DSA-65 key its DID lists under `authentication` beside it when
+/// there is one (`OwnKeyIds::reply_pq`, read with the ids, never per reply) — a proof set of both (`vta/contexts/secrets/2.0`
 /// *Conformance* item 10), because a client of a DID publishing an ML-DSA
 /// authentication key refuses a reply without an ML-DSA proof (producer item
 /// 4). The classical key is first.
@@ -1270,10 +1270,12 @@ pub(crate) struct ReplyKeyRefusal {
 pub(crate) async fn own_reply_keys(
     state: &AppState,
 ) -> Option<Result<Vec<affinidi_secrets_resolver::secrets::Secret>, ReplyKeyRefusal>> {
-    let (Some(resolver), Some(vm_id)) = (
-        state.secrets_resolver.as_ref(),
-        state.own_keys.signing_vm_id(),
-    ) else {
+    use crate::operations::own_identity::ReplyPqKey;
+    // One snapshot: the operational id and what replies' post-quantum proof is
+    // read from, switched together, never a mix of before and after.
+    let ids = state.own_keys.snapshot();
+    let (Some(resolver), Some(vm_id)) = (state.secrets_resolver.as_ref(), ids.signing.clone())
+    else {
         return None;
     };
     const RETIRED: &str =
@@ -1294,45 +1296,52 @@ pub(crate) async fn own_reply_keys(
             }));
         }
     };
-    let Some(vta_did) = state.config.read().await.vta_did.clone() else {
-        return Some(Ok(vec![classical]));
-    };
-    let listed = crate::self_keys::ml_dsa_authentication_keys_from_state(state, &vta_did).await;
-    let Some(first) = listed.first() else {
-        return Some(Ok(vec![classical]));
-    };
-    let mut refused_one = false;
-    for key in &listed {
-        if key.vm_id == classical.id {
-            continue;
+    let pq_id = match &ids.reply_pq {
+        ReplyPqKey::None => return Some(Ok(vec![classical])),
+        ReplyPqKey::MlDsa65(id) => id.clone(),
+        ReplyPqKey::NotSignable => {
+            return Some(Err(ReplyKeyRefusal {
+                vm_id,
+                why: "its DID lists an ML-DSA authentication key of a parameter set it does not \
+                      sign replies with, and a reply without that proof would be refused",
+            }));
         }
-        match crate::operations::own_identity::own_secret(&**resolver, &key.vm_id).await {
-            Ok(Some(secret)) if is_ml_dsa(&secret) => {
-                return Some(Ok(vec![classical, secret]));
-            }
-            Ok(Some(_)) => {
-                tracing::error!(
-                    vm_id = %key.vm_id,
-                    "the secret held for an ML-DSA authentication key is not an ML-DSA key"
-                );
-            }
-            Ok(None) => {}
-            Err(refused) => {
-                tracing::error!(vm_id = %key.vm_id, "{refused}");
-                refused_one = true;
-            }
+        // `ReplyPqKey::Unreadable`, and any reading a later build adds.
+        _ => {
+            return Some(Err(ReplyKeyRefusal {
+                vm_id,
+                why: "its own DID document could not be read, so whether a reply needs an \
+                      ML-DSA proof is unknown",
+            }));
+        }
+    };
+    match crate::operations::own_identity::own_secret(&**resolver, &pq_id).await {
+        Ok(Some(secret)) if is_ml_dsa(&secret) => Some(Ok(vec![classical, secret])),
+        Ok(Some(_)) => {
+            tracing::error!(
+                vm_id = %pq_id,
+                "the secret held for an ML-DSA authentication key is not an ML-DSA key"
+            );
+            Some(Err(ReplyKeyRefusal {
+                vm_id: pq_id,
+                why: "its DID lists an ML-DSA authentication key whose secret is not resident, \
+                      and a reply without its proof would be refused",
+            }))
+        }
+        Ok(None) => Some(Err(ReplyKeyRefusal {
+            vm_id: pq_id,
+            why: "its DID lists an ML-DSA authentication key whose secret is not resident, and \
+                  a reply without its proof would be refused",
+        })),
+        Err(refused) => {
+            tracing::error!(vm_id = %pq_id, "{refused}");
+            Some(Err(ReplyKeyRefusal {
+                vm_id: pq_id,
+                why: "its ML-DSA authentication key is retired, and its DID lists it, so a \
+                      reply without its proof would be refused",
+            }))
         }
     }
-    Some(Err(ReplyKeyRefusal {
-        vm_id: first.vm_id.clone(),
-        why: if refused_one {
-            "its ML-DSA authentication key is retired, and its DID lists it, so a reply \
-             without its proof would be refused"
-        } else {
-            "its DID lists an ML-DSA authentication key whose secret is not resident, and a \
-             reply without its proof would be refused"
-        },
-    }))
 }
 
 fn is_ml_dsa(secret: &affinidi_secrets_resolver::secrets::Secret) -> bool {

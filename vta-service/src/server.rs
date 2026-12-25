@@ -1211,7 +1211,8 @@ pub async fn build_app_state(
                 auth.signing_vm_id,
                 auth.ka_vm_id,
                 auth.held_ids,
-            ),
+            )
+            .with_reply_pq(auth.reply_pq),
         ),
         #[cfg(any(feature = "didcomm", feature = "tsp"))]
         didcomm_bridge: parts
@@ -3669,6 +3670,8 @@ struct AuthInit {
     ka_vm_id: Option<String>,
     /// Every id an own secret was inserted under (`OwnKeyIds::held`).
     held_ids: Vec<String>,
+    /// What replies' post-quantum proof is read from (`OwnKeyIds::reply_pq`).
+    reply_pq: crate::operations::own_identity::ReplyPqKey,
 }
 
 impl AuthInit {
@@ -3681,6 +3684,7 @@ impl AuthInit {
             signing_vm_id: None,
             ka_vm_id: None,
             held_ids: Vec::new(),
+            reply_pq: Default::default(),
         }
     }
 }
@@ -3908,6 +3912,7 @@ async fn init_auth(
     // Every id an own secret is inserted under, for the live ids a switch
     // later retires (`own_identity::OwnKeyIds::held`).
     let mut held_ids: Vec<String> = Vec::new();
+    let mut reply_pq = crate::operations::own_identity::ReplyPqKey::None;
 
     if vta_did.starts_with("did:key:") {
         // did:key uses fragment IDs like {did}#{ed_pub_mb} and {did}#{x_pub_mb},
@@ -4085,6 +4090,11 @@ async fn init_auth(
             held_ids.push(secret.id.clone());
             secrets_resolver.insert(secret).await;
         }
+        // Whether replies carry an ML-DSA proof beside the operational key's,
+        // read with the ids so no reply reads the store (2.0 Conformance
+        // item 10). An unreadable key-role document withholds successes
+        // rather than signing them classical-only.
+        reply_pq = crate::self_keys::reply_pq_key(&vta_did, webvh_ks, webs_ks).await;
     }
 
     // 3. The session-token key (random, not BIP-32 derived), read here from
@@ -4115,6 +4125,7 @@ async fn init_auth(
                     signing_vm_id,
                     ka_vm_id,
                     held_ids,
+                    reply_pq,
                     ..AuthInit::empty()
                 };
             }
@@ -4129,6 +4140,7 @@ async fn init_auth(
                 signing_vm_id,
                 ka_vm_id,
                 held_ids,
+                reply_pq,
                 ..AuthInit::empty()
             };
         }
@@ -4202,6 +4214,7 @@ async fn init_auth(
         signing_vm_id,
         ka_vm_id,
         held_ids,
+        reply_pq,
     }
 }
 

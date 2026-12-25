@@ -240,6 +240,16 @@ Conformance item 10) — so an SDK client opens them unchanged; a verifier of
 VTA replies outside the SDK must accept a `proof` array and verify every
 member.
 
+**Compatibility before raising a VTA to `hybrid`.** Once a VTA's own DID lists
+an ML-DSA authentication key, every reply it sends carries a `proof` array whose
+ML-DSA member must verify. A client on `vta-sdk` before 0.113, or one without
+ML-DSA support, refuses every reply from that VTA — successes and refusals
+alike — so it can no longer talk to it at all. The browser plugin and
+`vta-mobile-core` need their own fixes, and services built on `vta-sdk` (cierge,
+vti-message-bridge, did-hosting) need a `vta-sdk` bump. Do not raise a VTA to
+`hybrid` until every client that talks to it is updated; a classical VTA keeps
+signing one proof and is unaffected.
+
 A commit signer needs neither. `keys/sign-sshsig/0.1` signs an SSHSIG statement
 — the VTA builds the bytes from a digest and a namespace — so its result verifies
 as an SSHSIG signature and as nothing else, and it is gated on its own narrow

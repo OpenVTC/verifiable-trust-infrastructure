@@ -586,7 +586,17 @@ async fn install_own_posture_keys(deps: &AppendDeps<'_>) {
         )
         .await,
     );
+    // What replies' post-quantum proof is read from: the published document
+    // now lists the ML-DSA-65 key, so every reply carries its proof once the
+    // key is held (2.0 Conformance item 10). Set after the keys, so no reply
+    // asks for a key not yet held; until a key loads, successes are withheld
+    // (`trust_tasks::own_reply_keys`), never signed classical-only.
+    let reply_pq = crate::self_keys::reply_pq_key(vta_did, webvh_ks, None).await;
+    let live = crate::operations::own_identity::OwnSecretHolders::live_keys(&**deps.didcomm_bridge);
     if secrets.is_empty() {
+        if let Some(live) = &live {
+            live.set_reply_pq(reply_pq);
+        }
         return;
     }
     let held = secrets.len();
@@ -597,6 +607,9 @@ async fn install_own_posture_keys(deps: &AppendDeps<'_>) {
         false,
     )
     .await;
+    if let Some(live) = &live {
+        live.set_reply_pq(reply_pq);
+    }
     tracing::info!(
         did = %vta_did,
         secrets = held,

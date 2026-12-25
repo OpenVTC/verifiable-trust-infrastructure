@@ -240,6 +240,12 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
     ),
     (
         "src/operations/provision_integration/vta_keys.rs",
+        "build_did_signed_assertion",
+        "this VTA's own sealed-transfer producer assertion over bytes it builds; signs no \
+         document",
+    ),
+    (
+        "src/operations/provision_integration/vta_keys.rs",
         "load_vta_vc_issuance_signer",
         "the VTA's key for the VtaAuthorization VC it issues",
     ),
@@ -371,6 +377,11 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
         "this VTA's own responses and requests, as its own DID",
     ),
     (
+        "src/trust_tasks/mod.rs",
+        "sign_as_authentication_with",
+        "this VTA's own responses, as its own DID",
+    ),
+    (
         "src/trust_tasks/step_up.rs",
         "mint_pending_step_up",
         "this VTA's own auth/step-up/approve-request, as its own DID",
@@ -384,7 +395,11 @@ const PATTERNS: &[&str] = &[
     // Proof and signing-input builders, and the oracle's chokepoints.
     "DataIntegrityProof::sign(",
     "di::prepare_document(",
-    "prepare_proof_set(",
+    // `prepare_proof_set(` and `prepare_proof_set_for(` alike.
+    "prepare_proof_set",
+    // A raw signature by a resident key through the Data Integrity signer
+    // trait (`Signer::sign` on a `Secret`), as a proof set's members are made.
+    "signer::Signer as _",
     "prepare_jws(",
     "sign_payload_bytes(",
     "sign_payload_recorded(",

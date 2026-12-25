@@ -1057,4 +1057,119 @@ mod hybrid_replies {
         assert!(message.contains("ML-DSA"), "{b}");
         assert!(b.get("proof").is_none(), "{b}");
     }
+
+    /// A refusal from a hybrid VTA that holds its ML-DSA key is a proof set
+    /// too: the same two proofs as a success.
+    #[tokio::test]
+    async fn a_hybrid_vtas_refusal_carries_both_proofs() {
+        let (h, ml_dsa) = H::hybrid().await;
+        let out = crate::trust_tasks::sign_response(
+            &h.state,
+            TrustTaskOutcome {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                body: serde_json::to_vec(&json!({
+                    "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                    "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+                    "threadId": "urn:uuid:a-request",
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                    "recipient": "did:key:z6MkCaller",
+                    "payload": { "code": "permissionDenied", "message": "no" },
+                }))
+                .unwrap(),
+                restart: false,
+            },
+        )
+        .await;
+        assert_eq!(out.status, axum::http::StatusCode::BAD_REQUEST);
+        let b: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_dual_signed(&b, &h.operational(), &ml_dsa);
+    }
+
+    /// A retired ML-DSA authentication key signs no reply, and its retirement
+    /// does not leave the classical proof to answer alone: the success is
+    /// withheld (VTI-KEY-125).
+    #[tokio::test]
+    async fn a_retired_ml_dsa_key_signs_no_reply() {
+        let (h, ml_dsa) = H::hybrid().await;
+        let secret = h.held(&ml_dsa).await.expect("held");
+        crate::operations::own_identity::retire_own_material(&secret);
+        let out = signed_now(&h.state).await;
+        assert_eq!(out.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let b: Value = serde_json::from_slice(&out.body).unwrap();
+        let message = b["payload"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("retired") && message.contains(&ml_dsa),
+            "{b}"
+        );
+        assert!(b.get("proof").is_none(), "{b}");
+    }
+
+    /// Replies read what their post-quantum proof needs from the live ids,
+    /// never the store: a hybrid VTA whose own document can no longer be read
+    /// still signs both proofs until its ids are read again. Read again — as
+    /// boot and a switch read them — an unreadable document withholds
+    /// successes rather than signing them classical-only.
+    #[tokio::test]
+    async fn an_unreadable_own_document_never_makes_replies_classical() {
+        use crate::operations::own_identity::ReplyPqKey;
+        let (h, ml_dsa) = H::hybrid().await;
+        assert_eq!(
+            h.state.own_keys.snapshot().reply_pq,
+            ReplyPqKey::MlDsa65(ml_dsa.clone())
+        );
+        crate::webvh_store::store_did_log(&h.state.webvh_ks, &h.did, "not a log")
+            .await
+            .unwrap();
+        // No per-reply read: the snapshot still holds.
+        let b: Value = serde_json::from_slice(&signed_now(&h.state).await.body).unwrap();
+        assert_dual_signed(&b, &h.operational(), &ml_dsa);
+
+        // Boot's and an in-place change's read: unreadable, so withheld.
+        assert_eq!(
+            crate::self_keys::reply_pq_key(&h.did, Some(&h.state.webvh_ks), None).await,
+            ReplyPqKey::Unreadable
+        );
+        let stores = crate::server::own_key_stores(&h.state);
+        crate::operations::own_key_switch::refresh_reply_pq(&h.did, &stores, &h.state.own_keys)
+            .await;
+        let out = signed_now(&h.state).await;
+        assert_eq!(out.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let b: Value = serde_json::from_slice(&out.body).unwrap();
+        assert!(b.get("proof").is_none(), "{b}");
+
+        // A switch on the unreadable document fails closed as well: no
+        // success is ever signed with the classical proof alone.
+        crate::operations::own_key_switch::mark_owed(&h.did);
+        assert!(
+            crate::operations::own_key_switch::switch_to_own_document(
+                &h.did, &stores, &h.state, "test",
+            )
+            .await
+            .is_err()
+        );
+        let out = signed_now(&h.state).await;
+        let b: Value = serde_json::from_slice(&out.body).unwrap();
+        assert!(
+            !(out.status.is_success() && b["proof"].is_object()),
+            "never a classical-only success: {b}"
+        );
+    }
+
+    /// The HCP push's embedded response is signed as every reply is: both
+    /// proofs.
+    #[cfg(feature = "hcp")]
+    #[tokio::test]
+    async fn an_hcp_outbound_response_carries_both_proofs() {
+        let (h, ml_dsa) = H::hybrid().await;
+        let mut doc = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": "https://example.org/t#response",
+            "threadId": "urn:uuid:a-request",
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+            "recipient": "did:key:z6MkCaller",
+            "payload": {},
+        });
+        assert!(crate::trust_tasks::sign_outbound_response(&h.state, &mut doc).await);
+        assert_dual_signed(&doc, &h.operational(), &ml_dsa);
+    }
 }

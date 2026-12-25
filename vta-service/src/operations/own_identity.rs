@@ -940,6 +940,35 @@ pub struct OwnKeyIds {
     pub key_agreement: Option<String>,
     /// Every id an own secret is held under in the live holders.
     pub held: std::collections::BTreeSet<String>,
+    /// The ML-DSA authentication key every Trust Task reply also carries a
+    /// proof by (`vta/contexts/secrets/2.0` *Conformance* item 10), read from
+    /// the own document when the ids are: one snapshot with `signing`.
+    pub reply_pq: ReplyPqKey,
+}
+
+/// What the VTA's own document says about the post-quantum proof its replies
+/// carry beside the operational key's (`vta/contexts/secrets/2.0`
+/// *Conformance* item 10): a client of a DID listing an ML-DSA
+/// `authentication` key refuses a reply without one (producer item 4). Read at
+/// boot, at every switch of the own keys and after an in-place posture change
+/// (`self_keys::reply_pq_key`), never per reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplyPqKey {
+    /// The document lists no ML-DSA authentication key: one classical proof.
+    #[default]
+    None,
+    /// Every reply also carries a proof by this ML-DSA-65 key (its method id).
+    MlDsa65(String),
+    /// The document lists an ML-DSA authentication key of another parameter
+    /// set and none of ML-DSA-65, the one the VTA mints for its own identity
+    /// and loads: a reply cannot carry the proof its clients require, so a
+    /// success is withheld rather than signed short.
+    NotSignable,
+    /// A key-role own identity whose document could not be read: whether its
+    /// replies need an ML-DSA proof is unknown, so a success is withheld
+    /// rather than signed classical-only.
+    Unreadable,
 }
 
 impl OwnKeyIds {
@@ -956,7 +985,16 @@ impl OwnKeyIds {
             signing,
             key_agreement,
             held,
+            reply_pq: ReplyPqKey::None,
         }
+    }
+
+    /// These ids, with replies carrying the post-quantum proof `reply_pq`
+    /// says.
+    #[must_use]
+    pub fn with_reply_pq(mut self, reply_pq: ReplyPqKey) -> Self {
+        self.reply_pq = reply_pq;
+        self
     }
 }
 
@@ -1006,6 +1044,18 @@ impl LiveOwnKeys {
     /// [`OWN_SECRETS_LOCK`].
     pub(crate) fn store(&self, ids: OwnKeyIds) {
         *self.0.write().unwrap_or_else(|p| p.into_inner()) = std::sync::Arc::new(ids);
+    }
+
+    /// Replace what replies' post-quantum proof is read from, the other ids
+    /// unchanged: after an in-place posture change, which keeps the method
+    /// ids, or when a periodic read finds the document says otherwise.
+    pub(crate) fn set_reply_pq(&self, reply_pq: ReplyPqKey) {
+        let mut guard = self.0.write().unwrap_or_else(|p| p.into_inner());
+        if guard.reply_pq != reply_pq {
+            let mut ids = (**guard).clone();
+            ids.reply_pq = reply_pq;
+            *guard = std::sync::Arc::new(ids);
+        }
     }
 
     /// Record that `removed` left the holders and `added` joined them, the
