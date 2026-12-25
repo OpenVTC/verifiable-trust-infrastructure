@@ -39,16 +39,21 @@ pub(crate) fn acl_key(did: &str) -> String {
 }
 
 /// `entry` as a write of it stores it (`super::lineage`): with the id of the
-/// row it replaces (`prior`), or a fresh one, and a version above `prior`'s;
-/// and with its writer recorded by entry id wherever `delegated_by` names one.
+/// row it replaces (`prior`), or a fresh one, and a version above `prior`'s.
 ///
-/// - `delegated_by` as `prior` had it: the writer, and any suspension, are
-///   `prior`'s (an entry built afresh from a request carries neither).
-/// - `delegated_by` set to another subject: an administrator wrote the entry
-///   anew under its own authority (`granting::check_write` bounds the whole
-///   entry), so that subject's entry is its writer, and a suspension it stood
-///   under is ended — the entry has been written anew (VTI-ACL-077).
-/// - no `delegated_by`: no writer.
+/// The writer record and a suspension are `prior`'s, whatever the write
+/// carries (VTI-ACL-074: "An amendment by another writer MUST NOT change that
+/// record"). Only a transfer or a re-establishment changes them, and both
+/// write the row in their own batch, not through here. `delegated_by` may
+/// follow the latest writer; the record does not.
+///
+/// The writer is recorded when the entry is first written with
+/// administrative authority — a new entry, or one that held none (it then
+/// had nothing anybody wrote) — as the entry `delegated_by` names.
+///
+/// Refused when `prior` lapsed at its expiry with something it wrote still
+/// standing on it and this write would renew it: the lapse is a departure
+/// (VTI-ACL-074), carried out first ([`super::departure::lapse_if_due`]).
 pub(crate) async fn stamp(
     ks: &KeyspaceHandle,
     entry: &VtcAclEntry,
@@ -66,35 +71,36 @@ pub(crate) async fn stamp(
     if out.lineage.version <= floor {
         out.lineage.version = floor + 1;
     }
-    match (out.delegated_by.clone(), prior) {
-        (None, _) => {
-            out.lineage.writer_entry = None;
+    let now = vti_common::auth::session::now_epoch();
+    if let Some(p) = prior
+        && p.is_expired(now)
+        && !out.is_expired(now)
+        && !super::departure::dependants_of(ks, p, &[])
+            .await?
+            .is_empty()
+    {
+        return Err(AppError::Conflict(format!(
+            "{}'s entry lapsed at its expiry with entries, appointments or bindings it wrote \
+             still standing on it; the lapse is a departure (VTI-ACL-074) and is carried out \
+             before the entry is renewed — nothing was written, retry",
+            p.did
+        )));
+    }
+    match prior {
+        Some(p) if p.admin.is_administrator() => {
+            out.lineage.writer_entry = p.lineage.writer_entry.clone();
+            out.lineage.suspension = p.lineage.suspension.clone();
         }
-        (Some(d), Some(p)) if p.delegated_by.as_deref() == Some(d.as_str()) => {
-            if out.lineage.writer_entry.is_none() {
-                out.lineage.writer_entry = p.lineage.writer_entry.clone();
-            }
-            if out.lineage.suspension.is_none() {
+        _ => {
+            if let Some(p) = prior {
                 out.lineage.suspension = p.lineage.suspension.clone();
             }
-        }
-        (Some(d), _) => {
-            let writer = if d == out.did {
-                None
-            } else {
-                super::departure::entry_id_of(ks, &d).await?
-            };
-            // The same writer under a new subject (a rotation re-pointing
-            // `delegated_by`) is no new write.
-            let same = writer.is_some() && prior.is_some_and(|p| p.lineage.writer_entry == writer);
-            if same {
-                if out.lineage.suspension.is_none() {
-                    out.lineage.suspension = prior.and_then(|p| p.lineage.suspension.clone());
+            out.lineage.writer_entry = match out.delegated_by.as_deref() {
+                Some(d) if d != out.did && out.admin.is_administrator() => {
+                    super::departure::entry_id_of(ks, d).await?
                 }
-            } else {
-                out.lineage.suspension = None;
-            }
-            out.lineage.writer_entry = writer;
+                _ => None,
+            };
         }
     }
     Ok(out)

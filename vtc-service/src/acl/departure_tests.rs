@@ -432,3 +432,96 @@ async fn vti_acl_078_a_withdrawal_cascades() {
     assert_eq!(s.cause, SuspensionCause::Withdrawn);
     assert_eq!(s.departed, D);
 }
+
+/// VTI-ACL-074: "An amendment by another writer MUST NOT change that record."
+/// Another administrator's write moves `delegated_by` but not the writer.
+#[tokio::test]
+async fn vti_acl_074_another_writers_amendment_keeps_the_writer_record() {
+    let (ks, _d) = seeded().await;
+    let a_id = read(&ks, A).await.lineage.entry_id;
+    let mut d = read(&ks, D).await;
+    d.delegated_by = Some(B.into());
+    d.lineage.writer_entry = read(&ks, B).await.lineage.entry_id;
+    d.label = Some("amended by B".into());
+    put(&ks, &d).await;
+    let d = read(&ks, D).await;
+    assert_eq!(d.delegated_by.as_deref(), Some(B));
+    assert_eq!(d.lineage.writer_entry, a_id, "the record is A's");
+    // So A's departure still reaches it.
+    let out = depart_if_unchanged(
+        &ks,
+        &[],
+        Departure::new(A, bytes(&ks, A).await, DepartureKind::Removal, B),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out.len(), 1);
+}
+
+/// A write never lifts a suspension: only a re-establishment does
+/// (VTI-ACL-077).
+#[tokio::test]
+async fn vti_acl_077_a_write_keeps_a_suspension() {
+    let (ks, _d) = seeded().await;
+    depart_if_unchanged(
+        &ks,
+        &[],
+        Departure::new(A, bytes(&ks, A).await, DepartureKind::Removal, B),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut d = read(&ks, D).await;
+    d.lineage.suspension = None;
+    d.delegated_by = Some(B.into());
+    put(&ks, &d).await;
+    let d = read(&ks, D).await;
+    assert!(d.lineage.suspension.is_some());
+    assert!(!d.is_administrator());
+}
+
+/// VTI-ACL-074: a lapse is a departure, so renewing a lapsed writer does not
+/// revive what it wrote. The store refuses the renewal while the lapse is not
+/// carried out; once it is, the renewal lands and the dependants stay
+/// suspended.
+#[tokio::test]
+async fn vti_acl_074_a_renewal_after_lapse_does_not_revive_dependants() {
+    let (ks, _d) = seeded().await;
+    let mut a = read(&ks, A).await;
+    a.expires_at = Some(1);
+    put(&ks, &a).await;
+    let mut renewed = read(&ks, A).await;
+    renewed.expires_at = None;
+    let refused = store_acl_entry(&ks, &renewed).await;
+    assert!(matches!(refused, Err(AppError::Conflict(_))), "{refused:?}");
+    assert!(read(&ks, A).await.is_expired(now_epoch()));
+
+    depart_if_unchanged(
+        &ks,
+        &[],
+        Departure::new(A, bytes(&ks, A).await, DepartureKind::Lapse, "sweep"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    put(&ks, &renewed).await;
+    assert!(!read(&ks, A).await.is_expired(now_epoch()));
+    let d = read(&ks, D).await;
+    assert!(d.lineage.suspension.is_some(), "still suspended");
+    assert!(!d.is_administrator());
+}
+
+/// An entry holding no administrative authority is no dependant, and its
+/// writer's departure leaves its membership alone.
+#[tokio::test]
+async fn a_member_entry_without_authority_is_unaffected() {
+    let (ks, _d) = seeded().await;
+    let mut d = read(&ks, D).await;
+    d.admin = AdminAuthority::none();
+    put(&ks, &d).await;
+    crate::acl::delete_acl_entry(&ks, A).await.unwrap();
+    let d = read(&ks, D).await;
+    assert!(d.departure_refusal().is_none());
+    assert!(!d.confers_nothing_by_departure());
+}

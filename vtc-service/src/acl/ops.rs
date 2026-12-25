@@ -743,6 +743,19 @@ pub(crate) async fn plan_write(
 ) -> Result<GrantPlan, WriteError> {
     let now = now_epoch();
     next.role.refuse_unassignable()?;
+    // A suspended dependant of a departed writer is amended by nobody: only
+    // `acl/suspended/re-establish` lifts a suspension, with its eligibility
+    // check and its event (VTI-ACL-077). The `acl/*` 0.2 tasks declare no
+    // code for it, so it answers as a conflict.
+    if let Some(prev) = existing.as_ref()
+        && let Some(s) = &prev.lineage.suspension
+    {
+        return Err(AppError::Conflict(format!(
+            "entrySuspended: {}. A suspended entry cannot be amended",
+            s.message(&prev.did)
+        ))
+        .into());
+    }
     // VTI-ACL-052 / VTI-OPS-050, before anything that would leak whether the
     // caller's own entry is coverable.
     if next.did == actor_did {
@@ -938,6 +951,11 @@ pub(crate) async fn commit_grant(
         granter,
         ..
     } = plan;
+    // A write renewing an entry past its expiry carries out its lapse first
+    // (VTI-ACL-074); the store refuses the renewal otherwise.
+    if prior.as_ref().is_some_and(|p| p.is_expired(now_epoch())) {
+        crate::acl::departure::lapse_if_due(state, &entry.did).await?;
+    }
     // Taking `vtc.roles.assign` away is attrition like any removal, checked and
     // written under the same admin-set lock (VTI-APV-009).
     let custom_role = match entry.admin.admin_role.as_ref() {

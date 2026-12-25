@@ -387,8 +387,11 @@ async fn dependant_rows(
         if entry.did == did {
             continue;
         }
-        let is_entry =
-            entry.lineage.writer_entry.as_deref() == Some(id) && entry.lineage.suspension.is_none();
+        // An entry holding no administrative authority has nothing anybody
+        // wrote: its membership is the member's own.
+        let is_entry = entry.lineage.writer_entry.as_deref() == Some(id)
+            && entry.lineage.suspension.is_none()
+            && entry.admin.is_administrator();
         let grants: Vec<usize> = entry
             .resource_grants
             .iter()
@@ -1144,8 +1147,17 @@ pub async fn assign_entry_ids(ks: &KeyspaceHandle) -> Result<usize, AppError> {
                 touched = true;
             }
         }
-        if touched && super::storage::replace_acl_entry_if_unchanged(ks, raw, &e, None).await? {
-            changed += 1;
+        // Written here, not through the store's stamp, which keeps a writer
+        // record as it was (VTI-ACL-074): this records the writer of a row
+        // from before writers were recorded.
+        if touched {
+            e.lineage.version = e.lineage.version.saturating_add(1);
+            let mut batch = Batch::new();
+            batch.require_unchanged(acl_key(&e.did), raw);
+            batch.insert(acl_key(&e.did), &e)?;
+            if ks.apply_batch(batch).await?.is_applied() {
+                changed += 1;
+            }
         }
     }
     if changed > 0 {
@@ -1187,6 +1199,42 @@ pub async fn remove_offline(
     }
     Err(AppError::Conflict(format!(
         "ACL entry for {did} kept changing while it was being removed"
+    )))
+}
+
+/// Carry out the lapse of `did`'s entry now if it is past its expiry with a
+/// dependant still standing on it — before a write renews it, so a renewal
+/// never revives what the lapse departed from (VTI-ACL-074). The store refuses
+/// such a renewal until this has run ([`super::storage::stamp`]).
+pub async fn lapse_if_due(state: &AppState, did: &str) -> Result<(), AppError> {
+    let now = now_epoch();
+    for _ in 0..8 {
+        let Some(raw) = state.acl_ks.get_raw(acl_key(did).as_bytes()).await? else {
+            return Ok(());
+        };
+        let Ok(e) = decode(&raw) else {
+            return Ok(());
+        };
+        if !e.is_expired(now) {
+            return Ok(());
+        }
+        let infos = binding_infos(state).await?;
+        if dependants_of(&state.acl_ks, &e, &infos).await?.is_empty() {
+            return Ok(());
+        }
+        if depart(
+            state,
+            Departure::new(did, raw, DepartureKind::Lapse, "vtc:lapse-before-renewal"),
+        )
+        .await?
+        .is_some()
+        {
+            return Ok(());
+        }
+    }
+    Err(AppError::Conflict(format!(
+        "the lapse of {did}'s entry could not be carried out — its rows kept changing; \
+         nothing was written, retry"
     )))
 }
 

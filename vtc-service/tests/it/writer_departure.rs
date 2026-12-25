@@ -303,7 +303,12 @@ async fn vti_acl_074_a_lapse_suspends_and_an_unclaimed_dependant_is_withdrawn() 
     // Its deadline passes with nobody re-establishing it.
     let mut d = d;
     d.lineage.suspension.as_mut().unwrap().withdraw_after = 1;
-    store_acl_entry(&state.acl_ks, &d).await.unwrap();
+    // Straight to the row: the store keeps a suspension as it was.
+    state
+        .acl_ks
+        .insert(format!("acl:{}", fix.d.did), &d)
+        .await
+        .unwrap();
     let swept = vtc_service::acl::suspended::sweep(state).await.unwrap();
     assert_eq!(swept.withdrawn, 1);
     assert!(
@@ -316,4 +321,106 @@ async fn vti_acl_074_a_lapse_suspends_and_an_unclaimed_dependant_is_withdrawn() 
             .iter()
             .any(|r| r.event == "withdraw"),
     );
+}
+
+const UPDATE: &str = "https://trusttasks.org/spec/acl/update/0.2";
+
+/// VTI-ACL-074: "An amendment by another writer MUST NOT change that record."
+/// `r` amends `d`; `d`'s writer is still `a`, so `a`'s departure reaches it.
+#[tokio::test]
+async fn vti_acl_074_an_amendment_by_another_admin_keeps_the_writer() {
+    let mut fix = fixture().await;
+    let a_id = entry(&fix, &fix.a.did).await.unwrap().lineage.entry_id;
+    let d_did = fix.d.did.clone();
+    let (status, reply) = as_r(
+        &mut fix,
+        UPDATE,
+        json!({ "subject": d_did, "label": "renamed by r" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let d = entry(&fix, &fix.d.did).await.unwrap();
+    assert_eq!(d.label.as_deref(), Some("renamed by r"));
+    assert_eq!(d.lineage.writer_entry, a_id, "still a's");
+
+    let payload = revoke_a(&fix, Some(json!({ "kind": "suspend" })));
+    let (status, reply) = as_r(&mut fix, REVOKE_V0_4, payload).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(
+        entry(&fix, &fix.d.did)
+            .await
+            .unwrap()
+            .lineage
+            .suspension
+            .is_some()
+    );
+}
+
+/// VTI-ACL-077: only a re-establishment lifts a suspension. An update of a
+/// suspended entry is refused (`entrySuspended`, a conflict: `acl/update/0.2`
+/// declares no code for it) and the entry stays suspended.
+#[tokio::test]
+async fn vti_acl_077_updating_a_suspended_entry_is_refused() {
+    let mut fix = fixture().await;
+    let payload = revoke_a(&fix, Some(json!({ "kind": "suspend" })));
+    let (status, reply) = as_r(&mut fix, REVOKE_V0_4, payload).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let before = entry(&fix, &fix.d.did).await.unwrap();
+    let d_did = fix.d.did.clone();
+    let (status, reply) = as_r(
+        &mut fix,
+        UPDATE,
+        json!({ "subject": d_did, "label": "lift it" }),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{reply}");
+    assert!(reply.to_string().contains("entrySuspended"), "{reply}");
+    let after = entry(&fix, &fix.d.did).await.unwrap();
+    assert!(after.lineage.suspension.is_some());
+    assert_eq!(after.label, before.label);
+    assert!(!after.is_administrator());
+}
+
+/// VTI-ACL-074: a lapse at `expiresAt` is a departure, so renewing the lapsed
+/// writer before the sweep has run carries out the lapse first — `d` is
+/// suspended (`expired`) and stays so once `a` is renewed.
+#[tokio::test]
+async fn vti_acl_074_renewing_a_lapsed_writer_does_not_revive_its_dependants() {
+    let mut fix = fixture().await;
+    let state = &fix.vtc.state;
+    let mut a = entry(&fix, &fix.a.did).await.unwrap();
+    a.expires_at = Some(1);
+    store_acl_entry(&state.acl_ks, &a).await.unwrap();
+    // A third administrator to approve the renewal.
+    let c = Party::new();
+    let mut ce = VtcAclEntry::new(
+        c.did.clone(),
+        VtcRole::Admin,
+        AdminAuthority::community_admin(),
+        "did:key:vtc-install",
+    );
+    ce.created_at = 0;
+    store_acl_entry(&state.acl_ks, &ce).await.unwrap();
+
+    let doc = signed(
+        &fix.r,
+        UPDATE,
+        json!({ "subject": fix.a.did, "expiresAt": null }),
+    )
+    .await;
+    let (status, reply) = fix
+        .gesturer
+        .send_through(&fix.vtc, &fix.r, &[&c], &doc)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let a = entry(&fix, &fix.a.did).await.unwrap();
+    assert_eq!(a.expires_at, None, "renewed");
+    let d = entry(&fix, &fix.d.did).await.unwrap();
+    let s = d
+        .lineage
+        .suspension
+        .clone()
+        .expect("the lapse was carried out first");
+    assert_eq!(s.cause.as_str(), "expired");
+    assert!(!d.is_administrator());
 }

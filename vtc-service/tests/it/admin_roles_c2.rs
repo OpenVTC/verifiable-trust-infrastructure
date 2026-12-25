@@ -620,7 +620,11 @@ async fn vti_acl_078_an_unclaimed_grantee_of_a_lapsed_granter_is_withdrawn() {
         .as_mut()
         .expect("suspended")
         .withdraw_after = 1;
-    store_acl_entry(&fix.vtc.state.acl_ks, &s_row)
+    // Straight to the row: the store keeps a suspension as it was.
+    fix.vtc
+        .state
+        .acl_ks
+        .insert(format!("acl:{}", s.did), &s_row)
         .await
         .unwrap();
     let swept = vtc_service::acl::suspended::sweep(&fix.vtc.state)

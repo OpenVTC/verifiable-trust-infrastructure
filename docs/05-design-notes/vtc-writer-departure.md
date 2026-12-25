@@ -21,7 +21,7 @@ re-establish), `trust_tasks/acl_departure_tasks.rs` (the tasks).
 |---|---|---|
 | `entryId` | ACL entry | Minted at the first write, kept across rewrites and rotations (`acl/swap-key`, a member's key rotation). |
 | `version` | ACL entry | Counts up on every write; `acl/suspended/re-establish`'s `expectedVersion`. |
-| `writerEntry` | ACL entry | The `entryId` of the administrator the entry is delegated from (`delegated_by`). |
+| `writerEntry` | ACL entry | The `entryId` of the administrator the entry was first written under; stable until a transfer or re-establishment (below). |
 | `delegatorEntry` | resource grant, group grant row | The `entryId` of the appointer, granter or binder. |
 | `dependantSuspension` | ACL entry, resource grant | `{departed, departedEntry, cause, suspendedAt, withdrawAfter}` while suspended. |
 | `acl-binder:<group>:<binding>` | ACL keyspace | A group binding's binder, once a departure or re-establishment has touched it: who it now stands on, and whether it is suspended or withdrawn. |
@@ -36,22 +36,47 @@ without one and is unaffected.
 
 ### Who the writer is
 
-The VTC's entries record their writer as `delegated_by`, and every write
-re-judges the whole entry against the writer's authority
-(`granting::check_write`). The recorded writer follows `delegated_by`:
+The writer is recorded when an entry is first written with administrative
+authority — created, or granted authority while it held none — as the entry
+of the administrator `delegated_by` names. After that the record is stable
+(VTI-ACL-074: "An amendment by another writer MUST NOT change that record;
+only a transfer does"):
 
-- a write that keeps `delegated_by` keeps the writer (and any suspension);
-- a write under another administrator's authority makes that administrator
-  the writer, and ends a suspension — the entry has been written anew;
-- a rotation that re-points `delegated_by` to the same writer's new subject
-  keeps both.
+- every write through the store (`storage::stamp`) carries the stored writer
+  record and suspension over, whatever the write itself carries;
+- only a transfer (a departure's batch) and a re-establishment change them,
+  and both write the row in their own batch;
+- `delegated_by` goes on following the latest administrator to write the
+  entry, because the VTC re-judges each write against that administrator's
+  authority (`granting::check_write`, the delegation review). Departure, the
+  read-time check and the confers-nothing gate use the stable record, never
+  `delegated_by`.
 
-VTI-ACL-074 says "An amendment by another writer MUST NOT change that
-record; only a transfer does." The VTC does not follow that sentence: its
-writes re-delegate (`delegated_by` has meant "the granter it is bounded by"
-since the delegation review, vtc-admin-roles.md §6.3), and keeping the first
-writer would leave an entry standing on an administrator whose authority no
-longer bounds it.
+So another administrator's amendment of an entry leaves the entry depending
+on its first writer, and that writer's departure still reaches it.
+
+An entry holding no administrative authority has nothing anybody wrote — its
+membership is the member's own — so it is not a dependant, and a departed
+writer does not stop it signing in or holding its own appointments.
+
+### A suspended entry is not amended
+
+`acl/grant/0.2` and `acl/update/0.2` refuse to amend a suspended entry. The
+0.2 tasks declare no code for it, so the refusal is a conflict whose message
+begins `entrySuspended` (the VTA's `acl/update/0.6` declares one). Only
+`acl/suspended/re-establish/0.1` lifts a suspension, with its eligibility
+check and its event row. Removing the entry (`acl/revoke`) is still allowed.
+
+### Renewal after a lapse
+
+A lapse at `expiresAt` is a departure whether or not the sweep has run. A
+write that renews an entry past its expiry (`acl/update` extending
+`expiresAt`, an invitation claimed late) first carries out the lapse
+(`departure::lapse_if_due`), suspending every dependant `expired`; the
+renewal does not revive them. The store refuses any renewal of a lapsed
+entry that still has a dependant standing on it (`storage::stamp`), so a
+path that does not carry out the lapse itself fails closed until the sweep
+has.
 
 ## Departure paths
 
@@ -120,7 +145,10 @@ not departed.
 VTI-VTC-055: an appointer that keeps its entry but no longer holds the
 covering capability puts the appointment under review (`appointment::sweep`,
 unchanged), and **while under review it confers nothing**. It is withdrawn
-at the review's deadline unless re-adopted. An appointer that departed is the
+at the review's deadline unless re-adopted. Re-affirming it is that
+re-adoption, and records the re-affirming appointer as its `delegatorEntry`
+— the one change to the record outside a departure's transfer and
+`acl/suspended/re-establish`. An appointer that departed is the
 departure's to handle, not the review's: the review skips suspended
 appointments and those whose recorded appointer has departed. The same holds
 for the delegation review of entries (`delegation::sweep`,

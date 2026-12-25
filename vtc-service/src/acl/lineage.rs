@@ -10,13 +10,13 @@
 //! So a subject removed and enrolled again is a new writer, and nothing it wrote
 //! before is taken for its own.
 //!
-//! The writer recorded is the entry's **delegator**: the administrator whose
-//! authority it was written under, as `delegated_by` names it (`acl/_shared/0.2`
-//! `delegatedBy`). A community records an amendment by another administrator as
-//! a new delegation — the amender is bounded by the whole resulting entry, as a
-//! writer of it is (`granting::check_write`) — so the record follows
-//! `delegated_by` wherever it is set.
-
+//! The writer recorded is the administrator the entry was first written under
+//! with administrative authority, as `delegated_by` named it then. It is stable
+//! (VTI-ACL-074: "An amendment by another writer MUST NOT change that record"):
+//! the store carries it over on every write (`storage::stamp`), and only a
+//! transfer or a re-establishment changes it. `delegated_by` goes on following
+//! the latest administrator to write the entry, for the re-judging of each
+//! write against that administrator's authority (`granting::check_write`).
 use serde::{Deserialize, Serialize};
 
 pub use vti_common::acl::{REVIEW_PERIOD_SECS, SuspensionCause, withdraw_after};

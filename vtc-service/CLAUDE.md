@@ -1030,8 +1030,11 @@ When adding a flow, add it here and a line to the root index.
   link proof from the new key, audited before the atomic move, delegations
   re-pointed.
 - **Writer departure** (VTI-ACL-074 – 079, VTI-VTC-055): every entry has an
-  `entryId`; its writer (`writerEntry`, following `delegated_by`) and each
-  appointment's or grant's appointer (`delegatorEntry`) are recorded by id.
+  `entryId`; its writer (`writerEntry`) and each appointment's or grant's
+  appointer (`delegatorEntry`) are recorded by id, and stay as recorded:
+  `storage::stamp` carries them (and a suspension) over on every write; only
+  a transfer or re-establishment changes them. A suspended entry is not
+  amended, and a renewal of a lapsed entry carries out the lapse first.
   Every path that removes an ACL entry goes through `acl::departure`
   (`depart`, or `remove_offline` without a daemon), which transfers or
   suspends the dependants in the **same batch** — never a bare delete of an

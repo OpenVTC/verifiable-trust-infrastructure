@@ -191,7 +191,7 @@ impl VtcAclEntry {
     /// (phase C3, **VTI-VTC-020**).
     pub fn can(&self, cap: Capability, resource: Option<&ResourceQualifier>) -> bool {
         self.suspension.is_none()
-            && self.lineage.confers()
+            && self.lineage_confers()
             && !self.is_expired(vti_common::auth::session::now_epoch())
             && (self.admin.can(cap, resource)
                 || self.resource_grant_confers(cap, resource)
@@ -246,7 +246,7 @@ impl VtcAclEntry {
     pub fn can_any(&self, cap: Capability) -> bool {
         let now = SystemTime::now();
         self.suspension.is_none()
-            && self.lineage.confers()
+            && self.lineage_confers()
             && !self.is_expired(vti_common::auth::session::now_epoch())
             && (self.admin.can_any(cap)
                 || super::group_grant::effective(&self.admin, &self.group_grants)
@@ -267,7 +267,7 @@ impl VtcAclEntry {
     /// (**VTI-ACL-040**)? Independent of what it may do.
     pub fn can_approve(&self, wanted: &CapRef) -> bool {
         self.suspension.is_none()
-            && self.lineage.confers()
+            && self.lineage_confers()
             && !self.is_expired(vti_common::auth::session::now_epoch())
             && self.admin.can_approve(wanted)
     }
@@ -286,7 +286,7 @@ impl VtcAclEntry {
     /// confers nothing at all (VTI-ACL-075).
     pub fn is_administrator(&self) -> bool {
         !self.is_expired(vti_common::auth::session::now_epoch())
-            && self.lineage.confers()
+            && self.lineage_confers()
             && self.admin.is_administrator()
     }
 
@@ -294,11 +294,21 @@ impl VtcAclEntry {
     /// writer, or stands on a writer that has departed unswept — and so
     /// confers nothing (VTI-ACL-075).
     pub fn confers_nothing_by_departure(&self) -> bool {
-        !self.lineage.confers()
+        !self.lineage_confers()
+    }
+
+    /// Whether the entry's writer stands behind it (VTI-ACL-075). An entry
+    /// holding no administrative authority has nothing anybody wrote — its
+    /// membership is the member's own — and is unaffected.
+    fn lineage_confers(&self) -> bool {
+        !self.admin.is_administrator() || self.lineage.confers()
     }
 
     /// The refusal of an entry that confers nothing by departure.
     pub fn departure_refusal(&self) -> Option<AppError> {
+        if self.lineage_confers() {
+            return None;
+        }
         if let Some(s) = &self.lineage.suspension {
             return Some(AppError::Forbidden(s.message(&self.did)));
         }
@@ -329,7 +339,7 @@ impl VtcAclEntry {
     /// included as `cap/grade@resource` so a display never reads one as the
     /// capability in full.
     pub fn capability_list(&self) -> Vec<String> {
-        if !self.lineage.confers() {
+        if !self.lineage_confers() {
             return Vec::new();
         }
         let mut out: Vec<String> = if self.admin.act.is_all() {

@@ -854,6 +854,11 @@ member's entry loses its administrative authority and anything else is
 removed — and what *that* entry wrote is suspended in turn. Each transfer,
 suspension, re-establishment and withdrawal is audited (`AclDependant`).
 
+What an administrator wrote keeps depending on it when someone else amends
+it later, and a suspended entry cannot be amended — only re-established.
+Renewing an administrator whose entry has already lapsed does not bring back
+what it wrote: those stay suspended until someone re-establishes them.
+
 An appointment whose appointer keeps its entry but loses the covering
 capability is put under review instead (VTI-VTC-055): it confers nothing
 while under review, and is withdrawn at the deadline unless another
