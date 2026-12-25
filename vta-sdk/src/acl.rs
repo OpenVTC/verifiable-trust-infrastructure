@@ -294,7 +294,11 @@ pub const ATTESTATION_GRANT_FIX_NAMED: &str = "(This refusal names the write tha
 /// `additive: true` on the AclEntry 0.2 wire. Mirrors
 /// `vti_common::acl::ADDITIVE_CAPABILITIES`; a `vti-common` test pins the two
 /// equal.
-pub const ADDITIVE_CAPABILITIES: &[&str] = &["persona-holder", "context-create"];
+pub const ADDITIVE_CAPABILITIES: &[&str] = &[
+    "persona-holder",
+    "context-create",
+    "context-secrets-release",
+];
 
 /// The capability **ceiling** each VTA role carries, as kebab-case names —
 /// mirrors `vti_common::acl::derived_capabilities_for_role`, pinned equal by a

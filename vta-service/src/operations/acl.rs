@@ -179,32 +179,40 @@ pub fn validate_presentation_lifetime(secs: Option<u64>) -> Result<(), AppError>
     }
 }
 
-/// Refuse a wire `stepUp.require` value.
+/// Parse a wire `stepUp.require` value for a write (create or update).
 ///
-/// This used to parse `self` / `delegated` into a per-entry override that
-/// raised the system floor for that subject. The floors are retired, so there
-/// is nothing left to raise: an accepted override would be stored, echoed back
-/// on every read, and consulted by nothing.
+/// An entry may carry a step-up requirement (VTI-ACL-002) and a node applies
+/// it (VTI-CTX-036; `trust_tasks::entry_step_up`). This VTA satisfies one mode:
 ///
-/// Accepting it would be worse than refusing it. An operator who runs
-/// `pnm acl update --step-up-require delegated` and sees it come back in the
-/// entry has been told the subject is gated. Nothing would gate them. Absence
-/// of a signal is recoverable; a false one is not — so a caller that asks for
-/// the override is told plainly that it no longer does anything, and where the
-/// requirement now belongs.
+/// - `self` — the subject re-authenticates its own session (VTI-APV-003) for a
+///   bounded window before it acts. Accepted and stored.
+/// - `none`, empty, or absent — no requirement. `None`: on an update the
+///   caller maps this to clearing the field.
+/// - `delegated`, `delegated-any` — a third party ratifies the subject's
+///   elevation, which VTI-APV-005 forbids. Refused on every write, with the
+///   rule that replaces them: a stored one would be refused on every request
+///   (`entry_step_up::check`), so accepting it would lock the subject out.
+/// - anything else — not a mode; refused.
 ///
-/// `None`/empty is still fine: that is the overwhelmingly common case (no
-/// override requested), and refusing it would break every unrelated ACL write.
+/// History: the override used to raise an `[auth.step_up]` floor; #914
+/// retired the floors and every write was refused until the requirement was
+/// enforced on its own again (#3504).
 pub fn parse_step_up_require(s: Option<&str>) -> Result<Option<StepUpMode>, AppError> {
     match s.map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(other) => Err(AppError::Validation(format!(
-            "stepUp.require ('{other}') is no longer honoured and this VTA will not \
-             store it — a per-entry override raised an `[auth.step_up]` floor, and \
-             the floors have been retired. Gating is expressed as a rule: \
-             `pnm approvals require <task-uri> --reauth` (or `--consent`), which \
+        None | Some("" | "none") => Ok(None),
+        Some("self") => Ok(Some(StepUpMode::SelfApprove)),
+        Some(other @ ("delegated" | "delegated-any")) => Err(AppError::Validation(format!(
+            "stepUp.require ('{other}') is not accepted on a new write: this VTA will \
+             not store a step-up another party ratifies (VTI-APV-005). Gating on \
+             another party's approval is expressed as a rule: \
+             `pnm approvals require <task-uri> --consent` (or `--reauth`), which \
              `pnm approvals list` can show you. Re-send this request without the \
-             field."
+             field, or with `self` to require the subject's own re-authentication."
+        ))),
+        Some(other) => Err(AppError::Validation(format!(
+            "stepUp.require ('{other}') is not a step-up mode: use `self` to require the \
+             subject's own re-authentication, or `none` (or an empty value) for no \
+             requirement"
         ))),
     }
 }
@@ -230,6 +238,23 @@ pub(crate) fn acl_entry_can_confer(entry: &AclEntry, ctx: &str) -> bool {
     claims.role == Role::Admin && claims.has_context_access(ctx)
 }
 
+/// Whether this ACL entry holds approve authority covering `reach`
+/// (VTI-APV-006): for a reach of every context, approve scope `all`; otherwise
+/// authority over each context it names, as [`acl_entry_can_confer`] decides
+/// it.
+pub(crate) fn acl_entry_can_approve(
+    entry: &AclEntry,
+    reach: &vti_common::task_consent::ApprovalReach,
+) -> bool {
+    if reach.all || reach.contexts.is_empty() {
+        return entry.approve_scope == ApproveScope::All;
+    }
+    reach
+        .contexts
+        .iter()
+        .all(|c| acl_entry_can_confer(entry, c))
+}
+
 /// Build an [`ApproveScope`] from the two wire fields. `all` wins over an
 /// explicit context list; both absent ⇒ [`ApproveScope::None`] (confers
 /// nothing, the default).
@@ -243,17 +268,18 @@ pub fn approve_scope_from_wire(all: bool, contexts: Vec<String>) -> ApproveScope
     }
 }
 
-/// Render a stored [`StepUpMode`] override as its wire token for echo in
-/// responses (`self` / `delegated`).
-fn step_up_require_to_wire(m: Option<StepUpMode>) -> Option<String> {
-    m.map(|m| {
+/// Render a stored [`StepUpMode`] requirement as its wire token for echo in
+/// responses (`self` / `delegated` / `delegated-any`). A stored
+/// [`StepUpMode::None`] is no requirement, and renders as absent.
+pub(crate) fn step_up_require_to_wire(m: Option<StepUpMode>) -> Option<String> {
+    m.and_then(|m| {
         match m {
-            StepUpMode::SelfApprove => "self",
-            StepUpMode::Delegated => "delegated",
-            StepUpMode::DelegatedAny => "delegated-any",
-            StepUpMode::None => "none",
+            StepUpMode::SelfApprove => Some("self"),
+            StepUpMode::Delegated => Some("delegated"),
+            StepUpMode::DelegatedAny => Some("delegated-any"),
+            StepUpMode::None => None,
         }
-        .to_string()
+        .map(str::to_string)
     })
 }
 
@@ -432,6 +458,81 @@ fn not_covered(did: &str, verb: &str) -> AppError {
     ))
 }
 
+/// Refuse a create or modify of another subject's entry by a caller whose own
+/// stored entry still carries a bootstrap claim deadline (VTI-ACL-053): until
+/// the caller rotates with `acl/swap-key` (VTI-CLT-025), which clears it,
+/// authority it writes could outlive its claim window. Evaluated against the
+/// stored entry, never a credential summarising it. The offline CLI principal
+/// has no stored entry and no claim window.
+fn refuse_unclaimed_writer(
+    auth: &AuthClaims,
+    caller: &AclEntry,
+    subject: &str,
+) -> Result<(), AppError> {
+    if caller.is_unclaimed() && subject != auth.did {
+        return Err(writer_unclaimed(auth));
+    }
+    Ok(())
+}
+
+/// The `writerUnclaimed` refusal (VTI-ACL-053, VTI-CLT-014).
+fn writer_unclaimed(auth: &AuthClaims) -> AppError {
+    AppError::Forbidden(format!(
+        "writerUnclaimed: your entry ({}) is a bootstrap entry not yet claimed — rotate it \
+         onto a key you minted with acl/swap-key first; until then it writes, revokes or \
+         removes no entry of another subject and ends no other subject's sessions \
+         (VTI-ACL-053, VTI-CLT-014)",
+        auth.did
+    ))
+}
+
+/// Refuse an access-control write by an unclaimed caller (one whose entry
+/// still carries `claimBy`) that reaches any subject but itself: revoking or
+/// removing entries, ending sessions, deleting a context's entries. A
+/// bootstrap credential must not remove the node's other administrators
+/// before it is claimed (VTI-ACL-053, VTI-CLT-014). The local CLI principal
+/// has no entry and is never unclaimed; a caller with no entry is refused by
+/// the write's own checks.
+pub(crate) async fn refuse_if_unclaimed_for_others<'a>(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    subjects: impl IntoIterator<Item = &'a str>,
+) -> Result<(), AppError> {
+    if auth.is_local_cli_principal() || !subjects.into_iter().any(|s| s != auth.did) {
+        return Ok(());
+    }
+    match get_acl_entry(acl_ks, &auth.did).await? {
+        Some(me) if me.is_unclaimed() => Err(writer_unclaimed(auth)),
+        _ => Ok(()),
+    }
+}
+
+/// Check a bootstrap claim deadline before it is written (VTI-CLT-014): in the
+/// future, so the entry is not born lapsed, and earlier than the entry's
+/// expiry where it has one, so the claim window sits inside the grant's life.
+pub fn validate_claim_by(
+    claim_by: Option<u64>,
+    expires_at: Option<u64>,
+    now: u64,
+) -> Result<(), AppError> {
+    let Some(claim_by) = claim_by else {
+        return Ok(());
+    };
+    if claim_by <= now {
+        return Err(AppError::Validation(format!(
+            "claimBy ({claim_by}) is not in the future; an entry whose claim window has already              closed would confer nothing (VTI-CLT-014)"
+        )));
+    }
+    if let Some(expires_at) = expires_at
+        && claim_by >= expires_at
+    {
+        return Err(AppError::Validation(format!(
+            "claimBy ({claim_by}) must be earlier than expiresAt ({expires_at}): the claim              window is the start of the grant's life, not past its end (VTI-CLT-014)"
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse an entry that would hold authority its writer does not (VTI-ACL-053,
 /// the general form of VTI-ACL-042 and VTI-ACL-071).
 ///
@@ -474,6 +575,18 @@ pub(crate) fn validate_purposes_within_caller(
         "{PURPOSE_OUTSIDE_CALLER}: {beyond:?} — an entry you write may state only purposes your \
          own entry grants, and `any` never grants modelTraining (VTI-ACL-107)"
     )))
+}
+
+/// How strict an entry's step-up requirement is, for the VTI-ACL-053
+/// comparison. Absent and `none` require nothing; then, least to most strict,
+/// `self` < `delegated-any` < `delegated` (the order [`StepUpMode`] documents).
+fn step_up_strictness(m: Option<StepUpMode>) -> u8 {
+    match m {
+        None | Some(StepUpMode::None) => 0,
+        Some(StepUpMode::SelfApprove) => 1,
+        Some(StepUpMode::DelegatedAny) => 2,
+        Some(StepUpMode::Delegated) => 3,
+    }
 }
 
 fn validate_within_caller(
@@ -600,6 +713,18 @@ fn validate_within_caller(
         }
     }
 
+    // Where the caller's entry carries a step-up requirement, the entry it
+    // writes carries one at least as strict (VTI-ACL-053): otherwise a writer
+    // held to step-up could mint a second identifier that is not.
+    let mine = step_up_strictness(caller.step_up_require);
+    if mine > 0 && step_up_strictness(target.step_up_require) < mine {
+        return Err(AppError::Forbidden(format!(
+            "your entry requires step-up ({}), so an entry you write must require step-up at \
+             least as strict — you cannot write one that drops or weakens it (VTI-ACL-053)",
+            step_up_require_to_wire(caller.step_up_require).unwrap_or_default()
+        )));
+    }
+
     if let ApproveScope::Contexts(cs) = &target.approve_scope {
         // The caller as it acts now: the token's role and contexts, with the
         // row's approve scope.
@@ -622,101 +747,63 @@ fn validate_within_caller(
     Ok(())
 }
 
-/// Build the hand-off marker a create is asked to set (VTI-ACL-054).
-///
-/// The bound is the granter as it acts now: the token's role and contexts
-/// (so a consented delegation is honoured, as in [`validate_within_caller`]),
-/// and its stored entry's capability narrowing, key filter, approve scope and
-/// expiry.
-fn mint_handoff(
-    auth: &AuthClaims,
-    me: &AclEntry,
-    subject: &str,
-    expires_at: Option<u64>,
-) -> Result<vti_common::acl::HandOff, AppError> {
-    if subject == auth.did {
-        return Err(AppError::Forbidden(
-            "you cannot mark your own entry as a hand-off (VTI-ACL-054)".into(),
-        ));
-    }
-    if me.handoff.is_some() {
-        return Err(AppError::Forbidden(
-            "your own entry is a hand-off, so you cannot mark another one (VTI-ACL-054) — \
-             an administrator whose entry carries no marker must grant it"
-                .into(),
-        ));
-    }
-    if expires_at.is_none() {
-        return Err(AppError::Validation(
-            "a hand-off entry must carry an expiry (VTI-ACL-054), so an unused bootstrap \
-             grant lapses — give it one, e.g. `--expires 1h`"
-                .into(),
-        ));
-    }
-    Ok(vti_common::acl::HandOff {
-        granted_by: auth.did.clone(),
-        granted_at: now_epoch(),
-        bound: vti_common::acl::HandOffBound {
-            role: auth.role.clone(),
-            allowed_contexts: auth.allowed_contexts.clone(),
-            capabilities: me.capabilities.clone(),
-            approve_scope: me.approve_scope.clone(),
-            allowed_keys: me.allowed_keys.clone(),
-            expires_at: me.expires_at,
-        },
-    })
-}
-
-/// Whether `did`'s entry carries an unexercised hand-off marker. A hint for
-/// choosing a path only: [`exercise_handoff`] re-checks everything itself.
-pub async fn holds_handoff(acl_ks: &KeyspaceHandle, did: &str) -> Result<bool, AppError> {
-    Ok(get_acl_entry(acl_ks, did)
-        .await?
-        .is_some_and(|e| e.handoff.is_some()))
-}
-
-/// What a hand-off's successor asks to hold, before it is bounded.
+/// What the long-term administrator a node-side claim rotation moves an
+/// unclaimed bootstrap entry onto may hold: provision-integration's
+/// VTA-minted admin ([`rotate_claim_onto`]).
 #[derive(Debug, Clone)]
-pub struct HandOffSuccessor {
+pub struct ClaimSuccessor {
     pub did: String,
     pub role: Role,
     pub label: Option<String>,
     /// Empty is unrestricted for an admin, as everywhere else.
     pub allowed_contexts: Vec<String>,
-    /// Capability narrowing, and any additive capabilities to carry over from
-    /// the marked entry.
+    /// Capability narrowing, and any additive capabilities to keep from the
+    /// bootstrap entry.
     pub capabilities: Vec<Capability>,
 }
 
-/// Serialises hand-offs in this process. The store's compare-and-move is what
-/// makes a rollover exactly-once on the local backend; this also covers the
-/// vsock backend, whose move is not atomic across round-trips.
-static HANDOFF_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Whether `did`'s entry is an unclaimed bootstrap entry: it still carries a
+/// `claimBy` deadline (VTI-CLT-014). A hint for choosing a path only:
+/// [`rotate_claim_onto`] re-checks everything itself.
+pub async fn holds_claim_window(acl_ks: &KeyspaceHandle, did: &str) -> Result<bool, AppError> {
+    Ok(get_acl_entry(acl_ks, did)
+        .await?
+        .is_some_and(|e| e.is_unclaimed()))
+}
 
-/// Exercise the caller's hand-off marker: write one successor and remove the
-/// caller's entry, atomically (VTI-ACL-055 – VTI-ACL-057).
+/// Serialises claim rotations in this process. The store's compare-and-move
+/// is what makes one exactly-once on the local backend; this also covers the
+/// vsock backend, whose move is not atomic across round-trips.
+static CLAIM_ROTATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Move the caller's unclaimed bootstrap entry onto `successor` and clear its
+/// `claimBy`, in one atomic step: the node-side form of the rotation
+/// (VTI-CLT-025, VTI-CLT-029) for a provisioning whose long-term
+/// administrator the VTA minted and sealed to the client.
 ///
-/// The successor is bounded twice: by the marked entry itself, except for its
-/// expiry, and by the granter's authority recorded with the marker. It takes
-/// the granter's recorded expiry. The audit row is written before the commit,
-/// and a failure to write it aborts the rollover.
+/// It is the same entry under a new subject: role, expiry, key filter, room
+/// scope, approve scope, step-up, purposes, provenance and entry id are kept,
+/// so grants it wrote follow it (VTI-ACL-112). The one change it admits is a
+/// narrowing the provisioning asks for — the act scope to the provisioned
+/// context, a capability set without persona signing — checked here never to
+/// exceed the bootstrap entry on any axis. The caller must be the entry's own
+/// subject (VTI-CLT-030) and the entry live and unclaimed; the successor is
+/// never a DID document's key (VTI-KEY-021) nor a revoked subject
+/// (VTI-ACL-086). Replaces the withdrawn hand-off rollover (VTI-ACL-054 –
+/// 058): no successor ever outlives the bootstrap entry's own `expiresAt`.
 #[allow(clippy::too_many_arguments)]
-pub async fn exercise_handoff(
+pub async fn rotate_claim_onto(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     auth: &AuthClaims,
-    successor: HandOffSuccessor,
+    successor: ClaimSuccessor,
     channel: &str,
     context_id: Option<&str>,
 ) -> Result<CreateAclResultBody, AppError> {
-    let _serialised = HANDOFF_LOCK.lock().await;
-    let PreparedHandOff {
-        entry,
-        expected,
-        marker,
-    } = prepare_handoff(
+    let _serialised = CLAIM_ROTATION_LOCK.lock().await;
+    let (entry, expected) = prepare_claim_rotation(
         acl_ks,
         audit,
         keys_ks,
@@ -727,30 +814,22 @@ pub async fn exercise_handoff(
     )
     .await?;
 
-    // Durable record before the commit (VTI-ACL-057): no row, no rollover.
-    let detail = format!("hand-off granted by {}", marker.granted_by);
-    vta_audit::record_with_detail(
+    let outcome = audit_revoked_refusal(
         audit,
-        "acl.handoff",
+        "acl.swap",
         &auth.did,
-        Some(&entry.did),
-        "committing",
-        Some(channel),
-        context_id,
-        Some(&detail),
+        &entry.did,
+        channel,
+        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, expected, &entry).await,
     )
-    .await?;
-
-    let outcome =
-        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, expected, &entry).await;
+    .await;
     let refusal = match outcome {
         Ok(crate::store::MoveOutcome::Moved) => None,
         Ok(crate::store::MoveOutcome::SourceMissing) => Some(AppError::Conflict(
-            "the hand-off was exercised or revoked concurrently (VTI-ACL-056)".into(),
+            "the bootstrap entry was rotated or revoked concurrently".into(),
         )),
         Ok(crate::store::MoveOutcome::SourceChanged) => Some(AppError::Conflict(
-            "the hand-off entry changed while the rollover was prepared; retry (VTI-ACL-056)"
-                .into(),
+            "the bootstrap entry changed while the rotation was prepared; retry".into(),
         )),
         Ok(crate::store::MoveOutcome::TargetExists) => Some(AppError::Conflict(format!(
             "ACL entry already exists for DID: {}",
@@ -758,16 +837,18 @@ pub async fn exercise_handoff(
         ))),
         Err(e) => Some(e),
     };
+    let detail = "bootstrap entry claimed: rotated onto the administrator the provisioning \
+                  minted, claimBy cleared (VTI-CLT-025, VTI-CLT-029)";
     if let Some(e) = refusal {
         audit::record_with_detail_best_effort(
             audit,
-            "acl.handoff",
+            "acl.swap",
             &auth.did,
             Some(&entry.did),
             "failure",
             Some(channel),
             context_id,
-            Some(&detail),
+            Some(detail),
         )
         .await;
         return Err(e);
@@ -777,55 +858,46 @@ pub async fn exercise_handoff(
         channel,
         from = %auth.did,
         to = %entry.did,
-        granted_by = %marker.granted_by,
         expires_at = ?entry.expires_at,
-        "hand-off exercised; marked entry replaced by its successor (VTI-ACL-056)"
+        "bootstrap entry claimed onto its long-term administrator (VTI-CLT-029)"
     );
     audit!(
-        "acl.handoff",
+        "acl.swap",
         actor = &auth.did,
         resource = &entry.did,
         outcome = "success"
     );
     audit::record_with_detail_best_effort(
         audit,
-        "acl.handoff",
+        "acl.swap",
         &auth.did,
         Some(&entry.did),
         "success",
         Some(channel),
         context_id,
-        Some(&detail),
+        Some(detail),
     )
     .await;
     Ok(to_result_body(&entry))
 }
 
-/// A hand-off checked and ready to commit: the successor's entry, the marked
-/// entry's bytes as read and its marker.
-struct PreparedHandOff {
-    entry: AclEntry,
-    expected: Vec<u8>,
-    marker: vti_common::acl::HandOff,
-}
-
-/// Every check [`exercise_handoff`] makes, writing nothing: whether the
-/// caller's marker would admit `successor` now (VTI-ACL-055). For a caller
-/// that commits the hand-off later, after a remote effect it must not precede
-/// (R2.1) — provision-integration's key-role path, which hands off only once
-/// its answer is recorded. Not a reservation: [`exercise_handoff`] checks
+/// Every check [`rotate_claim_onto`] makes, writing nothing: whether the
+/// caller's bootstrap entry may be claimed onto `successor` now. For a caller
+/// that commits the rotation later, after a remote effect it must not precede
+/// (R2.1) — provision-integration's key-role path, which rotates only once its
+/// answer is recorded. Not a reservation: [`rotate_claim_onto`] checks
 /// everything again when it commits.
 #[allow(clippy::too_many_arguments)]
-pub async fn check_handoff(
+pub async fn check_claim_rotation(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     auth: &AuthClaims,
-    successor: &HandOffSuccessor,
+    successor: &ClaimSuccessor,
     channel: &str,
 ) -> Result<(), AppError> {
-    prepare_handoff(
+    prepare_claim_rotation(
         acl_ks,
         audit,
         keys_ks,
@@ -838,47 +910,45 @@ pub async fn check_handoff(
     .map(|_| ())
 }
 
+/// The rotated entry and the bootstrap entry's bytes as read.
 #[allow(clippy::too_many_arguments)]
-async fn prepare_handoff(
+async fn prepare_claim_rotation(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     auth: &AuthClaims,
-    successor: &HandOffSuccessor,
+    successor: &ClaimSuccessor,
     channel: &str,
-) -> Result<PreparedHandOff, AppError> {
+) -> Result<(AclEntry, Vec<u8>), AppError> {
+    use vti_common::acl::ActScope;
     let now = now_epoch();
     let Some((me, expected)) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, &auth.did).await?
     else {
         return Err(AppError::Forbidden(format!(
-            "{} has no ACL entry, so there is no hand-off to exercise — it may already have \
-             been exercised (VTI-ACL-055)",
+            "{} has no ACL entry, so there is no bootstrap entry to claim — it may already have \
+             been rotated",
             auth.did
         )));
     };
-    let Some(marker) = me.handoff.clone() else {
+    if !me.is_unclaimed() {
         return Err(AppError::Forbidden(format!(
-            "{} carries no hand-off marker, so it cannot write a successor that outlives it \
-             (VTI-ACL-058) — the granter must mark the entry as a hand-off when creating it",
-            auth.did
-        )));
-    };
-    if me.is_expired(now) {
-        return Err(AppError::Forbidden(format!(
-            "the hand-off entry for {} has expired; an expired marker cannot be exercised \
-             (VTI-ACL-055)",
+            "{} is not a bootstrap entry awaiting its claim (it carries no claimBy), so the \
+             provisioning cannot rotate it onto the administrator it mints (VTI-CLT-014) — \
+             re-grant it with a claim window, e.g. `--claim-by 1h`",
             auth.did
         )));
     }
-    if marker.bound.expires_at.is_some_and(|t| t <= now) {
-        return Err(AppError::Forbidden(
-            "the granter's authority this hand-off is bounded by has expired (VTI-ACL-055)".into(),
-        ));
+    if me.is_expired(now) {
+        return Err(AppError::Forbidden(format!(
+            "the bootstrap entry for {} has lapsed; a lapsed entry confers nothing and cannot \
+             be claimed (VTI-ACL-004)",
+            auth.did
+        )));
     }
     if successor.did == auth.did {
         return Err(AppError::Validation(
-            "a hand-off's successor must be a different subject".into(),
+            "a claim rotation's successor must be a different subject".into(),
         ));
     }
     // Never a DID document's key as the successor's credential (VTI-KEY-021).
@@ -890,22 +960,14 @@ async fn prepare_handoff(
         channel,
     )
     .await?;
-
-    // The granter, as it stood when it set the marker.
-    let granter = AuthClaims {
-        did: marker.granted_by.clone(),
-        role: marker.bound.role.clone(),
-        allowed_contexts: marker.bound.allowed_contexts.clone(),
-        ..auth.clone()
-    };
-    let granter_entry = AclEntry::new(&marker.granted_by, marker.bound.role.clone(), "handoff")
-        .with_contexts(marker.bound.allowed_contexts.clone())
-        .with_capabilities(marker.bound.capabilities.clone())
-        .with_approve_scope(marker.bound.approve_scope.clone())
-        .with_allowed_keys(marker.bound.allowed_keys.clone())
-        .with_expires_at(marker.bound.expires_at);
-
-    // Shape checks, as a create applies them.
+    // A rotation changes the name, never the role (VTI-CLT-029).
+    if successor.role != me.role {
+        return Err(AppError::Forbidden(format!(
+            "a claim rotation keeps the bootstrap entry's role ({}), and cannot make it {} \
+             (VTI-CLT-029)",
+            me.role, successor.role
+        )));
+    }
     let beyond = capabilities_beyond_role(&successor.role, &successor.capabilities);
     if !beyond.is_empty() {
         return Err(AppError::Validation(format!(
@@ -915,65 +977,62 @@ async fn prepare_handoff(
     }
     require_contexts_exist(contexts_ks, &successor.allowed_contexts).await?;
 
-    let entry = AclEntry::new(&successor.did, successor.role.clone(), auth.did.clone())
-        .with_label(successor.label.clone())
-        .with_contexts(successor.allowed_contexts.clone())
-        .with_capabilities(successor.capabilities.clone())
-        .with_allowed_keys(me.allowed_keys.clone())
-        // The successor holds the marked entry's purposes, as it holds its key
-        // filter: never wider than the entry it replaces (VTI-ACL-107).
-        .with_purposes(me.purposes.clone())
-        .with_expires_at(marker.bound.expires_at);
-    // The successor is the writer the marked entry's grants follow to
-    // (VTI-ACL-112): it takes the marked entry's id, and is bounded, as their
-    // writer, by every marker its line rolled over through, this one included
-    // (VTI-ACL-055).
-    let mut entry = entry;
-    if me.entry_id.is_some() {
-        entry.entry_id = me.entry_id.clone();
+    // The long-term entry is the bootstrap entry renamed, so it keeps every
+    // axis not narrowed below — its `stepUp.require` included: a claim
+    // continues the subject and must not shed a `self` requirement its
+    // granter set (VTI-ACL-002, VTI-ACL-053).
+    let mut entry = me.clone();
+    entry.did = successor.did.clone();
+    if successor.label.is_some() {
+        entry.label = successor.label.clone();
     }
-    entry.handoff_bounds = me.handoff_bounds.clone();
-    entry.handoff_bounds.push(marker.bound.clone());
+    entry.allowed_contexts = successor.allowed_contexts.clone();
+    entry.capabilities = successor.capabilities.clone();
+    entry.claim_by = None;
 
-    // Never wider than the marked entry: role and act scope against the token,
-    // everything else against its stored row, with the one exception the
-    // marker makes — its own expiry does not bound the successor.
-    validate_role_assignment(auth, &entry.role)?;
-    validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
-    let me_unexpiring = AclEntry {
-        expires_at: None,
-        ..me.clone()
+    // Only ever a narrowing of the bootstrap entry: its act scope reaches no
+    // context the bootstrap entry does not, and every other axis is within
+    // it (VTI-ACL-053), the expiry unchanged.
+    let within = match (entry.act_scope(), me.act_scope()) {
+        (_, ActScope::All) | (ActScope::None, _) => true,
+        (ActScope::All, _) => false,
+        (ActScope::Contexts(cs), mine) => cs.iter().all(|c| mine.covers(c)),
     };
-    validate_within_caller(auth, &me_unexpiring, &entry)?;
-    let additive: Vec<Capability> = entry
+    if !within {
+        return Err(AppError::Forbidden(
+            "the long-term administrator would act where the bootstrap entry does not; a claim \
+             rotation only narrows (VTI-CLT-029, VTI-ACL-053)"
+                .into(),
+        ));
+    }
+    validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
+    validate_within_caller(auth, &me, &entry)?;
+    // A claim rotation writes the entry under a different subject, and
+    // `context-secrets-release` is bound to the entry that holds it: never
+    // carried to the long-term administrator, whatever the bootstrap entry
+    // held (VTI-CTX-031 item 4). The successor asks for a grant of its own.
+    if let Some(c) = entry
         .capabilities
         .iter()
-        .copied()
-        .filter(|c| vti_common::acl::is_additive(*c))
-        .collect();
-    if let Some(c) = additive.iter().find(|c| !me.capabilities.contains(c)) {
+        .find(|c| !vti_common::acl::is_carried_by_handoff(**c) && vti_common::acl::is_additive(**c))
+    {
         return Err(AppError::Forbidden(format!(
-            "the successor would hold {c:?}, which the hand-off entry does not (VTI-ACL-055)"
+            "a claimed successor never holds {c:?}: it is bound to the entry that was granted \
+             it, and a claim writes a different entry (VTI-CTX-031). Grant it to the \
+             successor separately"
         )));
     }
-
-    // Never wider than the granter was.
-    validate_role_assignment(&granter, &entry.role)
-        .and_then(|()| validate_acl_modification(&granter, &entry.role, &entry.allowed_contexts))
-        .and_then(|()| validate_additive_capability_grant(&granter, &additive))
-        .and_then(|()| validate_within_caller(&granter, &granter_entry, &entry))
-        .map_err(|e| {
-            AppError::Forbidden(format!(
-                "the successor exceeds the authority {} held when it marked this hand-off \
-                 (VTI-ACL-055): {e}",
-                marker.granted_by
-            ))
-        })?;
-    Ok(PreparedHandOff {
-        entry,
-        expected,
-        marker,
-    })
+    if let Some(c) = entry
+        .capabilities
+        .iter()
+        .find(|c| vti_common::acl::is_additive(**c) && !me.capabilities.contains(c))
+    {
+        return Err(AppError::Forbidden(format!(
+            "the long-term administrator would hold {c:?}, which the bootstrap entry does not \
+             (VTI-ACL-053)"
+        )));
+    }
+    Ok((entry, expected))
 }
 
 /// Audit a write a revocation record refused (VTI-ACL-086, VTI-AUD-003) and
@@ -1093,7 +1152,7 @@ fn to_result_body(e: &AclEntry) -> CreateAclResultBody {
         // Serialized through serde so the names on the wire are the canonical
         // kebab-case ones a caller sends back, rather than a second spelling
         // invented here.
-        handoff: e.handoff.is_some(),
+        claim_by: e.claim_by,
         capabilities: e
             .capabilities
             .iter()
@@ -1168,10 +1227,12 @@ pub struct CreateAclParams {
     /// wider than intended. Empty = whatever the role implies; a name the role
     /// does not carry is refused, never dropped ([`capabilities_beyond_role`]).
     pub capabilities: Vec<Capability>,
-    /// Mark the entry as a one-time hand-off (VTI-ACL-054). Requires an
-    /// expiry, a subject other than the caller, and a caller whose own entry
-    /// carries no marker.
-    pub handoff: bool,
+    /// Bootstrap claim deadline (`claimBy`, VTI-CLT-014), Unix-epoch seconds:
+    /// a short window for the subject to rotate the entry onto a key its
+    /// client minted (`acl/swap-key`), beside [`Self::expires_at`], the
+    /// grant's steady-state life, which the rotation keeps. Must be in the
+    /// future and earlier than `expires_at` where both are set.
+    pub claim_by: Option<u64>,
     /// What the subject may use what it reads for (VTI-ACL-100), within the
     /// caller's own purposes (VTI-ACL-107).
     pub purposes: PurposeScope,
@@ -1205,10 +1266,11 @@ pub async fn create_acl(
         presentation_room_until,
         presentation_lifetime_secs,
         capabilities,
-        handoff,
+        claim_by,
         purposes,
     } = params;
     let did = did.as_str();
+    validate_claim_by(claim_by, expires_at, now_epoch())?;
 
     auth.require_manage()?;
     validate_role_assignment(auth, &role)?;
@@ -1255,6 +1317,7 @@ pub async fn create_acl(
         .with_label(label)
         .with_contexts(allowed_contexts)
         .with_expires_at(expires_at)
+        .with_claim_by(claim_by)
         .with_step_up_approver(step_up_approver)
         .with_step_up_require(step_up_require)
         .with_approve_scope(approve_scope)
@@ -1274,13 +1337,9 @@ pub async fn create_acl(
     // bounds the rest from the caller's own row (VTI-ACL-053), and its
     // purposes from the caller's (VTI-ACL-107).
     let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+    refuse_unclaimed_writer(auth, &me, did)?;
     validate_within_caller(auth, &me, &entry)?;
     validate_purposes_within_caller(&me, &entry.purposes)?;
-    let entry = if handoff {
-        entry.with_handoff(Some(mint_handoff(auth, &me, did, expires_at)?))
-    } else {
-        entry
-    };
 
     // One conditional write: the subject still has no entry, and the caller's
     // row is still the one its authority was checked against above. A plain
@@ -1334,6 +1393,7 @@ pub async fn create_acl(
         None,
     )
     .await;
+    audit_context_secrets_release_change(acl_ks, audit, auth, None, Some(&entry), channel).await;
     Ok(to_result_body(&entry))
 }
 
@@ -1522,6 +1582,7 @@ async fn update_acl_as(
             return Err(not_covered(did, "update"));
         }
         let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+        refuse_unclaimed_writer(auth, &me, did)?;
         let before = entry.clone();
 
         if let Some(ref role) = params.role {
@@ -1573,12 +1634,9 @@ async fn update_acl_as(
             entry.step_up_approver = (!approver.is_empty()).then_some(approver);
         }
         if let Some(require) = params.step_up_require {
-            // Empty string clears the override; otherwise parse + validate.
-            entry.step_up_require = if require.trim().is_empty() {
-                None
-            } else {
-                parse_step_up_require(Some(&require))?
-            };
+            // Empty or `none` clears the requirement; `self` sets it;
+            // `delegated`/`delegated-any` and anything else are refused.
+            entry.step_up_require = parse_step_up_require(Some(&require))?;
         }
         if let Some(allowed_contexts) = params.allowed_contexts {
             // Validate the *symmetric difference* of (old, new), not just
@@ -1701,6 +1759,9 @@ async fn update_acl_as(
         validate_role_assignment(auth, &entry.role)?;
         validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
         validate_within_caller(auth, &me, &entry)?;
+        // A change to an entry holding `context-secrets-release` that alters
+        // what the grant was decided over is a new grant (VTI-CTX-031 item 2).
+        require_context_secrets_release_change_authority(auth, &before, &entry)?;
         // Whoever writes the grantee's entry must hold sign-attestation for
         // every grant it goes on carrying (VTI-ACL-053, VTI-ACL-112).
         super::attestation_grants::require_rewriter_holds_every_grant(
@@ -1783,7 +1844,129 @@ async fn update_acl_as(
         detail.as_deref(),
     )
     .await;
+    audit_context_secrets_release_change(
+        acl_ks,
+        audit,
+        auth,
+        Some(&landed_over),
+        Some(&entry),
+        channel,
+    )
+    .await;
     Ok(to_result_body(&entry))
+}
+
+/// Refuse a change to an entry that holds `context-secrets-release` before and
+/// after it, unless made under unrestricted act authority, where the change
+/// alters the entry's act scope (another single context included), extends or
+/// removes its expiry, changes or removes its `stepUp` (mode or approver), widens its key
+/// narrowing or changes its role (VTI-CTX-031 item 2): the person who granted it decided over one
+/// context, one expiry and one step-up requirement. A change removing the
+/// capability in the same write is not refused here. Consent, where a rule
+/// requires it, is the policy gate's, as for the grant (VTI-CTX-032).
+pub(crate) fn require_context_secrets_release_change_authority(
+    auth: &AuthClaims,
+    before: &AclEntry,
+    after: &AclEntry,
+) -> Result<(), AppError> {
+    let holds = |e: &AclEntry| e.capabilities.contains(&Capability::ContextSecretsRelease);
+    if !holds(before) || !holds(after) || auth.is_super_admin() {
+        return Ok(());
+    }
+    let mut changed: Vec<&str> = Vec::new();
+    if before.allowed_contexts != after.allowed_contexts {
+        changed.push("act scope");
+    }
+    match (before.expires_at, after.expires_at) {
+        (Some(_), None) => changed.push("expiry removed"),
+        (Some(a), Some(b)) if b > a => changed.push("expiry extended"),
+        (None, Some(_)) | (None, None) | (Some(_), Some(_)) => {}
+    }
+    // Any change to `stepUp` — its mode or its approver — may remove or weaken
+    // it, so every one is held to the grant's authority.
+    if before.step_up_require != after.step_up_require
+        || before.step_up_approver != after.step_up_approver
+    {
+        changed.push("stepUp");
+    }
+    let widened = match (&before.allowed_keys, &after.allowed_keys) {
+        (Some(_), None) => true,
+        (Some(b), Some(a)) => !a.is_subset(b),
+        (None, _) => false,
+    };
+    if widened {
+        changed.push("key narrowing widened");
+    }
+    if before.role != after.role {
+        changed.push("role");
+    }
+    if before.did != after.did {
+        changed.push("subject");
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(format!(
+        "this entry holds context-secrets-release, and a change to its {} is a new grant of it, \
+         which needs unrestricted act authority (VTI-CTX-031 item 2); remove the capability in \
+         the same change, or have an unrestricted administrator make it",
+        changed.join(", ")
+    )))
+}
+
+/// Audit a grant or removal of `context-secrets-release` by `granter` between
+/// `before` and `after`, naming the entry, the context and the granter
+/// (VTI-CTX-032). Nothing is written when neither side holds it, or both do.
+/// Best effort: the write it reports has already landed.
+pub(crate) async fn audit_context_secrets_release_change(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    granter: &AuthClaims,
+    before: Option<&AclEntry>,
+    after: Option<&AclEntry>,
+    channel: &str,
+) {
+    let holds = |e: Option<&AclEntry>| {
+        e.is_some_and(|e| e.capabilities.contains(&Capability::ContextSecretsRelease))
+    };
+    let (action, entry) = match (holds(before), holds(after)) {
+        (false, true) => ("acl.context_secrets_release.granted", after),
+        // A removal is recorded by the entry write itself, whatever the path
+        // (`vti_common::acl::CapabilityRemoval`); audit it now rather than at
+        // the next sweep.
+        (true, false) => {
+            let removed_from = before.and_then(|e| e.entry_id.as_deref());
+            let _ = crate::operations::context_secrets_release::audit_capability_removals(
+                acl_ks,
+                audit,
+                removed_from.map(|entry| (entry, granter.did.as_str())),
+            )
+            .await;
+            return;
+        }
+        _ => return,
+    };
+    let Some(entry) = entry else { return };
+    let context = entry.allowed_contexts.first().map(String::as_str);
+    let detail = format!(
+        "entry={}; subject={}; context={}; granter={}",
+        entry.entry_id.as_deref().unwrap_or("-"),
+        entry.did,
+        context.unwrap_or("-"),
+        granter.did
+    );
+    info!(channel, %detail, "{action} (VTI-CTX-032)");
+    audit::record_with_detail_best_effort(
+        audit,
+        action,
+        &granter.did,
+        Some(&entry.did),
+        "success",
+        Some(channel),
+        context,
+        Some(&detail),
+    )
+    .await;
 }
 
 /// [`change_role_as`] with no attestation-grant writer (tests).
@@ -1905,7 +2088,11 @@ async fn change_role_as(
         // A promotion raises the entry's capability ceiling with its role, so the
         // result is bounded by the caller's own, as a grant is (VTI-ACL-053).
         let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+        refuse_unclaimed_writer(auth, &me, subject)?;
         validate_within_caller(auth, &me, &entry)?;
+        // VTI-CTX-031 item 2: a role change of an entry holding
+        // `context-secrets-release` is a new grant of it.
+        require_context_secrets_release_change_authority(auth, &before, &entry)?;
         // A change of the grantee's role is a write of its entry by another
         // party, held to every grant the entry keeps (VTI-ACL-112).
         super::attestation_grants::require_rewriter_holds_every_grant(
@@ -1979,7 +2166,13 @@ pub async fn may_manage_subject(
     auth: &AuthClaims,
     subject: &str,
 ) -> Result<bool, AppError> {
-    if auth.did == subject || auth.is_super_admin() {
+    if auth.did == subject {
+        return Ok(true);
+    }
+    // An unclaimed bootstrap entry ends no other subject's sessions
+    // (VTI-ACL-053), super-admin or not.
+    refuse_if_unclaimed_for_others(acl_ks, auth, [subject]).await?;
+    if auth.is_super_admin() {
         return Ok(true);
     }
     if auth.require_manage().is_err() {
@@ -2015,7 +2208,7 @@ pub async fn delete_acl(
     // re-reads and re-judges.
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
-    loop {
+    let removed_entry_id = loop {
         let (entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
@@ -2041,23 +2234,35 @@ pub async fn delete_acl(
         // The caller's own row: a caller revoked or expired since its
         // session began withdraws nothing (VTI-ACL-001), and the delete is
         // bound to the row as read.
-        let (_, caller_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+        let (me, caller_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+        // An unclaimed bootstrap entry removes no other subject (VTI-ACL-053).
+        refuse_unclaimed_writer(auth, &me, did)?;
         let bound = caller_bytes.map(|bytes| (auth.did.as_str(), bytes));
         #[cfg(test)]
         write_hook::run().await;
         // A revocation (VTI-ACL-083): the entry goes and the subject's
         // revocation record is written or widened in the same batch, so the
         // DID cannot be enrolled again in the scope it reached — by a grant, a
-        // rotation or a hand-off — until an administrator lifts the record.
+        // rotation — until an administrator lifts the record.
         if vti_common::acl::revoke_acl_entry_if_unchanged(acl_ks, did, expected, bound, &auth.did)
             .await?
         {
-            break;
+            break entry.entry_id.clone();
         }
         if !retry.another() {
             return Err(retry.exhausted(did));
         }
-    }
+    };
+    // A removal of `context-secrets-release` the revocation recorded, audited
+    // now with its remover (VTI-CTX-032); the storage pass is the backstop.
+    let _ = crate::operations::context_secrets_release::audit_capability_removals(
+        acl_ks,
+        audit,
+        removed_entry_id
+            .as_deref()
+            .map(|entry| (entry, auth.did.as_str())),
+    )
+    .await;
 
     info!(channel, caller = %auth.did, did = %did, "ACL entry revoked; revocation record written");
     audit!(
@@ -2204,14 +2409,14 @@ pub async fn swap_acl_to(
     // (VTI-ACL-052), not the subject's.
     let mut entry = old.clone();
     entry.did = new_did.clone();
-    // The entry id and any hand-off bounds move with it, so the grants this
-    // entry wrote follow it to its new subject (VTI-ACL-052 item 1,
-    // VTI-ACL-112).
-    //
-    // The one thing a rotation does not carry: a hand-off marker is the
-    // granter's decision about the subject it was made for, and moving it to a
-    // new subject would re-set it (VTI-ACL-054). Dropping it only narrows.
-    entry.handoff = None;
+    // The entry id moves with it, so the grants this entry wrote follow it to
+    // its new subject (VTI-ACL-052 item 1, VTI-ACL-112).
+    // The rotation is the claim: it clears the bootstrap claim deadline
+    // (VTI-CLT-029, VTI-CLT-014) and keeps `expires_at`, so the entry now
+    // stands for its full steady-state life on the key the client minted.
+    // Clearing it only lifts the bootstrap entry's write bar and lapse; it
+    // widens no axis of authority.
+    let claimed = entry.claim_by.take();
 
     // One compare-and-move: the new row appears and the old one goes together,
     // and only while the old row is still exactly the entry checked above and
@@ -2253,6 +2458,7 @@ pub async fn swap_acl_to(
         new = %new_did,
         role = %entry.role,
         expires_at = ?entry.expires_at,
+        claimed = claimed.is_some(),
         "ACL entry swapped; authority preserved exactly (VTI-CLT-029)"
     );
     audit!(
@@ -2391,6 +2597,31 @@ pub async fn revoke_from_params(
 mod tests {
     use super::*;
     use crate::acl::ContextDirection;
+
+    /// VTI-ACL-053: where the caller's entry carries a step-up requirement,
+    /// the entry it writes carries one at least as strict — it cannot drop it
+    /// or weaken it.
+    #[test]
+    fn vti_acl_053_a_writer_cannot_drop_or_weaken_step_up() {
+        let auth = crate::test_support::super_admin_claims();
+        let entry = |m: Option<StepUpMode>| {
+            AclEntry::new("did:key:zSubject", Role::Application, "did:key:zCaller")
+                .with_step_up_require(m)
+        };
+        let caller = AclEntry::new("did:key:zCaller", Role::Admin, "did:key:zRoot")
+            .with_step_up_require(Some(StepUpMode::DelegatedAny));
+        let ok = |target: &AclEntry| validate_within_caller(&auth, &caller, target).is_ok();
+
+        assert!(!ok(&entry(None)), "dropping step-up");
+        assert!(!ok(&entry(Some(StepUpMode::None))), "an explicit none");
+        assert!(!ok(&entry(Some(StepUpMode::SelfApprove))), "a weaker mode");
+        assert!(ok(&entry(Some(StepUpMode::DelegatedAny))), "the same mode");
+        assert!(ok(&entry(Some(StepUpMode::Delegated))), "a stricter mode");
+
+        // A caller with no step-up requirement is not constrained on this axis.
+        let free = AclEntry::new("did:key:zCaller", Role::Admin, "did:key:zRoot");
+        assert!(validate_within_caller(&auth, &free, &entry(None)).is_ok());
+    }
 
     /// VTI-ACL-053 over a room's end time and the leaf lifetime cap: where the
     /// caller's reach into a room ends at T, an entry it writes ends there at T
@@ -2837,28 +3068,40 @@ mod tests {
         );
     }
 
-    /// The override is refused, not accepted-and-ignored.
-    ///
-    /// `self` and `delegated` used to parse. They no longer mean anything —
-    /// there is no floor for a per-entry override to raise — and storing one
-    /// would echo back on every read as a gate that does not exist. A caller
-    /// asking for it gets told so.
+    /// `self` is written; `none`/empty is no requirement; `delegated` and
+    /// `delegated-any` are refused on every write (VTI-APV-005), naming the
+    /// rule that replaces them; anything else is not a mode.
     #[test]
-    fn parse_step_up_require_refuses_every_override() {
-        // Absence is still the ordinary case and must not break an ACL write.
-        assert_eq!(parse_step_up_require(None).unwrap(), None);
-        assert_eq!(parse_step_up_require(Some("")).unwrap(), None);
-        assert_eq!(parse_step_up_require(Some("  ")).unwrap(), None);
+    fn parse_step_up_require_accepts_self_and_refuses_delegation() {
+        // Absence is the ordinary case and must not break an ACL write.
+        for v in [None, Some(""), Some("  "), Some("none"), Some(" none ")] {
+            assert_eq!(parse_step_up_require(v).unwrap(), None, "{v:?}");
+        }
+        assert_eq!(
+            parse_step_up_require(Some("self")).unwrap(),
+            Some(StepUpMode::SelfApprove)
+        );
+        assert_eq!(
+            parse_step_up_require(Some(" self ")).unwrap(),
+            Some(StepUpMode::SelfApprove)
+        );
 
-        // Every value — including the two that used to be valid.
-        for v in ["self", "delegated", "delegated-any", "none", "nope"] {
-            let err = parse_step_up_require(Some(v))
-                .expect_err("an override must be refused, never silently dropped");
-            let msg = err.to_string();
+        for v in ["delegated", "delegated-any"] {
+            let msg = parse_step_up_require(Some(v))
+                .expect_err("a delegated step-up must be refused on write")
+                .to_string();
+            assert!(msg.contains("not accepted on a new write"), "{msg}");
             assert!(
                 msg.contains("pnm approvals require"),
                 "the refusal must name what replaces it, got: {msg}"
             );
+        }
+
+        for v in ["nope", "SELF", "aal2"] {
+            let msg = parse_step_up_require(Some(v))
+                .expect_err("an unknown mode must be refused, never silently dropped")
+                .to_string();
+            assert!(msg.contains("not a step-up mode"), "{msg}");
         }
     }
 
@@ -2873,6 +3116,8 @@ mod tests {
             step_up_require_to_wire(Some(StepUpMode::Delegated)).as_deref(),
             Some("delegated")
         );
+        // A stored `none` is no requirement: absent, never a `"none"` token.
+        assert_eq!(step_up_require_to_wire(Some(StepUpMode::None)), None);
     }
 
     #[test]
@@ -4731,7 +4976,7 @@ mod tests {
             .with_allowed_keys(Some(keys(&["k-bridge"])))
             .with_approve_scope(ApproveScope::Contexts(vec!["vgi-bridge".into()]))
             .with_expires_at(Some(expires))
-            .with_handoff(Some(unrestricted_marker("did:key:zEnroller")));
+            .with_claim_by(Some(now_epoch() + 600));
         store_acl_entry(&acl_ks, &original).await.unwrap();
         let auth = ctx_admin(&old_did, &["vgi-bridge"]);
 
@@ -4774,9 +5019,303 @@ mod tests {
         assert_eq!(moved.label, original.label);
         assert_eq!(moved.created_by, original.created_by);
         assert_eq!(moved.created_at, original.created_at);
+        assert_eq!(
+            moved.claim_by, None,
+            "the rotation clears the bootstrap claim deadline (VTI-CLT-029)"
+        );
+        assert_eq!(
+            moved.entry_id, original.entry_id,
+            "the writer identity moves"
+        );
+    }
+
+    /// VTI-CLT-014: a grant stores the claim deadline beside the expiry, and
+    /// refuses one already past or not before the expiry.
+    #[tokio::test]
+    async fn vti_clt_014_a_grant_stores_claim_by_beside_expires_at() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let keys_ks = keys_ks_of(&_store);
+        seed_contexts(&contexts_ks, &["ctx-a"]).await;
+        let granter = seeded(&acl_ks, super_admin("did:key:zGranterClaim")).await;
+        let now = now_epoch();
+        let grant = |did: &str, claim_by: u64, expires_at: Option<u64>| CreateAclParams {
+            did: did.into(),
+            role: Role::Admin,
+            allowed_contexts: vec!["ctx-a".into()],
+            claim_by: Some(claim_by),
+            expires_at,
+            ..Default::default()
+        };
+        let body = create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &granter,
+            grant("did:key:zBootOk", now + 600, Some(now + 86_400)),
+            "test",
+        )
+        .await
+        .expect("granted");
+        assert_eq!(body.claim_by, Some(now + 600));
+        let stored = get_acl_entry(&acl_ks, "did:key:zBootOk")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.claim_by, Some(now + 600));
+        assert_eq!(stored.expires_at, Some(now + 86_400));
+
+        for (did, claim_by, expires_at) in [
+            ("did:key:zBootPast", now.saturating_sub(1), None),
+            ("did:key:zBootLate", now + 600, Some(now + 600)),
+        ] {
+            let err = create_acl(
+                &acl_ks,
+                &audit,
+                &keys_ks,
+                &contexts_ks,
+                &granter,
+                grant(did, claim_by, expires_at),
+                "test",
+            )
+            .await
+            .expect_err("refused");
+            assert!(matches!(err, AppError::Validation(_)), "{did}: {err:?}");
+            assert!(get_acl_entry(&acl_ks, did).await.unwrap().is_none());
+        }
+    }
+
+    /// VTI-ACL-053: an administrator whose own entry still carries `claimBy`
+    /// writes no entry for another subject — not a grant, not an update, not
+    /// a role change — until it rotates.
+    #[tokio::test]
+    async fn vti_acl_053_an_unclaimed_writer_writes_for_nobody_else() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let keys_ks = keys_ks_of(&_store);
+        seed_contexts(&contexts_ks, &["ctx-a"]).await;
+        let writer = "did:key:zUnclaimedWriter";
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry::new(writer, Role::Admin, "did:key:zEnroller")
+                .with_claim_by(Some(now_epoch() + 600)),
+        )
+        .await
+        .unwrap();
+        let auth = super_admin(writer);
+        seed_target(&acl_ks, "did:key:zOther", &["ctx-a"]).await;
+
+        let err = create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &auth,
+            CreateAclParams {
+                did: "did:key:zNewcomer".into(),
+                role: Role::Reader,
+                allowed_contexts: vec!["ctx-a".into()],
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .expect_err("an unclaimed writer cannot grant");
         assert!(
-            moved.handoff.is_none(),
-            "a rotation must not carry the hand-off marker (VTI-ACL-054)"
+            matches!(&err, AppError::Forbidden(m) if m.contains("writerUnclaimed")),
+            "{err:?}"
+        );
+        assert!(
+            get_acl_entry(&acl_ks, "did:key:zNewcomer")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let err = update_acl(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &auth,
+            "did:key:zOther",
+            UpdateAclParams {
+                label: Some("renamed".into()),
+                ..no_change()
+            },
+            "test",
+        )
+        .await
+        .expect_err("an unclaimed writer cannot update another entry");
+        assert!(
+            matches!(&err, AppError::Forbidden(m) if m.contains("writerUnclaimed")),
+            "{err:?}"
+        );
+
+        let err = change_role(
+            &acl_ks,
+            &audit,
+            &auth,
+            "did:key:zOther",
+            "admin",
+            "reader",
+            None,
+            "test",
+        )
+        .await
+        .expect_err("an unclaimed writer cannot change another's role");
+        assert!(
+            matches!(&err, AppError::Forbidden(m) if m.contains("writerUnclaimed")),
+            "{err:?}"
+        );
+
+        // Once rotated (claimBy cleared), the same entry writes again.
+        vti_common::acl::modify_acl_entry(&acl_ks, writer, |e| {
+            e.claim_by = None;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &auth,
+            CreateAclParams {
+                did: "did:key:zNewcomer".into(),
+                role: Role::Reader,
+                allowed_contexts: vec!["ctx-a".into()],
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .expect("a claimed writer grants");
+    }
+
+    /// VTI-ACL-053: an unclaimed bootstrap entry revokes, removes and ends the
+    /// sessions of no other subject — it cannot remove the node's other
+    /// administrators before it is claimed. Its own subject stays its to manage.
+    #[tokio::test]
+    async fn vti_acl_053_an_unclaimed_writer_removes_nobody_else() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-a"]).await;
+        let writer = "did:key:zUnclaimedRemover";
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry::new(writer, Role::Admin, "did:key:zEnroller")
+                .with_claim_by(Some(now_epoch() + 600)),
+        )
+        .await
+        .unwrap();
+        let auth = super_admin(writer);
+        let other_admin = "did:key:zOtherAdministrator";
+        store_acl_entry(&acl_ks, &AclEntry::new(other_admin, Role::Admin, "seed"))
+            .await
+            .unwrap();
+        seed_target(&acl_ks, "did:key:zScoped", &["ctx-a"]).await;
+        let unclaimed =
+            |e: &AppError| matches!(e, AppError::Forbidden(m) if m.contains("writerUnclaimed"));
+
+        let err = delete_acl(&acl_ks, &audit, &auth, other_admin, "test")
+            .await
+            .expect_err("an unclaimed writer cannot revoke another administrator");
+        assert!(unclaimed(&err), "{err:?}");
+        assert!(get_acl_entry(&acl_ks, other_admin).await.unwrap().is_some());
+        assert!(
+            vti_common::acl::get_revocation_record(&acl_ks, other_admin)
+                .await
+                .unwrap()
+                .is_none(),
+            "no revocation record is written"
+        );
+
+        let err = revoke_from_params(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &auth,
+            "did:key:zScoped",
+            UpdateAclParams {
+                allowed_contexts: Some(Vec::new()),
+                ..no_change()
+            },
+            "test",
+        )
+        .await
+        .expect_err("an unclaimed writer cannot narrow another entry");
+        assert!(unclaimed(&err), "{err:?}");
+
+        let err = may_manage_subject(&acl_ks, &auth, other_admin)
+            .await
+            .expect_err("an unclaimed writer ends no other subject's sessions");
+        assert!(unclaimed(&err), "{err:?}");
+        assert!(may_manage_subject(&acl_ks, &auth, writer).await.unwrap());
+
+        // Claimed, the same administrator removes as any other.
+        vti_common::acl::modify_acl_entry(&acl_ks, writer, |e| {
+            e.claim_by = None;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            may_manage_subject(&acl_ks, &auth, other_admin)
+                .await
+                .unwrap()
+        );
+        delete_acl(&acl_ks, &audit, &auth, other_admin, "test")
+            .await
+            .expect("a claimed administrator revokes");
+    }
+
+    /// VTI-ACL-053: deleting a context removes or narrows the entries acting
+    /// in it, so an unclaimed bootstrap entry may not delete one that holds
+    /// another subject's entry.
+    #[tokio::test]
+    async fn vti_acl_053_an_unclaimed_writer_deletes_no_context_holding_others() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        crate::contexts::create_context(&state.contexts_ks, "ctx-x", "X")
+            .await
+            .unwrap();
+        let writer = "did:key:zUnclaimedContextAdmin";
+        store_acl_entry(
+            &state.acl_ks,
+            &AclEntry::new(writer, Role::Admin, "did:key:zEnroller")
+                .with_claim_by(Some(now_epoch() + 600)),
+        )
+        .await
+        .unwrap();
+        seed_target(&state.acl_ks, "did:key:zMemberOfX", &["ctx-x"]).await;
+        let delete = |auth: AuthClaims| {
+            let state = state.clone();
+            async move {
+                crate::operations::contexts::delete_context(
+                    &crate::operations::keyspaces_from_app_state(&state),
+                    &auth,
+                    "ctx-x",
+                    true,
+                    "test",
+                    #[cfg(feature = "webvh")]
+                    None,
+                    #[cfg(feature = "hcp")]
+                    &crate::operations::contexts::hcp_guard_for_tests(&state),
+                )
+                .await
+            }
+        };
+        let err = delete(super_admin(writer)).await.expect_err("refused");
+        assert!(format!("{err:?}").contains("writerUnclaimed"), "{err:?}");
+        assert!(
+            get_acl_entry(&state.acl_ks, "did:key:zMemberOfX")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            crate::contexts::get_context(&state.contexts_ks, "ctx-x")
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 
@@ -4964,29 +5503,13 @@ mod tests {
         assert_eq!(held, 1, "the entry exists under exactly one new DID");
     }
 
-    // ── one-time hand-off (VTI-ACL-054 – VTI-ACL-058) ──────────────────
+    // ── node-side claim rotation (VTI-CLT-014, VTI-CLT-025, VTI-CLT-029) ───
 
-    const GRANTER: &str = "did:key:zHandoffGranter";
-    const EPHEMERAL: &str = "did:key:zHandoffEphemeral";
+    const GRANTER: &str = "did:key:zClaimGranter";
+    const EPHEMERAL: &str = "did:key:zClaimEphemeral";
 
-    /// A marker recorded by an unrestricted, permanent granter.
-    fn unrestricted_marker(granted_by: &str) -> vti_common::acl::HandOff {
-        vti_common::acl::HandOff {
-            granted_by: granted_by.into(),
-            granted_at: now_epoch(),
-            bound: vti_common::acl::HandOffBound {
-                role: Role::Admin,
-                allowed_contexts: Vec::new(),
-                capabilities: Vec::new(),
-                approve_scope: ApproveScope::None,
-                allowed_keys: None,
-                expires_at: None,
-            },
-        }
-    }
-
-    fn successor(did: &str, contexts: &[&str]) -> HandOffSuccessor {
-        HandOffSuccessor {
+    fn successor(did: &str, contexts: &[&str]) -> ClaimSuccessor {
+        ClaimSuccessor {
             did: did.into(),
             role: Role::Admin,
             label: None,
@@ -4995,9 +5518,10 @@ mod tests {
         }
     }
 
-    /// An unrestricted, permanent granter marks a one-hour ephemeral scoped to
-    /// `ctx-h`, the way `pnm contexts create --admin-expires 1h
-    /// --admin-handoff` does. Returns the ephemeral's claims.
+    /// An unrestricted, permanent granter enrols a bootstrap ephemeral scoped
+    /// to `ctx-h` with a ten-minute claim window and a day's life, the way
+    /// `pnm contexts create --admin-claim-by 10m --admin-expires 1d` does.
+    /// Returns the ephemeral's claims.
     async fn marked_ephemeral(
         acl_ks: &KeyspaceHandle,
         audit: &vta_audit::SharedAuditSink,
@@ -5016,32 +5540,61 @@ mod tests {
                 did: EPHEMERAL.into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-h".into()],
-                expires_at: Some(now_epoch() + 3600),
-                handoff: true,
+                claim_by: Some(now_epoch() + 600),
+                expires_at: Some(now_epoch() + 86_400),
                 ..Default::default()
             },
             "test",
         )
         .await
-        .expect("the granter marks the ephemeral");
+        .expect("the granter enrols the bootstrap ephemeral");
         ctx_admin(EPHEMERAL, &["ctx-h"])
     }
 
-    /// VTI-ACL-055/056: the marked ephemeral rolls over once. The successor
-    /// takes the granter's expiry (permanent here), the ephemeral's row is
-    /// gone, and the marker cannot be spent again.
+    /// A claim continues the subject, so the long-term entry keeps the
+    /// bootstrap entry's `self` step-up requirement rather than shedding it,
+    /// and the narrowing check passes it (VTI-ACL-002, VTI-ACL-053).
     #[tokio::test]
-    async fn vti_acl_055_a_hand_off_succeeds_once() {
+    async fn vti_acl_002_a_claim_rotation_keeps_the_step_up_requirement() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-h"]).await;
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&store), &contexts_ks).await;
+        let mut marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
+        marked.step_up_require = Some(StepUpMode::SelfApprove);
+        store_acl_entry(&acl_ks, &marked).await.unwrap();
+
+        rotate_claim_onto(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&store),
+            &contexts_ks,
+            &eph,
+            successor("did:key:zSuccessorStepUp", &["ctx-h"]),
+            "test",
+            Some("ctx-h"),
+        )
+        .await
+        .expect("the claim");
+        let succ = get_acl_entry(&acl_ks, "did:key:zSuccessorStepUp")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(succ.step_up_require, Some(StepUpMode::SelfApprove));
+        assert_eq!(succ.claim_by, None);
+    }
+
+    /// VTI-CLT-029: the bootstrap entry is claimed onto the successor once.
+    /// It keeps its expiry, provenance and entry id, loses `claimBy`, and the
+    /// ephemeral's row is gone; a second claim finds nothing to rotate.
+    #[tokio::test]
+    async fn vti_clt_029_a_claim_rotation_keeps_the_entry_and_clears_claim_by() {
         let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
         let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&store), &contexts_ks).await;
         let marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
-        assert_eq!(
-            marked.handoff.as_ref().map(|h| h.granted_by.as_str()),
-            Some(GRANTER)
-        );
+        assert!(marked.is_unclaimed());
 
-        let out = exercise_handoff(
+        let out = rotate_claim_onto(
             &acl_ks,
             &audit,
             &keys_ks_of(&store),
@@ -5052,33 +5605,26 @@ mod tests {
             Some("ctx-h"),
         )
         .await
-        .expect("the one rollover");
-        assert!(!out.handoff, "the successor carries no marker");
+        .expect("the one claim");
+        assert_eq!(out.claim_by, None);
         let succ = get_acl_entry(&acl_ks, "did:key:zSuccessor1")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            succ.expires_at, None,
-            "the granter's expiry, not the ephemeral's"
-        );
+        assert_eq!(succ.expires_at, marked.expires_at, "the expiry is kept");
+        assert_eq!(succ.claim_by, None, "claimBy is cleared");
+        assert_eq!(succ.created_by, marked.created_by, "provenance kept");
+        assert_eq!(succ.created_at, marked.created_at);
+        assert_eq!(succ.entry_id, marked.entry_id, "the writer identity moves");
         assert_eq!(succ.allowed_contexts, vec!["ctx-h".to_string()]);
-        assert!(succ.handoff.is_none());
         assert!(get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().is_none());
+        assert!(
+            audit_outcomes(&store, "acl.swap")
+                .await
+                .contains(&"success".to_string())
+        );
 
-        // Audited before the commit, and again once it landed.
-        let rows = store.keyspace(crate::keyspaces::AUDIT).unwrap();
-        let rows = rows.prefix_iter_raw("log:").await.unwrap();
-        let outcomes: Vec<String> = rows
-            .iter()
-            .filter_map(|(_, v)| serde_json::from_slice::<serde_json::Value>(v).ok())
-            .filter(|e| e["action"] == "acl.handoff")
-            .map(|e| e["outcome"].as_str().unwrap_or_default().to_string())
-            .collect();
-        assert!(outcomes.contains(&"committing".to_string()), "{outcomes:?}");
-        assert!(outcomes.contains(&"success".to_string()), "{outcomes:?}");
-
-        let err = exercise_handoff(
+        let err = rotate_claim_onto(
             &acl_ks,
             &audit,
             &keys_ks_of(&store),
@@ -5089,7 +5635,7 @@ mod tests {
             Some("ctx-h"),
         )
         .await
-        .expect_err("a second rollover");
+        .expect_err("a second claim");
         assert!(matches!(err, AppError::Forbidden(_)), "got {err:?}");
         assert!(
             get_acl_entry(&acl_ks, "did:key:zSuccessor2")
@@ -5099,424 +5645,143 @@ mod tests {
         );
     }
 
-    /// VTI-ACL-055: a hand-off from an entry whose presentations are capped, or
-    /// whose room list is scoped, is refused like any widening: the successor
-    /// carries neither, and so would hold more than the marked entry.
+    /// VTI-CLT-014: an entry with no claim window is not a bootstrap entry,
+    /// and a lapsed one confers nothing — neither is claimed.
     #[tokio::test]
-    async fn vti_acl_055_a_hand_off_from_a_capped_or_room_scoped_entry_is_refused() {
-        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+    async fn vti_clt_014_only_a_live_unclaimed_entry_is_claimed() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
-        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&_store), &contexts_ks).await;
-        let unscoped = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
-        for (what, marked) in [
-            (
-                "capped",
-                AclEntry {
-                    presentation_lifetime_secs: Some(3_600),
-                    ..unscoped.clone()
-                },
-            ),
-            (
-                "an ended room",
-                AclEntry {
-                    presentation_rooms: Some(["did:key:zRoomA".to_string()].into()),
-                    presentation_room_until: [("did:key:zRoomA".to_string(), now_epoch() + 60)]
-                        .into(),
-                    ..unscoped.clone()
-                },
-            ),
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&store), &contexts_ks).await;
+        let marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
+        for (what, row) in [
+            ("no claimBy", marked.clone().with_claim_by(None)),
+            ("lapsed", marked.clone().with_claim_by(Some(1))),
         ] {
-            store_acl_entry(&acl_ks, &marked).await.unwrap();
-            let err = exercise_handoff(
+            store_acl_entry(&acl_ks, &row).await.unwrap();
+            let err = rotate_claim_onto(
                 &acl_ks,
                 &audit,
-                &keys_ks_of(&_store),
+                &keys_ks_of(&store),
                 &contexts_ks,
                 &eph,
-                successor("did:key:zWider", &["ctx-h"]),
+                successor("did:key:zSuccessorX", &["ctx-h"]),
                 "test",
                 None,
             )
             .await
             .expect_err(what);
-            assert!(matches!(err, AppError::Forbidden(_)), "{what}: got {err:?}");
+            assert!(matches!(err, AppError::Forbidden(_)), "{what}: {err:?}");
             assert!(
-                get_acl_entry(&acl_ks, "did:key:zWider")
+                get_acl_entry(&acl_ks, "did:key:zSuccessorX")
                     .await
                     .unwrap()
-                    .is_none()
+                    .is_none(),
+                "{what}"
             );
         }
     }
 
-    /// End times name rooms in the list. On the wire they cannot do otherwise (an
-    /// end time is a member of a list item); the operations refuse a stray one
-    /// on create and on update, and storing nothing.
+    /// VTI-CLT-029, VTI-ACL-053: a claim rotation only narrows. A wider act
+    /// scope, another role, a capped or room-scoped entry's authority lost,
+    /// all refused; a narrower capability set is admitted.
     #[tokio::test]
-    async fn end_times_for_rooms_not_in_the_list_are_refused() {
-        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
-        seed_contexts(&contexts_ks, &["ctx-r"]).await;
-        let admin = seeded(&acl_ks, super_admin("did:key:zRoomAdmin")).await;
-        let stray: std::collections::BTreeMap<String, u64> =
-            [("did:key:zRoomB".to_string(), now_epoch() + 60)].into();
-        for rooms in [None, Some(["did:key:zRoomA".to_string()].into())] {
-            let err = create_acl(
+    async fn vti_clt_029_a_claim_rotation_cannot_widen() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-h", "ctx-other"]).await;
+        let keys_ks = keys_ks_of(&store);
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
+        let wider = [
+            ("another context", successor("did:key:zW1", &["ctx-other"])),
+            ("unrestricted", successor("did:key:zW2", &[])),
+            (
+                "another role",
+                ClaimSuccessor {
+                    role: Role::Initiator,
+                    ..successor("did:key:zW3", &["ctx-h"])
+                },
+            ),
+        ];
+        for (what, s) in wider {
+            let did = s.did.clone();
+            let err = rotate_claim_onto(
                 &acl_ks,
                 &audit,
-                &keys_ks_of(&_store),
+                &keys_ks,
                 &contexts_ks,
-                &admin,
-                CreateAclParams {
-                    attestation_grants: Vec::new(),
-                    did: "did:key:zStray".into(),
-                    role: Role::Application,
-                    allowed_contexts: vec!["ctx-r".into()],
-                    presentation_rooms: rooms,
-                    presentation_room_until: stray.clone(),
-                    ..Default::default()
-                },
+                &eph,
+                s,
                 "test",
+                None,
             )
             .await
-            .expect_err("a stray end time on create");
-            assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
+            .expect_err(what);
+            assert!(matches!(err, AppError::Forbidden(_)), "{what}: {err:?}");
+            assert!(get_acl_entry(&acl_ks, &did).await.unwrap().is_none());
         }
         assert!(
-            get_acl_entry(&acl_ks, "did:key:zStray")
+            get_acl_entry(&acl_ks, EPHEMERAL)
                 .await
                 .unwrap()
-                .is_none()
+                .unwrap()
+                .is_unclaimed(),
+            "the bootstrap entry is untouched"
         );
 
-        create_acl(
+        let narrowed = ClaimSuccessor {
+            capabilities: vec![Capability::Sign],
+            ..successor("did:key:zNarrow", &["ctx-h"])
+        };
+        rotate_claim_onto(
             &acl_ks,
             &audit,
-            &keys_ks_of(&_store),
+            &keys_ks,
             &contexts_ks,
-            &admin,
-            CreateAclParams {
-                attestation_grants: Vec::new(),
-                did: "did:key:zStray".into(),
-                role: Role::Application,
-                allowed_contexts: vec!["ctx-r".into()],
-                presentation_rooms: Some(["did:key:zRoomA".to_string()].into()),
-                ..Default::default()
-            },
+            &eph,
+            narrowed,
             "test",
-        )
-        .await
-        .expect("create");
-        let err = update_from_params(
-            &acl_ks,
-            &audit,
-            &contexts_ks,
-            &admin,
-            "did:key:zStray",
-            UpdateAclParams {
-                attestation_grants: None,
-                presentation_rooms: Some(Some(["did:key:zRoomA".to_string()].into())),
-                presentation_room_until: stray,
-                ..UpdateAclParams::unchanged()
-            },
             None,
-            "test",
         )
         .await
-        .expect_err("a stray end time on update");
-        assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
-        let stored = get_acl_entry(&acl_ks, "did:key:zStray")
+        .expect("a narrowing is admitted");
+        let succ = get_acl_entry(&acl_ks, "did:key:zNarrow")
             .await
             .unwrap()
             .unwrap();
-        assert!(stored.presentation_room_until.is_empty());
+        assert_eq!(succ.capabilities, vec![Capability::Sign]);
     }
 
-    /// VTI-ACL-055: an expired marked entry cannot be exercised.
-    #[tokio::test]
-    async fn vti_acl_055_a_hand_off_after_expiry_is_refused() {
-        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+    /// Two concurrent claims of one bootstrap entry: exactly one lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_concurrent_double_claim_yields_one_success() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
-        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&_store), &contexts_ks).await;
-        let mut marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
-        marked.expires_at = Some(now_epoch() - 1);
-        store_acl_entry(&acl_ks, &marked).await.unwrap();
-
-        let err = exercise_handoff(
-            &acl_ks,
-            &audit,
-            &keys_ks_of(&_store),
-            &contexts_ks,
-            &eph,
-            successor("did:key:zLate", &["ctx-h"]),
-            "test",
-            None,
-        )
-        .await
-        .expect_err("expired");
-        assert!(matches!(err, AppError::Forbidden(_)), "got {err:?}");
-        assert!(
-            get_acl_entry(&acl_ks, "did:key:zLate")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().is_some());
-    }
-
-    /// VTI-ACL-055: the successor is bounded by what the granter held when it
-    /// set the marker, and takes the granter's expiry.
-    #[tokio::test]
-    async fn vti_acl_055_a_hand_off_cannot_widen_past_the_granter() {
-        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
-        seed_contexts(&contexts_ks, &["ctx-h", "ctx-x"]).await;
-        // A narrowed, expiring granter scoped to ctx-h.
-        let granter_expires = now_epoch() + 7200;
-        store_acl_entry(
-            &acl_ks,
-            &AclEntry::new(GRANTER, Role::Admin, "seed")
-                .with_contexts(vec!["ctx-h".into()])
-                .with_capabilities(vec![Capability::Sign])
-                .with_expires_at(Some(granter_expires)),
-        )
-        .await
-        .unwrap();
-        let granter = ctx_admin(GRANTER, &["ctx-h"]);
-        create_acl(
-            &acl_ks,
-            &audit,
-            &keys_ks_of(&_store),
-            &contexts_ks,
-            &granter,
-            CreateAclParams {
-                attestation_grants: Vec::new(),
-                did: EPHEMERAL.into(),
-                role: Role::Admin,
-                allowed_contexts: vec!["ctx-h".into()],
-                capabilities: vec![Capability::Sign],
-                expires_at: Some(now_epoch() + 600),
-                handoff: true,
-                ..Default::default()
-            },
-            "test",
-        )
-        .await
-        .expect("a marked grant inside the granter");
-        let eph = ctx_admin(EPHEMERAL, &["ctx-h"]);
-
-        // Every capability the role implies: beyond the granter.
-        let err = exercise_handoff(
-            &acl_ks,
-            &audit,
-            &keys_ks_of(&_store),
-            &contexts_ks,
-            &eph,
-            successor("did:key:zWide", &["ctx-h"]),
-            "test",
-            None,
-        )
-        .await
-        .expect_err("wider capabilities");
-        assert!(matches!(err, AppError::Forbidden(_)), "got {err:?}");
-
-        // A marked entry an administrator later widened past its granter —
-        // here to a second context — still cannot hand that on.
-        let mut marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
-        marked.allowed_contexts = vec!["ctx-h".into(), "ctx-x".into()];
-        store_acl_entry(&acl_ks, &marked).await.unwrap();
-        let eph_wide = ctx_admin(EPHEMERAL, &["ctx-h", "ctx-x"]);
-        let err = exercise_handoff(
-            &acl_ks,
-            &audit,
-            &keys_ks_of(&_store),
-            &contexts_ks,
-            &eph_wide,
-            HandOffSuccessor {
-                capabilities: vec![Capability::Sign],
-                ..successor("did:key:zWide2", &["ctx-h", "ctx-x"])
-            },
-            "test",
-            None,
-        )
-        .await
-        .expect_err("a context the granter did not hold");
-        assert!(
-            matches!(&err, AppError::Forbidden(m) if m.contains(GRANTER)),
-            "got {err:?}"
-        );
-        assert!(
-            get_acl_entry(&acl_ks, "did:key:zWide2")
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        // Inside both bounds: accepted, with the granter's expiry.
-        let out = exercise_handoff(
-            &acl_ks,
-            &audit,
-            &keys_ks_of(&_store),
-            &contexts_ks,
-            &eph_wide,
-            HandOffSuccessor {
-                capabilities: vec![Capability::Sign],
-                ..successor("did:key:zNarrow", &["ctx-h"])
-            },
-            "test",
-            None,
-        )
-        .await
-        .expect("within the granter");
-        assert_eq!(out.expires_at, Some(granter_expires));
-    }
-
-    /// VTI-ACL-054: only the granter sets the marker, only at creation, only
-    /// with an expiry — and a marked holder cannot mint another.
-    #[tokio::test]
-    async fn vti_acl_054_the_holder_cannot_set_the_marker() {
-        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
-        seed_contexts(&contexts_ks, &["ctx-h"]).await;
-        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&_store), &contexts_ks).await;
-
-        // The marked holder re-setting it on a second DID it controls.
-        let err = create_acl(
-            &acl_ks,
-            &audit,
-            &keys_ks_of(&_store),
-            &contexts_ks,
-            &eph,
-            CreateAclParams {
-                attestation_grants: Vec::new(),
-                did: "did:key:zSecondBootstrap".into(),
-                role: Role::Admin,
-                allowed_contexts: vec!["ctx-h".into()],
-                expires_at: Some(now_epoch() + 60),
-                handoff: true,
-                ..Default::default()
-            },
-            "test",
-        )
-        .await
-        .expect_err("a marked holder cannot mint a marker");
-        assert!(matches!(err, AppError::Forbidden(_)), "got {err:?}");
-
-        // A marker needs an expiry, so an unused bootstrap lapses.
-        let granter = super_admin(GRANTER);
-        let err = create_acl(
-            &acl_ks,
-            &audit,
-            &keys_ks_of(&_store),
-            &contexts_ks,
-            &granter,
-            CreateAclParams {
-                attestation_grants: Vec::new(),
-                did: "did:key:zPermanentBootstrap".into(),
-                role: Role::Admin,
-                allowed_contexts: vec!["ctx-h".into()],
-                handoff: true,
-                ..Default::default()
-            },
-            "test",
-        )
-        .await
-        .expect_err("no expiry");
-        assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
-
-        // An update by another administrator leaves the marker as the granter
-        // set it: it has no member for it (the wire member is refused by
-        // `UpdateAclBody::capabilities`).
-        update_acl(
-            &acl_ks,
-            &audit,
-            &contexts_ks,
-            &granter,
-            EPHEMERAL,
-            UpdateAclParams {
-                attestation_grants: None,
-                label: Some("relabelled".into()),
-                ..no_change()
-            },
-            "test",
-        )
-        .await
-        .expect("an administrator's update");
-        let marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
-        assert_eq!(
-            marked.handoff.as_ref().map(|h| h.granted_by.as_str()),
-            Some(GRANTER)
-        );
-    }
-
-    /// VTI-ACL-056: of two concurrent rollovers, exactly one lands.
-    #[tokio::test]
-    async fn vti_acl_056_a_concurrent_double_hand_off_yields_one_success() {
-        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
-        let keys_ks = keys_ks_of(&_store);
-        seed_contexts(&contexts_ks, &["ctx-h"]).await;
+        let keys_ks = keys_ks_of(&store);
         let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
-
-        let (a, b) = tokio::join!(
-            exercise_handoff(
-                &acl_ks,
-                &audit,
-                &keys_ks,
-                &contexts_ks,
-                &eph,
-                successor("did:key:zRaceA", &["ctx-h"]),
-                "test",
-                None,
-            ),
-            exercise_handoff(
-                &acl_ks,
-                &audit,
-                &keys_ks,
-                &contexts_ks,
-                &eph,
-                successor("did:key:zRaceB", &["ctx-h"]),
-                "test",
-                None,
-            ),
-        );
-        assert_eq!(
-            [a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(),
-            1,
-            "a: {a:?}, b: {b:?}"
-        );
-        let landed = [
-            get_acl_entry(&acl_ks, "did:key:zRaceA").await.unwrap(),
-            get_acl_entry(&acl_ks, "did:key:zRaceB").await.unwrap(),
-        ];
-        assert_eq!(landed.iter().filter(|e| e.is_some()).count(), 1);
-    }
-
-    /// VTI-ACL-058: a time-boxed admin without the marker gets no exemption.
-    #[tokio::test]
-    async fn vti_acl_058_no_marker_no_hand_off() {
-        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
-        seed_contexts(&contexts_ks, &["ctx-h"]).await;
-        store_acl_entry(
-            &acl_ks,
-            &AclEntry::new(EPHEMERAL, Role::Admin, GRANTER)
-                .with_contexts(vec!["ctx-h".into()])
-                .with_expires_at(Some(now_epoch() + 3600)),
-        )
-        .await
-        .unwrap();
-        let err = exercise_handoff(
-            &acl_ks,
-            &audit,
-            &keys_ks_of(&_store),
-            &contexts_ks,
-            &ctx_admin(EPHEMERAL, &["ctx-h"]),
-            successor("did:key:zUnmarked", &["ctx-h"]),
-            "test",
-            None,
-        )
-        .await
-        .expect_err("no marker");
-        assert!(
-            matches!(&err, AppError::Forbidden(m) if m.contains("VTI-ACL-058")),
-            "got {err:?}"
-        );
+        let run = |did: &'static str| {
+            let (acl_ks, audit, keys_ks, contexts_ks, eph) = (
+                acl_ks.clone(),
+                audit.clone(),
+                keys_ks.clone(),
+                contexts_ks.clone(),
+                eph.clone(),
+            );
+            tokio::spawn(async move {
+                rotate_claim_onto(
+                    &acl_ks,
+                    &audit,
+                    &keys_ks,
+                    &contexts_ks,
+                    &eph,
+                    successor(did, &["ctx-h"]),
+                    "test",
+                    None,
+                )
+                .await
+            })
+        };
+        let (a, b) = (run("did:key:zRaceA"), run("did:key:zRaceB"));
+        let results = [a.await.unwrap(), b.await.unwrap()];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
     }
 
     // ── Lost updates: a write lands only on the rows its checks read ──────
@@ -5846,10 +6111,10 @@ mod tests {
         .expect("a did:key minted as an admin credential is granted");
     }
 
-    /// VTI-KEY-021 at the hand-off rollover: the successor cannot be a DID's
-    /// key either, and the marked entry is left as it was.
+    /// VTI-KEY-021 at a claim rotation: the successor cannot be a DID's key
+    /// either, and the bootstrap entry is left as it was.
     #[tokio::test]
-    async fn vti_key_021_a_hand_off_successor_is_never_a_dids_key() {
+    async fn vti_key_021_a_claim_successor_is_never_a_dids_key() {
         let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
         let keys_ks = keys_ks_of(&store);
@@ -5862,7 +6127,7 @@ mod tests {
         .await;
         let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
         let subject = format!("did:key:{VM_KEY}");
-        let err = exercise_handoff(
+        let err = rotate_claim_onto(
             &acl_ks,
             &audit,
             &keys_ks,
@@ -5952,18 +6217,18 @@ mod tests {
         assert_eq!(record.revocations[0].revoked_by, GRANTER);
     }
 
-    /// #3248, server side (VTI-ACL-086): a hand-off whose successor is a
-    /// revoked key is refused, audited, and leaves the marked entry and its
-    /// marker authoritative. A fresh successor then rolls over as before.
+    /// #3248, server side (VTI-ACL-086): a claim rotation onto a revoked key is
+    /// refused, audited, and leaves the bootstrap entry authoritative and
+    /// unclaimed. A fresh successor is then claimed as before.
     #[tokio::test]
-    async fn vti_acl_086_a_hand_off_to_a_revoked_successor_is_refused() {
+    async fn vti_acl_086_a_claim_onto_a_revoked_successor_is_refused() {
         let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
         let keys_ks = keys_ks_of(&store);
         enrol_then_revoke(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
         let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
 
-        let err = exercise_handoff(
+        let err = rotate_claim_onto(
             &acl_ks,
             &audit,
             &keys_ks,
@@ -5983,14 +6248,14 @@ mod tests {
                 .is_none()
         );
         let marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
-        assert!(marked.handoff.is_some(), "the marker is not spent");
+        assert!(marked.is_unclaimed(), "the claim window is not spent");
         assert!(
-            audit_outcomes(&store, "acl.handoff")
+            audit_outcomes(&store, "acl.swap")
                 .await
                 .contains(&"failure".to_string())
         );
 
-        exercise_handoff(
+        rotate_claim_onto(
             &acl_ks,
             &audit,
             &keys_ks,
@@ -6007,7 +6272,7 @@ mod tests {
     /// The live-entry refusal is unchanged: a successor that holds an entry is
     /// still a conflict, not a revocation.
     #[tokio::test]
-    async fn a_hand_off_to_a_live_subject_is_still_a_conflict() {
+    async fn a_claim_onto_a_live_subject_is_still_a_conflict() {
         let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
         let keys_ks = keys_ks_of(&store);
@@ -6019,7 +6284,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let err = exercise_handoff(
+        let err = rotate_claim_onto(
             &acl_ks,
             &audit,
             &keys_ks,

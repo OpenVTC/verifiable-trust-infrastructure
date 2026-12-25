@@ -32,6 +32,9 @@ pub(crate) mod calendar_tz;
 /// VTI-NTF-080 – 093): who holds each persona DID's mediator connection.
 pub mod collection;
 pub mod config;
+/// `vta/contexts/secrets` under `context-secrets-release` (VTI-CTX-030 –
+/// VTI-CTX-036): one context's DID keys, without `key-export`.
+pub mod context_secrets_release;
 pub mod contexts;
 pub mod credential_exchange;
 pub mod credentials;

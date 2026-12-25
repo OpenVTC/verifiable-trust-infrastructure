@@ -146,20 +146,31 @@ impl UpdateAclBody {
     /// than dropping it.
     ///
     /// Also the one place every transport reads this body's `ext`, so it
-    /// refuses the hand-off marker here: only the granter may set it, and only
-    /// at creation (VTI-ACL-054). An update naming it, even as `false`, is
-    /// refused rather than ignored, so a caller that meant to set or clear it
-    /// learns that it cannot.
+    /// refuses the claim deadline here: only the writer sets `claimBy`, at
+    /// grant, and only `acl/swap-key` clears it (VTI-CLT-014, VTI-CLT-029). An
+    /// update naming it, even as `null`, is refused rather than ignored, so a
+    /// caller that meant to set, move or clear it learns that it cannot. The
+    /// withdrawn hand-off marker (VTI-ACL-054 – 058) is refused likewise.
     pub fn capabilities(&self) -> Result<Option<Vec<String>>, String> {
-        if self
-            .ext
-            .as_ref()
+        let ext = self.ext.as_ref();
+        if ext
+            .and_then(|e| e.get(super::entry::CLAIM_BY_EXT_MEMBER))
+            .is_some()
+        {
+            return Err(format!(
+                "`{}` (claimBy) is set only by the writer when the entry is granted, and \
+                 cleared only by acl/swap-key; an update cannot set, move or clear it \
+                 (VTI-CLT-014)",
+                super::entry::CLAIM_BY_EXT_MEMBER
+            ));
+        }
+        if ext
             .and_then(|e| e.get(super::entry::HANDOFF_EXT_MEMBER))
             .is_some()
         {
             return Err(format!(
-                "`{}` can only be set by the granter when the entry is created \
-                 (VTI-ACL-054); an update cannot set, extend or clear it",
+                "`{}`: the one-time hand-off is withdrawn (VTI-ACL-054 – 058); a bootstrap \
+                 entry carries a claim deadline (claimBy) set at grant instead (VTI-CLT-014)",
                 super::entry::HANDOFF_EXT_MEMBER
             ));
         }
@@ -179,10 +190,21 @@ mod tests {
     /// family where a camelCase/snake_case mismatch once let an empty
     /// `allowed_contexts` silently mint a super-admin (#656/#658) — the new
     /// member must round-trip under exactly one spelling.
-    /// VTI-ACL-054: an update cannot set, extend or clear the hand-off
-    /// marker, and says so rather than ignoring it.
+    /// VTI-CLT-014: an update cannot set, move or clear `claimBy`, nor ask for
+    /// the withdrawn hand-off marker, and says so rather than ignoring it.
     #[test]
-    fn an_update_naming_the_handoff_marker_is_refused() {
+    fn an_update_naming_claim_by_or_the_handoff_marker_is_refused() {
+        for v in [
+            serde_json::json!("2027-01-15T08:00:00Z"),
+            serde_json::Value::Null,
+        ] {
+            let b = body(serde_json::json!({
+                "subject": "did:key:zA",
+                "ext": { super::super::entry::CLAIM_BY_EXT_MEMBER: v }
+            }));
+            let err = b.capabilities().expect_err("refused");
+            assert!(err.contains("VTI-CLT-014"), "{err}");
+        }
         for v in [serde_json::json!(true), serde_json::json!(false)] {
             let b = body(serde_json::json!({
                 "subject": "did:key:zA",

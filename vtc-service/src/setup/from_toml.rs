@@ -145,7 +145,7 @@ pub(crate) struct VtcWizardInputs {
     /// Force the transport setup provisions over: `"tsp"`, `"didcomm"` or
     /// `"rest"`. Omit for the automatic TSP > DIDComm > REST, which moves on
     /// only when a transport fails to connect. A reply lost after the VTA acted
-    /// is final — the setup DID's one-time hand-off is spent — so force one
+    /// is final — the setup DID's bootstrap entry is claimed — so force one
     /// here to avoid a mediator known to drop replies (OpenVTC #501). A
     /// transport the VTA does not advertise is ignored, and the automatic
     /// choice used.

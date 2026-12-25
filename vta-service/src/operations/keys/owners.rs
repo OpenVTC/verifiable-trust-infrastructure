@@ -151,7 +151,7 @@ pub async fn migrate_legacy_owners(
 }
 
 /// Move `from`'s key namespace to `to` when its ACL entry moves — a key
-/// rotation (`acl/swap-key`) or a hand-off rollover (CONVENTIONS §6.2 item
+/// rotation (`acl/swap-key`, or provision-integration's claim rotation) (CONVENTIONS §6.2 item
 /// 3). Called once the entry has moved; a failure is logged and does not undo
 /// the rotation, which has committed. Until it is retried by hand the keys
 /// stay under `from`, which no longer authenticates.

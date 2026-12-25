@@ -350,12 +350,13 @@ pub fn validate_payload(payload: &BackupPayload) -> Result<(), AppError> {
                     dump.name
                 ))
             })?;
-            BASE64.decode(v).map_err(|e| {
+            let value = BASE64.decode(v).map_err(|e| {
                 AppError::Validation(format!(
                     "backup row value in '{}' is not base64: {e}",
                     dump.name
                 ))
             })?;
+            check_restored_acl_row(&dump.name, &key, &value)?;
             if vta_keyspaces::is_environment_bound(&dump.name, &key) {
                 return Err(AppError::Validation(format!(
                     "backup carries deployment-bound row '{}' in '{}'; a backup of this \
@@ -367,6 +368,34 @@ pub fn validate_payload(payload: &BackupPayload) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+/// A restored ACL entry is held to what every entry write is held to that the
+/// restore's raw write would otherwise skip: `context-secrets-release` only on
+/// an entry acting in exactly one context (VTI-CTX-031 item 1). A row that is
+/// not an entry this build reads is left to the restore as before, unless it
+/// names the capability.
+pub(crate) fn check_restored_acl_row(
+    keyspace: &str,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), AppError> {
+    if keyspace != vta_keyspaces::ACL || !key.starts_with(b"acl:") {
+        return Ok(());
+    }
+    match serde_json::from_slice::<vti_common::acl::AclEntry>(value) {
+        Ok(entry) => vti_common::acl::validate_context_secrets_release_scope(&entry),
+        // Unreadable, yet it names the capability: its scope cannot be
+        // checked, so it is not restored.
+        Err(_) if value.windows(23).any(|w| w == b"context-secrets-release") => {
+            Err(AppError::Validation(format!(
+                "backup row '{}' names context-secrets-release but cannot be read as an \
+                 entry, so its scope cannot be checked (VTI-CTX-031)",
+                String::from_utf8_lossy(key)
+            )))
+        }
+        Err(_) => Ok(()),
+    }
 }
 
 /// Decrypt and validate a backup, returning a preview without modifying state.
@@ -642,6 +671,21 @@ pub(crate) async fn write_legacy_payload(
     let audit_ks = ks.audit;
     let imported_ks = ks.imported;
 
+    // Every full-form ACL entry is checked before anything is written, as the
+    // v2 restore checks its rows (`check_restored_acl_row`, VTI-CTX-031). The
+    // lossy pre-P0.5 form carries no capabilities, so it cannot hold one.
+    for entry in &payload.acl_entries_full {
+        let did = entry
+            .get("did")
+            .and_then(|d| d.as_str())
+            .unwrap_or_default();
+        check_restored_acl_row(
+            vta_keyspaces::ACL,
+            format!("acl:{did}").as_bytes(),
+            &serde_json::to_vec(entry)?,
+        )?;
+    }
+
     set_active_seed_id(keys_ks, payload.active_seed_id)
         .await
         .map_err(|e| AppError::Internal(format!("set active seed id: {e}")))?;
@@ -713,7 +757,9 @@ pub(crate) async fn write_legacy_payload(
                 .and_then(|d| d.as_str())
                 .ok_or_else(|| AppError::Internal("backup ACL entry has no `did` field".into()))?;
             let bytes = serde_json::to_vec(entry)?;
-            acl_ks.insert_raw(format!("acl:{did}"), bytes).await?;
+            let key = format!("acl:{did}");
+            check_restored_acl_row(vta_keyspaces::ACL, key.as_bytes(), &bytes)?;
+            acl_ks.insert_raw(key, bytes).await?;
         }
     } else if !payload.acl_entries.is_empty() {
         warn!(

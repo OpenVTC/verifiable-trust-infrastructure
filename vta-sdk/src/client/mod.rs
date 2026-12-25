@@ -4445,7 +4445,7 @@ mod tests {
             approve_contexts: vec![],
             allowed_keys: None,
             capabilities: Vec::new(),
-            handoff: false,
+            claim_by: None,
             purposes: Default::default(),
             attestation_grants: Vec::new(),
         };

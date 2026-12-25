@@ -792,14 +792,23 @@ enum ContextCommands {
         /// Requires `--admin-did`.
         #[arg(long, requires = "admin_did")]
         admin_expires: Option<String>,
-        /// Mark the admin entry as a **one-time hand-off** (VTI-ACL-054): the
-        /// admin DID may roll over once, while the entry is live, to a long-term
-        /// admin DID the VTA mints for it (provision-integration with an admin
-        /// template). The long-term admin is bounded by your own authority, and
-        /// takes your expiry rather than this entry's. Without it, the rollover
-        /// is refused because the long-term admin would outlive this entry.
-        /// Requires `--admin-expires`.
-        #[arg(long, requires = "admin_expires")]
+        /// Make the admin entry a **bootstrap entry** with this claim deadline
+        /// (`claimBy`, VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). The
+        /// admin DID must rotate the entry onto a long-term key (`acl/swap-key`)
+        /// before then, or the entry lapses; until it does, it writes no entry
+        /// for anyone else (VTI-ACL-053). The rotation keeps everything else,
+        /// `--admin-expires` included. Requires `--admin-did`.
+        #[arg(long, requires = "admin_did")]
+        admin_claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--admin-claim-by <the --admin-expires value>` with no
+        /// expiry. Use `--admin-claim-by`.
+        #[arg(
+            long,
+            hide = true,
+            requires = "admin_expires",
+            conflicts_with = "admin_claim_by"
+        )]
         admin_handoff: bool,
     },
     /// Update an existing context
@@ -1705,28 +1714,39 @@ async fn main() {
                 admin_did,
                 admin_label,
                 admin_expires,
+                admin_claim_by,
                 admin_handoff,
             } => {
-                let expires_at = match admin_expires.as_deref() {
-                    Some(s) => match vta_cli_common::duration::duration_to_expires_at(s) {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            eprintln!("Error: --admin-expires: {e}");
-                            std::process::exit(exit::USAGE);
-                        }
-                    },
-                    None => None,
+                let (expires_at, claim_by) = match vta_cli_common::duration::claim_window(
+                    admin_expires.as_deref(),
+                    admin_claim_by.as_deref(),
+                    admin_handoff,
+                    ("--admin-expires", "--admin-claim-by", "--admin-handoff"),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(exit::USAGE);
+                    }
+                };
+                // The deprecated `--admin-handoff` moves `--admin-expires`
+                // onto the claim deadline.
+                let (expires_duration, claim_by_duration) = if admin_handoff {
+                    (None, admin_expires.clone())
+                } else {
+                    (admin_expires.clone(), admin_claim_by.clone())
                 };
                 let admin = contexts::AdminAclOptions {
                     did: admin_did,
                     label: admin_label,
                     expires_at,
-                    expires_duration: admin_expires.clone(),
+                    expires_duration,
                     // A community admin is not the holder of the agent's own
                     // identity; `pnm contexts create --admin-holder` is where
                     // that grant is made, deliberately.
                     holder: false,
-                    handoff: admin_handoff,
+                    claim_by,
+                    claim_by_duration,
                 };
                 contexts::cmd_context_create(&client, &id, &name, description, admin).await
             }
@@ -1826,7 +1846,7 @@ async fn main() {
                         // `None` (no `--capabilities`) leaves the entry holding
                         // everything its role implies.
                         capabilities,
-                        false,
+                        None,
                         // Nor purpose flags: `None` grants `any`.
                         None,
                         // Nor attestation grants (`pnm acl create

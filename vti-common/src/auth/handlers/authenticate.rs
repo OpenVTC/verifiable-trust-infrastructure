@@ -74,12 +74,48 @@ pub async fn handle_authenticate_with_aal<B: AuthBackend>(
 
     // ---- Load + state-check session ----
 
-    let session = backend
+    // A challenge is stored, or stateless (VTI-SES-005, VTI-SES-007): issued
+    // beyond the subject's cap or for a subject with no effective entry, and
+    // verified here from the MAC it carries. A stateless one is bound to the
+    // subject, so it verifies only for the signer it was issued to; anything
+    // else is refused as a missing session is.
+    let stored = backend
         .sessions()
         .get_session(&input.session_id)
         .await
-        .map_err(|e| AuthError::Internal(format!("get_session failed: {e:?}")))?
-        .ok_or(AuthError::SessionNotFound)?;
+        .map_err(|e| AuthError::Internal(format!("get_session failed: {e:?}")))?;
+    let stateless = stored.is_none();
+    let session = match stored {
+        Some(s) => s,
+        None => {
+            let verified = super::stateless::verify(
+                &input.session_id,
+                &input.challenge,
+                &input.signer_did,
+                input.session_pubkey_b58btc.as_deref(),
+            )
+            .ok_or(AuthError::SessionNotFound)?;
+            Session {
+                session_id: input.session_id.clone(),
+                did: input.signer_did.clone(),
+                challenge: input.challenge.clone(),
+                state: SessionState::ChallengeSent,
+                created_at: verified.created_at,
+                last_seen: verified.created_at,
+                refresh_token: None,
+                refresh_expires_at: None,
+                // Not carried by a stateless challenge (see `stateless`):
+                // never claim an attestation that was not recorded.
+                tee_attested: false,
+                amr: Vec::new(),
+                acr: String::new(),
+                acr_expires_at: None,
+                token_id: None,
+                session_pubkey_b58btc: input.session_pubkey_b58btc.clone(),
+                not_after: None,
+            }
+        }
+    };
 
     if session.state != SessionState::ChallengeSent {
         tracing::warn!(
@@ -143,13 +179,25 @@ pub async fn handle_authenticate_with_aal<B: AuthBackend>(
     //
     // A challenge row is always uuid-keyed (`handle_challenge` mints a v4),
     // so this can never take the DID-keyed row of an established session.
-    if backend
-        .sessions()
-        .take_session(&input.session_id)
-        .await
-        .map_err(|e| AuthError::Internal(format!("take_session failed: {e:?}")))?
-        .is_none()
-    {
+    //
+    // A stateless challenge has no row to take: its claim is the redemption
+    // record, held until the challenge would have expired, so it too is
+    // redeemable at most once (VTI-SES-004, VTI-SES-005).
+    let claimed = if stateless {
+        super::stateless::claim_redemption(
+            &input.session_id,
+            now,
+            session.created_at.saturating_add(backend.challenge_ttl()),
+        )
+    } else {
+        backend
+            .sessions()
+            .take_session(&input.session_id)
+            .await
+            .map_err(|e| AuthError::Internal(format!("take_session failed: {e:?}")))?
+            .is_some()
+    };
+    if !claimed {
         tracing::warn!(
             session_id = %input.session_id,
             did = %session.did,
@@ -591,6 +639,57 @@ mod claim_tests {
                 .is_none(),
             "the challenge row is gone either way"
         );
+    }
+
+    /// VTI-SES-005: a challenge issued statelessly (beyond the cap) is
+    /// redeemable like a stored one, by its subject only, and at most once
+    /// (VTI-SES-004).
+    #[tokio::test(flavor = "current_thread")]
+    async fn vti_ses_005_a_stateless_challenge_is_redeemed_once_by_its_subject() {
+        let backend = MockBackend {
+            store: MemStore::default(),
+        };
+        let issued = super::super::stateless::issue(DID, now_epoch(), None);
+        let input = || AuthenticateInput {
+            session_id: issued.session_id.clone(),
+            challenge: issued.challenge.clone(),
+            ..input()
+        };
+
+        let wrong_signer = AuthenticateInput {
+            signer_did: "did:key:zMallory".to_string(),
+            ..input()
+        };
+        assert!(handle_authenticate(&backend, wrong_signer).await.is_err());
+
+        let (first, second) = tokio::join!(
+            handle_authenticate(&backend, input()),
+            handle_authenticate(&backend, input()),
+        );
+        assert_eq!(
+            [&first, &second].iter().filter(|r| r.is_ok()).count(),
+            1,
+            "exactly one redemption; got first={first:?} second={second:?}"
+        );
+        assert!(
+            handle_authenticate(&backend, input()).await.is_err(),
+            "a replay after redemption is refused"
+        );
+    }
+
+    /// An expired stateless challenge is refused (VTI-SES-003).
+    #[tokio::test]
+    async fn vti_ses_003_an_expired_stateless_challenge_is_refused() {
+        let backend = MockBackend {
+            store: MemStore::default(),
+        };
+        let issued = super::super::stateless::issue(DID, now_epoch() - 61, None);
+        let expired = AuthenticateInput {
+            session_id: issued.session_id,
+            challenge: issued.challenge,
+            ..input()
+        };
+        assert!(handle_authenticate(&backend, expired).await.is_err());
     }
 
     /// The trait's default `take_session` — what a backend that does not

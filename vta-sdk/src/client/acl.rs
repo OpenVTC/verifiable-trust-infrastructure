@@ -100,41 +100,47 @@ impl VtaClient {
         Ok(wrapped.entry)
     }
 
-    /// Exercise the caller's hand-off marker (VTI-ACL-054 – VTI-ACL-057): write
-    /// `successor_did` as the caller's one successor and remove the caller's
-    /// own entry, atomically. `acl/grant/0.3` with
-    /// [`HANDOFF_ROLLOVER_EXT_MEMBER`](acl_management::create::HANDOFF_ROLLOVER_EXT_MEMBER).
+    /// Claim a bootstrap entry (one carrying `claimBy`, VTI-CLT-014): rotate
+    /// `current_subject`'s entry onto `new_did` with `acl/swap-key`, which
+    /// clears `claimBy` and keeps everything else — role, scope, capabilities,
+    /// purposes and `expiresAt` (VTI-CLT-025, VTI-CLT-029).
     ///
-    /// The successor's expiry is the one the granter recorded with the marker,
-    /// not the caller's — the point of a hand-off — and `role` / `scopes` may
-    /// not exceed the caller's. The caller must already hold the successor's
-    /// private key: unlike `provision/integration`'s admin rollover, nothing is
-    /// minted for it (VTI-CLT-002).
-    pub async fn roll_over_handoff(
+    /// `new_private_key_multibase` is the Ed25519 key of `new_did`, a `did:key`
+    /// the client minted (VTI-CLT-002, VTI-CLT-036); it signs the link proof
+    /// and is never sent. The client must be authenticated as
+    /// `current_subject`. `vta_did` is the link proof's audience (a REST
+    /// client is never told it). Refused unless `new_did` is that key's
+    /// `did:key`.
+    pub async fn claim_bootstrap_entry(
         &self,
-        successor_did: &str,
-        role: &str,
-        scopes: Vec<String>,
-        label: Option<String>,
-        purposes: crate::acl::PurposeScope,
+        current_subject: &str,
+        new_did: &str,
+        new_private_key_multibase: &str,
+        vta_did: &str,
     ) -> Result<AclEntryResponse, VtaError> {
-        let mut entry = acl_management::v0_2::AclEntry::new(
-            successor_did,
-            role,
-            act_for(role, &scopes),
-            acl_management::v0_2::KeyScope::All,
-            acl_management::v0_2::CapabilityScope::Ceiling,
+        let seed = zeroize::Zeroizing::new(
+            crate::did_key::decode_private_key_multibase(new_private_key_multibase)
+                .map_err(|e| VtaError::Validation(format!("the new key does not decode: {e}")))?,
         );
-        entry.label = label;
-        let mut payload =
-            serde_json::to_value(acl_management::v0_2::grant_payload(&entry, None, true))?;
-        // The successor holds the marked entry's purposes; the VTA refuses a
-        // rollover stating others, naming the ones to state.
-        acl_management::v0_2::state_purposes(&mut payload, &purposes)?;
-        let wrapped: AclEntryEnvelope = self
-            .rpc_tt(crate::trust_tasks::TASK_ACL_GRANT_0_3, payload, 30)
-            .await?;
-        Ok(wrapped.entry)
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let derived = format!(
+            "did:key:{}",
+            crate::did_key::ed25519_multibase_pubkey(&signing.verifying_key().to_bytes())
+        );
+        if derived != new_did {
+            return Err(VtaError::Validation(format!(
+                "{new_did} is not the did:key of the new private key ({derived})"
+            )));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let presentation = acl_management::swap::build_swap_presentation(
+            &signing, new_did, vta_did, now, 300, None,
+        );
+        self.swap_acl_for(current_subject, SwapAclRequest::new(presentation))
+            .await
     }
 
     /// Amend an entry (`acl/update/0.3`, and `acl/revoke/0.3` for a narrowing
@@ -306,7 +312,8 @@ impl VtaClient {
             );
         }
         if req.step_up_approver.is_some() || req.step_up_require.is_some() {
-            // An empty string clears, as the builder documents.
+            // An empty string clears, as the builder documents; so does a
+            // `none` requirement, which the wire states as `null`.
             let clear_or =
                 |v: &Option<String>| v.as_ref().map(|s| (!s.is_empty()).then(|| s.clone()));
             put(
@@ -314,7 +321,10 @@ impl VtaClient {
                 "stepUp",
                 serde_json::to_value(StepUpReplacement {
                     approver: clear_or(&req.step_up_approver),
-                    require: clear_or(&req.step_up_require),
+                    require: req
+                        .step_up_require
+                        .as_deref()
+                        .map(super::types::step_up_require_on_wire),
                 })?,
             );
         }

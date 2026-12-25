@@ -711,11 +711,12 @@ impl AclEntryResponse {
         )
     }
 
-    /// Whether the entry carries an unexercised one-time hand-off marker
-    /// (VTI-ACL-054).
-    pub fn handoff(&self) -> bool {
-        crate::protocols::acl_management::entry::handoff_from_ext(self.ext.as_ref())
-            .unwrap_or(false)
+    /// The entry's bootstrap claim deadline (`claimBy`, Unix-epoch seconds),
+    /// while its subject has not yet rotated it with `acl/swap-key`
+    /// (VTI-CLT-014). A value this build cannot read is an error, never read as "no
+    /// deadline": an unreadable deadline must not pass for a rotated entry.
+    pub fn claim_by(&self) -> Result<Option<u64>, String> {
+        crate::protocols::acl_management::entry::claim_by_from_ext(self.ext.as_ref())
     }
 
     /// The entry's room scope (`ext["org.openvtc.rooms"]`): `Ok(None)` when it
@@ -852,7 +853,8 @@ pub struct CreateAclRequest {
     pub expires_at: Option<u64>,
     /// VID authorized to ratify a **delegated** AAL2 step-up for this subject.
     pub step_up_approver: Option<String>,
-    /// Per-entry step-up override (`"self"` | `"delegated"`).
+    /// The entry's step-up requirement (`stepUp.require`): `"self"`, or
+    /// `None` for none. A VTA refuses `"delegated"` / `"delegated-any"`.
     pub step_up_require: Option<String>,
     /// Approve-authority over any context (confer via approval, act nowhere).
     pub approve_all_contexts: bool,
@@ -869,11 +871,16 @@ pub struct CreateAclRequest {
     /// wider than intended — a window during which the subject may already be
     /// authenticating.
     pub capabilities: Vec<String>,
-    /// Mark the entry as a one-time hand-off (VTI-ACL-054): its subject may
-    /// roll over once, while the entry is live, to a successor bounded by the
-    /// granter's own authority rather than by this entry's expiry. Requires an
-    /// expiry. The provision-integration admin rollover needs it.
-    pub handoff: bool,
+    /// Bootstrap claim deadline (`claimBy`, VTI-CLT-014), Unix-epoch seconds:
+    /// the instant by which the subject must rotate the entry onto a key its
+    /// client minted (`acl/swap-key`). Unrotated past it, the entry confers
+    /// nothing (VTI-ACL-004); until it is cleared, the entry writes no entry
+    /// for any other subject (VTI-ACL-053). Earlier than
+    /// [`expires_at`](Self::expires_at) where both are set; the rotation keeps
+    /// `expires_at` and clears this (VTI-CLT-029). `None` is an entry with no
+    /// claim window — one whose client will not rotate, which should then
+    /// carry a short `expires_at` instead.
+    pub claim_by: Option<u64>,
     /// What the subject may use the content it reads for (VTI-ACL-100):
     /// `any` by default. A grant to a software agent should list what its task
     /// needs instead (VTI-VTA-044); `any` never grants `modelTraining`.
@@ -924,14 +931,28 @@ impl CreateAclRequest {
             entry.approve_capabilities = Some(ApproveCapabilityScope::Ceiling);
         }
         entry.approve = Some(approve);
-        if self.step_up_approver.is_some() || self.step_up_require.is_some() {
+        let require = self
+            .step_up_require
+            .as_deref()
+            .and_then(step_up_require_on_wire);
+        if self.step_up_approver.is_some() || require.is_some() {
             entry.step_up = Some(StepUp {
                 approver: self.step_up_approver.clone(),
-                require: self.step_up_require.clone(),
+                require,
             });
         }
-        entry.ext = crate::protocols::acl_management::entry::handoff_into_ext(None, self.handoff);
+        entry.ext = crate::protocols::acl_management::entry::claim_by_into_ext(None, self.claim_by);
         entry
+    }
+}
+
+/// A caller's `stepUp.require` as the wire states it: `None` for no
+/// requirement (empty, or `none`, which the schema has no token for), else the
+/// trimmed mode. The VTA decides which modes it accepts.
+pub(crate) fn step_up_require_on_wire(s: &str) -> Option<String> {
+    match s.trim() {
+        "" | "none" => None,
+        mode => Some(mode.to_string()),
     }
 }
 
@@ -1020,11 +1041,8 @@ pub(crate) fn capability_scope_for(
 impl serde::Serialize for CreateAclRequest {
     /// The `acl/grant/0.3` payload: the AclEntry 0.2 members and `purposes`.
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let payload = crate::protocols::acl_management::v0_2::grant_payload(
-            &self.to_entry_v0_2(),
-            None,
-            false,
-        );
+        let payload =
+            crate::protocols::acl_management::v0_2::grant_payload(&self.to_entry_v0_2(), None);
         let mut payload = serde_json::to_value(payload).map_err(serde::ser::Error::custom)?;
         crate::protocols::acl_management::v0_2::state_purposes(&mut payload, &self.purposes)
             .map_err(serde::ser::Error::custom)?;
@@ -1046,10 +1064,17 @@ impl CreateAclRequest {
             approve_contexts: Vec::new(),
             allowed_keys: None,
             capabilities: Vec::new(),
-            handoff: false,
+            claim_by: None,
             purposes: crate::acl::PurposeScope::Any,
             attestation_grants: Vec::new(),
         }
+    }
+
+    /// Give the entry a bootstrap claim deadline (`claimBy`, Unix-epoch
+    /// seconds). See [`CreateAclRequest::claim_by`].
+    pub fn claim_by(mut self, unix_secs: u64) -> Self {
+        self.claim_by = Some(unix_secs);
+        self
     }
 
     /// Grant the entry `sign-attestation` for each of these identities (DIDs),
@@ -1062,11 +1087,6 @@ impl CreateAclRequest {
     /// What the subject may use what it reads for (the `purposes` field).
     pub fn purposes(mut self, purposes: crate::acl::PurposeScope) -> Self {
         self.purposes = purposes;
-        self
-    }
-    /// Mark the entry as a one-time hand-off. See [`CreateAclRequest::handoff`].
-    pub fn handoff(mut self) -> Self {
-        self.handoff = true;
         self
     }
     pub fn label(mut self, label: impl Into<String>) -> Self {
@@ -1086,8 +1106,9 @@ impl CreateAclRequest {
         self.step_up_approver = Some(approver.into());
         self
     }
-    /// Set the per-entry step-up override (`stepUp.require`: `"self"` |
-    /// `"delegated"`), which raises the system floor for this subject.
+    /// Set the entry's step-up requirement (`stepUp.require`). A VTA accepts
+    /// `"self"` — the subject re-authenticates before it acts — and refuses
+    /// `"delegated"` / `"delegated-any"` (VTI-APV-005).
     pub fn step_up_require(mut self, require: impl Into<String>) -> Self {
         self.step_up_require = Some(require.into());
         self
@@ -1148,8 +1169,9 @@ pub struct UpdateAclRequest {
     /// string to clear; `None` leaves the current value unchanged).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_up_approver: Option<String>,
-    /// Per-entry step-up override (`"self"` | `"delegated"`): `Some` sets — pass
-    /// an empty string to clear; `None` leaves the current value unchanged.
+    /// The entry's step-up requirement (`stepUp.require`): `Some("self")` sets
+    /// it, an empty string (or `"none"`) clears it, `None` leaves it unchanged.
+    /// A VTA refuses `"delegated"` / `"delegated-any"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_up_require: Option<String>,
     /// Set the approve scope to exactly this value; `None` leaves it unchanged.
@@ -1335,4 +1357,28 @@ pub struct ChangeAclRoleRequest {
 pub struct GetDidLogResponse {
     pub did: String,
     pub log: Option<String>,
+}
+
+#[cfg(test)]
+mod step_up_require_tests {
+    use super::*;
+
+    /// `none` and empty mean no requirement, which the 0.3 schema states by
+    /// absence: neither may reach the wire as a token it has no enum value for.
+    #[test]
+    fn a_create_states_none_by_absence_and_self_as_self() {
+        for none in ["", "none", " none "] {
+            let entry = CreateAclRequest::new("did:key:z6MkS", "application")
+                .step_up_require(none)
+                .to_entry_v0_2();
+            assert!(entry.step_up.is_none(), "{none:?}");
+        }
+        let entry = CreateAclRequest::new("did:key:z6MkS", "application")
+            .step_up_require("self")
+            .to_entry_v0_2();
+        assert_eq!(
+            entry.step_up.and_then(|s| s.require).as_deref(),
+            Some("self")
+        );
+    }
 }

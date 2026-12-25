@@ -44,6 +44,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/collection.rs",
             "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webs/mod.rs",
+            "vta-service/src/operations/did_webvh/holder_guard.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/mod.rs",
@@ -66,6 +67,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/device.rs",
             "vta-service/src/trust_tasks/discovery.rs",
+            // The caller's entry's own step-up requirement (VTI-ACL-002).
+            "vta-service/src/trust_tasks/entry_step_up.rs",
             "vta-service/src/trust_tasks/external.rs",
             "vta-service/src/trust_tasks/hcp.rs",
             "vta-service/src/trust_tasks/health.rs",
@@ -202,6 +205,9 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/findtime.rs",
             "vta-service/src/trust_tasks/hcp.rs",
             "vta-service/src/trust_tasks/keys.rs",
+            // Lists the node's contexts to decide an operation that reaches
+            // every context in each of them (VTI-APV-001, VTI-APV-006).
+            "vta-service/src/trust_tasks/policy_gate.rs",
             "vta-service/src/trust_tasks/vault.rs",
             "vta-service/src/trust_tasks/webs.rs",
         ],
@@ -224,6 +230,10 @@ const REACH: &[(&str, &[&str])] = &[
     (
         "dids_plans_ks",
         &[
+            // `ExportDeps`: a secrets release reads whose plan a pending
+            // retirement is, so a revocation's pending key is withdrawn, never
+            // withheld as a decryption hold (VTI-KEY-236; #3476 re-review).
+            "vta-service/src/bootstrap_cli.rs",
             // The single-key webvh deps (`WebvhDeps::from_app_state`,
             // `ServiceOpDeps`, `VtaState`): the level-1 update path refuses an
             // identity with a key-role change in flight (#3238 review).
@@ -236,6 +246,7 @@ const REACH: &[(&str, &[&str])] = &[
             // slice 2).
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/rollover.rs",
+            "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/dids_create.rs",
             // `vta/dids/keys/list`: a plan's pending keys and change records.
             "vta-service/src/trust_tasks/dids_keys.rs",
@@ -450,6 +461,9 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/attestation.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/seal.rs",
+            // `vta/contexts/secrets/2.0`: the single use of `sealingKey`, and
+            // the v3 seal's bundle id.
+            "vta-service/src/trust_tasks/context_secrets_v2.rs",
             "vta-service/src/trust_tasks/external.rs",
         ],
     ),
@@ -473,6 +487,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/routes/passkey_vms.rs",
             "vta-service/src/trust_tasks/auth.rs",
             "vta-service/src/trust_tasks/dids_step_up.rs",
+            // Whether the session's step-up elevation is live (VTI-ACL-002).
+            "vta-service/src/trust_tasks/entry_step_up.rs",
             "vta-service/src/trust_tasks/keys.rs",
             "vta-service/src/trust_tasks/passkey_vms.rs",
             "vta-service/src/trust_tasks/step_up.rs",

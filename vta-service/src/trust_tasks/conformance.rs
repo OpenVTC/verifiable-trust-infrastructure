@@ -1181,7 +1181,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::acl::grant::v0_2::Payload,
                 specs::acl::grant::v0_2::Response,
-                v0_2::grant_payload(&acl_entry_v0_2(), Some("onboarding"), false),
+                v0_2::grant_payload(&acl_entry_v0_2(), Some("onboarding")),
                 json!({ "entry": acl_entry_v0_2() })
             ),
         ),
@@ -12090,6 +12090,30 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 )
                 .expect("the response body serialises"),
                 parses::<ctx::secrets::v1_0::Response>,
+            ),
+        ),
+        (
+            // 2.0: the keys leave only sealed v3 to the request's single-use
+            // ML-KEM-1024 `sealingKey`.
+            uris::TASK_CONTEXTS_SECRETS_2_0,
+            (
+                json!({
+                    "id": "rooms/host-1",
+                    "sealingKey": vta_sdk::sealed_transfer::generate_mlkem1024_keypair()
+                        .1
+                        .to_multibase(),
+                }),
+                parses::<ctx::secrets::v2_0::Payload>,
+                validates::<ctx::secrets::v2_0::Payload>,
+            ),
+            (
+                json!({
+                    "did": "did:webvh:QmExample:example.com:rooms:host-1",
+                    "bundleVersion": 1,
+                    "bundleDigest": "0".repeat(64),
+                    "sealedSecrets": "-----BEGIN VTA SEALED BUNDLE-----\nAAAA\n-----END VTA SEALED BUNDLE-----\n",
+                }),
+                parses::<ctx::secrets::v2_0::Response>,
             ),
         ),
         (

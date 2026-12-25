@@ -80,6 +80,25 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"retire_pending:",
             segments: &[Segment::hidden_rest()],
         },
+        // `role_hold:<key id>`: a removed `messaging` key's decryption hold
+        // (VTI-KEY-236, CONVENTIONS §8) — its `holdUntil` and the holders of
+        // record it may go to, recorded by the activation that retires its
+        // record, beside that record so a restore brings both back. Read by
+        // exact key.
+        Family {
+            name: "role_hold",
+            head: b"role_hold:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `role_hold_holders:<preview id>`: a plan's holders of record and
+        // validity period, snapshot before its entry is published, from which
+        // its activation records the decryption holds above (VTI-KEY-236
+        // item 1). Read by exact key; scanned whole by the plan sweep.
+        Family {
+            name: "hold_holders",
+            head: b"role_hold_holders:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `rotation_record:<did>|<rotation id>`: a planned rotation's durable
         // record (key-roles plan, step 10f), written at its activation and
         // closed by the entry that ends it — history, beside the schedules, so
@@ -191,6 +210,13 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"tee:bootstrap-carveout-closed",
             segments: &[],
         },
+        // The first-boot admin enrolment's audit event, queued until the
+        // server's audit sink records it (`vta_tee::admin_bootstrap`).
+        Family {
+            name: "tee_boot_audit",
+            head: b"tee:boot-audit-pending",
+            segments: &[],
+        },
         // Legacy: migrated away at boot.
         Family {
             name: "tee_admin",
@@ -290,6 +316,32 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"acl-revoked:",
             segments: &[Segment::hidden_rest()],
         },
+        // `acl-secrets-holder:<entryId>\0<DID>`: a holder of record of the
+        // DID, by the entry that took delivery under `context-secrets-release`
+        // (VTI-CTX-035, VTI-KEY-227). Beside the entries so that every entry
+        // write removes an entry's rows in its own batch (VTI-CTX-032); scanned
+        // by entry, and whole for the guard and the backstop.
+        Family {
+            name: "acl_holder",
+            head: b"acl-secrets-holder:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
+        // `acl-holder-gen:<entryId>`: changed by every holder-of-record row a
+        // delivery writes, and required as read by an entry write removing
+        // the entry's rows, so the two cannot interleave (VTI-CTX-032).
+        Family {
+            name: "acl_holder_gen",
+            head: b"acl-holder-gen:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `acl-csr-removal:<uuid>`: a removal of `context-secrets-release`,
+        // written by the entry write that made it and deleted once the node
+        // has audited it (VTI-CTX-032). Scanned whole.
+        Family {
+            name: "acl_csr_removal",
+            head: b"acl-csr-removal:",
+            segments: &[Segment::hidden_rest()],
+        },
         Family {
             name: "sealed",
             head: b"vta:sealed",
@@ -343,6 +395,13 @@ pub const CONTEXTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             name: "ctx_ctr",
             head: b"ctx_counter",
             segments: &[Segment::literal(b"", b':'), Segment::hidden_rest()],
+        },
+        // `ctx-bundle:<DID>`: a context DID's `bundleVersion` and the key state
+        // it was raised for (`vta/contexts/secrets/2.0`).
+        Family {
+            name: "ctx_bundle",
+            head: b"ctx-bundle:",
+            segments: &[Segment::hidden_rest()],
         },
         // `quota:<context id>:<op class>:<UTC day>`, purged by `quota:<context id>:`.
         Family {
@@ -566,11 +625,21 @@ pub const SERVICE_STATE_LAYOUT: KeyspaceLayout = KeyspaceLayout {
 /// [`SEALED_NONCES`]. Visible: the literal head.
 pub const SEALED_NONCES_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: SEALED_NONCES,
-    families: &[Family {
-        name: "nonce",
-        head: b"sealed-nonce:",
-        segments: &[Segment::hidden_rest()],
-    }],
+    families: &[
+        Family {
+            name: "nonce",
+            head: b"sealed-nonce:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `sealing-key:<SHA-256 of the key>`: the document `id` a request's
+        // single-use `sealingKey` was first presented with
+        // (`vta/contexts/secrets/2.0` Conformance items 1 and 9).
+        Family {
+            name: "sealing_key",
+            head: b"sealing-key:",
+            segments: &[Segment::hidden_rest()],
+        },
+    ],
 };
 
 /// [`BACKUP_BUNDLES`]. Visible: the literal heads.

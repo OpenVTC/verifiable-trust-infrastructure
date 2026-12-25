@@ -5664,14 +5664,26 @@ pub(crate) enum ContextCommands {
         /// Super-admin only, like every grant of holder authority.
         #[arg(long, requires = "admin_did")]
         admin_holder: bool,
-        /// Mark the admin entry as a **one-time hand-off** (VTI-ACL-054): the
-        /// admin DID may roll over once, while the entry is live, to a long-term
-        /// admin DID the VTA mints for it (provision-integration with an admin
-        /// template). The long-term admin is bounded by your own authority, and
-        /// takes your expiry rather than this entry's. Without it, the rollover
-        /// is refused because the long-term admin would outlive this entry.
-        /// Requires `--admin-expires`.
-        #[arg(long, requires = "admin_expires")]
+        /// Make the admin entry a **bootstrap entry** with this claim deadline
+        /// (`claimBy`, VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). The
+        /// admin DID must rotate the entry onto a long-term key before then —
+        /// `acl/swap-key`, or provision-integration with an admin template,
+        /// which rotates it onto the admin DID the VTA mints — or the entry
+        /// lapses. Until it does, it writes no entry for anyone else
+        /// (VTI-ACL-053). The rotation keeps everything else, `--admin-expires`
+        /// included, so leave that out for a standing admin. Requires
+        /// `--admin-did`.
+        #[arg(long, requires = "admin_did")]
+        admin_claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--admin-claim-by <the --admin-expires value>` with no
+        /// expiry, which leaves what the hand-off did. Use `--admin-claim-by`.
+        #[arg(
+            long,
+            hide = true,
+            requires = "admin_expires",
+            conflicts_with = "admin_claim_by"
+        )]
         admin_handoff: bool,
     },
     /// Update an existing context
@@ -5811,11 +5823,12 @@ pub(crate) enum ContextCommands {
     /// When the recipient's request declares it can take up an admin grant
     /// (`pnm bootstrap request` does), their own request key (its
     /// `did:key`) becomes the context's admin and the bundle carries **no
-    /// admin private key** (VTI-CLT-001/002). Its entry is provisional — it
-    /// lapses after `--admin-expires` (24h) — and marked as a one-time
-    /// hand-off: `pnm bootstrap open --out` on the recipient's side signs in
-    /// with the request key and rolls the entry over to a long-term key minted
-    /// there (VTI-CLT-017, VTI-ACL-054). Confirm the recipient's `did:key`
+    /// admin private key** (VTI-CLT-001/002). Its entry is a bootstrap entry
+    /// whose claim deadline (`claimBy`) is `--admin-expires` (24h) away:
+    /// `pnm bootstrap open --out` on the recipient's side signs in with the
+    /// request key and rotates the entry onto a long-term key minted there
+    /// (`acl/swap-key`, VTI-CLT-025), after which it stands with no expiry.
+    /// Unrotated, it lapses at the deadline. Confirm the recipient's `did:key`
     /// with them out of band (VTI-CLT-015).
     ///
     /// A request without that declaration (an older pnm, an inline
@@ -5944,19 +5957,28 @@ pub(crate) enum AclCommands {
         /// Without this flag the entry is permanent.
         #[arg(long)]
         expires: Option<String>,
-        /// Mark the entry as a **one-time hand-off** (VTI-ACL-054): its subject
-        /// may roll over once, while the entry is live, to a successor bounded
-        /// by your own authority and expiry instead of this entry's. Requires
+        /// Make the entry a **bootstrap entry** with this claim deadline
+        /// (`claimBy`, VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). Its
+        /// subject must rotate it onto a key its client minted (`acl/swap-key`)
+        /// before then, or the entry lapses; until it does, it writes no entry
+        /// for anyone else (VTI-ACL-053). The rotation clears the deadline and
+        /// keeps everything else, `--expires` included. Must fall before
         /// `--expires`.
-        #[arg(long, requires = "expires")]
+        #[arg(long)]
+        claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--claim-by <the --expires value>` with no expiry, which
+        /// leaves what the hand-off did. Use `--claim-by`.
+        #[arg(long, hide = true, requires = "expires", conflicts_with = "claim_by")]
         handoff: bool,
         /// DID of the delegated AAL2 step-up approver for this subject
         /// (`stepUp.approver`) — the VID that ratifies the subject's step-ups
         /// when policy `mode: delegated` applies (e.g. the holder's phone).
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Per-entry step-up override (`self` | `delegated`) raising the system
-        /// floor for this subject (`stepUp.require`). Omit for none.
+        /// Require the subject to re-authenticate (step up) before it acts
+        /// (`stepUp.require`): `self`. Omit, or `none`, for no requirement.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts: this DID may *approve*
@@ -6059,8 +6081,10 @@ pub(crate) enum AclCommands {
         /// empty string to clear it; omit to leave it unchanged.
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Set the per-entry step-up override (`self` | `delegated`). Pass an
-        /// empty string to clear it; omit to leave it unchanged.
+        /// Set the entry's step-up requirement (`stepUp.require`): `self`
+        /// requires the subject to re-authenticate before it acts. Pass an
+        /// empty string (or `none`) to clear it; omit to leave it unchanged.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts. Super-admin only.

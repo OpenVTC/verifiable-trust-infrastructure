@@ -596,6 +596,43 @@ pub struct AppStateParts {
     pub metrics_handle: Option<crate::metrics::PrometheusHandle>,
 }
 
+/// Record the boot audit event the TEE first-boot enrolment queued before the
+/// audit sink existed, then drop it from the queue (VTI-AUD-001). A failure is
+/// logged and the event stays queued for the next boot.
+#[cfg(feature = "tee")]
+pub(crate) async fn record_pending_boot_audit(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+) {
+    use crate::tee::admin_bootstrap::{clear_pending_boot_audit, pending_boot_audit};
+    let event = match pending_boot_audit(keys_ks).await {
+        Ok(Some(event)) => event,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(error = %e, "could not read the queued boot audit event");
+            return;
+        }
+    };
+    if let Err(e) = vta_audit::record_with_detail(
+        audit_sink,
+        &event.action,
+        &event.actor,
+        Some(&event.resource),
+        &event.outcome,
+        Some("boot"),
+        None,
+        Some(&event.detail),
+    )
+    .await
+    {
+        warn!(error = %e, action = %event.action, "queued boot audit event not recorded; kept for the next boot");
+        return;
+    }
+    if let Err(e) = clear_pending_boot_audit(keys_ks).await {
+        warn!(error = %e, "recorded boot audit event could not be dequeued; it may be recorded again");
+    }
+}
+
 /// Build the shared application state from config, store, and TEE context.
 ///
 /// This is the **single** `AppState` constructor. The server path (`run()`)
@@ -847,6 +884,13 @@ pub async fn build_app_state(
         .audit_sink
         .unwrap_or_else(|| vta_audit::shared_chained_sink(audit_ks.clone(), audit_key_ks.clone()));
 
+    // The TEE first-boot enrolment of `[tee.kms] admin_did` (or its refusal)
+    // ran before this sink existed and queued its audit event (VTI-AUD-001,
+    // VTI-ACL-059 item 6). Record it now; drop it from the queue only once it
+    // is recorded, so a failure here leaves it for the next boot.
+    #[cfg(feature = "tee")]
+    record_pending_boot_audit(&keys_ks, &audit_sink).await;
+
     // The node's key engine: the one holder of the seed store past this point.
     let key_engine = Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone()));
 
@@ -893,6 +937,78 @@ pub async fn build_app_state(
             "ACL entries now state purposes: any (VTI-ACL-101)"
         ),
         Err(e) => warn!(error = %e, "ACL entries not rewritten with their purposes"),
+    }
+
+    // The one-time hand-off is withdrawn (VTI-ACL-054 – 058): an unexercised
+    // marker becomes a bootstrap claim window (`claimBy`, VTI-CLT-014), and a
+    // rollover successor's recorded bounds are dropped, settling the grants
+    // its line wrote as unbound (VTI-ACL-112) — the safe direction. Runs
+    // before grant writers are bound, so a settled grant stays settled. A
+    // failure leaves the legacy members in place, which no code reads any
+    // more: a marked entry then just expires where it always would have, and
+    // a line's grants are honoured as any other — logged, not fatal.
+    match vti_common::acl::migrate_handoff_entries(&acl_ks).await {
+        Ok(report) => {
+            for (did, claim_by, expires_at) in &report.claimed {
+                let detail = format!(
+                    "withdrawn hand-off marker migrated: claimBy {claim_by:?}, expiresAt \
+                     {expires_at:?} (VTI-ACL-054, VTI-CLT-014). Rotate with acl/swap-key \
+                     before claimBy."
+                );
+                info!(subject = %did, ?claim_by, ?expires_at, "{detail}");
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.handoff.migrated",
+                    "vta",
+                    Some(did),
+                    "success",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
+            }
+            for did in &report.bounds_dropped {
+                info!(
+                    subject = %did,
+                    "withdrawn hand-off bounds dropped from a rollover successor (VTI-ACL-058)"
+                );
+            }
+            for u in &report.grants_unbound {
+                let restore =
+                    crate::operations::attestation_grants::restate_advice(&u.grantee, &u.did);
+                warn!(
+                    security_alert = true,
+                    grantee = %u.grantee,
+                    identity = %u.did,
+                    granted_by = %u.granted_by,
+                    reason = u.reason,
+                    restore = %restore,
+                    "sign-attestation grant written under a withdrawn hand-off is no longer \
+                     honoured (VTI-ACL-112)"
+                );
+                let detail = format!(
+                    "grant for {} written by {} not honoured: {} (VTI-ACL-112). {restore}",
+                    u.did, u.granted_by, u.reason
+                );
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.attestation_grant.unbound",
+                    "vta",
+                    Some(&u.grantee),
+                    "denied",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
+            }
+        }
+        Err(e) => warn!(
+            security_alert = true,
+            error = %e,
+            "stored hand-off entries not migrated to claimBy; retried at the next boot"
+        ),
     }
 
     // Every entry carries an entry id, and every sign-attestation grant names
@@ -2081,6 +2197,28 @@ pub async fn run_with(
                 ),
             }
 
+            // A row whose module an earlier release synthesized would go on
+            // deciding by the old guards (scoped rules matching their named
+            // contexts exactly, VTI-APV-001): re-derive it from its rules.
+            match vta_policy::approvals::resynthesize_stale_module(
+                &app_state.policy_ks,
+                &vta_sdk::tt_time::now_rfc3339_offset(),
+            )
+            .await
+            {
+                Ok(true) => tracing::warn!(
+                    "approval rules' module re-derived from the stored rules: scoped rules now \
+                     cover descendant contexts and yield to deeper scopes (VTI-APV-001)"
+                ),
+                Ok(false) => {}
+                Err(e) => tracing::error!(
+                    error = %e,
+                    security_alert = true,
+                    "the approval rules' module could not be re-derived; it decides by the guards \
+                     an earlier release generated until the rules are edited"
+                ),
+            }
+
             // Enforcement is opt-in and stays off by default (flipping it would
             // turn every written-but-unintended policy into a gate on upgrade).
             // The cost is that a rule written with `pnm approvals` is stored,
@@ -2645,7 +2783,7 @@ fn run_storage_thread(
     witness_sessions_ks: KeyspaceHandle,
     dids_plans_ks: KeyspaceHandle,
     keys_ks: KeyspaceHandle,
-    #[cfg_attr(not(feature = "webvh"), allow(unused_variables))] sealed_nonces_ks: KeyspaceHandle,
+    sealed_nonces_ks: KeyspaceHandle,
     notifications_ks: KeyspaceHandle,
     notifications_retain_days: u32,
     room_groups_ks: KeyspaceHandle,
@@ -2716,6 +2854,30 @@ fn run_storage_thread(
                             crate::acl_sweeper::sweep_expired(&acl_ks, &audit_sink).await
                         {
                             warn!("acl sweeper error: {e}");
+                        }
+                        // Removals of `context-secrets-release` the sweep's
+                        // (or any) entry writes recorded, into the audit log
+                        // (VTI-CTX-032).
+                        if let Err(e) =
+                            crate::operations::context_secrets_release::audit_capability_removals(
+                                &acl_ks,
+                                &audit_sink,
+                                None,
+                            )
+                            .await
+                        {
+                            warn!("capability removal audit error: {e}");
+                        }
+                        // The sweep's deletes removed their entries'
+                        // holder-of-record rows in the same batch; this is
+                        // the backstop for any row left behind (VTI-CTX-032).
+                        if let Err(e) = crate::operations::context_secrets_release::prune_holders(
+                            &acl_ks,
+                            &audit_sink,
+                        )
+                        .await
+                        {
+                            warn!("holder-of-record prune error: {e}");
                         }
                         // Prune expired pending consents (never answered) and
                         // lapsed grants, so the consent keyspace can't grow
@@ -2912,6 +3074,19 @@ fn run_storage_thread(
                             }
                             Ok(_) => {}
                             Err(e) => warn!("provisioning answer sweeper error: {e}"),
+                        }
+                        // Drop `vta/contexts/secrets/2.0` sealing-key records, and
+                        // the nonce rows of the bundles sealed to them, once their
+                        // document can no longer be accepted.
+                        match crate::trust_tasks::sweep_sealing_keys(
+                            &sealed_nonces_ks,
+                            crate::clock::now_secs(),
+                        )
+                        .await
+                        {
+                            Ok(n) if n > 0 => debug!(removed = n, "sealing-key sweeper"),
+                            Ok(_) => {}
+                            Err(e) => warn!("sealing-key sweeper error: {e}"),
                         }
                         // Discard held notifications that lapsed or were withdrawn
                         // longer ago than `[notifications] retain_lapsed_days`

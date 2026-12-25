@@ -574,8 +574,15 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     if let Some(cap) = format_leaf_lifetime(&entry) {
         println!("Leaf lifetime:    at most {cap}");
     }
-    if entry.handoff() {
-        println!("Hand-off:         one-time, not yet exercised (VTI-ACL-054)");
+    match entry.claim_by() {
+        Ok(Some(secs)) => println!(
+            "Claim by:         {} ({}) — bootstrap entry: rotate it with acl/swap-key \
+             before then (VTI-CLT-014)",
+            crate::duration::format_local_time(secs),
+            crate::duration::format_remaining(secs),
+        ),
+        Ok(None) => {}
+        Err(e) => println!("Claim by:         unreadable: {e}"),
     }
     Ok(())
 }
@@ -594,7 +601,7 @@ pub async fn cmd_acl_create(
     approve_contexts: Vec<String>,
     allowed_keys: Option<Vec<String>>,
     capabilities: Option<Vec<String>>,
-    handoff: bool,
+    claim_by: Option<u64>,
     purposes: Option<vta_sdk::acl::PurposeScope>,
     attestation_grants: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -618,8 +625,8 @@ pub async fn cmd_acl_create(
     if let Some(p) = purposes {
         req = req.purposes(p);
     }
-    if handoff {
-        req = req.handoff();
+    if let Some(secs) = claim_by {
+        req = req.claim_by(secs);
     }
     if let Some(ref caps) = capabilities {
         req = req.capabilities(caps.clone());
@@ -693,6 +700,13 @@ pub async fn cmd_acl_create(
             crate::duration::format_remaining(secs),
         ),
         None => println!("  Expires at: (permanent)"),
+    }
+    if let Ok(Some(secs)) = entry.claim_by() {
+        println!(
+            "  Claim by:   {} ({}) — rotate with acl/swap-key before then, or it lapses",
+            crate::duration::format_local_time(secs),
+            crate::duration::format_remaining(secs),
+        );
     }
     Ok(())
 }

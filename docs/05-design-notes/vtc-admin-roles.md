@@ -107,8 +107,9 @@ above:
   own DID, never a console key — with an approver device or passkey as extra
   evidence (`vtc-action-list.md` §6).
 
-Not built: hand-off marker rollover (VTI-ACL-054 – 058; `acl/swap-key` is
-VTI-CLT-025 – 032 self-rotation), and a key rotation that moves a VTA-bound
+Not built: bootstrap claim deadlines (`claimBy`, VTI-CLT-014; the one-time
+hand-off, VTI-ACL-054 – 058, is withdrawn; `acl/swap-key` is VTI-CLT-025 – 032
+self-rotation), and a key rotation that moves a VTA-bound
 `cnm` identity's VTC and VTA entries together.
 
 ---

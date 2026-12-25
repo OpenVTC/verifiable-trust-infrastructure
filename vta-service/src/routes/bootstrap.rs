@@ -7,14 +7,16 @@
 //! before anything is written, even if the carve-out sentinel has gone missing
 //! (a host forging its absence, or a lost write).
 //!
-//! On a verified claim the enclave **enrols the claim DID itself** as an
-//! expiring, hand-off-marked bootstrap administrator and closes the carve-out.
+//! On a verified claim the enclave **enrols the claim DID itself** as a
+//! bootstrap administrator — an entry with a claim deadline (`claimBy`,
+//! VTI-CLT-014; VTI-ACL-059 item 4) — and closes the carve-out.
 //! It mints no key and returns none: the answer is an attested acknowledgement
 //! with no key material in it (VTI-CLT-001, VTI-CLT-002 — a node never holds a
 //! client's private key, so a compromised node cannot impersonate its
-//! clients). The client then authenticates as the claim DID, rolls the entry
-//! over onto a long-term key it minted itself, and destroys the claim key
-//! (VTI-CLT-017, VTI-CLT-034). Before #2066 the enclave minted the admin key
+//! clients). The client then authenticates as the claim DID, rotates the entry
+//! onto a long-term key it minted itself with `acl/swap-key`, which clears
+//! `claimBy` and keeps the entry's role, scope and (absent) expiry
+//! (VTI-CLT-025, VTI-CLT-029), and destroys the claim key (VTI-CLT-034). Before #2066 the enclave minted the admin key
 //! and sealed it back (`SealedPayloadV1::AdminCredential`); version-1 claims
 //! are now refused.
 //!
@@ -42,7 +44,7 @@ use crate::acl::delete_acl_entry;
 #[cfg(feature = "tee")]
 use crate::acl::store_acl_entry;
 #[cfg(feature = "tee")]
-use crate::acl::{AclEntry, HandOff, HandOffBound, Role};
+use crate::acl::{AclEntry, Role};
 #[cfg(feature = "tee")]
 use crate::audit::audit;
 use crate::auth::session::now_epoch;
@@ -55,15 +57,16 @@ use crate::server::AppState;
 /// logs — keep it short so an aggressive logger can't spill MBs.
 const MAX_LABEL_LEN: usize = 256;
 
-/// How long the claim DID's bootstrap entry lives unless rolled over first.
+/// The claim DID's bootstrap claim window (`claimBy`): how long it has to
+/// rotate onto a long-term key before the entry lapses.
 ///
-/// VTI-CLT-014: the entry an enrolment writes SHOULD carry a short expiry —
+/// VTI-CLT-014: the entry an enrolment writes carries a short claim deadline —
 /// it is named by a key that existed before the VTA did. `pnm bootstrap
-/// connect` rolls it over within seconds of the claim. The window is not
-/// shorter because on a TEE VTA nobody else can re-enrol an administrator once
-/// the single-use carve-out is spent: an operator whose connect was
-/// interrupted after the claim has this long to re-run it (which resumes the
-/// rollover) before the VTA is left with no administrator at all.
+/// connect` rotates it within seconds of the claim. The window is not shorter
+/// because on a TEE VTA nobody else can re-enrol an administrator once the
+/// single-use carve-out is spent: an operator whose connect was interrupted
+/// after the claim has this long to re-run it (which resumes the rotation)
+/// before the VTA is left with no administrator at all.
 #[cfg(feature = "tee")]
 pub(crate) const BOOTSTRAP_ENTRY_TTL_SECS: u64 = 24 * 60 * 60;
 
@@ -216,7 +219,9 @@ async fn enrol_mode_b(
     let _carve_out_guard = MODE_B_LOCK.lock().await;
 
     let cfg = state.config.read().await;
-    let configured_claim_did = cfg.tee.bootstrap_claim_did.clone();
+    // `tee.bootstrap_claim_did`, or `[tee.kms] admin_did`: the configured
+    // claim identifier (VTI-ACL-059 item 1).
+    let configured_claim_did = cfg.tee.configured_claim_did().map(str::to_string);
     let vta_did = cfg
         .vta_did
         .clone()
@@ -257,6 +262,30 @@ async fn enrol_mode_b(
         return Err(carve_out_closed_error());
     }
 
+    // VTI-ACL-059 item 3: one claim only, and none once any administrator
+    // entry exists, whether the claim wrote it or not. The sentinel alone is
+    // not enough: a host that deletes it (or a torn write that loses it) must
+    // not reopen the claim while the node already has an administrator.
+    if vti_common::acl::any_administrator_entry(&state.acl_ks).await? {
+        tracing::warn!(
+            security_alert = true,
+            claim_did = %claim.client_did(),
+            "TEE first-boot claim refused: an administrator entry already exists \
+             (VTI-ACL-059 item 3)"
+        );
+        let _ = crate::audit::record(
+            &state.audit_sink,
+            "bootstrap.claim",
+            claim.client_did(),
+            None,
+            "denied",
+            Some("rest"),
+            None,
+        )
+        .await;
+        return Err(carve_out_closed_error());
+    }
+
     // Per-request ephemeral producer Ed25519 keypair. The did:key bytes are
     // bound into the attestation `user_data` alongside the client's did:key
     // bytes + nonce so the consumer can recompute against DID-visible data.
@@ -281,41 +310,26 @@ async fn enrol_mode_b(
 
     // The bootstrap entry: the claim DID itself (VTI-CLT-010), with the
     // authority the VTA-minted admin had before #2066 — unrestricted act scope,
-    // no narrowing — but expiring (VTI-CLT-014) and marked as a hand-off
-    // (VTI-ACL-054, VTI-CLT-017).
-    //
-    // The marker is why the long-term administrator can outlive this entry. A
-    // rotation (`acl/swap-key`) preserves expiry exactly (VTI-CLT-029), so
-    // rotating off an expiring entry would leave the VTA's only administrator
-    // expiring with it, and nobody could lift it. The rollover the marker
-    // allows writes the client's own long-term DID bounded by the granter's
-    // recorded authority instead. The granter is this VTA acting on the
-    // operator's configured claim DID — the first-boot authority, which holds
-    // everything — so the bound is an unrestricted, permanent administrator.
+    // no narrowing, no expiry — and a claim deadline (VTI-CLT-014, VTI-ACL-059
+    // item 4). The client rotates it with `acl/swap-key` onto a long-term key
+    // it minted, which clears `claimBy` and keeps everything else
+    // (VTI-CLT-029), so the VTA's administrator is then a standing one. If the
+    // rotation never happens, the entry lapses at the deadline (VTI-ACL-004),
+    // and until it happens the claim DID writes no entry for anyone else
+    // (VTI-ACL-053).
     let expires_at = now + BOOTSTRAP_ENTRY_TTL_SECS;
     let entry = AclEntry::new(claim.client_did(), Role::Admin, "tee:mode-b")
         .with_label(Some("TEE first-boot claim DID (bootstrap)".to_string()))
         .with_created_at(now)
-        .with_expires_at(Some(expires_at));
-    let entry = entry.clone().with_handoff(Some(HandOff {
-        granted_by: vta_did.clone(),
-        granted_at: now,
-        bound: HandOffBound {
-            role: Role::Admin,
-            allowed_contexts: Vec::new(),
-            capabilities: Vec::new(),
-            approve_scope: entry.approve_scope.clone(),
-            allowed_keys: None,
-            expires_at: None,
-        },
-    }));
+        .with_claim_by(Some(expires_at));
 
     // Now commit the carve-out. Ordering and durability are load-bearing
     // (P0.8):
     //
     //   1. The ACL entry is written BEFORE the sentinel, so a torn fsync
-    //      recovers to {ACL, no sentinel} — a safe reopen (the next claim
-    //      overwrites the same entry for the same claim DID) — rather than
+    //      recovers to {ACL, no sentinel} — the claim stays closed (an
+    //      administrator entry exists, VTI-ACL-059 item 3) and the claim DID
+    //      still holds its bootstrap entry to roll over — rather than
     //      {sentinel, no ACL}, which would brick the VTA (carve-out closed, no
     //      admin).
     //   2. The sentinel is claimed with `insert_raw_if_absent`: even if a
@@ -391,8 +405,8 @@ fn authorize_claimant(
 ) -> Result<(), AppError> {
     let configured = configured.ok_or_else(|| {
         AppError::Forbidden(
-            "this VTA has no tee.bootstrap_claim_did configured, so no first-boot admin claim \
-             is accepted"
+            "this VTA has no tee.bootstrap_claim_did (or tee.kms.admin_did) configured, so no \
+             first-boot admin claim is accepted"
                 .into(),
         )
     })?;
@@ -611,9 +625,9 @@ mod tests {
         );
     }
 
-    /// #2066: the claim DID itself is enrolled, as an expiring hand-off-marked
-    /// super-admin, and the answer carries no private key material
-    /// (VTI-CLT-002, VTI-CLT-014).
+    /// #2066: the claim DID itself is enrolled as a bootstrap super-admin with a
+    /// claim deadline and no expiry, and the answer carries no private key
+    /// material (VTI-CLT-002, VTI-CLT-014, VTI-ACL-059 items 4 and 5).
     #[tokio::test]
     async fn claim_enrols_the_claim_did_with_an_expiry_and_returns_no_key() {
         use crate::tee::admin_bootstrap::BOOTSTRAP_CARVEOUT_CLOSED_KEY;
@@ -653,11 +667,11 @@ mod tests {
             entry.allowed_contexts.is_empty(),
             "the bootstrap admin is unrestricted, as the minted admin was"
         );
-        assert_eq!(entry.expires_at, Some(ack.expires_at));
-        let marker = entry.handoff.expect("bootstrap entry is a hand-off");
-        assert_eq!(marker.granted_by, VTA);
-        assert_eq!(marker.bound.role, Role::Admin);
-        assert_eq!(marker.bound.expires_at, None);
+        assert_eq!(entry.claim_by, Some(ack.expires_at), "the claim window");
+        assert_eq!(
+            entry.expires_at, None,
+            "a standing administrator once rotated"
+        );
 
         assert_eq!(
             state
@@ -752,6 +766,46 @@ mod tests {
             .await
             .expect_err("a stranger must not walk through a reopened window");
         assert!(matches!(err, AppError::Forbidden(_)), "got {err:?}");
+    }
+
+    /// VTI-ACL-059 item 3: with the sentinel deleted, even the configured
+    /// claim key cannot claim again — an administrator entry exists.
+    #[tokio::test]
+    async fn vti_acl_059_deleted_sentinel_does_not_reopen_the_claim() {
+        use crate::tee::admin_bootstrap::BOOTSTRAP_CARVEOUT_CLOSED_KEY;
+
+        let (seed, claim_pub) = generate_ed25519_keypair();
+        let state = claim_state(Some(&claim_pub)).await;
+        enrol_mode_b(&state, &claim(&seed, VTA, 1), now_epoch())
+            .await
+            .expect("first claim enrols");
+        state
+            .keys_ks
+            .remove(BOOTSTRAP_CARVEOUT_CLOSED_KEY)
+            .await
+            .unwrap();
+
+        let err = enrol_mode_b(&state, &claim(&seed, VTA, 2), now_epoch())
+            .await
+            .expect_err("a second claim must be refused once an administrator exists");
+        assert!(matches!(err, AppError::Gone(_)), "got {err:?}");
+    }
+
+    /// VTI-ACL-059 item 3: an administrator the claim did not write also
+    /// closes it, with no sentinel ever written.
+    #[tokio::test]
+    async fn vti_acl_059_existing_administrator_refuses_the_claim() {
+        let (seed, claim_pub) = generate_ed25519_keypair();
+        let state = claim_state(Some(&claim_pub)).await;
+        let other = AclEntry::new("did:key:z6MkOtherAdmin", Role::Admin, "offline");
+        store_acl_entry(&state.acl_ks, &other).await.unwrap();
+
+        let caller = claim(&seed, VTA, 1);
+        let err = enrol_mode_b(&state, &caller, now_epoch())
+            .await
+            .expect_err("no claim once an administrator exists");
+        assert!(matches!(err, AppError::Gone(_)), "got {err:?}");
+        assert_nothing_written(&state, caller.client_did()).await;
     }
 
     /// The right claim key, a valid signature — but over another VTA's DID.
@@ -860,23 +914,14 @@ mod tests {
         assert_eq!(info.vta_did, VTA);
     }
 
-    /// The whole hand-off: the claim DID, authenticated, rolls its bootstrap
-    /// entry over onto a long-term DID the client minted. The successor is a
-    /// permanent unrestricted admin, and the claim DID has no standing left
-    /// (VTI-ACL-056, VTI-CLT-017).
+    /// The whole claim: the claim DID, authenticated, rotates its bootstrap
+    /// entry onto a long-term DID the client minted with `acl/swap-key`. The
+    /// result is a permanent unrestricted admin with no claim deadline, and the
+    /// claim DID has no standing left (VTI-ACL-059 item 4, VTI-CLT-029,
+    /// VTI-CLT-031).
     #[tokio::test]
-    async fn claim_did_rolls_over_onto_a_permanent_client_minted_admin() {
-        use vta_sdk::protocols::acl_management::v0_2 as w;
-        let successor = |did: &str| {
-            w::AclEntry::new(
-                did,
-                "admin",
-                w::AuthorityScope::All,
-                w::KeyScope::All,
-                w::CapabilityScope::Ceiling,
-            )
-        };
-
+    async fn claim_did_rotates_onto_a_permanent_client_minted_admin() {
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
         let (seed, claim_pub) = generate_ed25519_keypair();
         let state = claim_state(Some(&claim_pub)).await;
         let claim = claim(&seed, VTA, 1);
@@ -890,59 +935,46 @@ mod tests {
             allowed_contexts: Vec::new(),
             ..crate::test_support::super_admin_claims()
         };
-        let (_, long_term_pub) = generate_ed25519_keypair();
-        let long_term = affinidi_crypto::did_key::ed25519_pub_to_did_key(&long_term_pub);
-
-        // An expiry on the successor is refused, not silently replaced.
-        let mut with_expiry = successor(&long_term);
-        with_expiry.expires_at = Some(crate::clock::now() + std::time::Duration::from_secs(3600));
-        assert!(matches!(
-            crate::operations::acl_v0_3::rollover(
-                &state.acl_ks,
-                &state.audit_sink,
-                &state.keys_ks,
-                &state.contexts_ks,
-                &auth,
-                with_expiry,
-                Default::default(),
-                "test",
-            )
-            .await,
-            Err(crate::operations::acl_v0_3::V03Error::App(
-                AppError::Validation(_)
-            ))
-        ));
-
-        crate::operations::acl_v0_3::rollover(
+        let long_term_key = ed25519_dalek::SigningKey::from_bytes(&[0xB7; 32]);
+        let (long_term, _) = crate::test_support::did_for_seed(0xB7);
+        let presentation = vta_sdk::protocols::acl_management::swap::build_swap_presentation(
+            &long_term_key,
+            &long_term,
+            VTA,
+            now_epoch(),
+            300,
+            None,
+        );
+        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        crate::operations::acl::swap_acl(
             &state.acl_ks,
             &state.audit_sink,
             &state.keys_ks,
-            &state.contexts_ks,
             &auth,
-            successor(&long_term),
-            Default::default(),
+            &presentation,
+            &resolver,
+            VTA,
             "test",
         )
         .await
-        .expect("the claim DID rolls over");
+        .expect("the claim DID rotates");
 
-        let successor = crate::acl::get_acl_entry(&state.acl_ks, &long_term)
+        let rotated = crate::acl::get_acl_entry(&state.acl_ks, &long_term)
             .await
             .unwrap()
-            .expect("successor written");
-        assert_eq!(successor.role, Role::Admin);
-        assert!(successor.allowed_contexts.is_empty());
-        assert_eq!(
-            successor.expires_at, None,
-            "the long-term admin is permanent"
-        );
-        assert!(successor.handoff.is_none());
+            .expect("rotated entry written");
+        assert_eq!(rotated.role, Role::Admin);
+        assert!(rotated.allowed_contexts.is_empty());
+        assert_eq!(rotated.expires_at, None, "the long-term admin is permanent");
+        assert_eq!(rotated.claim_by, None, "the rotation clears claimBy");
         assert!(
             crate::acl::get_acl_entry(&state.acl_ks, claim.client_did())
                 .await
                 .unwrap()
                 .is_none(),
-            "the claim DID has no standing after the rollover"
+            "the claim DID has no standing after the rotation"
         );
     }
 }

@@ -7,18 +7,17 @@
 //!   never `reader`, `monitor` or `administrator`
 //!   ([`require_grants_admitted`]).
 //! - **Its writer is an entry** (VTI-ACL-112): a grant names the writing entry
-//!   by [`AclEntry::entry_id`], which a rotation carries and a hand-off rollover
-//!   hands to its successor, and never by subject. At each use the writing entry
-//!   is found again ([`writing_entry`]) and must still hold `sign-attestation`
-//!   for the identity ([`holds_sign_attestation`]), within every hand-off bound
-//!   its line passed through. An entry that expired or was removed is never
+//!   by [`AclEntry::entry_id`], which a rotation carries, and never by subject.
+//!   At each use the writing entry is found again ([`writing_entry`]) and must
+//!   still hold `sign-attestation` for the identity
+//!   ([`holds_sign_attestation`]). An entry that expired or was removed is never
 //!   found again: a renewed entry and a re-enrolled subject carry new ids.
 //! - **A rewrite of the grantee's entry by another party** (VTI-ACL-053, 112)
 //!   is refused unless that party holds the capability for every identity the
 //!   resulting entry's grants name ([`require_rewriter_holds_every_grant`]),
 //!   except a write that only removes grants and a revocation.
 
-use vti_common::acl::{AclEntry, AttestationGrant, Capability, HandOffBound, Role};
+use vti_common::acl::{AclEntry, AttestationGrant, Capability, Role};
 use vti_common::auth::extractor::AuthClaims;
 use vti_common::error::AppError;
 
@@ -56,10 +55,6 @@ pub fn require_grants_admitted(role: &Role, grants: &[AttestationGrant]) -> Resu
 /// authority (Appendix C.2). An identity recorded in no context is reached by
 /// unrestricted act authority alone.
 ///
-/// Every hand-off bound the entry's line rolled over through (VTI-ACL-055)
-/// must pass the same test, so a successor never confers more than the
-/// authority recorded with the marker.
-///
 /// Only an administrator writes a grant, which is stricter than Appendix C.2
 /// and VTI-ACL-112 (they ask only that the writer hold the capability). An
 /// `initiator` entry can create entries (`require_manage`) and may now hold a
@@ -74,14 +69,6 @@ pub fn holds_sign_attestation(
     identity_context: Option<&str>,
     now: u64,
 ) -> bool {
-    holds_by_role(entry, own, identity_context, now)
-        && entry
-            .handoff_bounds
-            .iter()
-            .all(|b| bound_holds(b, own, identity_context, now))
-}
-
-fn holds_by_role(entry: &AclEntry, own: bool, identity_context: Option<&str>, now: u64) -> bool {
     if entry.is_expired(now)
         || entry.role != Role::Admin
         || !crate::acl::entry_has_capability(entry, Capability::SignAttestation)
@@ -95,20 +82,11 @@ fn holds_by_role(entry: &AclEntry, own: bool, identity_context: Option<&str>, no
     }
 }
 
-/// The authority recorded with a hand-off marker, judged as an entry.
-fn bound_holds(bound: &HandOffBound, own: bool, identity_context: Option<&str>, now: u64) -> bool {
-    let as_entry = AclEntry::new("did:key:handoff-bound", bound.role.clone(), "handoff")
-        .with_contexts(bound.allowed_contexts.clone())
-        .with_capabilities(bound.capabilities.clone())
-        .with_expires_at(bound.expires_at);
-    holds_by_role(&as_entry, own, identity_context, now)
-}
-
 /// The entry that wrote `grant`, as it stands now (VTI-ACL-112), or `None`
 /// when it has none: a grant with no writing entry, or one whose writing entry
 /// is no longer stored — removed, or renewed after it expired. Looked up under
-/// the subject that wrote it first and, when that entry has since rotated or
-/// rolled over, by its entry id. Two stored entries with one id (only an
+/// the subject that wrote it first and, when that entry has since rotated, by
+/// its entry id. Two stored entries with one id (only an
 /// offline write can make them) are refused, never guessed between.
 ///
 /// Not cached: a writer that rotated away costs one scan of the ACL per use.
@@ -636,31 +614,6 @@ mod tests {
         let mut demoted = admin(&[]);
         demoted.role = Role::Initiator;
         assert!(!holds_sign_attestation(&demoted, false, None, NOW));
-    }
-
-    /// VTI-ACL-055, VTI-ACL-112: a rollover successor is bounded by the
-    /// authority recorded with the marker, even where its own entry is wider.
-    #[test]
-    fn vti_acl_112_a_successor_is_bounded_by_the_handoff_marker() {
-        let mut successor = admin(&[]);
-        successor.handoff_bounds = vec![HandOffBound {
-            role: Role::Admin,
-            allowed_contexts: vec!["vtc".into()],
-            capabilities: Vec::new(),
-            approve_scope: Default::default(),
-            allowed_keys: None,
-            expires_at: None,
-        }];
-        assert!(holds_sign_attestation(&successor, false, Some("vtc"), NOW));
-        assert!(!holds_sign_attestation(
-            &successor,
-            false,
-            Some("other"),
-            NOW
-        ));
-        assert!(!holds_sign_attestation(&successor, true, None, NOW));
-        successor.handoff_bounds[0].expires_at = Some(NOW);
-        assert!(!holds_sign_attestation(&successor, false, Some("vtc"), NOW));
     }
 
     /// VTI-ACL-112: a write that only removes grants is never refused; one that

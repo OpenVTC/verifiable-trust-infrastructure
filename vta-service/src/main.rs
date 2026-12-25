@@ -820,10 +820,24 @@ enum ContextCommands {
         /// Requires `--admin-did`.
         #[arg(long, requires = "admin_did")]
         admin_expires: Option<String>,
-        /// Mark the admin entry as a one-time hand-off (VTI-ACL-054), so the
-        /// admin DID can roll over once to a VTA-minted long-term admin.
-        /// Requires `--admin-expires`.
-        #[arg(long, requires = "admin_expires")]
+        /// Bootstrap claim deadline for the admin entry (`claimBy`,
+        /// VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). The admin DID
+        /// must rotate the entry onto a key its client minted (`acl/swap-key`,
+        /// or provision-integration's VTA-minted admin) before then, or the
+        /// entry lapses; until then it writes no entry for anyone else
+        /// (VTI-ACL-053). `--admin-expires`, if given, is the entry's whole
+        /// life, which the rotation keeps. Requires `--admin-did`.
+        #[arg(long, requires = "admin_did")]
+        admin_claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--admin-claim-by <the --admin-expires value>` with no
+        /// expiry of its own, which leaves what the hand-off did.
+        #[arg(
+            long,
+            hide = true,
+            requires = "admin_expires",
+            conflicts_with = "admin_claim_by"
+        )]
         admin_handoff: bool,
     },
     /// Update an existing context.
@@ -866,11 +880,11 @@ enum ContextCommands {
     /// When the recipient's request declares it can take up an admin grant
     /// (`pnm bootstrap request` does), their own request key becomes the
     /// admin: its `did:key` gets a provisional admin entry for this context
-    /// (24h, or `--admin-expires`) marked as a hand-off, and the bundle
-    /// carries no admin private key (VTI-CLT-001/002). The recipient takes it
-    /// up with `pnm bootstrap open --out` once the VTA is running, which
-    /// rolls the entry over to a long-term key minted on their side
-    /// (VTI-CLT-017). A request without the declaration (an older pnm,
+    /// with a claim deadline (`claimBy`: 24h, or `--admin-expires`), and the
+    /// bundle carries no admin private key (VTI-CLT-001/002). The recipient
+    /// takes it up with `pnm bootstrap open --out` once the VTA is running,
+    /// which rotates the entry onto a long-term key minted on their side
+    /// (`acl/swap-key`, VTI-CLT-025). A request without the declaration (an older pnm,
     /// mediator setup, a trust registry) gets an admin key minted here and
     /// sealed into the bundle, and the command says so. `--grant` requires
     /// the grant; `--mint-admin-key` always mints; `--admin-key <id>` exports
@@ -1582,7 +1596,8 @@ enum AclCommands {
         /// Delegated step-up approver VID (`stepUp.approver`).
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Per-entry step-up override (`self` | `delegated`).
+        /// Entry step-up requirement (`stepUp.require`): `self`, or `none`.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts.
@@ -1641,8 +1656,9 @@ enum AclCommands {
         /// write, no wire auth.
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Set the per-entry step-up override (`self` | `delegated`;
-        /// `stepUp.require`). Empty string clears it; omit to keep unchanged.
+        /// Set the entry's step-up requirement (`stepUp.require`): `self`.
+        /// Empty string (or `none`) clears it; omit to keep unchanged.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts.
@@ -2328,6 +2344,7 @@ async fn main() {
                     admin_did,
                     admin_label,
                     admin_expires,
+                    admin_claim_by,
                     admin_handoff,
                 } => {
                     bootstrap_cli::run_context_create(
@@ -2339,6 +2356,7 @@ async fn main() {
                         admin_did,
                         admin_label,
                         admin_expires,
+                        admin_claim_by,
                         admin_handoff,
                     )
                     .await

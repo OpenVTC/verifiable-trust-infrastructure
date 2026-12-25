@@ -370,6 +370,37 @@ async fn vti_evt_295_anonymous_feedback_end_to_end() {
         credential,
     };
 
+    // VTI-EVT-296: one credential issued is below the floor — an answer is hidden only among
+    // those issued the form's class — so no answer is taken yet, however many checked in.
+    let one = Party::new();
+    let doc = answer_doc(
+        &tv,
+        &r,
+        &one,
+        &anon_form,
+        json!({ "formId": form_id, "answers": { "overall": 4 } }),
+        false,
+    )
+    .await;
+    let reply = sign_and_post(&tv, &one, doc).await;
+    assert_eq!(tt_error_code(&reply), FB_ANON_ERR_FORM_NOT_OPEN, "{reply}");
+    // Nine more attendees enrol (recorded directly: each issuance is the one above), reaching
+    // the floor.
+    for i in 1..10 {
+        assert!(
+            vtc_service::community_events::feedback::record_issued(
+                &tv.state.events_ks,
+                &form_id,
+                &vtc_service::community_events::feedback::Respondent::Did(format!(
+                    "did:key:z6MkFloorFiller{i}"
+                )),
+                SystemTime::now(),
+            )
+            .await
+            .unwrap()
+        );
+    }
+
     // A member's own key is never an anonymous answer's signer.
     let doc = answer_doc(
         &tv,
@@ -467,6 +498,30 @@ async fn vti_evt_295_anonymous_feedback_end_to_end() {
     let reply = answer(json!({ "formId": form_id, "answers": { "overall": 2 } })).await;
     assert_eq!(tt_error_code(&reply), FB_ANON_ERR_EVENTS_OFF, "{reply}");
     tv.state.config.write().await.events.enabled = true;
+
+    // VTI-EVT-296: an anonymous form that opened (ten checked in) but closed with fewer
+    // credentials issued than the floor never shows its results.
+    let thin = form(&tv, &host, &id, "anonymous").await;
+    let (status, doc) = call(
+        &tv,
+        &host,
+        &uri("close"),
+        json!({ "formId": thin["formId"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let (_, doc) = call(
+        &tv,
+        &host,
+        &uri("results"),
+        json!({ "formId": thin["formId"] }),
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        f::results::v0_1::error_codes::RESULTS_WITHHELD.code,
+        "{doc}"
+    );
 
     // Closed, results name nobody.
     let (status, doc) = call(&tv, &host, &uri("close"), json!({ "formId": form_id })).await;

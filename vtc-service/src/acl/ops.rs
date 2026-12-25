@@ -1977,7 +1977,7 @@ pub(crate) async fn swap_key(
             "{current} has no ACL entry"
         )));
     };
-    // VTI-CLT-032 (and VTI-ACL-057 for its hand-off sibling): durably audited
+    // VTI-CLT-032: durably audited
     // before the commit, and not committed if it cannot be.
     let writer = state.audit_writer.as_ref().ok_or_else(|| {
         AppError::Internal("the audit log is not available, so nothing was rotated".into())

@@ -9,7 +9,7 @@
 //! 3. Pause for the operator to create the target context at the VTA
 //!    and grant the ephemeral DID admin access in one step
 //!    (`pnm contexts create --id <ctx> --name "VTC" --admin-did <…>
-//!    --admin-expires 1h --admin-handoff`). Matches the canonical
+//!    --admin-claim-by 1h`). Matches the canonical
 //!    `MediatorMessages` / `WebvhServerMessages` shape so all
 //!    template-driven integration setups read the same.
 //! 4. Drive `vta_sdk::provision_client::run_provision` with
@@ -789,7 +789,7 @@ pub(crate) struct WizardInputs {
     /// The transport to provision over, or `None` for the runner's automatic
     /// TSP > DIDComm > REST. Automatic moves on only when a transport fails to
     /// connect; a reply lost after the VTA acted on the request is final,
-    /// because the setup DID's one-time hand-off is spent by then. Forcing one
+    /// because the setup DID's bootstrap entry is claimed by then. Forcing one
     /// up front is the way round a mediator that drops replies (OpenVTC #501).
     /// Not persisted: it only decides how setup reaches the VTA.
     pub(crate) provision_transport: Option<ProvisionTransport>,
@@ -3097,8 +3097,9 @@ fn provision_failed(msg: &str) -> AppError {
         "This VTA's own identity is at key assurance level 2, so it signs the community's \
          authorization credential as itself (VTI-VTA-009), which only a super-admin may ask \
          of it. The ephemeral DID needs the super-admin grant (`pnm acl create --did <did> \
-         --role admin --expires 1h --handoff`, no --contexts), not one scoped to the context; \
-         until it hands off or expires, that key is a super-admin of the whole VTA. (The \
+         --role admin --claim-by 1h`, no --contexts), not one scoped to the context; \
+         until it is claimed or its claim deadline passes, that key is a super-admin of the \
+         whole VTA. (The \
          community's own key assurance level is separate: level 2 by default, \
          `--key-assurance 1` to opt out.)"
     } else if TRANSPORT_MARKERS.iter().any(|m| lower.contains(m)) {
@@ -3162,7 +3163,7 @@ mod provision_failed_tests {
         );
         let rendered = format!("{err:?}");
         assert!(
-            rendered.contains("pnm acl create --did <did> --role admin --expires 1h --handoff"),
+            rendered.contains("pnm acl create --did <did> --role admin --claim-by 1h"),
             "{rendered}"
         );
         assert!(!rendered.contains("pnm contexts create"), "{rendered}");
@@ -3206,7 +3207,7 @@ impl OperatorMessages for VtcHostMessages {
         // found" and the wizard hung.
         format!(
             "pnm contexts create --id {context_id} --name \"VTC\" \\\n  \
-             --admin-did {setup_did} --admin-expires 1h --admin-handoff"
+             --admin-did {setup_did} --admin-claim-by 1h"
         )
     }
 }
@@ -3529,7 +3530,7 @@ fn acl_step_text(context: &str, vta_did: &str, setup_did: &str, needs_super_admi
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "  pnm acl create --did {setup_did} \\\n    --role admin --contexts {context} --expires 1h --handoff"
+            "  pnm acl create --did {setup_did} \\\n    --role admin --contexts {context} --claim-by 1h"
         );
     }
     let _ = writeln!(out);
@@ -3558,9 +3559,7 @@ mod acl_step_tests {
     fn a_level_two_vta_gets_the_super_admin_grant() {
         let text = acl_step_text("vtc", VTA, SETUP, true);
         assert!(
-            text.contains(
-                "  pnm acl create --did did:key:z6MkSetup --role admin --expires 1h --handoff\n"
-            ),
+            text.contains("  pnm acl create --did did:key:z6MkSetup --role admin --claim-by 1h\n"),
             "{text}"
         );
         // No command carries `--contexts` (the why names the flag).
@@ -4287,7 +4286,7 @@ mod tests {
         assert!(msg.contains("--id ctx-x"));
         assert!(msg.contains("--name \"VTC\""));
         assert!(msg.contains("--admin-did did:key:zAbc"));
-        assert!(msg.contains("--admin-expires 1h --admin-handoff"));
+        assert!(msg.contains("--admin-claim-by 1h"));
     }
 
     fn sample_config(cfg_path: &std::path::Path) -> AppConfig {

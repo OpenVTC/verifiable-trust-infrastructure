@@ -348,18 +348,113 @@ vta import-did --did <integration-did> --role admin --context <context>
 `provision-integration` already mints this shape. Always name the context:
 an admin with no context is a super-admin of the whole VTA.
 
-An `application` or `initiator` entry is refused with `permissionDenied`
-(`VtaError::Forbidden` in the SDK), and the message names the command that
-fixes it for that entry. For example, for an existing `application` entry
-scoped to the context:
+An admin whose capabilities were narrowed without `key-export` is refused,
+and so is an `application` or `initiator` entry: `permissionDenied`
+(`VtaError::Forbidden` in the SDK). To make one an admin of the context:
 
 ```sh
 pnm acl change-role --did <integration-did> --from application --to admin
 ```
 
-An admin whose capabilities were narrowed without `key-export` is refused
-too. The fix restates its narrowing with `key-export` added
+or restate an admin's narrowing with `key-export` added
 (`pnm acl update <did> --capabilities <existing>,key-export`).
+
+### Without administrative authority: `context-secrets-release`
+
+The process that fetches a context's keys for a service often runs unattended
+on a host that faces the network, so it should hold least. The additive
+capability `context-secrets-release` (VTI-CTX-030 – VTI-CTX-038) lets an entry
+of any role fetch the keys of **one** context's DID, without `key-export`:
+
+```sh
+pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
+  --capabilities context-secrets-release
+```
+
+> **2.0 only.** A release under the capability is answered only by
+> `vta/contexts/secrets/2.0`, which seals the keys with sealed transfer v3 to
+> the fresh ML-KEM-1024 `sealingKey` the request names (one key per request: a
+> key presented with another request is `sealingKeyInvalid`). 1.x, which
+> carries keys in the clear, is always refused to it. A duplicate request is
+> evaluated again, against the DID's current keys; `bundleVersion` rises
+> whenever the released set changes.
+>
+> A `key-export` holder may use 2.0 too: an entry holding `key-export` for the
+> context is answered under `key-export` (whether or not it also holds this
+> capability), as an export audited under that authority, with the DID's
+> active keys alone. Sealed, so it is also served over HTTPS. `key-export`
+> held only for other contexts does not take a request for this one.
+>
+> A `messaging` key in its **decryption hold** goes to the holder of record as
+> `state: retiring`, with its `holdUntil`, for decryption only (VTI-KEY-236,
+> VTI-CTX-033 item 4). A rotation's `messaging` predecessor after its switch
+> carries its planned hold (`overlapUntil` plus the cache horizon) until the
+> change removing it is published. That change records the key's `holdUntil`
+> — its publication time plus its own cache horizon — and the holders of
+> record at publication. Until that `holdUntil` the key is reported
+> `retiring` (by `vta/dids/keys/retire/1.5` and `keys/list`) and goes only to
+> a holder named there; never after it, never to an
+> entry that became a holder later, and never under `key-export`. A key
+> revoked for compromise has no hold and is released to no one. A retiring
+> signing key (nothing to decrypt), and a key a change being published removes,
+> are withheld. A planned rotation's staged successor goes to the holder of
+> record, as `state: staged`, so it holds the key before the switch.
+>
+> A DID for which this VTA holds no key material is answered with an empty
+> `secrets` array, as 2.0 requires; `failedPrecondition` is kept for a DID
+> whose every held key is withdrawn, because it tells the holder to stop
+> operating as the DID and destroy its keys.
+
+- Granting it needs an unrestricted administrator, and it is held only by an
+  entry acting in exactly one context. A later change to that entry's act
+  scope, expiry, `stepUp`, key narrowing or role needs an unrestricted
+  administrator too, unless it drops the capability (`acl update`,
+  `acl change-role` and every `acl/*/0.3` writer alike). It follows a rotation of the entry, is
+  never carried by a hand-off, and does not come back for a new entry of the
+  same DID.
+- It serves only a context an administrator has given a durable DID: a
+  `did:webvh` (or `did:scid`) whose log this VTA holds, never a `did:key`, and
+  never the VTA's own DID (a VTA with no DID configured releases nothing). Released keys are derived under the context's own
+  base (not a parent's, child's or sibling's — a deleted child's base included,
+  known from the context's child counter), derived to the very public key the
+  record holds, in force, exportable, not the
+  log's update authority, within the entry's key narrowing, and no identifier
+  of the DID or a key is an ACL subject — a key's `did:key` (an Ed25519 key's
+  X25519 `did:key` included), or a `did:jwk`, `did:peer:0`, `did:peer:2` or
+  `did:peer:4` naming it in any form (an ML-DSA key's AKP JWK included). `attestation` and `update` keys, and
+  revoked, retired or withheld retiring keys, are left out.
+- It is carried over TSP or DIDComm only, never HTTPS. The entry's `stepUp`
+  applies, and an approval rule on the task can add consent.
+- A refusal for a condition the capability adds is the same `permissionDenied`
+  whatever failed; the reason is in the audit trail (`key.secret_export`,
+  `denied`, `condition=…`). A key out of force, like a never-exportable one, is
+  the task's own `notReleasable`, because no caller may take it. Every release
+  is audited as an export naming this authority, the entry, the key ids and
+  the bundle's digest, and so is every refusal, including one after the
+  release was decided (`response-too-large`, `seal-failed`).
+- Not implemented yet (each a SHOULD): a warning when a later ACL entry's
+  subject would authenticate with a released key (VTI-CTX-033), second-party
+  consent on the grant beyond what an approval rule adds (VTI-CTX-032), and a
+  witness or watcher for the DIDs whose keys were released (VTI-CTX-038).
+- The entry is recorded as a holder of the DID's keys, so a later key change
+  waits for it. Removing the capability or the entry — an update, a delete, a
+  revocation, expiry, a context's deletion or a hand-off — removes that record
+  in the same write, records the removal, and raises an alert recommending a
+  rotation of the DID's keys. Each removal reaches the audit trail as
+  `acl.context_secrets_release.removed` (entry, context, granter, the remover
+  where known, and `record=`, the id by which a rare duplicate row is known).
+
+> **Operator note: conditions that refuse every release.** Three conditions
+> stop every release on the VTA, not one request, because each leaves a key
+> that cannot be ruled out. Each is logged at error level with
+> `security_alert = true`, a `condition`, the row at fault (`culprit`) and a
+> `hint`:
+>
+> | `condition` | Cause | Fix |
+> |---|---|---|
+> | `keys-unreadable` | A `key:` record fails to deserialize, or holds another key's record | Restore the record from a backup, or delete the key |
+> | `acl-subject-undecodable` (not a DID) | An ACL subject is not a DID — stored hashed, or written by another tool | Rewrite the entry under its DID, or `pnm acl delete` it |
+> | `acl-subject-undecodable` (undecodable DID) | A `did:jwk` / `did:peer:0` / `did:peer:2` / `did:peer:4` subject cannot be decoded; a short-form `did:peer:4` carries only a hash | Re-enrol it under its long form or another DID, or `pnm acl delete` it |
 
 ## Alternative: REST API (Any Language)
 

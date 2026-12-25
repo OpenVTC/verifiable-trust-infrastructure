@@ -432,25 +432,37 @@ digest = "sha256:161dfc237f8c64f9046bc73e4f85bd9387019d33e9c4e8b1e93294508773a55
 slug = "vta/contexts/secrets"
 version = "1.0"
 type_uri = "https://trusttasks.org/spec/vta/contexts/secrets/1.0"
-digest = "sha256:1e4d94b87f13ce590dc8c47efc2c54127228f14afb59a1deda0bb0a42c351e87"
+digest = "sha256:3f059e299ab654ee6a90b8b5c13718ee1d65f8534ca18f8349660b1414c9cc99"
 
 [[task]]
 slug = "vta/contexts/secrets"
 version = "1.1"
 type_uri = "https://trusttasks.org/spec/vta/contexts/secrets/1.1"
-digest = "sha256:83c37266b33663eb1ab1125fc16c40ae43ab96f4b15334c620942cfaca0e1823"
+digest = "sha256:1a9f7abdc95e12577c06b1acdd1abd4ca953db409624efe9d314434a95a1651d"
+
+[[task]]
+slug = "vta/contexts/secrets"
+version = "2.0"
+type_uri = "https://trusttasks.org/spec/vta/contexts/secrets/2.0"
+digest = "sha256:7ea9da092e2c66fc5c83adb4855c97b7b5e64f74e3aa06fa8a278cbb467f5bc9"
 
 [[task]]
 slug = "vta/contexts/secrets/adopted"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/contexts/secrets/adopted/0.1"
-digest = "sha256:b42c8d5e7d04789450157b4ba0e7283626ccc930f713ae18a914beb67e125ec4"
+digest = "sha256:611c5576bf65d742b3baae74ed06f4add4c05bf91ed2e39e4c2dd460106d5554"
 
 [[task]]
 slug = "vta/contexts/secrets/changed"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/contexts/secrets/changed/0.1"
-digest = "sha256:b7e87b29ca4496c8ce1d4f07222d576ad41d94ad92a8127164ee6977a656a9ba"
+digest = "sha256:e116441a791c330b65ebb98c4dfba98f258c99ee94ea25cf8e1b3a684869c589"
+
+[[task]]
+slug = "vta/contexts/secrets/changed"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/contexts/secrets/changed/0.2"
+digest = "sha256:0e04de05c169e273f87edb44257cf330635939a633ced663910e7dfc51886eca"
 
 [[task]]
 slug = "vta/contexts/update"

@@ -150,8 +150,8 @@ pub enum SealedPayloadV1 {
     /// no task ever returns it. Additive variant — no existing variant changes.
     CalendarIcsAddress(Box<super::calendar::CalendarIcsAddressPayload>),
     /// An existing context handed over to the recipient's **own** key: the
-    /// producer enrolled the request's `client_did` as a provisional,
-    /// hand-off-marked admin of the context, and this carries what the
+    /// producer enrolled the request's `client_did` as an admin of the
+    /// context in a bootstrap entry (`claimBy`), and this carries what the
     /// recipient needs to take it up — and no admin private key
     /// (VTI-CLT-001/002). Produced by `pnm contexts reprovision` /
     /// `vta contexts reprovision` by default. Additive variant —
@@ -159,6 +159,14 @@ pub enum SealedPayloadV1 {
     /// requires its `credential`. See
     /// [`crate::context_provision::ContextAdminGrantBundle`].
     ContextAdminGrant(Box<crate::context_provision::ContextAdminGrantBundle>),
+    /// A context DID's released keys, sealed v3 to the `sealingKey` of a
+    /// `vta/contexts/secrets/2.0` request: the specification's
+    /// `ContextSecretsPayload`, carried whole. Additive variant — no existing
+    /// variant changes. See [`super::context_secrets::ContextSecretsSealed`].
+    /// Present only with the `specs-vta` feature, whose generated type it
+    /// carries; without it such a bundle does not decode.
+    #[cfg(feature = "specs-vta")]
+    ContextSecrets(Box<super::context_secrets::ContextSecretsSealed>),
 }
 
 /// The payload of [`SealedPayloadV1::SeedMnemonic`].

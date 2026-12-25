@@ -44,7 +44,7 @@ impl OperatorMessages for VotingMessages {
     fn pnm_admin_command_hint(&self, context_id: &str, setup_did: &str) -> String {
         format!(
             "pnm contexts create --id {context_id} --name \"Voting service\" \\\n  \
-             --admin-did {setup_did} --admin-expires 1h --admin-handoff"
+             --admin-did {setup_did} --admin-expires 1h"
         )
     }
 }

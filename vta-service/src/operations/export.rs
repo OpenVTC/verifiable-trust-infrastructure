@@ -39,6 +39,9 @@ pub struct ExportDeps<'a> {
     pub imported_ks: &'a KeyspaceHandle,
     pub audit: &'a vta_audit::SharedAuditSink,
     pub acl_ks: &'a KeyspaceHandle,
+    /// The key-role plans: whose plan a pending retirement is, so a
+    /// revocation's is never read as a routine removal (VTI-KEY-236).
+    pub plans_ks: &'a KeyspaceHandle,
     #[cfg(feature = "webvh")]
     pub webvh_ks: &'a KeyspaceHandle,
     /// The `did:webs` records, whose key event logs give such a DID's current
@@ -82,6 +85,15 @@ pub struct ExportDeps<'a> {
 /// The capability gate runs before either, and its answer does not depend on whether the
 /// context exists, so a refused caller learns nothing about ids it may not reach.
 ///
+/// # Without `key-export`: `context-secrets-release`
+///
+/// The additive capability `context-secrets-release` (VTI-CTX-030 – VTI-CTX-038)
+/// releases a context DID's keys only through `vta/contexts/secrets` 2.0, which
+/// seals them ([`super::context_secrets_release`]). This is 1.x, which carries
+/// keys in the clear, so a caller `key-export` does not entitle is always refused
+/// here ([`super::context_secrets_release::refuse_v1`]), with the `key-export`
+/// refusal its entry gets. `keys/export-secret` stays `key-export` alone.
+///
 /// # Why it delegates
 ///
 /// [`build_did_secrets_bundle`] is the whole of the traversal, and the only thing that
@@ -96,7 +108,21 @@ pub async fn get_context_secrets(
     context_id: &str,
     channel: ExportChannel<'_>,
 ) -> Result<DidSecretsBundle, AppError> {
-    super::keys::ensure_may_export(deps.acl_ks, auth, "vta/contexts/secrets").await?;
+    // `key-export` first: where it entitles the caller, the request is an
+    // export under VTI-VTA-003 and nothing else applies (VTI-CTX-030 item 3).
+    match super::keys::ensure_may_export(deps.acl_ks, auth, "vta/contexts/secrets").await {
+        Ok(()) => {}
+        Err(AppError::Forbidden(answer)) => {
+            // 1.x carries keys in the clear, so it is never answered under
+            // `context-secrets-release` (VTI-CTX-030 item 2): refused, and
+            // audited as a refusal under that authority when the entry holds it.
+            return Err(super::context_secrets_release::refuse_v1(
+                deps, auth, context_id, channel, answer,
+            )
+            .await);
+        }
+        Err(e) => return Err(e),
+    }
     let bundle = build_did_secrets_bundle(deps, auth, context_id, channel).await?;
     tracing::info!(
         channel = channel.audit_channel(),
@@ -280,25 +306,9 @@ pub async fn build_did_secrets_bundle(
 /// node key (VTI-KEY-150); a `did:webs` the VTA does not hold is left as it
 /// was.
 async fn restrict_to_webs_document(deps: &ExportDeps<'_>, bundle: &mut DidSecretsBundle) {
-    if !bundle.did.starts_with("did:webs:") {
-        return;
-    }
-    let Some(document) =
-        crate::self_keys::own_document(&bundle.did, None, Some(deps.webs_ks)).await
-    else {
+    let Some((document, listed)) = webs_document_methods(deps, &bundle.did).await else {
         return;
     };
-    let listed: std::collections::BTreeSet<String> = document
-        .get("verificationMethod")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|vm| vm.get("id").and_then(serde_json::Value::as_str))
-        .map(|id| match id.strip_prefix('#') {
-            Some(fragment) => format!("{}#{fragment}", bundle.did),
-            None => id.to_string(),
-        })
-        .collect();
     bundle.secrets.retain(|entry| {
         let kept = listed.contains(&entry.key_id);
         if !kept {
@@ -307,6 +317,41 @@ async fn restrict_to_webs_document(deps: &ExportDeps<'_>, bundle: &mut DidSecret
         kept
     });
     bundle.lead_with_trust_task_signing_key(&document);
+}
+
+/// The current document of a `did:webs` this VTA holds, and the absolute ids
+/// of the verification methods it lists; `None` for any other DID.
+async fn webs_document_methods(
+    deps: &ExportDeps<'_>,
+    did: &str,
+) -> Option<(serde_json::Value, std::collections::BTreeSet<String>)> {
+    if !did.starts_with("did:webs:") {
+        return None;
+    }
+    let document = crate::self_keys::own_document(did, None, Some(deps.webs_ks)).await?;
+    let listed = document
+        .get("verificationMethod")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|vm| vm.get("id").and_then(serde_json::Value::as_str))
+        .map(|id| match id.strip_prefix('#') {
+            Some(fragment) => format!("{did}#{fragment}"),
+            None => id.to_string(),
+        })
+        .collect();
+    Some((document, listed))
+}
+
+/// The verification methods a `did:webs` this VTA holds lists, by absolute
+/// id: what a bundle for it is restricted to (see
+/// [`restrict_to_webs_document`]). `None` for any other DID.
+#[cfg(feature = "webvh")]
+pub(crate) async fn webs_listed_methods(
+    deps: &ExportDeps<'_>,
+    did: &str,
+) -> Option<std::collections::BTreeSet<String>> {
+    webs_document_methods(deps, did).await.map(|(_, l)| l)
 }
 
 /// Derive an admin [`CredentialBundle`] from an existing key in the
@@ -510,6 +555,7 @@ mod tests {
         imported_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
         acl_ks: KeyspaceHandle,
+        plans_ks: KeyspaceHandle,
         #[cfg(feature = "webvh")]
         webvh_ks: KeyspaceHandle,
         webs_ks: KeyspaceHandle,
@@ -534,6 +580,7 @@ mod tests {
                 store.keyspace(crate::keyspaces::AUDIT).unwrap(),
             ),
             acl_ks: store.keyspace(crate::keyspaces::ACL).unwrap(),
+            plans_ks: store.keyspace(crate::keyspaces::DIDS_PLANS).unwrap(),
             #[cfg(feature = "webvh")]
             webvh_ks: store.keyspace(crate::keyspaces::WEBVH).unwrap(),
             webs_ks: store.keyspace(crate::keyspaces::WEBS).unwrap(),
@@ -554,6 +601,7 @@ mod tests {
             imported_ks: &env.imported_ks,
             audit: &env.audit,
             acl_ks: &env.acl_ks,
+            plans_ks: &env.plans_ks,
             #[cfg(feature = "webvh")]
             webvh_ks: &env.webvh_ks,
             webs_ks: &env.webs_ks,

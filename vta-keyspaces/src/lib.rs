@@ -84,8 +84,9 @@ pub struct Keyspaces<'a> {
 
 /// Master seed + key records (`key:`, `seed:`, `path_counter:`,
 /// `active_seed_id`, `imported_kek_salt`, …), the key-role rows beside them
-/// (`role_binding:`, `role_schedule:`, `retire_pending:`, and the history of
-/// planned rotations, `rotation_record:`) and the backup import sentinel.
+/// (`role_binding:`, `role_schedule:`, `retire_pending:`, a removed messaging
+/// key's decryption hold, `role_hold:`, and the history of planned rotations,
+/// `rotation_record:`) and the backup import sentinel.
 pub const KEYS: &str = "keys";
 /// Auth sessions + challenges.
 pub const SESSIONS: &str = "sessions";
