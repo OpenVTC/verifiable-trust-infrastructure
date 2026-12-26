@@ -118,7 +118,7 @@ allowed        = ["did:webvh:Qm…:vtc.example.org"]
 
 | Key | Meaning |
 |---|---|
-| `data_dir` | The journal: one directory per election, named by a digest of the community and election (no caller-supplied string becomes a path). Back it up; it **is** the boards. With `[identity]`, `data_dir/store` also keeps the service's TSP relationships, so a restart does not forget the communities it talks to. |
+| `data_dir` | The journal: one directory per election, named by a digest of the community and election (no caller-supplied string becomes a path). Back it up; it **is** the boards. Encrypt the backups and let them expire: they may hold votes that were never to be revealed (["What it keeps"](#what-it-keeps)). With `[identity]`, `data_dir/store` also keeps the service's TSP relationships, so a restart does not forget the communities it talks to. |
 | `listen` | Where the HTTPS binding is served. Terminate TLS in front of it, at the host `https_url` names. |
 | `operator_vta_did` | The VTA that minted the identity. The service never answers as it. |
 | `resolver_url` | Optional DID resolver sidecar. |
@@ -303,6 +303,8 @@ it:
 arrived from. It never sees a member DID: casts are signed by one-time keys, and their tags
 link nothing across elections.
 
+<a id="what-it-keeps"></a>
+
 **What it keeps:** the registration, the board and the receipt tokens, durably, and for an
 election published in hourly batches (VTI-VOT-054) the last batch, so that a restart shows
 neither more of its board nor less. A crash part way
@@ -311,6 +313,24 @@ a decryption whose result it had not yet written. A community or
 an auditor holding a signed head holds the service to the board it showed them
 (`voting/board/consistency`). The community checkpoints heads while voting is open, and
 certification proves the final board extends every one.
+
+**What it keeps secret, and deletes:** in an open election registered under
+`voting/election/register/0.5` the board shows only a commitment to each cast until close
+(VTI-VOT-061). The cast and the random value that opens the commitment are kept in the election's
+`secrets.log`, which only the service's own user can read, and are never logged. They are written
+before the board entry. If one is lost or damaged the election can never be counted, so it is not
+served, and the service's log names the entry at fault.
+
+They stay until the community states how many tickets it issued, however long that takes. Once the
+outcome is on the board they are deleted: at once when the election is cancelled, when the count
+is below the crowd floor, or when there are too few ballots to release text; and after a full
+reveal, when they are public. A crash before the deletion is made good at the next start.
+
+**What deletion does not reach:** backups and snapshots taken while the file existed, and the old
+blocks of an SSD or a copy-on-write file system. Whoever holds one of those can read how each
+pseudonymous tag voted. Encrypt the volume and its backups, and keep the backups no longer than
+you need. A backup restored without `secrets.log` leaves every election that still needs it
+unserved.
 
 ## Code
 

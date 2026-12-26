@@ -1,6 +1,6 @@
 //! Elections registered under `voting/election/register/0.5` in the ballot box: registered,
-//! restored, shown, and published once an hour (VTI-VOT-054, CONVENTIONS §10.4). What the box does
-//! not run for them yet, it refuses.
+//! restored, shown, and published once an hour (VTI-VOT-054, CONVENTIONS §10.4). `disclosure_0_5.rs`
+//! runs them from their casts to their results.
 //!
 //! A sealed election's trustees enrol before voting opens, each putting one entry on the board:
 //! that is what these tests hide in an hour.
@@ -17,7 +17,6 @@ use vti_voting::{
     rules::{digest_multibase, manifest_digest},
     service::{BallotBox, Batch, Caller, ElectionVersion, Failure, NoJournal, Restored},
     trustees::TransportSecret,
-    voter::Voter,
     wire,
 };
 
@@ -656,66 +655,5 @@ fn vot_054_the_close_and_a_cancellation_publish_the_board() {
                 s.restart();
             }
         }
-    }
-}
-
-// What is not run yet
-
-#[test]
-fn a_cast_is_refused_and_leaves_nothing() {
-    let mut s = Setup::new(open());
-    let params = s.reg.params(&s.election());
-    let mut r = StdRng::seed_from_u64(2);
-    let voter = Voter::generate(&params, &mut r).unwrap();
-    let (req, state) = voter
-        .ticket_request(&params, &s.election(), &mut r)
-        .unwrap();
-    let id = voter.id(&params).unwrap();
-    let pre = s
-        .reg
-        .issue_ticket(&s.election(), &id, &req, &mut r)
-        .unwrap();
-    let ticket = voter
-        .accept_ticket(&params, &s.election(), &pre, state)
-        .unwrap();
-    let ballot = json!({
-        "electionId": ID,
-        "manifestDigest": digest_multibase(&s.digest),
-        "answers": [{ "question": "budget", "choice": ["yes"] }],
-    });
-    let cast = voter.cast_wire(&params, &ticket, &ballot, &mut r).unwrap();
-    let p = select(json!({ "cast": cast }));
-    let now = t("2026-11-04T12:20:00Z");
-    let checked = s.bb.cast_check(&p, now).map(|_| ());
-    for f in [checked, s.bb.cast(&p, now).map(|_| ())] {
-        let f = f.unwrap_err();
-        assert_eq!((f.local, f.standard), ("unavailable", true));
-        assert!(f.reason.contains("register/0.5"));
-    }
-    let kept = s.journal.contents().remove(0);
-    assert_eq!(kept.entries.len(), 1);
-    assert!(kept.receipts.is_empty());
-    let f = s.bb.cast(&p, t("2026-11-08T00:00:00Z")).unwrap_err();
-    assert_eq!(f.local, "notOpen");
-}
-
-/// A board a later release wrote casts or a result on is not served in part, nor under the
-/// earlier rules.
-#[test]
-fn entries_this_release_does_not_run_are_refused_on_restore() {
-    let mut s = Setup::new(open());
-    assert_eq!(s.size(t("2026-11-03T10:40:00Z")), 1);
-    for entry in [
-        json!({ "kind": "committedCast", "tag": "z2", "commitment": "zQm" }),
-        json!({ "kind": "cast", "cast": {} }),
-        json!({ "kind": "encryptedCast", "cast": {} }),
-        json!({ "kind": "ticketCount", "request": {} }),
-        json!({ "kind": "decryptionAuthorized", "request": {} }),
-        json!({ "kind": "result", "result": {} }),
-    ] {
-        let mut r = s.journal.contents().remove(0);
-        r.entries.push(serde_json::to_vec(&entry).unwrap());
-        let f = BallotBox::restore(BOX, Arc::new(NoJournal), vec![r]).unwrap_err();
-        assert!(f.reason.contains("does not run"), "{}", f.reason);
     }
 }

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::time::SystemTime;
 use vti_specs::voting::{
     election::register::v0_4::Manifest,
+    election::ticket_count::v0_1 as ticket_count,
     trustees::{
         authorize::v0_1 as authorize, confirm::v0_1 as confirm, deal::v0_1 as deal_task,
         decrypt::v0_1 as decrypt, enrol::v0_1 as enrol,
@@ -20,7 +21,7 @@ use vti_voting::{
     registrar::Registrar,
     rule_set::project,
     rules::{digest_multibase, manifest_digest},
-    service::{BallotBox, Caller, ElectionVersion, NoJournal},
+    service::{BallotBox, Caller, ElectionVersion, Failure, NoJournal, TaskVersion},
     steps::ProvenRequests,
     trustees::{
         Dealing, Share, Threshold, TransportSecret, TrusteeKey, deal, open_share, partial_decrypt,
@@ -150,6 +151,69 @@ impl Run {
         let digest = manifest_digest(&project(&manifest).unwrap()).unwrap();
         assert_ne!(digest, manifest_digest(&manifest).unwrap());
         Self::registered(ElectionVersion::V0_5, manifest, digest)
+    }
+
+    /// An encrypted election without texts, under `voting/election/register/0.5`.
+    fn under_0_5(secrecy: &str) -> Self {
+        let manifest = manifest(secrecy, "public");
+        let digest = manifest_digest(&project(&manifest).unwrap()).unwrap();
+        Self::registered(ElectionVersion::V0_5, manifest, digest)
+    }
+
+    fn count(&mut self, tickets: u64) -> Result<Value, Failure> {
+        let p = request::<ticket_count::Payload>(
+            COMMUNITY,
+            self.with(json!({
+                "manifestDigest": digest_multibase(&self.digest),
+                "ticketsIssued": tickets,
+            })),
+        );
+        self.bb.ticket_count(COMMUNITY, &p, t(AFTER))
+    }
+
+    /// An authorization naming no target, which the crowd is asked about before.
+    fn authorize_none(&mut self) -> Result<Value, Failure> {
+        let sel = self.sel();
+        let head = self
+            .bb
+            .board_head(Caller::Anonymous, &sel, t(AFTER))
+            .unwrap()["head"]
+            .clone();
+        let p = request::<authorize::Payload>(
+            COMMUNITY,
+            self.with(json!({
+                "manifestDigest": digest_multibase(&self.digest),
+                "head": head,
+                "closedAt": "2026-11-07T18:00:00Z",
+                "targetCount": 0,
+                "targetsDigest": vti_voting::audit::targets_digest(&[]).unwrap(),
+            })),
+        );
+        self.bb.trustees_authorize(COMMUNITY, &p, t(AFTER))
+    }
+
+    /// Trustee 1's partial for a target it made up, before there is anything to decrypt.
+    fn decrypt_unasked(&mut self) -> Failure {
+        let status = self.status(AFTER);
+        assert_eq!(status["targets"], json!([]));
+        assert_ne!(status["phase"], "decrypting");
+        let key = &status["electionKey"]["key"];
+        let partial = json!({
+            "target": { "leafIndex": 11, "ciphertext": { "a": key, "b": key } },
+            "d": key,
+            "proof": status["transportKeys"][0]["pok"],
+        });
+        let p = request::<decrypt::Payload>(
+            TRUSTEES[0],
+            self.with(json!({ "trustee": 1, "partials": [partial] })),
+        );
+        self.bb
+            .trustees_decrypt(TRUSTEES[0], &p, t(AFTER))
+            .unwrap_err()
+    }
+
+    fn restart(&mut self) {
+        self.bb = BallotBox::restore(BOX, self.journal.clone(), self.journal.contents()).unwrap();
     }
 
     fn registered(version: ElectionVersion, manifest: Value, digest: [u8; 32]) -> Self {
@@ -459,7 +523,8 @@ impl Run {
     fn entries_at(&mut self, now: &str) -> Vec<Value> {
         let board = self
             .bb
-            .board_read(
+            .board_read_at(
+                TaskVersion::V0_5,
                 Caller::Did(COMMUNITY),
                 &self.with(json!({ "from": 0, "limit": 1000 })),
                 t(now),
@@ -1029,9 +1094,9 @@ fn vot_063_partials_whose_write_fails_are_not_held() {
 
 /// Under `voting/election/register/0.5` the ceremony runs on the projection's digest
 /// (CONVENTIONS §9.2, §10.1) and is answered as it stands, while the board is published by the hour
-/// (§10.4). The election then takes no cast, and nothing of it is decrypted or tallied.
+/// (§10.4). With fewer ballots than the text threshold nothing of it is ever decrypted.
 #[test]
-fn vot_054_a_0_5_election_with_texts_forms_its_key_and_goes_no_further_yet() {
+fn vot_065_a_0_5_election_with_texts_forms_its_key_and_is_withheld_below_the_threshold() {
     let mut r = Run::with_texts_under_0_5();
     // A trustee that took the whole manifest's digest proves its key for another election.
     let whole = manifest_digest(&r.manifest).unwrap();
@@ -1064,54 +1129,125 @@ fn vot_054_a_0_5_election_with_texts_forms_its_key_and_goes_no_further_yet() {
     let mut ballot = r.ballot(Some("ana"), &["kiln"]);
     let answers = ballot["answers"].as_array_mut().unwrap();
     answers.push(json!({ "question": "why", "text": "Longer hours" }));
-    let cast = r.cast(100, ballot);
-    let checked = r.bb.cast_encrypted_check(&cast, t(DURING)).map(|_| ());
-    for f in [checked, r.bb.cast_encrypted(&cast, t(DURING)).map(|_| ())] {
-        assert_eq!(f.unwrap_err().local, "unavailable");
-    }
+    let first = r.cast(100, ballot.clone());
+    let a = r.bb.cast_encrypted(&first, t(DURING)).unwrap();
+    let second = r.cast(101, ballot);
+    r.bb.cast_encrypted(&second, t(DURING)).unwrap();
+    // A resend says no more of the board than the receipt did (CONVENTIONS §10.4).
+    let b = r.bb.cast_encrypted(&first, t(DURING)).unwrap();
+    assert_eq!(b["head"], a["head"]);
+    r.restart();
+    let b = r.bb.cast_encrypted(&first, t(DURING)).unwrap();
+    assert_eq!(b["head"], a["head"]);
 
-    // With no casts there is nothing to decrypt, and an earlier election would be tallied here.
     let sel = r.sel();
-    let closed = r.bb.close(COMMUNITY, &sel, t(DURING)).unwrap();
-    assert_eq!(closed["election"]["state"], "closed");
-    assert_eq!(closed["election"]["head"]["treeSize"], 12);
-    let head = &closed["election"]["head"];
-    let authorization = request::<authorize::Payload>(
-        COMMUNITY,
-        r.with(json!({
-            "manifestDigest": digest_multibase(&r.digest),
-            "head": head,
-            "closedAt": DURING,
-            "targetCount": 0,
-            "targetsDigest": vti_voting::audit::targets_digest(&[]).unwrap(),
-        })),
-    );
+    r.bb.close(COMMUNITY, &sel, t("2026-11-04T01:00:00Z"))
+        .unwrap();
+    assert_eq!(r.authorize_none().unwrap_err().local, "belowCrowdFloor");
+    assert_eq!(r.count(500).unwrap()["election"]["state"], "closed");
     for _ in 0..2 {
-        let f =
-            r.bb.trustees_authorize(COMMUNITY, &authorization, t(AFTER))
-                .unwrap_err();
-        assert_eq!(f.local, "belowCrowdFloor");
-        let status = r.status(AFTER);
-        assert_eq!(status["targets"], json!([]));
-        let key = &status["electionKey"]["key"];
-        let partial = json!({
-            "target": { "leafIndex": 11, "ciphertext": { "a": key, "b": key } },
-            "d": key,
-            "proof": status["transportKeys"][0]["pok"],
-        });
-        let p = request::<decrypt::Payload>(
-            TRUSTEES[0],
-            r.with(json!({ "trustee": 1, "partials": [partial] })),
-        );
-        let f =
-            r.bb.trustees_decrypt(TRUSTEES[0], &p, t(AFTER))
-                .unwrap_err();
+        assert_eq!(r.authorize_none().unwrap_err().local, "belowTextThreshold");
+        let f = r.decrypt_unasked();
         assert_eq!(f.local, "notDecrypting");
-        assert!(f.reason.contains("ticket count"));
-        assert!(status.get("authorization").is_none());
+        assert!(f.reason.contains("text release threshold"), "{}", f.reason);
         let f = r.bb.result(Caller::Anonymous, &sel, t(AFTER)).unwrap_err();
         assert_eq!(f.local, "notTallied");
-        assert_eq!(r.entries().last().unwrap()["kind"], "closedEarly");
-        r.bb = BallotBox::restore(BOX, r.journal.clone(), r.journal.contents()).unwrap();
+        assert_eq!(r.bb.unfinished(COMMUNITY), 0);
+        r.restart();
     }
+}
+
+/// The last entries of the board on disk.
+fn last_kinds(r: &Run, n: usize) -> Vec<String> {
+    let entries = &r.journal.contents()[0].entries;
+    entries[entries.len() - n..]
+        .iter()
+        .map(|e| {
+            serde_json::from_slice::<Value>(e).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+/// VTI-VOT-066: no decryption is authorized, nor a partial taken, before the community's ticket
+/// count is on the board and reaches the floor. The election then runs as any encrypted one.
+#[test]
+fn vot_066_a_0_5_election_is_decrypted_only_once_its_ticket_count_allows_it() {
+    for secrecy in ["sealed", "talliedEncrypted"] {
+        for tickets in [9, 10] {
+            let mut r = Run::under_0_5(secrecy);
+            r.ceremony();
+            for seed in 0..2 {
+                let p = r.cast(100 + seed, r.ballot(Some("ana"), &["kiln"]));
+                r.bb.cast_encrypted(&p, t(DURING)).unwrap();
+            }
+            for _ in 0..2 {
+                assert_eq!(r.authorize_none().unwrap_err().local, "belowCrowdFloor");
+                let f = r.decrypt_unasked();
+                assert_eq!(f.local, "notDecrypting");
+                assert!(f.reason.contains("has not stated"), "{}", f.reason);
+                r.restart();
+            }
+            assert_eq!(last_kinds(&r, 1), ["closed"]);
+            r.count(tickets).unwrap();
+            r.restart();
+            // A trustee's VTA is shown the count it has to check itself.
+            let sel = r.sel();
+            let who = Caller::Did(TRUSTEES[0]);
+            let status =
+                r.bb.trustees_status_at(TaskVersion::V0_5, who, &sel, t(AFTER))
+                    .unwrap();
+            assert_eq!(
+                status["ticketCount"]["payload"]["ticketsIssued"],
+                json!(tickets)
+            );
+            assert!(r.status(AFTER).get("ticketCount").is_none());
+            if tickets == 9 {
+                assert_eq!(r.authorize_none().unwrap_err().local, "belowCrowdFloor");
+                assert_eq!(r.decrypt_unasked().local, "notDecrypting");
+                assert_eq!(last_kinds(&r, 1), ["ticketCount"]);
+                continue;
+            }
+            r.authorize();
+            r.decrypt(0);
+            r.restart();
+            // The result fails to be written: what was unsealed is not entered twice.
+            r.journal.refuse(Some("result"));
+            assert_eq!(r.try_decrypt(1).unwrap_err().local, "internalError");
+            r.journal.refuse(None);
+            let result = r.bb.result(Caller::Anonymous, &sel, t(AFTER)).unwrap();
+            assert_eq!(result["result"]["ballotsCounted"], 2);
+            assert_eq!(result["result"]["questions"][0]["choice"]["ana"], 2);
+            let want: &[&str] = if secrecy == "sealed" {
+                &["partials", "partials", "unsealed", "unsealed", "result"]
+            } else {
+                &["partials", "partials", "result"]
+            };
+            assert_eq!(last_kinds(&r, want.len()), want);
+            r.restart();
+            assert_eq!(
+                r.bb.result(Caller::Anonymous, &sel, t(AFTER)).unwrap(),
+                result
+            );
+        }
+    }
+}
+
+/// With no casts there is nothing to decrypt, and the result still waits for the count. It is the
+/// board's last entry: an authorization that comes after it adds nothing.
+#[test]
+fn vot_066_an_encrypted_0_5_election_without_casts_is_tallied_once_counted() {
+    let mut r = Run::under_0_5("sealed");
+    r.ceremony();
+    let sel = r.sel();
+    let f = r.bb.result(Caller::Anonymous, &sel, t(AFTER)).unwrap_err();
+    assert_eq!(f.local, "notTallied");
+    assert_eq!(last_kinds(&r, 1), ["closed"]);
+    r.count(10).unwrap();
+    assert_eq!(last_kinds(&r, 2), ["ticketCount", "result"]);
+    let _ = r.authorize_none();
+    assert_eq!(last_kinds(&r, 2), ["ticketCount", "result"]);
+    r.restart();
 }
