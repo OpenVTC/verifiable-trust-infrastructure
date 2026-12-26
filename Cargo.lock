@@ -12152,7 +12152,7 @@ dependencies = [
 
 [[package]]
 name = "vta-service"
-version = "0.87.4"
+version = "0.87.5"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
