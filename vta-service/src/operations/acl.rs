@@ -2483,6 +2483,27 @@ async fn adopter_stands(
     )
 }
 
+/// Whether `adopter` could take over the creator record `record` at `now`
+/// (VTI-ACL-075 item 1, VTI-ACL-077, VTI-CTX-029 item 3): the adopter's
+/// standing, the adopting role ([`holds_adopting_role`]), and that it could
+/// itself have created the context now — its act scope covers the context's
+/// parent, or, for a context with none, is unrestricted (VTI-CTX-020,
+/// VTI-CTX-026). Covering the context alone is not enough: creation is an act
+/// on the parent, so this is the narrower of the two readings.
+pub(crate) fn could_adopt_creator_record(
+    adopter: &AclEntry,
+    record: &vti_common::acl::CreatorRecord,
+    now: u64,
+) -> bool {
+    let scope = adopter.act_scope();
+    adopter_standing(adopter, now)
+        && holds_adopting_role(adopter)
+        && match vti_common::context_path::parent_path(&record.context) {
+            Some(parent) => scope.covers(parent),
+            None => matches!(scope, vti_common::acl::ActScope::All),
+        }
+}
+
 /// VTI-ACL-075 item 1: the adopter is a live, unsuspended entry, recorded by
 /// `entryId` so it can be named as the dependant's writer.
 fn adopter_standing(adopter: &AclEntry, now: u64) -> bool {
@@ -2537,6 +2558,7 @@ pub(crate) async fn remove_entry_departing(
         departure,
         |a, target| match target {
             vti_common::acl::Target::Entry(e) => could_write(a, e, now),
+            vti_common::acl::Target::CreatorRecord(r) => could_adopt_creator_record(a, r, now),
             _ => false,
         },
     )
@@ -2730,6 +2752,9 @@ pub async fn revoke_entry(
                         holds.get(&grant.did).copied().unwrap_or(false),
                         now,
                     ),
+                    vti_common::acl::Target::CreatorRecord(r) => {
+                        could_adopt_creator_record(a, r, now)
+                    }
                     _ => false,
                 }
             })

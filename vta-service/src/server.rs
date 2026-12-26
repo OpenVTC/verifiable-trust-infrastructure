@@ -1090,6 +1090,53 @@ pub async fn build_app_state(
         ),
     }
 
+    // Every context creator record names its creating entry, beside the
+    // entries, before anything is served (VTI-CTX-029, VTI-ACL-074). A legacy
+    // row that named its creator by DID is bound to the entry under that DID
+    // only where that entry can be the creator, and is otherwise recorded
+    // suspended for an administrator to re-establish. Until migrated, a legacy
+    // row makes no one the creator: this fails closed.
+    match crate::contexts::migrate_legacy_creator_records(
+        &contexts_ks,
+        &acl_ks,
+        crate::auth::session::now_epoch(),
+    )
+    .await
+    {
+        Ok(report) => {
+            for (context, did) in &report.bound {
+                info!(
+                    context = %context,
+                    creator = %did,
+                    "context creator record bound to its creating entry (VTI-CTX-029)"
+                );
+            }
+            for (context, did, why) in &report.suspended {
+                warn!(
+                    security_alert = true,
+                    context = %context,
+                    creator = %did,
+                    reason = why,
+                    "context creator record suspended: it makes no entry the creator until an \
+                     administrator re-establishes it (VTI-CTX-029, VTI-ACL-077)"
+                );
+            }
+            if report.left > 0 {
+                warn!(
+                    left = report.left,
+                    "legacy context creator rows not migrated; retried at the next boot"
+                );
+            }
+            // The suspensions' audit rows (VTI-ACL-079).
+            let _ = crate::acl_sweeper::audit_departure_events(&acl_ks, &audit_sink).await;
+        }
+        Err(e) => warn!(
+            security_alert = true,
+            error = %e,
+            "legacy context creator rows not migrated; they make no entry a creator (VTI-CTX-029)"
+        ),
+    }
+
     // The did:scid identities this VTA authorises resolve by their bare DID,
     // and refuse a log older than one verified before, from the first request
     // after a restart (VTI-KEY-162).

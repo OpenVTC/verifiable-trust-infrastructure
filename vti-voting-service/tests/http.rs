@@ -248,6 +248,81 @@ async fn one_election_held_holds_up_no_other() {
     assert!(!Arc::ptr_eq(&a, &b));
 }
 
+/// One election the journal cannot give back holds up no other: the service starts and serves the
+/// rest. The damaged one is `unavailable` to every task and never `electionUnknown`, and it cannot
+/// be registered again over the record that is there; repaired, it is served as it was.
+#[tokio::test]
+async fn an_unreadable_election_stops_no_other_and_is_never_started_again() {
+    let community = Identity::from_seed(&[0x3b; 32]).unwrap();
+    // An entry as the journal frames it, of a kind no release has written.
+    let later_kind = {
+        let entry = br#"{"kind":"fromALaterRelease"}"#;
+        let mut record = u32::try_from(entry.len()).unwrap().to_be_bytes().to_vec();
+        record.extend(entry);
+        record
+    };
+    for (file, damage) in [
+        ("election.json", Some(b"{ cut sh".to_vec())),
+        ("election.json", None),
+        ("entries.log", Some(later_kind)),
+    ] {
+        let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+        let svc = state(&dir);
+        let box_did = svc.identity.did.clone();
+        let agm = registration(&community, &box_did, "agm");
+        for payload in [agm.clone(), registration(&community, &box_did, "egm")] {
+            let request = doc("election/register", &box_did, Some(&community), payload).await;
+            let (status, answer) = send(&svc, request).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        let sel = |id: &str| json!({ "community": community.did, "electionId": id });
+        let (_, head) = send(&svc, doc("board/head", &box_did, None, sel("agm")).await).await;
+        let root = head["payload"]["head"]["rootHash"].clone();
+        assert!(root.is_string(), "{head}");
+        drop(svc);
+
+        let held = std::fs::read_dir(dir.join("journal"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                std::fs::read_to_string(p.join("election.json"))
+                    .unwrap()
+                    .contains("\"agm\"")
+            })
+            .unwrap();
+        let sound = std::fs::read(held.join(file)).unwrap();
+        match &damage {
+            Some(bytes) => std::fs::write(held.join(file), bytes).unwrap(),
+            None => std::fs::remove_file(held.join(file)).unwrap(),
+        }
+
+        let svc = state(&dir);
+        let (status, answer) =
+            send(&svc, doc("election/show", &box_did, None, sel("egm")).await).await;
+        assert_eq!(status, StatusCode::OK, "{file}: {answer}");
+        for request in [
+            doc("election/show", &box_did, None, sel("agm")).await,
+            doc("election/register", &box_did, Some(&community), agm.clone()).await,
+        ] {
+            let (status, answer) = send(&svc, request).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{file}: {answer}");
+            assert_eq!(answer["payload"]["code"], "unavailable", "{file}");
+        }
+        assert_eq!(
+            std::fs::read(held.join(file)).ok(),
+            damage,
+            "{file}: nothing was written over it"
+        );
+        drop(svc);
+
+        std::fs::write(held.join(file), sound).unwrap();
+        let svc = state(&dir);
+        let (_, head) = send(&svc, doc("board/head", &box_did, None, sel("agm")).await).await;
+        assert_eq!(head["payload"]["head"]["rootHash"], root, "{file}: {head}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The box serves `voting/election/{register,show}` at 0.3 and 0.2 and `voting/board/read` at
 /// 0.2 — the manifest and the lifecycle entries name their instants `…At` (voting/_shared/0.2
 /// and later) — and says so to a 0.1 request rather than reading one it cannot.

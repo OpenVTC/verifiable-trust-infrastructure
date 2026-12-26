@@ -15,9 +15,9 @@
 //!   [`AttestationGrant::writer_entry`] is its `entryId` (`grant`,
 //!   VTI-ACL-112).
 //!
-//! A context's creator record lives in the contexts keyspace and names its
-//! creating entry by `entryId` too; it is not written here (see
-//! `vta-service`'s `operations::departure`).
+//! - every context's creator record whose creator is its `entryId`
+//!   (`creatorRecord`, VTI-CTX-029; [`super::creator_record`]), kept in this
+//!   keyspace so that it moves in the same batch.
 //!
 //! # One batch
 //!
@@ -229,6 +229,8 @@ pub enum Target<'a> {
         carrier: &'a AclEntry,
         grant: &'a AttestationGrant,
     },
+    /// A context's creator record (VTI-CTX-029).
+    CreatorRecord(&'a super::CreatorRecord),
 }
 
 /// How an entry departs.
@@ -455,7 +457,7 @@ impl DepartureEvent {
     }
 }
 
-fn event_into(batch: &mut Batch, event: &DepartureEvent) -> Result<(), AppError> {
+pub(super) fn event_into(batch: &mut Batch, event: &DepartureEvent) -> Result<(), AppError> {
     batch.insert(
         format!("{DEPARTURE_EVENT_PREFIX}{}", uuid::Uuid::new_v4()),
         event,
@@ -563,6 +565,11 @@ pub async fn acl_dependants_of(
                 did.clone(),
                 row.entry.attestation_grants[*i].did.clone(),
             ));
+        }
+    }
+    if let Some(id) = entry.entry_id.as_deref() {
+        for (record, _) in super::creator_record::creator_records_of(acl, id).await? {
+            out.push(Dependant::creator_record(record.context));
         }
     }
     Ok(out)
@@ -768,6 +775,64 @@ where
         batch.require_unchanged(acl_key(did), row.bytes.clone());
         batch.insert(acl_key(did), &next)?;
         rewritten.push((original, next));
+    }
+
+    // Every creator record naming it (VTI-CTX-029 item 3), in this batch too
+    // — unless only its `service-owner` departs: no creator record is written
+    // under that capability (VTI-CTX-045 item 2 departs what was).
+    if departure.kind != DepartureKind::ServiceOwnerRemoved
+        && let Some(id) = departing.entry_id.as_deref()
+    {
+        for (record, bytes) in super::creator_record::creator_records_of(acl, id).await? {
+            let dependant = Dependant::creator_record(record.context.clone());
+            let mut next = record.clone();
+            let take = adopter
+                .filter(|a| eligible(a, Target::CreatorRecord(&record)))
+                .and_then(|a| a.entry_id.clone().map(|id| (a, id)));
+            match take {
+                Some((a, id)) => {
+                    next.creator_entry = Some(id);
+                    next.creator_subject = a.did.clone();
+                    next.recorded_at = now;
+                    events.push(DepartureEvent::new(
+                        DepartureEventKind::Transfer,
+                        &departing.did,
+                        departing.entry_id.clone(),
+                        dependant.clone(),
+                        Some(a.did.clone()),
+                        None,
+                        &departure.actor,
+                        now,
+                    ));
+                    outcomes.push(DependantOutcome {
+                        dependant,
+                        outcome: Outcome::Transferred,
+                    });
+                }
+                None => {
+                    // A creator record has no expiry of its own.
+                    let s = suspension(None);
+                    next.suspension = Some(s.clone());
+                    events.push(DepartureEvent::new(
+                        DepartureEventKind::Suspend,
+                        &departing.did,
+                        departing.entry_id.clone(),
+                        dependant.clone(),
+                        None,
+                        Some(s.cause),
+                        &departure.actor,
+                        now,
+                    ));
+                    outcomes.push(DependantOutcome {
+                        dependant,
+                        outcome: Outcome::Suspended(s),
+                    });
+                }
+            }
+            let key = super::creator_record::creator_record_key(&record.context);
+            batch.require_unchanged(key.clone(), bytes);
+            batch.insert(key, &next)?;
+        }
     }
 
     // The departing entry goes — unless only its `service-owner` did.
@@ -1572,5 +1637,56 @@ mod tests {
             .unwrap();
         assert!(writer_departed(&ks, &b, now).await.is_err());
         assert!(!entry_stands(&ks, &b, now).await);
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_045_a_service_owner_removal_departs_its_sub_services_never_its_creator_records()
+     {
+        use crate::acl::{Capability, CreatorRecord, get_creator_record_with_bytes};
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let owner = AclEntry::new(A, Role::Initiator, "root")
+            .with_contexts(vec!["svc".into()])
+            .with_capabilities(vec![Capability::ServiceOwner]);
+        let mut sub = AclEntry::new(B, Role::Application, A)
+            .with_contexts(vec!["svc/a".into()])
+            .written_by(&owner);
+        sub.sub_service = true;
+        let plain = AclEntry::new(C, Role::Application, A)
+            .with_contexts(vec!["svc".into()])
+            .written_by(&owner);
+        store_acl_entry(&ks, &sub).await.unwrap();
+        store_acl_entry(&ks, &plain).await.unwrap();
+        let record = CreatorRecord::new("svc/made", "m/26'/2'/7'", &owner).unwrap();
+        ks.insert(crate::acl::creator_record_key(&record.context), &record)
+            .await
+            .unwrap();
+        // `service-owner` removed; the entry stays.
+        let without = AclEntry {
+            capabilities: Vec::new(),
+            ..owner.clone()
+        };
+        store_acl_entry(&ks, &without).await.unwrap();
+        let (_, bytes) = get_acl_entry_with_bytes(&ks, A).await.unwrap().unwrap();
+        let outcomes = depart_acl_entry_if_unchanged(
+            &ks,
+            Departure::service_owner_removed(A, bytes, "root"),
+            |_, _| false,
+        )
+        .await
+        .unwrap()
+        .expect("applied");
+        assert_eq!(outcomes.len(), 1, "the sub-service, and nothing else");
+        assert!(get_acl_entry(&ks, B).await.unwrap().unwrap().is_suspended());
+        assert!(!get_acl_entry(&ks, C).await.unwrap().unwrap().is_suspended());
+        assert!(
+            get_acl_entry(&ks, A).await.unwrap().is_some(),
+            "the entry stays"
+        );
+        let (kept, _) = get_creator_record_with_bytes(&ks, "svc/made")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept, record, "creator record untouched");
     }
 }

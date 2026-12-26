@@ -78,7 +78,7 @@ pub async fn run(config: VotingConfig) -> anyhow::Result<()> {
     let journal_dir = config.data_dir.join("journal");
     let journal = Arc::new(FileJournal::open(&journal_dir)?);
     let restored = journal.load()?;
-    let elections = restored.len();
+    let elections = restored.elections.len();
     let ballot_boxes = Boxes::restore(&identity.did, journal, restored)
         .map_err(|f| restore_failed(&f, &journal_dir))?;
 

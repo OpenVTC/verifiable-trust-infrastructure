@@ -16,6 +16,8 @@
 //!   resend can be useful.
 //! - **Member-party notifications** (VTI-NTF-061): `crate::notifications::election`, whose
 //!   one sender this pass is.
+//! - **Early closes nobody answered** (close item 4): no ticket is issued until the ballot box
+//!   has said whether voting is over (`ops::resolve_close`).
 //! - **Ends a board's closing asked for** (VTI-BRD-006): the one retry owner for a close or
 //!   cancellation the ballot box has not answered.
 //! - **Deleted boards' tombstones** (VTI-BRD-008): removed once their retention has passed.
@@ -174,6 +176,16 @@ async fn settle(
             .await;
         }
         Standing::Registered | Standing::Closed => {
+            // A close whose outcome is not known. One a board's closing asked for is asked again
+            // above, until it is answered.
+            if rec.close_in_flight
+                && rec.pending_end.is_none()
+                && let Some(change) = ops::resolve_close(state, &rec.election_id, now).await?
+            {
+                info!(election = %rec.election_id, change, "an unanswered early close was found out");
+                audit(state, &rec.election_id, change, "success".into()).await;
+                return Ok(());
+            }
             let closed = now >= rec.voting_closes || rec.standing == Standing::Closed;
             if closed {
                 if !rec.final_checkpoint {

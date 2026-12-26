@@ -1767,10 +1767,16 @@ fn acl_key(did: &str) -> String {
     format!("acl:{did}")
 }
 
+mod creator_record;
 mod departure;
 mod revocation;
 mod secrets_holder;
 pub mod service;
+pub use creator_record::{
+    CREATOR_RECORD_PREFIX, CreatorRecord, creator_record_key, get_creator_record_with_bytes,
+    list_creator_records, record_context_creator_if_unchanged, record_migrated_creator_if_absent,
+    reestablish_creator_record_if_unchanged, remove_creator_record, withdraw_due_creator_records,
+};
 pub use departure::{
     DEPARTURE_EVENT_PREFIX, Departure, DepartureEvent, DepartureEventKind, DepartureKind,
     Dependant, DependantKind, DependantOutcome, Outcome, REVIEW_PERIOD_SECS, Reestablish,

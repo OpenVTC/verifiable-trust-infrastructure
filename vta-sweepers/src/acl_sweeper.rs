@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 use vta_audit::SharedAuditSink;
 use vti_common::acl::{
     AclEntry, Departure, SuspensionCause, clear_departure_event, depart_acl_entry_if_unchanged,
-    list_departure_events, withdraw_due_grants_if_unchanged,
+    list_departure_events, withdraw_due_creator_records, withdraw_due_grants_if_unchanged,
 };
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -40,6 +40,8 @@ fn now_epoch() -> u64 {
 ///   removed, and its own dependants are suspended in turn, in the same batch.
 /// - A suspended grant past its deadline is withdrawn from the entry carrying
 ///   it.
+/// - A suspended context creator record past its deadline is withdrawn: it is
+///   removed, and its context has no creator (VTI-CTX-029 item 3).
 ///
 /// Each is one conditional batch ([`depart_acl_entry_if_unchanged`]): a row
 /// changed since it was read is left for the next sweep. Each removal produces
@@ -137,6 +139,16 @@ pub async fn sweep_expired(
             acl_pruned = pruned,
             "acl sweeper removed lapsed or withdrawn rows"
         );
+    }
+    // An unreadable record stops this step only: a suspended record confers
+    // nothing while it waits.
+    match withdraw_due_creator_records(acl_ks, now, SWEEPER).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            withdrawn = n,
+            "acl sweeper withdrew suspended context creator records (VTI-ACL-078)"
+        ),
+        Err(e) => warn!(error = %e, "acl sweeper: context creator records not withdrawn"),
     }
     audit_departure_events(acl_ks, audit).await?;
     Ok(())

@@ -2662,3 +2662,186 @@ async fn vti_acl_075_a_dependant_of_a_lapsed_or_vanished_writer_is_refused_befor
     let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
     assert!(list(&sup).await.is_success());
 }
+
+/// Record `creator` as the creator of `context` (stored with `base_path`),
+/// as a context create under `context-create` does.
+async fn record_creator(ctx: &TestContext, creator: &str, context: &str, base_path: &str) {
+    let (entry, bytes) = vti_common::acl::get_acl_entry_with_bytes(ctx.acl_ks(), creator)
+        .await
+        .unwrap()
+        .expect("creator entry");
+    let record = vti_common::acl::CreatorRecord::new(context, base_path, &entry).unwrap();
+    assert!(
+        vti_common::acl::record_context_creator_if_unchanged(
+            ctx.acl_ks(),
+            &record,
+            (creator, bytes)
+        )
+        .await
+        .unwrap()
+    );
+}
+
+async fn creator_entry_of(ctx: &TestContext, context: &str) -> vti_common::acl::CreatorRecord {
+    vti_common::acl::get_creator_record_with_bytes(ctx.acl_ks(), context)
+        .await
+        .unwrap()
+        .expect("creator record")
+        .0
+}
+
+async fn entry_id_of(ctx: &TestContext, did: &str) -> Option<String> {
+    vti_common::acl::get_acl_entry(ctx.acl_ks(), did)
+        .await
+        .unwrap()
+        .unwrap()
+        .entry_id
+}
+
+/// VTI-ACL-074 – 078 for a context's creator record (VTI-CTX-029 item 3),
+/// over the wire: it is a dependant, so revoking its creator needs a
+/// disposition; suspended, it is listed with no `entry` to an administrator
+/// covering the context and to no one else, and re-established only by an
+/// administrator who could have created the context, who becomes its creator.
+#[tokio::test]
+async fn vti_acl_075_a_creator_record_is_suspended_listed_and_re_established() {
+    let (app, ctx) = TestApp::new().await;
+    let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
+    let creator = ctx
+        .login(SEED_WRITER, "initiator", vec!["ctx1".into()])
+        .await;
+    record_creator(&ctx, &creator.did, "ctx1/agent", "m/26'/2'/1'/0'").await;
+
+    let (status, body) =
+        revoke_v0_4(&app, &ctx, &sup, &creator.did, json!({"kind": "entry"})).await;
+    assert!(!status.is_success());
+    assert_eq!(body["code"], "acl/revoke:dispositionRequired", "{body}");
+
+    let (status, body) = revoke_v0_4(
+        &app,
+        &ctx,
+        &sup,
+        &creator.did,
+        json!({"kind": "entry", "disposition": {"kind": "suspend"}}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let dependant = json!({"kind": "creatorRecord", "resource": "ctx1/agent"});
+    assert_eq!(body["dependants"][0]["dependant"], dependant, "{body}");
+    assert_eq!(body["dependants"][0]["outcome"], "suspended", "{body}");
+    assert!(
+        creator_entry_of(&ctx, "ctx1/agent")
+            .await
+            .suspension
+            .is_some()
+    );
+
+    // Listed, with no `entry`, to an administrator covering the context.
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_LIST_0_1,
+            json!({"kind": "creatorRecord"}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["dependants"][0]["dependant"], dependant, "{body}");
+    assert_eq!(
+        body["dependants"][0]["suspension"]["departed"], creator.did,
+        "{body}"
+    );
+    assert!(body["dependants"][0].get("entry").is_none(), "{body}");
+
+    // Not to one whose scope does not cover it, who cannot re-establish it.
+    let other = ctx
+        .login(SEED_OTHER_ADMIN, "admin", vec!["ctx-elsewhere".into()])
+        .await;
+    let (_, body) = app
+        .task(
+            &ctx,
+            &other,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_LIST_0_1,
+            json!({}),
+        )
+        .await;
+    assert_eq!(body["dependants"], json!([]), "{body}");
+    let reestablish = json!({"dependant": dependant, "departed": creator.did});
+    let (status, body) = app
+        .task(
+            &ctx,
+            &other,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+            reestablish.clone(),
+        )
+        .await;
+    assert!(!status.is_success());
+    assert_eq!(
+        body["code"], "acl/suspended/re-establish:notFound",
+        "{body}"
+    );
+
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+            reestablish,
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["adopter"], sup.did, "{body}");
+    assert!(body.get("entry").is_none(), "{body}");
+    let record = creator_entry_of(&ctx, "ctx1/agent").await;
+    assert!(record.suspension.is_none());
+    assert_eq!(record.creator_entry, entry_id_of(&ctx, &sup.did).await);
+}
+
+/// VTI-ACL-075 item 1 for a creator record: transferred to an adopter that
+/// could have created the context; suspended `adopterIneligible` where the
+/// named adopter's act scope does not cover the context's parent.
+#[tokio::test]
+async fn vti_acl_075_a_creator_record_transfers_only_to_an_adopter_that_could_create_it() {
+    let (app, ctx) = TestApp::new().await;
+    let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
+    let scoped = ctx
+        .login(SEED_OTHER_ADMIN, "admin", vec!["ctx-elsewhere".into()])
+        .await;
+    let creator = ctx
+        .login(SEED_WRITER, "initiator", vec!["ctx1".into()])
+        .await;
+    record_creator(&ctx, &creator.did, "ctx1/a", "m/26'/2'/1'/0'").await;
+    let second = ctx
+        .login(SEED_DEPENDANT, "initiator", vec!["ctx1".into()])
+        .await;
+    record_creator(&ctx, &second.did, "ctx1/b", "m/26'/2'/1'/1'").await;
+
+    let (status, body) = revoke_v0_4(
+        &app,
+        &ctx,
+        &sup,
+        &creator.did,
+        json!({"kind": "entry", "disposition": {"kind": "adopt", "adopter": sup.did}}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["dependants"][0]["outcome"], "transferred", "{body}");
+    let record = creator_entry_of(&ctx, "ctx1/a").await;
+    assert!(record.suspension.is_none());
+    assert_eq!(record.creator_entry, entry_id_of(&ctx, &sup.did).await);
+
+    let (status, body) = revoke_v0_4(
+        &app,
+        &ctx,
+        &sup,
+        &second.did,
+        json!({"kind": "entry", "disposition": {"kind": "adopt", "adopter": scoped.did}}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["dependants"][0]["outcome"], "suspended", "{body}");
+    assert_eq!(
+        body["dependants"][0]["suspension"]["cause"], "adopterIneligible",
+        "{body}"
+    );
+}

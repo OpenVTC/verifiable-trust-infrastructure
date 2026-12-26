@@ -91,6 +91,9 @@ pub(crate) fn v0_1_lifecycle_entry(index: u64, entry: &serde_json::Value) -> Opt
 
 /// SHA-256 of the manifest's RFC 8785 (JCS) canonicalization, over the JSON as received.
 ///
+/// The digest of an election registered before `voting/election/register/0.5`;
+/// [`crate::rule_set::election_digest`] gives any election's, by the rules it runs under.
+///
 /// # Errors
 /// [`RuleError::Serialization`] if the value cannot be canonicalized.
 pub fn manifest_digest(manifest: &serde_json::Value) -> Result<[u8; 32], RuleError> {
@@ -358,10 +361,20 @@ pub fn check_new_manifest(
     let m: Manifest =
         serde_json::from_value(manifest.clone()).map_err(|e| bad_manifest(e.to_string()))?;
     check_manifest(&m, None)?;
+    check_not_closed(&m, now)?;
+    Ok(m)
+}
+
+/// Refuse a manifest whose voting has already closed at `now`: nobody could vote in it
+/// (`voting/election/register` consumer item 5).
+///
+/// # Errors
+/// [`RuleError::InvalidManifest`].
+pub fn check_not_closed(m: &Manifest, now: std::time::SystemTime) -> Result<(), RuleError> {
     if m.voting_closes_at.system_time() <= now {
         return Err(bad_manifest("votingClosesAt is already past"));
     }
-    Ok(m)
+    Ok(())
 }
 
 fn bad_ballot(why: impl Into<String>) -> RuleError {
