@@ -413,6 +413,10 @@ Others:
   with HCP's versions, provenance, confirmations and narrowing in a sidecar;
   one write path for both surfaces, agent writes withheld from HCP until H3,
   the migration from `hcp_entries` and what Keyring must supply.
+- **[Native HCP and sign-in developer kit (proposal)](05-design-notes/native-hcp-developer.md)** —
+  a proposed kit for applications to use `hcp/*` and wallet sign-in, mostly in a
+  repository that does not exist yet; with its
+  [plan](05-design-notes/native-hcp-developer-plan.md).
 - **[Application-state store](05-design-notes/appstate-store.md)** — the
   proposed third store (beside the secrets and credential vaults) for
   versioned, namespaced, per-context application JSON: why agent memory
