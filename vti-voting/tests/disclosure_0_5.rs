@@ -1044,14 +1044,22 @@ fn an_older_task_on_a_0_5_election_commits_and_discloses_no_sooner() {
     assert!(old.secrets().is_empty());
 }
 
-/// An election withheld for good is finished; one whose count may still come is not.
+/// An election withheld for good is finished. One whose count may still come is not, and is counted
+/// apart from those still to be run.
 #[test]
-fn a_withheld_election_is_not_unfinished_for_ever() {
+fn an_election_awaiting_its_count_is_counted_apart_and_a_withheld_one_not_at_all() {
+    let load = |s: &Setup| {
+        let l = s.bb.load(COMMUNITY);
+        (l.unfinished, l.awaiting_count)
+    };
     let mut s = Setup::new(choice(), 10);
+    assert_eq!(load(&s), (1, 0));
     s.close().unwrap();
-    assert_eq!(s.bb.unfinished(COMMUNITY), 1);
-    s.count(9).unwrap();
-    assert_eq!(s.bb.unfinished(COMMUNITY), 0);
+    assert_eq!(load(&s), (0, 1));
     s.restart();
-    assert_eq!(s.bb.unfinished(COMMUNITY), 0);
+    assert_eq!(load(&s), (0, 1));
+    s.count(9).unwrap();
+    assert_eq!(load(&s), (0, 0));
+    s.restart();
+    assert_eq!(load(&s), (0, 0));
 }

@@ -133,6 +133,26 @@ impl ElectionVersion {
     }
 }
 
+/// A community's elections that are not finished: neither tallied nor cancelled, nor withheld for
+/// good by their ticket count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Load {
+    /// Those still to be run, or whose trustees have still to decrypt them.
+    pub unfinished: usize,
+    /// Those that have closed and wait for the community's ticket count, for which the
+    /// specification sets no deadline. Counted apart, so that a count forgotten holds up no
+    /// election to come.
+    pub awaiting_count: usize,
+}
+
+impl std::ops::AddAssign for Load {
+    fn add_assign(&mut self, other: Self) {
+        self.unfinished += other.unfinished;
+        self.awaiting_count += other.awaiting_count;
+    }
+}
+
 /// Which form a request asks its answer in, for a task other than `register` and `show` that has
 /// one version from before the crowd floor and one made with it, for `voting/_shared/0.5`. It says
 /// what the answer can carry and never which rules the election runs under, which are those of its
@@ -1435,17 +1455,21 @@ impl BallotBox {
             })
     }
 
-    /// How many of `community`'s elections are not finished: neither tallied nor cancelled, nor
-    /// withheld for good by their ticket count. The work a registration quota bounds. One that has
-    /// closed and awaits its count is still among them.
+    /// What `community` has here that a registration quota bounds.
     #[must_use]
-    pub fn unfinished(&self, community: &str) -> usize {
-        self.elections
-            .iter()
-            .filter(|((c, _), e)| {
-                c == community && e.state != State::Tallied && !e.withheld_for_good()
-            })
-            .count()
+    pub fn load(&self, community: &str) -> Load {
+        let mut load = Load::default();
+        for ((c, _), e) in &self.elections {
+            if c != community || e.state == State::Tallied || e.withheld_for_good() {
+                continue;
+            }
+            if e.awaits_ticket_count() {
+                load.awaiting_count += 1;
+            } else {
+                load.unfinished += 1;
+            }
+        }
+        load
     }
 
     fn election(

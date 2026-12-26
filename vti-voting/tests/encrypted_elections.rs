@@ -1152,7 +1152,7 @@ fn vot_065_a_0_5_election_with_texts_forms_its_key_and_is_withheld_below_the_thr
         assert!(f.reason.contains("text release threshold"), "{}", f.reason);
         let f = r.bb.result(Caller::Anonymous, &sel, t(AFTER)).unwrap_err();
         assert_eq!(f.local, "notTallied");
-        assert_eq!(r.bb.unfinished(COMMUNITY), 0);
+        assert_eq!(r.bb.load(COMMUNITY).unfinished, 0);
         r.restart();
     }
 }

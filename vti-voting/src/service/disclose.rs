@@ -65,6 +65,11 @@ impl ElectionRecord {
         self.disclosable().is_err_and(Withheld::is_final)
     }
 
+    /// Whether voting has closed and only the community's ticket count can move the election on.
+    pub(super) fn awaits_ticket_count(&self) -> bool {
+        matches!(self.disclosable(), Err(Withheld::NoTicketCount))
+    }
+
     /// Whether the election's outcome is on its board: nothing kept for it is needed any more.
     pub(super) fn is_settled(&self) -> bool {
         self.result.is_some() || self.withheld_for_good()

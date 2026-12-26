@@ -106,6 +106,7 @@ mediator_did = "did:webvh:Qm…:mediator.example"
 allowed        = ["did:webvh:Qm…:vtc.example.org"]
 # allow_any    = true             # an open box: any community's elections (never with allowed)
 # max_unfinished = 20             # default
+# max_awaiting_count = 100        # default
 
 # trust_xff_cidrs = ["10.0.0.0/8"] # the TLS proxy, whose X-Forwarded-For the limits read; none by default
 
@@ -126,7 +127,7 @@ allowed        = ["did:webvh:Qm…:vtc.example.org"]
 | `[identity]` | The provisioned DID and its mediator. Without it the service runs as a test `did:key` over HTTPS only, which no community can reach. |
 | `[rate_limits]` | How many requests the HTTPS door takes, refused before the body is read. Per client address a burst of `address_burst`, then one every `address_interval_ms` (the VTC's per-address ceiling on its own door), refused `429` with `Retry-After`; then across every client `total_per_sec`, bursts of `total_burst`, refused as the retryable `unavailable`. Each is at least 1. The client is the TCP peer (an IPv6 client's `/64`), or, when that peer is a proxy named in `trust_xff_cidrs`, the client its `X-Forwarded-For` names. The health reads are not limited. |
 | `trust_xff_cidrs` | The reverse proxies in front of `listen`, by CIDR, whose `X-Forwarded-For` the per-address limit reads, as the VTA's and VTC's. **Empty by default**, and then every voter behind the TLS proxy is charged to the proxy's address and shares one budget: name the proxy here. The header is read only when the TCP peer is inside a listed range, walked from the right past each listed proxy, so a client cannot pick its own bucket; an unreadable chain from a listed proxy is refused `400`. A range covering every address (`0.0.0.0/0`, `::/0`) is a load error. Name only proxies that overwrite or append to the header, never a layer-4 (TCP) forwarder. |
-| `[communities]` | Whose elections it registers: the community DIDs in `allowed`, or any with `allow_any = true`. **Without it, none**: a box anyone can register with is a store anyone can fill. `max_unfinished` bounds each community's elections not yet tallied or cancelled; a registration past it is answered `unavailable`, and the VTC delivers it again until one finishes. |
+| `[communities]` | Whose elections it registers: the community DIDs in `allowed`, or any with `allow_any = true`. **Without it, none**: a box anyone can register with is a store anyone can fill. `max_unfinished` bounds each community's elections not yet tallied or cancelled, and `max_awaiting_count`, apart from it, those that have closed and wait for the community to state how many tickets it issued, for which there is no deadline. A registration past either is answered `unavailable`, and the VTC delivers it again until an election finishes or a count arrives. Nothing is deleted to make room. |
 
 Every key is checked: an unknown one is a load error, never a silently ignored setting.
 
@@ -261,7 +262,7 @@ And when it reads a cast: an encrypted form whose ciphertexts are already on the
 another tag (a copied ballot).
 
 **Limits.** A registration from a community not in `[communities]` is `permissionDenied`, and
-one past `max_unfinished` is `unavailable`. A cast's costly checks — the attestation's pairing
+one past `max_unfinished` or `max_awaiting_count` is `unavailable`. A cast's costly checks — the attestation's pairing
 and a tallied ballot's proofs — run on blocking threads, at most one per core, without the lock
 over the boxes, so a flood of casts never holds up another community's registration, read or
 trustee step. A `voting/board/read` page carries at most 256 KiB of entries (always at least
