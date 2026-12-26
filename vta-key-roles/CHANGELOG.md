@@ -2,6 +2,41 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.12.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-key-roles-v0.11.0...vta-key-roles-v0.12.0) — 2026-12-26
+
+
+### Fixed
+
+- **approvals**: Scoped approval rules, approver authority, witness-change caps (VTI-APV-001/006/009, KEY-182, KEY-199) ([#3502](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3502))
+
+* fix(key-assurance)!: cap level 3 on an unauthorized witness change (VTI-KEY-199 items 3, 5)
+
+  VTI-KEY-199 item 3 caps a level-3 version at level 2 where the witness set was
+  altered or the witness threshold lowered from the previous version's, unless
+  the previous recovery key (t members, for a threshold custodian) authorized it
+  or it carries verifiable evidence of the VTI-KEY-181 quorum. Item 5 keeps every
+  later version at most level 2, and disregards approvals from witnesses that
+  change admitted, until a version the recovery key authorizes restores the set.
+  Neither was implemented: a compromised VTA could swap in its own witness and
+  stay at level 3.
+
+  - `VersionFacts` gains `witness_set`, `witness_approvals` and
+    `quorum_evidence`; `Cap` gains `WitnessChangeUnauthorized` and
+    `WitnessChangeUnrestored`.
+  - `establish_levels` applies the condition between consecutive versions that
+    both declare level 3, carries the cap forward, and judges "witnessed" (item 3
+    `NotWitnessed` and the commitment-change condition) without the admitted
+    witnesses while it holds. Only the recovery key in force before the change
+    restores, so a commitment the admitted witness let through cannot.
+  - The did:webvh adapter reports the configured witness set and each governing
+    witness whose proof on the entry, or a later one, verifies; it reports no
+    quorum evidence, which a did:webvh log does not carry.
+
+  VTI-KEY-201 is unchanged: an artefact still takes the lowest level among the
+  versions binding its key, which now reflects the new caps.
+
+
+
 ## [0.11.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-key-roles-v0.10.0...vta-key-roles-v0.11.0) — 2026-12-23
 
 

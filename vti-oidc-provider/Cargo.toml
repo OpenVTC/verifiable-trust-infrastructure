@@ -33,14 +33,14 @@ k8s-secrets = ["vti-secrets/k8s-secrets"]
 
 [dependencies]
 # `Store` and its keyspaces, `seed_store::SeedStore`, `secure_file`.
-vti-common = { path = "../vti-common", version = "0.94", features = ["rate-limit"] }
+vti-common = { path = "../vti-common", version = "0.95", features = ["rate-limit"] }
 # The `[secrets]` table and `create_seed_store`: the provider keeps its key
 # material behind the same backends the VTA and VTC use, never in its config.
 vti-secrets = { path = "../vti-secrets", version = "0.67" }
 # `provision-client`: the two-phase, VTA-provisioned setup. `sealed_transfer`
 # (always on): the bootstrap request and the sealed bundle of `keys request` /
 # `keys import`. `did_secrets::DidSecretsBundle` holds the keys.
-vta-sdk = { path = "../vta-sdk", version = "0.118", features = [
+vta-sdk = { path = "../vta-sdk", version = "0.119", features = [
   "didcomm",
   "provision-client",
   "tsp",
@@ -57,7 +57,7 @@ vti-oob-server = { path = "../vti-oob-server", version = "0.37" }
 # The receive pipeline (`Spine`) the door is built on, and proof verification.
 vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.40" }
 # The `auth/oob` specifications' consumer policy (`schema_index::spec_policy_for`).
-vti-specs-core = { path = "../vti-specs-core", version = "0.18" }
+vti-specs-core = { path = "../vti-specs-core", version = "0.19" }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
