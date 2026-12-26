@@ -31,8 +31,8 @@ use serde_json::{Value, json};
 use vta_sdk::protocols::auth::epoch_to_rfc3339;
 
 use super::acl::{
-    Disposition, RevokeError, RevokeRequest, claims_of, could_write, could_write_grant,
-    revoke_entry,
+    Disposition, RevokeError, RevokeRequest, claims_of, could_adopt_creator_record, could_write,
+    could_write_grant, revoke_entry,
 };
 use super::acl_v0_3::{AttestationGrantWriter, render_json};
 use crate::acl::{
@@ -234,11 +234,12 @@ fn covers(me: &AclEntry, carrier: &AclEntry) -> bool {
     Reach::of_entry(carrier).covered_by(&me.act_scope())
 }
 
-/// One suspended dependant on a stored row.
+/// One suspended dependant: on a stored row (`carrier`), or a context's
+/// creator record, which no entry carries.
 struct Found<'a> {
     dependant: Dependant,
     suspension: &'a Suspension,
-    carrier: &'a AclEntry,
+    carrier: Option<&'a AclEntry>,
 }
 
 fn suspended_on(e: &AclEntry) -> Vec<Found<'_>> {
@@ -247,7 +248,7 @@ fn suspended_on(e: &AclEntry) -> Vec<Found<'_>> {
         out.push(Found {
             dependant: Dependant::entry(e.did.clone()),
             suspension: s,
-            carrier: e,
+            carrier: Some(e),
         });
     }
     for g in &e.attestation_grants {
@@ -255,7 +256,7 @@ fn suspended_on(e: &AclEntry) -> Vec<Found<'_>> {
             out.push(Found {
                 dependant: Dependant::grant(e.did.clone(), g.did.clone()),
                 suspension: s,
-                carrier: e,
+                carrier: Some(e),
             });
         }
     }
@@ -305,10 +306,24 @@ pub async fn list_suspended(
         .iter()
         .filter_map(|e| e.entry_id.clone().map(|id| (id, e.did.clone())))
         .collect();
+    // Creator records (VTI-CTX-029): disclosed to an administrator whose act
+    // scope covers the context. An unreadable one refuses the listing.
+    let creators = vti_common::acl::list_creator_records(acl_ks).await?;
+    let scope = me.act_scope();
     let mut found: Vec<Found<'_>> = entries
         .iter()
         .filter(|e| covers(&me, e))
         .flat_map(suspended_on)
+        .chain(creators.iter().filter_map(|(r, _)| {
+            r.suspension
+                .as_ref()
+                .filter(|_| scope.covers(&r.context))
+                .map(|s| Found {
+                    dependant: Dependant::creator_record(r.context.clone()),
+                    suspension: s,
+                    carrier: None,
+                })
+        }))
         .filter(|f| {
             q.departed
                 .as_deref()
@@ -334,11 +349,15 @@ pub async fn list_suspended(
         .skip(offset)
         .take(limit)
         .map(|f| {
-            json!({
+            let mut v = json!({
                 "dependant": dependant_json(&f.dependant),
                 "suspension": suspension_json(f.suspension),
-                "entry": render_v0_5(f.carrier, &subjects),
-            })
+            });
+            // `entry` for `kind: entry` and `kind: grant` only.
+            if let Some(carrier) = f.carrier {
+                v["entry"] = render_v0_5(carrier, &subjects);
+            }
+            v
         })
         .collect();
     let mut body = json!({ "dependants": page });
@@ -376,8 +395,14 @@ pub async fn reestablish(
         (DependantKind::Grant, Some(_), Some(identity)) => Reestablish::Grant {
             identity: identity.clone(),
         },
-        // A creator record, appointment or binding is not held in this
-        // keyspace; nothing of that kind is suspended here.
+        (DependantKind::CreatorRecord, _, Some(context)) => {
+            return reestablish_creator_record(
+                acl_ks, audit, auth, dependant, context, departed, reason, channel,
+            )
+            .await;
+        }
+        // An appointment or binding is not held by this VTA; nothing of that
+        // kind is suspended here.
         _ => return Err(SuspendedError::NotFound),
     };
     let subject = dependant.subject.as_deref().unwrap_or_default();
@@ -479,6 +504,87 @@ pub async fn reestablish(
         "dependant": dependant_json(dependant),
         "adopter": auth.did,
         "entry": render_v0_5(&stored, &subjects),
+    }))
+}
+
+/// [`reestablish`] for a context's creator record (VTI-ACL-077, VTI-CTX-029
+/// item 3): the caller's own stored entry becomes the context's creator.
+///
+/// Found only when it is suspended on `departed` and the caller's act scope
+/// covers the context; eligible only where the caller could itself have
+/// created the context now ([`could_adopt_creator_record`]). A creator record
+/// has no expiry, no subject and no `version`, so items 2 and 3 of the
+/// consumer rules have nothing to test, and the response carries no `entry`.
+#[allow(clippy::too_many_arguments)]
+async fn reestablish_creator_record(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    dependant: &Dependant,
+    context: &str,
+    departed: &str,
+    reason: Option<&str>,
+    channel: &str,
+) -> Result<Value, SuspendedError> {
+    let mut retry = vti_common::acl::AclWriteRetry::attempts();
+    loop {
+        let Some((me, me_bytes)) = querying_entry(acl_ks, auth).await? else {
+            return Err(SuspendedError::NotFound);
+        };
+        let Some((record, bytes)) =
+            vti_common::acl::get_creator_record_with_bytes(acl_ks, context).await?
+        else {
+            return Err(SuspendedError::NotFound);
+        };
+        // Item 1: suspended, on this departed subject, and covered.
+        if record
+            .suspension
+            .as_ref()
+            .is_none_or(|s| s.departed != departed)
+            || !me.act_scope().covers(context)
+        {
+            return Err(SuspendedError::NotFound);
+        }
+        // Item 4.
+        if !could_adopt_creator_record(&me, &record, now_epoch()) {
+            return Err(SuspendedError::AdopterIneligible(
+                "your entry could not itself have created this context now — it holds no \
+                 administrative role, or its act scope does not cover the context's parent \
+                 (VTI-ACL-075 item 1, VTI-CTX-020)"
+                    .into(),
+            ));
+        }
+        // Item 5.
+        if vti_common::acl::reestablish_creator_record_if_unchanged(acl_ks, bytes, (&me, me_bytes))
+            .await?
+            .is_some()
+        {
+            break;
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(context).into());
+        }
+    }
+    // Item 6 (VTI-ACL-079).
+    let _ = crate::acl_sweeper::audit_departure_events(acl_ks, audit).await;
+    crate::audit::record_with_detail_best_effort(
+        audit,
+        "acl.reestablish",
+        &auth.did,
+        Some(context),
+        "success",
+        Some(channel),
+        None,
+        Some(&format!(
+            "re-established the creator record of context {context} suspended by the departure \
+             of {departed} (VTI-ACL-077, VTI-CTX-029){}",
+            reason.map(|r| format!("; reason={r}")).unwrap_or_default()
+        )),
+    )
+    .await;
+    Ok(json!({
+        "dependant": dependant_json(dependant),
+        "adopter": auth.did,
     }))
 }
 

@@ -17,6 +17,7 @@ suspended, in the same atomic write that removes the departing entry.
 | `writer_entry` | `AclEntry`, `AttestationGrant` | The `entryId` of the entry that wrote it. Absent for the first administrator, an offline (`vta acl`) write and rows written before this was recorded. |
 | `writer_subject` | `AclEntry` | The writer's subject when it became the writer: where the writer is looked for first at each use (a grant uses `granted_by`). A hint; the writer is found by `entryId` once it has rotated away. |
 | `suspension` | `AclEntry`, `AttestationGrant` | `{departed, departed_entry, cause, suspended_at, withdraw_after}` while suspended. |
+| `acl-ctx-creator:<context>` | ACL keyspace | A context's creator record (VTI-CTX-029): the creating entry's `entryId`, the context's `base_path` it is bound to, and `suspension` while suspended. See [Creator records](#creator-records). |
 | `acl-departure:<uuid>` | ACL keyspace | One row per transfer, suspension, re-establishment and withdrawal, written in the same batch and moved into the audit log (`acl.dependant.{transfer,suspend,reestablish,withdraw}`) by the storage pass or the request that made it. |
 
 The writer is recorded by `entryId`, not by DID, so a rotation
@@ -87,6 +88,57 @@ until an administrator with unrestricted act authority re-establishes it.
 The capability is not dropped to make a transfer possible: that would change
 the dependant.
 
+## Creator records
+
+A context created under `context-create` (VTI-CTX-026) records which
+**entry** created it (VTI-CTX-028, VTI-CTX-029), and that record is a
+dependant of the entry (VTI-ACL-074).
+
+- **Where.** `acl-ctx-creator:<context id>` in the ACL keyspace
+  (`vti_common::acl::CreatorRecord`), not the contexts keyspace. A departure
+  is one batch in the ACL keyspace and a store batch reaches one keyspace, so
+  this is what lets the record be transferred or suspended in the batch that
+  removes its creator (VTI-ACL-075: "in the same atomic operation"), with its
+  event row. `acl-secrets-holder:` sits there for the same reason.
+- **What makes an entry the creator** (`CreatorRecord::makes_creator`, checked
+  by `operations::contexts::is_provisioner_of`): the record names the caller's
+  stored entry by `entryId`, is not suspended, and carries the `base_path` of
+  the context as stored; the entry stands and still holds `context-create`. A
+  rotation keeps the `entryId` (item 1); a subject removed and enrolled again
+  is a new entry (item 2). A record naming a departed entry makes no one the
+  creator even before the departure rewrites it, since that entry is no
+  longer stored.
+- **Creation and deletion** now write two keyspaces, ordered so the gap
+  never makes anyone a creator. Creation claims the context row, then writes
+  the record bound to the creator's ACL row as read: a crash or a creator
+  changed meanwhile leaves the context with no creator, which only an
+  administrator can then name (VTI-CTX-028). Deletion removes the record,
+  then the context. The `base_path` binding makes a leftover record inert for a
+  context later created under the same id (item 4).
+- **Departure.** `acl_dependants_of` lists it (`creatorRecord`, `resource`:
+  the context), so a revocation needs a disposition. It is transferred to an
+  adopter that could have created the context now —
+  `operations::acl::could_adopt_creator_record`: the adopting role
+  (`holds_adopting_role`) and an act scope covering the context's **parent**
+  (unrestricted for a root context, VTI-CTX-020) — and suspended otherwise.
+  A lapse, withdrawal, compromise or removal suspends it.
+- **Suspended.** Listed by `acl/suspended/list/0.1` to an administrator whose
+  act scope covers the context, with no `entry`; re-established by
+  `acl/suspended/re-establish/0.1` under the same eligibility test (no
+  `expectedVersion`, expiry or revocation-record test applies: it has none);
+  withdrawn by the sweep after the review period, leaving the context with no
+  creator. The registry tasks carry all of this already (`kind:
+  creatorRecord`, `entry` absent for other kinds).
+- **Legacy rows.** `ctx_provisioner:<id>` → DID in the contexts keyspace is
+  no longer read by the check. The boot migration
+  (`vta_support::contexts::migrate_legacy_creator_records`) binds it to the
+  entry stored under that DID only where that entry has an entry id, has not
+  expired and was created strictly before the context; anything else is
+  recorded suspended (`departed`: the DID, cause `revoked`), for an
+  administrator to re-establish. The residual risk is the one
+  `bind_attestation_grant_writers` states: a rotation, or a renewal after
+  expiry, keeps `created_at`.
+
 ## Until the sweep
 
 A lapse is a departure at the moment of `expiresAt` or `claimBy`, but the
@@ -137,8 +189,10 @@ suspended, never standing.
 
 - `acl/list/0.6`, `acl/grant/0.5`, `acl/update/0.6` and `acl/swap-key/0.3`
   (AclEntry 0.5 delegations, `expectedVersion`) are not served.
-- Creator records (`ctx_provisioner:` in the contexts keyspace, VTI-CTX-029)
-  are keyed by DID, not by entry, so they are not yet treated as dependants.
+- Between the creator check and the write of a provisioned primary DID the
+  creator record is not bound to the write (the context row is in another
+  keyspace): a departure landing in that window does not stop the write. The
+  same window exists for every capability check made before a write.
 - A dependant of a writer that rotated away costs an ACL scan per use, until
   it is transferred or re-established (which refreshes `writer_subject`).
 - The VTA's `version` restarts when an entry is removed and granted anew; it

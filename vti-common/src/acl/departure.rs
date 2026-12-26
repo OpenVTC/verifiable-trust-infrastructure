@@ -15,9 +15,9 @@
 //!   [`AttestationGrant::writer_entry`] is its `entryId` (`grant`,
 //!   VTI-ACL-112).
 //!
-//! A context's creator record lives in the contexts keyspace and names its
-//! creating entry by `entryId` too; it is not written here (see
-//! `vta-service`'s `operations::departure`).
+//! - every context's creator record whose creator is its `entryId`
+//!   (`creatorRecord`, VTI-CTX-029; [`super::creator_record`]), kept in this
+//!   keyspace so that it moves in the same batch.
 //!
 //! # One batch
 //!
@@ -229,6 +229,8 @@ pub enum Target<'a> {
         carrier: &'a AclEntry,
         grant: &'a AttestationGrant,
     },
+    /// A context's creator record (VTI-CTX-029).
+    CreatorRecord(&'a super::CreatorRecord),
 }
 
 /// How an entry departs.
@@ -421,7 +423,7 @@ impl DepartureEvent {
     }
 }
 
-fn event_into(batch: &mut Batch, event: &DepartureEvent) -> Result<(), AppError> {
+pub(super) fn event_into(batch: &mut Batch, event: &DepartureEvent) -> Result<(), AppError> {
     batch.insert(
         format!("{DEPARTURE_EVENT_PREFIX}{}", uuid::Uuid::new_v4()),
         event,
@@ -529,6 +531,11 @@ pub async fn acl_dependants_of(
                 did.clone(),
                 row.entry.attestation_grants[*i].did.clone(),
             ));
+        }
+    }
+    if let Some(id) = entry.entry_id.as_deref() {
+        for (record, _) in super::creator_record::creator_records_of(acl, id).await? {
+            out.push(Dependant::creator_record(record.context));
         }
     }
     Ok(out)
@@ -711,6 +718,60 @@ where
         batch.require_unchanged(acl_key(did), row.bytes.clone());
         batch.insert(acl_key(did), &next)?;
         rewritten.push((original, next));
+    }
+
+    // Every creator record naming it (VTI-CTX-029 item 3), in this batch too.
+    if let Some(id) = departing.entry_id.as_deref() {
+        for (record, bytes) in super::creator_record::creator_records_of(acl, id).await? {
+            let dependant = Dependant::creator_record(record.context.clone());
+            let mut next = record.clone();
+            let take = adopter
+                .filter(|a| eligible(a, Target::CreatorRecord(&record)))
+                .and_then(|a| a.entry_id.clone().map(|id| (a, id)));
+            match take {
+                Some((a, id)) => {
+                    next.creator_entry = Some(id);
+                    next.creator_subject = a.did.clone();
+                    next.recorded_at = now;
+                    events.push(DepartureEvent::new(
+                        DepartureEventKind::Transfer,
+                        &departing.did,
+                        departing.entry_id.clone(),
+                        dependant.clone(),
+                        Some(a.did.clone()),
+                        None,
+                        &departure.actor,
+                        now,
+                    ));
+                    outcomes.push(DependantOutcome {
+                        dependant,
+                        outcome: Outcome::Transferred,
+                    });
+                }
+                None => {
+                    // A creator record has no expiry of its own.
+                    let s = suspension(None);
+                    next.suspension = Some(s.clone());
+                    events.push(DepartureEvent::new(
+                        DepartureEventKind::Suspend,
+                        &departing.did,
+                        departing.entry_id.clone(),
+                        dependant.clone(),
+                        None,
+                        Some(s.cause),
+                        &departure.actor,
+                        now,
+                    ));
+                    outcomes.push(DependantOutcome {
+                        dependant,
+                        outcome: Outcome::Suspended(s),
+                    });
+                }
+            }
+            let key = super::creator_record::creator_record_key(&record.context);
+            batch.require_unchanged(key.clone(), bytes);
+            batch.insert(key, &next)?;
+        }
     }
 
     // The departing entry goes.
