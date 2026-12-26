@@ -94,6 +94,26 @@ pub const PQ_CLIENT_DIDCOMM_ACCEPT: [&str; 2] = ["didcomm/v2;env=pq-hybrid", "di
 /// The `did:peer` abbreviation of the `DIDCommMessaging` service type.
 const PEER_DIDCOMM_SERVICE: &str = "dm";
 
+/// The ML-DSA parameter set a minted client identity signs with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum PqSignatureLevel {
+    /// ML-DSA-65 (NIST level 3): what [`mint_pq_client_peer`] mints.
+    #[default]
+    MlDsa65,
+    /// ML-DSA-87 (NIST level 5, CNSA 2.0).
+    MlDsa87,
+}
+
+impl PqSignatureLevel {
+    fn key_type(self) -> KeyType {
+        match self {
+            Self::MlDsa65 => KeyType::MlDsa65,
+            Self::MlDsa87 => KeyType::MlDsa87,
+        }
+    }
+}
+
 /// Mint a `did:peer:2` client identity that is post-quantum both ways: it
 /// signs with an Ed25519 verification key (`#key-1`) and an ML-DSA-65 one
 /// (`#key-3`), and it is reached with an X25519 key-agreement key (`#key-2`)
@@ -131,6 +151,29 @@ const PEER_DIDCOMM_SERVICE: &str = "dm";
 /// 4,096 the registry first set for DID members and inside the 8,192 it sets
 /// now (trust-tasks-tf #1648; [`crate::identifier::MAX_DID_LEN`]).
 pub fn mint_pq_client_peer(mediator_did: Option<&str>) -> Result<DidSecretsBundle, DidKeyError> {
+    mint_pq_client_peer_with(mediator_did, PqSignatureLevel::MlDsa65, true)
+}
+
+/// As [`mint_pq_client_peer`], choosing the ML-DSA parameter set of `#key-3`
+/// and whether the identity carries the `MLKEM768-X25519` TSP key (`#key-5`).
+///
+/// `PqSignatureLevel::MlDsa87` with `with_tsp_key: false` is the level-5
+/// DIDComm-only identity: Ed25519, X25519, ML-DSA-87 and ML-KEM-1024, about
+/// 6,000 characters with the service (about 7,700 with the TSP key), inside
+/// [`crate::identifier::MAX_DID_LEN`]. Its Trust Task proofs are proof sets of
+/// `eddsa-jcs-2022` and `mldsa87-jcs-2024` ([`pq_client_holder_key`]).
+///
+/// The bundle's ML-DSA entry holds the bare 32-byte seed in base58btc, not the
+/// multicodec-prefixed form `did_key::secret_from_entry` loads: load the
+/// bundle with [`crate::did_key::secrets_from_bundle`], which skips it, and
+/// sign with [`pq_client_holder_key`]. An ML-DSA-87 bundle is not accepted by
+/// `ClientIdentity::from_bundle`, the `VtaClient::connect_*_bundle`
+/// constructors or `SessionStore` (ML-DSA-65 only); use `HolderKey` directly.
+pub fn mint_pq_client_peer_with(
+    mediator_did: Option<&str>,
+    level: PqSignatureLevel,
+    with_tsp_key: bool,
+) -> Result<DidSecretsBundle, DidKeyError> {
     if let Some(mediator) = mediator_did
         && !mediator.starts_with("did:")
     {
@@ -145,13 +188,21 @@ pub fn mint_pq_client_peer(mediator_did: Option<&str>) -> Result<DidSecretsBundl
     let agreement = Secret::generate_x25519(None, None).map_err(|e| construction(&e))?;
     let mut pq_seed = zeroize::Zeroizing::new([0u8; 32]);
     getrandom::fill(pq_seed.as_mut()).map_err(|e| DidKeyError::Csprng(e.to_string()))?;
-    let pq = Secret::generate_ml_dsa_65(None, Some(&pq_seed));
+    let pq = match level {
+        PqSignatureLevel::MlDsa65 => Secret::generate_ml_dsa_65(None, Some(&pq_seed)),
+        PqSignatureLevel::MlDsa87 => Secret::generate_ml_dsa_87(None, Some(&pq_seed)),
+    };
     let kem = Secret::generate_ml_kem_1024(None, None);
-    let mut tsp_seed = zeroize::Zeroizing::new([0u8; 32]);
-    getrandom::fill(tsp_seed.as_mut()).map_err(|e| DidKeyError::Csprng(e.to_string()))?;
-    let tsp_kem = Secret::generate_mlkem768_x25519(None, Some(&tsp_seed));
+    let tsp = if with_tsp_key {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut()).map_err(|e| DidKeyError::Csprng(e.to_string()))?;
+        let kem = Secret::generate_mlkem768_x25519(None, Some(&seed));
+        Some((seed, kem))
+    } else {
+        None
+    };
 
-    let keys = [
+    let mut keys = vec![
         PeerCreateKey::from_multibase(
             PeerKeyPurpose::Verification,
             signing
@@ -173,13 +224,15 @@ pub fn mint_pq_client_peer(mediator_did: Option<&str>) -> Result<DidSecretsBundl
             kem.get_public_keymultibase()
                 .map_err(|e| construction(&e))?,
         ),
-        PeerCreateKey::from_multibase(
+    ];
+    if let Some((_, tsp_kem)) = &tsp {
+        keys.push(PeerCreateKey::from_multibase(
             PeerKeyPurpose::Encryption,
             tsp_kem
                 .get_public_keymultibase()
                 .map_err(|e| construction(&e))?,
-        ),
-    ];
+        ));
+    }
     let services = mediator_did.map(|mediator| {
         [PeerService {
             type_: PEER_DIDCOMM_SERVICE.to_string(),
@@ -201,52 +254,50 @@ pub fn mint_pq_client_peer(mediator_did: Option<&str>) -> Result<DidSecretsBundl
             crate::identifier::MAX_DID_LEN
         )));
     }
-    Ok(DidSecretsBundle {
-        secrets: vec![
-            SecretEntry {
-                key_id: format!("{did}#key-1"),
-                key_type: KeyType::Ed25519,
-                private_key_multibase: signing
-                    .get_private_keymultibase()
-                    .map_err(|e| construction(&e))?,
-            },
-            SecretEntry {
-                key_id: format!("{did}#key-2"),
-                key_type: KeyType::X25519,
-                private_key_multibase: agreement
-                    .get_private_keymultibase()
-                    .map_err(|e| construction(&e))?,
-            },
-            SecretEntry {
-                key_id: format!("{did}#key-3"),
-                key_type: KeyType::MlDsa65,
-                private_key_multibase: multibase::encode(
-                    multibase::Base::Base58Btc,
-                    pq_seed.as_ref(),
-                ),
-            },
-            SecretEntry {
-                key_id: format!("{did}#key-4"),
-                key_type: KeyType::MlKem1024,
-                private_key_multibase: kem
-                    .get_private_keymultibase()
-                    .map_err(|e| construction(&e))?,
-            },
-            SecretEntry {
-                key_id: format!("{did}#key-5"),
-                key_type: KeyType::MlKem768X25519,
-                private_key_multibase: multibase::encode(
-                    KeyType::MlKem768X25519.private_multibase_base(),
-                    tsp_seed.as_ref(),
-                ),
-            },
-        ],
-        did,
-    })
+    let mut secrets = vec![
+        SecretEntry {
+            key_id: format!("{did}#key-1"),
+            key_type: KeyType::Ed25519,
+            private_key_multibase: signing
+                .get_private_keymultibase()
+                .map_err(|e| construction(&e))?,
+        },
+        SecretEntry {
+            key_id: format!("{did}#key-2"),
+            key_type: KeyType::X25519,
+            private_key_multibase: agreement
+                .get_private_keymultibase()
+                .map_err(|e| construction(&e))?,
+        },
+        SecretEntry {
+            key_id: format!("{did}#key-3"),
+            key_type: level.key_type(),
+            private_key_multibase: multibase::encode(multibase::Base::Base58Btc, pq_seed.as_ref()),
+        },
+        SecretEntry {
+            key_id: format!("{did}#key-4"),
+            key_type: KeyType::MlKem1024,
+            private_key_multibase: kem
+                .get_private_keymultibase()
+                .map_err(|e| construction(&e))?,
+        },
+    ];
+    if let Some((tsp_seed, _)) = &tsp {
+        secrets.push(SecretEntry {
+            key_id: format!("{did}#key-5"),
+            key_type: KeyType::MlKem768X25519,
+            private_key_multibase: multibase::encode(
+                KeyType::MlKem768X25519.private_multibase_base(),
+                tsp_seed.as_ref(),
+            ),
+        });
+    }
+    Ok(DidSecretsBundle { secrets, did })
 }
 
 /// The holder key a bundle from [`mint_pq_client_peer`] signs Trust Tasks
-/// with: its Ed25519 key and its ML-DSA-65 key, as one proof set.
+/// with: its Ed25519 key and its ML-DSA key (65 or 87, as the bundle holds
+/// it), as one proof set.
 pub fn pq_client_holder_key(
     bundle: &DidSecretsBundle,
 ) -> Result<crate::trust_task_sign::HolderKey, crate::trust_task_sign::TrustTaskSignError> {
@@ -259,9 +310,12 @@ pub fn pq_client_holder_key(
             .ok_or_else(|| TrustTaskSignError::NotAVerificationMethod(bundle.did.clone()))
     };
     let classical = of(KeyType::Ed25519)?;
+    let holder = HolderKey::new(&classical.key_id, &classical.private_key_multibase)?;
+    if let Ok(pq) = of(KeyType::MlDsa87) {
+        return holder.with_ml_dsa_87(&pq.key_id, &pq.private_key_multibase);
+    }
     let pq = of(KeyType::MlDsa65)?;
-    HolderKey::new(&classical.key_id, &classical.private_key_multibase)?
-        .with_ml_dsa_65(&pq.key_id, &pq.private_key_multibase)
+    holder.with_ml_dsa_65(&pq.key_id, &pq.private_key_multibase)
 }
 
 #[cfg(test)]
@@ -482,6 +536,46 @@ mod tests {
         assert_eq!(accept, serde_json::json!(PQ_CLIENT_DIDCOMM_ACCEPT));
     }
 
+    /// An ML-DSA-87 peer, with and without the TSP key, resolves within a
+    /// mediator's 4,096-byte limit, its `#key-3` is an ML-DSA-87 key, and its
+    /// length is near the computed 5,900 and 7,600 characters.
+    #[tokio::test]
+    async fn an_ml_dsa_87_peer_resolves_within_a_mediators_size_limit() {
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+
+        for (tsp, bound) in [(false, 6_100), (true, 7_800)] {
+            let bundle =
+                mint_pq_client_peer_with(Some(MEDIATOR), PqSignatureLevel::MlDsa87, tsp).unwrap();
+            assert!(bundle.did.len() < bound, "{}", bundle.did.len());
+            let client = DIDCacheClient::new(
+                DIDCacheConfigBuilder::default()
+                    .with_max_did_size_in_bytes(4_096)
+                    .build(),
+            )
+            .await
+            .unwrap();
+            let resolved = client.resolve(&bundle.did).await.unwrap();
+            let json = serde_json::to_value(&resolved.doc).unwrap();
+            let key3 = json["verificationMethod"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"].as_str().is_some_and(|i| i.ends_with("#key-3")))
+                .expect("#key-3");
+            let (_, bytes) =
+                multibase::decode(key3["publicKeyMultibase"].as_str().unwrap()).unwrap();
+            assert!(bytes.starts_with(KeyType::MlDsa87.multicodec_public()));
+            assert_eq!(
+                bytes.len() - KeyType::MlDsa87.multicodec_public().len(),
+                2_592
+            );
+            assert_eq!(
+                json["keyAgreement"].as_array().unwrap().len(),
+                if tsp { 3 } else { 2 }
+            );
+        }
+    }
+
     /// Without a mediator the identity names no service: nothing could be
     /// sent to it, and nothing advertises the hybrid envelope.
     #[test]
@@ -579,6 +673,130 @@ mod tests {
             crate::trust_task_sign::HolderKey::new(&ed.key_id, &ed.private_key_multibase).unwrap();
         assert!(
             key.with_ml_dsa_65(&pq.key_id, &pq.private_key_multibase)
+                .is_err()
+        );
+    }
+
+    fn level5_task(did: &str) -> trust_tasks_rs::TrustTask<Value> {
+        serde_json::from_value(serde_json::json!({
+            "id": "urn:uuid:00000000-0000-4000-8000-000000000087",
+            "type": "https://trusttasks.org/spec/vta/dids/posture/set/1.0",
+            "issuer": did,
+            "recipient": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "issuedAt": "2026-12-18T00:00:00Z",
+            "payload": {},
+        }))
+        .unwrap()
+    }
+
+    /// A level-5 identity, with and without the TSP key, fits a DID member's
+    /// limit, resolves to an ML-DSA-87 key, and every key in its bundle loads.
+    #[test]
+    fn an_ml_dsa_87_peer_fits_resolves_and_loads() {
+        let lens: Vec<usize> = [false, true]
+            .into_iter()
+            .map(|tsp| {
+                let bundle =
+                    mint_pq_client_peer_with(Some(MEDIATOR), PqSignatureLevel::MlDsa87, tsp)
+                        .unwrap();
+                assert!(bundle.did.len() < crate::identifier::MAX_DID_LEN);
+                crate::identifier::validate_did_core("did", &bundle.did).unwrap();
+                let doc = document(&bundle.did);
+                let caps = crate::protocol::matching::ServiceCapabilities::from_did_document(&doc);
+                assert_eq!(caps.didcomm.as_deref(), Some(MEDIATOR));
+                assert_eq!(doc["authentication"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    doc["keyAgreement"].as_array().unwrap().len(),
+                    if tsp { 3 } else { 2 }
+                );
+                assert_eq!(bundle.secrets.len(), if tsp { 5 } else { 4 });
+                assert_eq!(
+                    bundle.secrets.iter().any(|e| e.key_id.ends_with("#key-5")),
+                    tsp
+                );
+                let pq = bundle
+                    .secrets
+                    .iter()
+                    .find(|e| e.key_type == KeyType::MlDsa87)
+                    .expect("an ML-DSA-87 entry");
+                assert!(pq.key_id.ends_with("#key-3"));
+                assert!(
+                    !bundle
+                        .secrets
+                        .iter()
+                        .any(|e| e.key_type == KeyType::MlDsa65),
+                    "no ML-DSA-65 key beside it"
+                );
+                // The ML-DSA seed is kept bare, so the messaging loader skips
+                // it and the holder key reads it.
+                let secrets = crate::did_key::secrets_from_bundle(&bundle).unwrap();
+                assert_eq!(secrets.len(), bundle.secrets.len() - 1);
+                assert!(pq_client_holder_key(&bundle).unwrap().signs_post_quantum());
+                bundle.did.len()
+            })
+            .collect();
+        assert!(lens[0] < lens[1], "{lens:?}");
+    }
+
+    /// An ML-DSA-87 peer signs a proof set of `eddsa-jcs-2022` and
+    /// `mldsa87-jcs-2024` that verifies as the peer, all or nothing, and
+    /// carries an ML-DSA proof, which is what a `pq` VTA looks for.
+    #[tokio::test]
+    async fn an_ml_dsa_87_peer_signs_a_proof_set_that_verifies() {
+        let bundle =
+            mint_pq_client_peer_with(Some(MEDIATOR), PqSignatureLevel::MlDsa87, false).unwrap();
+        let key = pq_client_holder_key(&bundle).unwrap();
+        assert!(key.signs_post_quantum());
+        let mut doc = level5_task(&bundle.did);
+        crate::trust_task_sign::sign_in_place_with(&mut doc, &key)
+            .await
+            .unwrap();
+        let signed = serde_json::to_value(&doc).unwrap();
+        let suites: Vec<&str> = signed["proof"]
+            .as_array()
+            .expect("a proof set")
+            .iter()
+            .filter_map(|p| p["cryptosuite"].as_str())
+            .collect();
+        assert_eq!(suites, ["eddsa-jcs-2022", "mldsa87-jcs-2024"]);
+        assert!(suites.iter().any(|c| c.starts_with("mldsa")));
+        let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
+        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+            .await
+            .unwrap();
+        assert_eq!(signer, bundle.did);
+
+        let mut tampered = signed.clone();
+        tampered["proof"][1]["proofValue"] = signed["proof"][0]["proofValue"].clone();
+        assert!(
+            crate::trust_task_proof::verify_trust_task_proof_value(&tampered, &resolver)
+                .await
+                .is_err()
+        );
+    }
+
+    /// An ML-DSA-87 key presented as ML-DSA-65 signs an `mldsa65` proof the
+    /// DID's ML-DSA-87 key cannot verify: the set is refused.
+    #[tokio::test]
+    async fn an_ml_dsa_87_key_presented_as_65_is_refused() {
+        let bundle =
+            mint_pq_client_peer_with(Some(MEDIATOR), PqSignatureLevel::MlDsa87, false).unwrap();
+        let find = |t: KeyType| bundle.secrets.iter().find(|e| e.key_type == t).unwrap();
+        let (ed, pq) = (find(KeyType::Ed25519), find(KeyType::MlDsa87));
+        let key = crate::trust_task_sign::HolderKey::new(&ed.key_id, &ed.private_key_multibase)
+            .unwrap()
+            .with_ml_dsa_65(&pq.key_id, &pq.private_key_multibase)
+            .unwrap();
+        let mut doc = level5_task(&bundle.did);
+        crate::trust_task_sign::sign_in_place_with(&mut doc, &key)
+            .await
+            .unwrap();
+        let signed = serde_json::to_value(&doc).unwrap();
+        assert_eq!(signed["proof"][1]["cryptosuite"], "mldsa65-jcs-2024");
+        let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
+        assert!(
+            crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+                .await
                 .is_err()
         );
     }

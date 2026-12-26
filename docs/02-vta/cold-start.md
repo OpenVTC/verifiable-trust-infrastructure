@@ -340,8 +340,16 @@ was added to move onto one that has both. The mediator must be one that resolves
 such a DID (affinidi-messaging-mediator 0.71 or later), and a proxy in front of
 it must accept a request header of about 10 KB. A
 post-quantum session rotates to a fresh post-quantum did:peer, never back to a
-did:key. It goes over the VTA's REST endpoint; `pnm rooms`
+did:key. It goes through the mediator the VTA advertises
+(TSP, else DIDComm), else its REST service (`--transport` picks one); `pnm rooms`
 does not sign as a post-quantum session yet.
+
+`upgrade-pq` mints ML-DSA-65. For an ML-DSA-87 (NIST level 5) identity, an SDK
+caller uses `vta_sdk::did_peer::mint_pq_client_peer_with`, which can also leave
+out the TSP key for a DIDComm-only identity of about 6,000 characters.
+`ClientIdentity::from_bundle`, the `VtaClient::connect_*_bundle` constructors and
+`SessionStore` are ML-DSA-65 only: an ML-DSA-87 bundle is refused, never signed
+with Ed25519 alone. Sign with `pq_client_holder_key` or `HolderKey` directly.
 
 ## That's it
 

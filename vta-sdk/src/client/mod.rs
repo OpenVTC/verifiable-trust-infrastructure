@@ -160,7 +160,9 @@ impl ClientIdentity {
     /// client ([`crate::did_peer::mint_pq_client_peer`]) — its ML-DSA-65 key
     /// joins every proof as a proof set. A hosted DID's ML-DSA key is not
     /// attached. `None` when the
-    /// bundle holds no Ed25519 signing key.
+    /// bundle holds no Ed25519 signing key, or is a client `did:peer:2` with an
+    /// ML-DSA-87 key (ML-DSA-65 only here; use
+    /// [`pq_client_holder_key`](crate::did_peer::pq_client_holder_key)).
     ///
     /// [`DidSecretsBundle`]: crate::did_secrets::DidSecretsBundle
     #[cfg(feature = "session")]
@@ -993,6 +995,7 @@ impl VtaClient {
         rest_url: Option<String>,
         options: crate::didcomm_session::ConnectOptions,
     ) -> Result<Self, VtaError> {
+        refuse_ml_dsa_87_bundle(bundle)?;
         let secrets = crate::did_key::secrets_from_bundle(bundle)
             .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
 
@@ -1049,6 +1052,7 @@ impl VtaClient {
         rest_url: Option<String>,
         options: crate::didcomm_session::ConnectOptions,
     ) -> Result<Self, VtaError> {
+        refuse_ml_dsa_87_bundle(bundle)?;
         let secrets = crate::did_key::secrets_from_bundle(bundle)
             .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
 
@@ -1180,6 +1184,7 @@ impl VtaClient {
         mediator_did: &str,
         rest_url: Option<String>,
     ) -> Result<Self, VtaError> {
+        refuse_ml_dsa_87_bundle(bundle)?;
         let secrets = crate::did_key::secrets_from_bundle(bundle)
             .map_err(|e| VtaError::TspTransport(e.to_string()))?;
         let session =
@@ -5255,6 +5260,62 @@ mod tests {
         assert_eq!(SurfaceTransport::Didcomm.to_string(), "DIDComm");
         assert_eq!(SurfaceTransport::Rest.to_string(), "REST");
     }
+
+    // ── ML-DSA-87 bundles fail closed ───────────────────────────────
+
+    /// A client `did:peer:2` with an ML-DSA-87 key never becomes an
+    /// Ed25519-only identity: `from_bundle` yields none and the connect
+    /// constructors refuse it, while an ML-DSA-65 one still signs as a set.
+    #[cfg(feature = "session")]
+    #[tokio::test]
+    async fn an_ml_dsa_87_bundle_is_refused_and_a_65_one_still_signs() {
+        use crate::did_peer::{PqSignatureLevel, mint_pq_client_peer_with};
+        const MEDIATOR: &str = "did:web:mediator.example";
+        const VTA: &str = "did:web:vta.example";
+        let b87 =
+            mint_pq_client_peer_with(Some(MEDIATOR), PqSignatureLevel::MlDsa87, false).unwrap();
+        assert!(ClientIdentity::from_bundle(&b87, VTA).is_none());
+        for result in [
+            VtaClient::connect_didcomm_bundle(&b87, VTA, MEDIATOR, None).await,
+            #[cfg(feature = "tsp")]
+            VtaClient::connect_tsp_bundle(&b87, VTA, MEDIATOR, None).await,
+        ] {
+            match result {
+                Err(VtaError::Validation(msg)) => assert!(msg.contains("ML-DSA-87"), "{msg}"),
+                other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+            }
+        }
+
+        let b65 =
+            mint_pq_client_peer_with(Some(MEDIATOR), PqSignatureLevel::MlDsa65, true).unwrap();
+        let id = ClientIdentity::from_bundle(&b65, VTA).expect("a 65 bundle signs");
+        assert!(id.ml_dsa_65.is_some());
+        assert!(id.holder_key().unwrap().signs_post_quantum());
+    }
+}
+
+/// Whether `bundle` is a client `did:peer:2` holding an ML-DSA-87 key.
+#[cfg(feature = "session")]
+fn holds_ml_dsa_87_peer_key(bundle: &crate::did_secrets::DidSecretsBundle) -> bool {
+    bundle.did.starts_with("did:peer:2")
+        && bundle
+            .secrets
+            .iter()
+            .any(|e| e.key_type == crate::keys::KeyType::MlDsa87)
+}
+
+/// The refusal of a bundle [`holds_ml_dsa_87_peer_key`] names, by the connect
+/// constructors that would otherwise sign it with Ed25519 alone.
+#[cfg(feature = "session")]
+fn refuse_ml_dsa_87_bundle(bundle: &crate::did_secrets::DidSecretsBundle) -> Result<(), VtaError> {
+    if holds_ml_dsa_87_peer_key(bundle) {
+        return Err(VtaError::Validation(
+            "ML-DSA-87 client identities are not supported by VtaClient yet; use \
+             pq_client_holder_key / HolderKey directly"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The [`ClientIdentity`] a hosted-DID secrets bundle can sign as.
@@ -5272,6 +5333,11 @@ fn bundle_identity(
     bundle: &crate::did_secrets::DidSecretsBundle,
     vta_did: &str,
 ) -> Option<ClientIdentity> {
+    // Fail closed: a client `did:peer:2` holding an ML-DSA-87 key must never
+    // become an Ed25519-only identity. `ClientIdentity` carries ML-DSA-65 only.
+    if holds_ml_dsa_87_peer_key(bundle) {
+        return None;
+    }
     let entry = bundle.trust_task_signing_key()?;
     // Only a client `did:peer:2` signs as a proof set from its bundle. A
     // hosted DID's bundle may carry an ML-DSA-65 key minted for another
