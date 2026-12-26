@@ -453,6 +453,87 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
   an unrestricted administrator re-establishes it. See
   [When a writer departs](../05-design-notes/acl-writer-departure.md).
 
+### Key-agreement keys only: `context-messaging-release`
+
+A service that signs as a context's DID through the VTA (`keys/sign`, so its
+signing keys never leave the node) but must decrypt that DID's traffic itself
+needs only the DID's key-agreement keys. The additive capability
+`context-messaging-release` (VTI-CTX-044) releases exactly those:
+
+```sh
+pnm acl create --did <service-did> --role initiator --contexts <context> \
+  --capabilities context-messaging-release
+```
+
+- It is bound and granted exactly as `context-secrets-release` is (above):
+  unrestricted administrator to grant, one context, every widening change held
+  to the grant's authority, never carried by a hand-off, 2.0 over TSP or
+  DIDComm only, holder of record per DID, every refusal the one
+  `permissionDenied`.
+- It releases only a key the VTA's key-role record gives the `messaging` role
+  and whose only relationship in the DID's document is `keyAgreement` — never
+  an `operational`, `attestation` or `update` key, whatever the document
+  lists. Every other key is left out without refusing, so a level-1 identity
+  (which has no key-role record) is answered with an empty `secrets` array,
+  never `failedPrecondition`.
+- Where the entry also holds `context-secrets-release` the request is answered
+  under that; where it holds `key-export` for the context, under `key-export`.
+  Audit rows name the authority relied on (`authority=context-messaging-release`).
+- A holder of a `messaging` key can read everything encrypted to the DID and,
+  under DIDComm authcrypt, send messages that authenticate as the DID
+  (VTI-CTX-045 item 3, VTI-KEY-152). Grant it with that in mind.
+- Within a service (below) it reaches the context its entry names and every
+  descendant (VTI-CTX-040); elsewhere, exactly the one context.
+
+### A service and its sub-services: `service-owner`
+
+A service that runs its own sub-contexts — a gateway with one context per
+agent — is given **`service-owner`** (VTI-CTX-039) on one context, its
+*service root*:
+
+```sh
+pnm acl create --did <service-did> --role initiator --contexts gw \
+  --capabilities service-owner,context-messaging-release
+```
+
+- Granted only under unrestricted act authority, and never on an entry whose
+  act scope is not exactly one context, whose role is `admin`, or whose
+  effective set holds `key-export` (VTI-CTX-039 item 2). It is bound to its
+  entry like the release capabilities: never carried by a hand-off, and a
+  change to the entry's act scope, expiry, `stepUp`, key narrowing or role
+  removes it or is made under the grant's authority.
+- Its **reach** is the service root and every context beneath it, those
+  created later included; nothing above or beside (VTI-CTX-040). It is
+  decided from the entries at each request, and refused when they cannot be
+  read. `pnm` prints what the grant reaches before sending it (VTI-CTX-045
+  item 3).
+- Within that reach it creates contexts without `context-create`, and
+  creates, modifies and removes entries — never the administrator role,
+  `key-export`, its own entry, or an entry reaching outside (VTI-CTX-041).
+- An entry it writes acting in exactly one context strictly beneath its root
+  is a **sub-service delegation** (VTI-CTX-042): it may carry
+  `service-owner`, `context-messaging-release` or `context-secrets-release`
+  where the owner holds them, without unrestricted authority, and it stands
+  only while the owner does — remove `service-owner` from the owner, or the
+  owner's entry, and every delegation written under it ends at once
+  (VTI-CTX-045 item 2; audited `acl.service_owner.removed`, with an alert to
+  rotate the DIDs whose keys they held). A sub-service carrying
+  `service-owner` may delegate again, beneath its own context.
+- Audit: `acl.service_owner.granted` / `.removed` (entry, service root,
+  granter) and `acl.service.delegation.written` (writer entry, delegated
+  entry, context, additive capabilities).
+- A service owner's removal — of its entry, or of `service-owner` from it —
+  is a departure for the sub-services it wrote (VTI-ACL-074 – 078,
+  VTI-CTX-045 item 2). Revoking the entry may name another service owner of
+  the same service as adopter (`pnm acl delete <DID> --adopt <OWNER-DID>`):
+  every dependant whose reach lies within the adopter's is transferred to it
+  and stays a sub-service, so replacing a service's entry does not take its
+  connection points down; the rest are suspended. An administrator adopter
+  takes a sub-service as its own grant. Removing only `service-owner` (an
+  update) suspends its sub-services; re-establish them with
+  `acl/suspended/re-establish`.
+- Not implemented yet: `context-did-create` (VTI-CTX-043).
+
 > **Operator note: conditions that refuse every release.** Three conditions
 > stop every release on the VTA, not one request, because each leaves a key
 > that cannot be ruled out. Each is logged at error level with
