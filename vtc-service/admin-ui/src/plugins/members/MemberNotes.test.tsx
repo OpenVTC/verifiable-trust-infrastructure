@@ -52,6 +52,19 @@ describe("administrators' notes on a member's page", () => {
     expect(screen.getByTestId("host").textContent).toBe("");
   });
 
+  it("shows nothing until the community has answered", async () => {
+    let refuse!: (e: Error) => void;
+    api.listNotes.mockReturnValue(new Promise((_, reject) => (refuse = reject)));
+    renderCard();
+    await vi.waitFor(() => expect(api.listNotes).toHaveBeenCalled());
+    // Give a card that shows while the read is under way the time to appear.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByTestId("host").textContent).toBe("");
+    refuse(new Error("permissionDenied"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByTestId("host").textContent).toBe("");
+  });
+
   it("lists notes, a withdrawn one without its text", async () => {
     api.listNotes.mockResolvedValue({
       items: [
