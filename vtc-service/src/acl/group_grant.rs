@@ -50,6 +50,15 @@ pub struct GroupGrant {
     pub delegated_by: String,
     #[serde(with = "affinidi_time::serde_rfc3339")]
     pub granted_at: SystemTime,
+    /// The id of the binder's entry — the entry `delegated_by` names — so its
+    /// departure finds this row (**VTI-ACL-074**). Absent on a row written
+    /// before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegator_entry: Option<String>,
+    /// Resolved at read, never stored: the binder recorded is no longer stored
+    /// or is past its expiry, its departure not yet carried out.
+    #[serde(skip)]
+    pub delegator_departed: bool,
 }
 
 impl GroupGrant {
@@ -61,7 +70,7 @@ impl GroupGrant {
     /// Whether this row is in effect for an entry with authority `admin`: the
     /// entry may act, and its role's ceiling admits the capability.
     pub fn in_effect(&self, admin: &AdminAuthority) -> bool {
-        admin.act.is_all() && admin.ceiling_admits(&self.cap_ref())
+        !self.delegator_departed && admin.act.is_all() && admin.ceiling_admits(&self.cap_ref())
     }
 
     /// Same capability and qualifier, through the same binding — the identity
@@ -97,6 +106,8 @@ mod tests {
             binding_id: format!("gb_{group}"),
             delegated_by: "did:key:zBinder".into(),
             granted_at: SystemTime::now(),
+            delegator_entry: None,
+            delegator_departed: false,
         }
     }
 

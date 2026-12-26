@@ -56,6 +56,21 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every kind of appointment.
+    pub const ALL: [Kind; 5] = [
+        Kind::GroupManager,
+        Kind::BoardFacilitator,
+        Kind::EventHost,
+        Kind::MeetingChair,
+        Kind::MeetingSecretary,
+    ];
+
+    /// The kind of appointment `g` is, if it is one.
+    #[must_use]
+    pub fn kind_of(g: &ResourceGrant) -> Option<Kind> {
+        Self::ALL.into_iter().find(|k| k.of(g).is_some())
+    }
+
     /// The capability the grant carries.
     #[must_use]
     pub fn capability(self) -> Capability {
@@ -164,6 +179,8 @@ pub async fn appoint(
         "capability": kind.capability().as_str(),
         "resource": kind.qualifier(id).to_string(),
         "delegatedBy": granter,
+        // The appointer by entry, so its departure finds this (VTI-ACL-074).
+        "delegatorEntry": crate::acl::departure::entry_id_of(&state.acl_ks, granter).await?,
         "grantedAt": crate::clock::rfc3339(SystemTime::now()),
         "reason": reason,
         "subjectWasMember": true,
@@ -319,6 +336,15 @@ async fn stands_behind(
         .is_some_and(|e| e.can(kind.covered_by(), Some(&q))))
 }
 
+/// Whether `granter`'s entry has departed — gone, or past its expiry — so
+/// that what it appointed is the departure's to transfer or suspend
+/// (VTI-VTC-055), not a review's.
+async fn appointer_departed(state: &AppState, granter: &str) -> Result<bool, AppError> {
+    Ok(get_acl_entry(&state.acl_ks, granter)
+        .await?
+        .is_none_or(|e| e.is_expired(crate::auth::session::now_epoch())))
+}
+
 /// What one [`sweep`] pass found: the appointments withdrawn, and those newly put to
 /// review, by granter, with the review's deadline.
 pub struct Swept {
@@ -353,6 +379,16 @@ pub async fn sweep(state: &AppState, kind: Kind) -> Result<Swept, AppError> {
             if g.delegated_by == listed.did {
                 continue;
             }
+            // A suspended appointment is its departed appointer's dependant,
+            // withdrawn at its own deadline unless re-established
+            // (VTI-VTC-055, VTI-ACL-078); and one whose recorded appointer has
+            // departed is the departure's to suspend, not a review's.
+            if g.suspension.is_some()
+                || (g.delegator_entry.is_some()
+                    && appointer_departed(state, &g.delegated_by).await?)
+            {
+                continue;
+            }
             let k = (g.delegated_by.clone(), id.to_string());
             if let std::collections::btree_map::Entry::Vacant(slot) = behind_by.entry(k) {
                 slot.insert(stands_behind(state, kind, &g.delegated_by, id).await?);
@@ -376,6 +412,10 @@ pub async fn sweep(state: &AppState, kind: Kind) -> Result<Swept, AppError> {
                     };
                     // A grant the granter made to themselves has no granter to
                     // depart; one made since the read is the next pass's.
+                    if g.suspension.is_some() {
+                        kept.push(g);
+                        continue;
+                    }
                     let Some(&behind) = (g.delegated_by != entry.did)
                         .then(|| behind_by.get(&(g.delegated_by.clone(), id.clone())))
                         .flatten()
@@ -468,6 +508,7 @@ pub async fn reaffirm(
             Ok(Some(match decider {
                 Some(d) => {
                     g.delegated_by = d.did.clone();
+                    g.delegator_entry = d.lineage.entry_id.clone();
                     g.granted_at = SystemTime::now();
                     g.review = None;
                     true

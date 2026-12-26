@@ -1,8 +1,8 @@
 //! When a writer departs (VTI-ACL-074 – VTI-ACL-079).
 //!
 //! An entry **departs** when it is revoked, when it lapses at its `expiresAt`
-//! or an uncleared `claimBy`, or when it is withdrawn as a suspended dependant
-//! (VTI-ACL-074). A rotation is not a departure: it keeps the entry's
+//! or an uncleared `claimBy`, when it is withdrawn as a suspended dependant, or
+//! when the node removes it in any other way (VTI-ACL-074). A rotation is not a departure: it keeps the entry's
 //! `entryId`, and every dependant names its writer by that id, so a rotation
 //! moves them all without a write.
 //!
@@ -15,9 +15,9 @@
 //!   [`AttestationGrant::writer_entry`] is its `entryId` (`grant`,
 //!   VTI-ACL-112).
 //!
-//! A context's creator record lives in the contexts keyspace and names its
-//! creating entry by `entryId` too; it is not written here (see
-//! `vta-service`'s `operations::departure`).
+//! - every context's creator record whose creator is its `entryId`
+//!   (`creatorRecord`, VTI-CTX-029; [`super::creator_record`]), kept in this
+//!   keyspace so that it moves in the same batch.
 //!
 //! # One batch
 //!
@@ -86,6 +86,15 @@ pub enum SuspensionCause {
     Withdrawn,
     /// The named adopting entry could not itself have written it.
     AdopterIneligible,
+    /// Removed other than by a revocation, a lapse or a withdrawal — its
+    /// context or identity was deleted, or it was a provisioning entry rolled
+    /// over to another (AclEntry 0.6, `acl/_shared/0.6` CONVENTIONS §15 items
+    /// 1 and 8). No revocation was made.
+    Removed,
+    /// Not removed, but the authority the dependant was written under
+    /// (`service-owner`) was removed from it (AclEntry 0.6, VTI-CTX-045
+    /// item 2).
+    AuthorityRemoved,
 }
 
 impl SuspensionCause {
@@ -98,7 +107,19 @@ impl SuspensionCause {
             Self::ClaimLapsed => "claimLapsed",
             Self::Withdrawn => "withdrawn",
             Self::AdopterIneligible => "adopterIneligible",
+            Self::Removed => "removed",
+            Self::AuthorityRemoved => "authorityRemoved",
         }
+    }
+
+    /// Whether an AclEntry 0.5 can state this cause. `removed` and
+    /// `authorityRemoved` are new in 0.6, and a 0.5 reader must never be shown
+    /// either under another cause — in particular not `revoked`, which states
+    /// a revocation that was not made (`acl/_shared/0.6` CONVENTIONS §17). A
+    /// node answering a 0.5-era task omits or refuses what this says it
+    /// cannot render.
+    pub fn in_acl_entry_0_5(self) -> bool {
+        !matches!(self, Self::Removed | Self::AuthorityRemoved)
     }
 }
 
@@ -229,6 +250,8 @@ pub enum Target<'a> {
         carrier: &'a AclEntry,
         grant: &'a AttestationGrant,
     },
+    /// A context's creator record (VTI-CTX-029).
+    CreatorRecord(&'a super::CreatorRecord),
 }
 
 /// How an entry departs.
@@ -250,12 +273,36 @@ pub enum DepartureKind {
     /// Removed by an operation other than the revoke operation — a context's
     /// deletion taking the entry's last context, a deleted DID's cascade, a
     /// provisioning rollover retiring an ephemeral entry. No revocation record
-    /// is written. Its dependants are transferred to a named adopter where it
-    /// could write them, and suspended otherwise. The wire vocabulary of
-    /// suspension causes names no such removal, so a dependant suspended by
-    /// one carries `revoked` (or `adopterIneligible` where an adopter was
-    /// named); the audit rows name the operation's actor.
+    /// is written. Its dependants are transferred to an adopter the operation
+    /// itself names where it could write them, and suspended `removed`
+    /// otherwise (VTI-ACL-078, `acl/_shared/0.6` CONVENTIONS §15 item 8); the
+    /// audit rows name the operation's actor.
     Removal,
+}
+
+impl DepartureKind {
+    /// The `Suspension.cause` of every dependant this departure suspends
+    /// rather than transfers (`acl/_shared/0.6` CONVENTIONS §15 item 8):
+    /// `adopter_named` says whether the departure names an adopting entry.
+    ///
+    /// The one place a departure is mapped to its cause; a new kind of
+    /// departure adds its arm here. Only a revocation states `revoked`
+    /// (VTI-ACL-083): no other departure is one.
+    pub fn suspension_cause(&self, adopter_named: bool) -> SuspensionCause {
+        match self {
+            Self::Revocation {
+                compromised: true, ..
+            } => SuspensionCause::Compromised,
+            Self::Revocation { .. } if adopter_named => SuspensionCause::AdopterIneligible,
+            Self::Revocation { .. } => SuspensionCause::Revoked,
+            Self::Lapse(cause) => *cause,
+            Self::Withdrawal => SuspensionCause::Withdrawn,
+            // `adopterIneligible` is a revocation's cause; a removal's own
+            // named adopter that could not write a dependant leaves it
+            // suspended because the entry was removed.
+            Self::Removal => SuspensionCause::Removed,
+        }
+    }
 }
 
 /// One departure, for [`depart_acl_entry_if_unchanged`].
@@ -421,7 +468,7 @@ impl DepartureEvent {
     }
 }
 
-fn event_into(batch: &mut Batch, event: &DepartureEvent) -> Result<(), AppError> {
+pub(super) fn event_into(batch: &mut Batch, event: &DepartureEvent) -> Result<(), AppError> {
     batch.insert(
         format!("{DEPARTURE_EVENT_PREFIX}{}", uuid::Uuid::new_v4()),
         event,
@@ -531,6 +578,11 @@ pub async fn acl_dependants_of(
             ));
         }
     }
+    if let Some(id) = entry.entry_id.as_deref() {
+        for (record, _) in super::creator_record::creator_records_of(acl, id).await? {
+            out.push(Dependant::creator_record(record.context));
+        }
+    }
     Ok(out)
 }
 
@@ -572,19 +624,7 @@ where
         ) if a.did != departing.did && !rows.contains_key(&a.did) => Some(a),
         _ => None,
     };
-    let suspend_cause = match &departure.kind {
-        DepartureKind::Revocation {
-            compromised: true, ..
-        } => SuspensionCause::Compromised,
-        DepartureKind::Revocation { .. } if departure.adopter.is_some() => {
-            SuspensionCause::AdopterIneligible
-        }
-        DepartureKind::Revocation { .. } => SuspensionCause::Revoked,
-        DepartureKind::Removal if departure.adopter.is_some() => SuspensionCause::AdopterIneligible,
-        DepartureKind::Removal => SuspensionCause::Revoked,
-        DepartureKind::Lapse(cause) => *cause,
-        DepartureKind::Withdrawal => SuspensionCause::Withdrawn,
-    };
+    let suspend_cause = departure.kind.suspension_cause(departure.adopter.is_some());
     let suspension = |expires_at: Option<u64>| Suspension {
         departed: departing.did.clone(),
         departed_entry: departing.entry_id.clone(),
@@ -711,6 +751,60 @@ where
         batch.require_unchanged(acl_key(did), row.bytes.clone());
         batch.insert(acl_key(did), &next)?;
         rewritten.push((original, next));
+    }
+
+    // Every creator record naming it (VTI-CTX-029 item 3), in this batch too.
+    if let Some(id) = departing.entry_id.as_deref() {
+        for (record, bytes) in super::creator_record::creator_records_of(acl, id).await? {
+            let dependant = Dependant::creator_record(record.context.clone());
+            let mut next = record.clone();
+            let take = adopter
+                .filter(|a| eligible(a, Target::CreatorRecord(&record)))
+                .and_then(|a| a.entry_id.clone().map(|id| (a, id)));
+            match take {
+                Some((a, id)) => {
+                    next.creator_entry = Some(id);
+                    next.creator_subject = a.did.clone();
+                    next.recorded_at = now;
+                    events.push(DepartureEvent::new(
+                        DepartureEventKind::Transfer,
+                        &departing.did,
+                        departing.entry_id.clone(),
+                        dependant.clone(),
+                        Some(a.did.clone()),
+                        None,
+                        &departure.actor,
+                        now,
+                    ));
+                    outcomes.push(DependantOutcome {
+                        dependant,
+                        outcome: Outcome::Transferred,
+                    });
+                }
+                None => {
+                    // A creator record has no expiry of its own.
+                    let s = suspension(None);
+                    next.suspension = Some(s.clone());
+                    events.push(DepartureEvent::new(
+                        DepartureEventKind::Suspend,
+                        &departing.did,
+                        departing.entry_id.clone(),
+                        dependant.clone(),
+                        None,
+                        Some(s.cause),
+                        &departure.actor,
+                        now,
+                    ));
+                    outcomes.push(DependantOutcome {
+                        dependant,
+                        outcome: Outcome::Suspended(s),
+                    });
+                }
+            }
+            let key = super::creator_record::creator_record_key(&record.context);
+            batch.require_unchanged(key.clone(), bytes);
+            batch.insert(key, &next)?;
+        }
     }
 
     // The departing entry goes.
@@ -1469,5 +1563,150 @@ mod tests {
             .unwrap();
         assert!(writer_departed(&ks, &b, now).await.is_err());
         assert!(!entry_stands(&ks, &b, now).await);
+    }
+
+    /// VTI-ACL-078, CONVENTIONS §15 item 8: the one mapping from a departure
+    /// to its cause. Only a revocation states `revoked`; a removal states
+    /// `removed`, whether or not it names an adopter.
+    #[test]
+    fn vti_acl_078_each_departure_states_its_own_cause() {
+        let revocation = |compromised| DepartureKind::Revocation {
+            revoked_by: "did:key:zRevoker".into(),
+            compromised,
+        };
+        let cases = [
+            (revocation(false), false, SuspensionCause::Revoked),
+            (revocation(false), true, SuspensionCause::AdopterIneligible),
+            (revocation(true), true, SuspensionCause::Compromised),
+            (revocation(true), false, SuspensionCause::Compromised),
+            (
+                DepartureKind::Lapse(SuspensionCause::Expired),
+                false,
+                SuspensionCause::Expired,
+            ),
+            (
+                DepartureKind::Lapse(SuspensionCause::ClaimLapsed),
+                false,
+                SuspensionCause::ClaimLapsed,
+            ),
+            (DepartureKind::Withdrawal, false, SuspensionCause::Withdrawn),
+            (DepartureKind::Removal, false, SuspensionCause::Removed),
+            (DepartureKind::Removal, true, SuspensionCause::Removed),
+        ];
+        for (kind, adopter_named, cause) in cases {
+            assert_eq!(kind.suspension_cause(adopter_named), cause, "{kind:?}");
+        }
+    }
+
+    /// CONVENTIONS §17: the two 0.6 causes are the ones a 0.5 reader cannot
+    /// be shown; every other renders unchanged. The wire names are 0.6's.
+    #[test]
+    fn the_causes_new_in_acl_entry_0_6_are_not_rendered_to_0_5() {
+        for (cause, wire, in_0_5) in [
+            (SuspensionCause::Revoked, "revoked", true),
+            (SuspensionCause::Compromised, "compromised", true),
+            (SuspensionCause::Expired, "expired", true),
+            (SuspensionCause::ClaimLapsed, "claimLapsed", true),
+            (SuspensionCause::Withdrawn, "withdrawn", true),
+            (
+                SuspensionCause::AdopterIneligible,
+                "adopterIneligible",
+                true,
+            ),
+            (SuspensionCause::Removed, "removed", false),
+            (SuspensionCause::AuthorityRemoved, "authorityRemoved", false),
+        ] {
+            assert_eq!(cause.as_str(), wire);
+            assert_eq!(serde_json::to_value(cause).unwrap(), wire);
+            assert_eq!(cause.in_acl_entry_0_5(), in_0_5, "{wire}");
+        }
+    }
+
+    /// VTI-ACL-074, VTI-ACL-078: a removal other than by revocation suspends
+    /// every dependant `removed`, its audit rows carry the same cause, and it
+    /// writes no revocation record (VTI-ACL-083).
+    #[tokio::test]
+    async fn vti_acl_078_a_removal_suspends_removed_not_revoked() {
+        let (store, _d) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        chain(&ks).await;
+        let (_, a_bytes) = read(&ks, A).await;
+        let outcomes = depart_acl_entry_if_unchanged(
+            &ks,
+            Departure::removal(A, a_bytes, "system:context-delete"),
+            |_, _| true,
+        )
+        .await
+        .unwrap()
+        .expect("applied");
+        assert!(!outcomes.is_empty());
+        assert!(outcomes.iter().all(|o| matches!(
+            &o.outcome,
+            Outcome::Suspended(s) if s.cause == SuspensionCause::Removed
+        )));
+        let (b, _) = read(&ks, B).await;
+        assert_eq!(
+            b.suspension.map(|s| s.cause),
+            Some(SuspensionCause::Removed)
+        );
+        assert!(get_revocation_record(&ks, A).await.unwrap().is_none());
+        let ev = events(&ks).await;
+        assert!(ev.iter().any(|e| e.event == DepartureEventKind::Suspend));
+        assert!(
+            ev.iter()
+                .filter(|e| e.event == DepartureEventKind::Suspend)
+                .all(|e| e.cause == Some(SuspensionCause::Removed)),
+            "{ev:?}"
+        );
+    }
+
+    /// A removal naming an adopter (a provisioning rollover) transfers what
+    /// the adopter could write, and suspends the rest `removed`, not
+    /// `adopterIneligible`: that cause is a revocation's (CONVENTIONS §15
+    /// items 4 and 8).
+    #[tokio::test]
+    async fn vti_acl_078_a_rollover_suspends_what_its_successor_cannot_write_removed() {
+        let (store, _d) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        chain(&ks).await;
+        put(&ks, &admin(ADOPTER)).await;
+        let (_, a_bytes) = read(&ks, A).await;
+        let adopter = Some(read(&ks, ADOPTER).await);
+        let outcomes = depart_acl_entry_if_unchanged(
+            &ks,
+            Departure::removal(A, a_bytes, "system:rollover").with_adopter(adopter),
+            |_, t| matches!(t, Target::Entry(_)),
+        )
+        .await
+        .unwrap()
+        .expect("applied");
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| matches!(o.outcome, Outcome::Transferred))
+        );
+        assert!(outcomes.iter().any(|o| matches!(
+            &o.outcome,
+            Outcome::Suspended(s) if s.cause == SuspensionCause::Removed
+        )));
+        assert!(outcomes.iter().all(|o| !matches!(
+            &o.outcome,
+            Outcome::Suspended(s) if s.cause != SuspensionCause::Removed
+        )));
+    }
+
+    /// A suspension stored before AclEntry 0.6 — `revoked` for a removal —
+    /// still reads, and keeps its cause: history is not rewritten.
+    #[test]
+    fn a_suspension_stored_before_0_6_still_reads() {
+        let stored = serde_json::json!({
+            "departed": A,
+            "cause": "revoked",
+            "suspended_at": 1,
+            "withdraw_after": 2,
+        });
+        let s: Suspension = serde_json::from_value(stored).unwrap();
+        assert_eq!(s.cause, SuspensionCause::Revoked);
+        assert!(s.cause.in_acl_entry_0_5());
     }
 }

@@ -1430,6 +1430,7 @@ async fn vtc_rooms_community_reads_answer_not_found() {
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     };
     vtc_service::acl::store_acl_entry(&fix.vtc.state.acl_ks, &row)
@@ -2084,6 +2085,7 @@ async fn host_admin_only(fix: &Fixture) -> Party {
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     };
     vtc_service::acl::store_acl_entry(&fix.vtc.state.acl_ks, &row)
@@ -6173,6 +6175,7 @@ async fn a_removal_tells_a_holder_without_approve_authority() {
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     };
     vtc_service::acl::store_acl_entry(&fix.vtc.state.acl_ks, &row)

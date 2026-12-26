@@ -1,6 +1,7 @@
-//! When a writer departs — the VTA's `acl/revoke/0.4`,
-//! `acl/suspended/list/0.1` and `acl/suspended/re-establish/0.1`
-//! (VTI-ACL-074 – VTI-ACL-079), over AclEntry 0.5.
+//! When a writer departs — the VTA's `acl/revoke/0.4` and `0.5`,
+//! `acl/suspended/list/0.1` and `0.2`, `acl/suspended/re-establish/0.1`,
+//! `acl/show/0.5` and `0.6` (VTI-ACL-074 – VTI-ACL-079), over AclEntry 0.5
+//! and 0.6.
 //!
 //! The storage half — finding an entry's dependants and transferring or
 //! suspending them in the batch that removes it — is
@@ -20,6 +21,18 @@
 //! written before writers were recorded, or a suspended entry whose writer
 //! departed (the departed subject is in `suspension.departed`).
 //!
+//! # AclEntry 0.6, and what a 0.5 reader is shown
+//!
+//! AclEntry 0.6 is 0.5 with two more suspension causes, `removed` and
+//! `authorityRemoved` (`acl/_shared/0.6` CONVENTIONS §15 item 8); the
+//! renderings are the same document. A 0.5-era task (`acl/show/0.5`,
+//! `acl/suspended/list/0.1`, `acl/revoke/0.4`) is never shown either cause
+//! under another (§17). This VTA answers it **as for an entry that does not
+//! exist** ([`Reader`]): a listing omits the dependant, a lookup answers
+//! `entry: null`, and an operation whose answer would render the entry is
+//! refused as for an absent subject, before it changes anything. A suspension
+//! with any other cause renders to a 0.5 reader unchanged.
+//!
 //! `version` is the row's own counter, at least 1. It is not the single
 //! counter across the ACL CONVENTIONS §13 item 2 asks for: an entry removed
 //! and granted anew starts again. It is compared for equality only, by
@@ -31,8 +44,8 @@ use serde_json::{Value, json};
 use vta_sdk::protocols::auth::epoch_to_rfc3339;
 
 use super::acl::{
-    Disposition, RevokeError, RevokeRequest, claims_of, could_write, could_write_grant,
-    revoke_entry,
+    Disposition, RevokeError, RevokeRequest, claims_of, could_adopt_creator_record, could_write,
+    could_write_grant, revoke_entry,
 };
 use super::acl_v0_3::{AttestationGrantWriter, render_json};
 use crate::acl::{
@@ -44,7 +57,31 @@ use crate::auth::session::now_epoch;
 use crate::error::AppError;
 use crate::store::KeyspaceHandle;
 
-/// `Suspension` (`acl/_shared/0.5`).
+/// Which AclEntry a task reads (`acl/_shared/0.6` CONVENTIONS §17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// A 0.5-era task: `acl/show/0.5`, `acl/suspended/list/0.1`,
+    /// `acl/revoke/0.4`.
+    AclEntry0_5,
+    /// `acl/show/0.6`, `acl/list/0.7`, `acl/suspended/list/0.2`,
+    /// `acl/revoke/0.5`.
+    AclEntry0_6,
+}
+
+impl Reader {
+    /// Whether `s` can be shown to this reader under its own cause.
+    pub fn shows(self, s: &Suspension) -> bool {
+        self == Self::AclEntry0_6 || s.cause.in_acl_entry_0_5()
+    }
+
+    /// Whether `e` can be rendered to this reader at all: an entry whose
+    /// suspension it cannot state is, to it, an entry that does not exist.
+    pub fn shows_entry(self, e: &AclEntry) -> bool {
+        e.suspension.as_ref().is_none_or(|s| self.shows(s))
+    }
+}
+
+/// `Suspension` (`acl/_shared/0.5` and `0.6`).
 pub(crate) fn suspension_json(s: &Suspension) -> Value {
     json!({
         "departed": s.departed,
@@ -98,7 +135,9 @@ pub(crate) fn wire_version(e: &AclEntry) -> u64 {
     u64::from(e.version).max(1)
 }
 
-/// A stored entry as AclEntry 0.5 (module docs).
+/// A stored entry as AclEntry 0.5 or 0.6 (module docs): the same document,
+/// whose `suspension.cause` only 0.6 may state as `removed` or
+/// `authorityRemoved`. Check [`Reader::shows_entry`] before rendering to 0.5.
 pub(crate) fn render_v0_5(e: &AclEntry, subjects: &BTreeMap<String, String>) -> Value {
     let mut v = render_json(e);
     if let Value::Object(m) = &mut v {
@@ -234,11 +273,12 @@ fn covers(me: &AclEntry, carrier: &AclEntry) -> bool {
     Reach::of_entry(carrier).covered_by(&me.act_scope())
 }
 
-/// One suspended dependant on a stored row.
+/// One suspended dependant: on a stored row (`carrier`), or a context's
+/// creator record, which no entry carries.
 struct Found<'a> {
     dependant: Dependant,
     suspension: &'a Suspension,
-    carrier: &'a AclEntry,
+    carrier: Option<&'a AclEntry>,
 }
 
 fn suspended_on(e: &AclEntry) -> Vec<Found<'_>> {
@@ -247,7 +287,7 @@ fn suspended_on(e: &AclEntry) -> Vec<Found<'_>> {
         out.push(Found {
             dependant: Dependant::entry(e.did.clone()),
             suspension: s,
-            carrier: e,
+            carrier: Some(e),
         });
     }
     for g in &e.attestation_grants {
@@ -255,7 +295,7 @@ fn suspended_on(e: &AclEntry) -> Vec<Found<'_>> {
             out.push(Found {
                 dependant: Dependant::grant(e.did.clone(), g.did.clone()),
                 suspension: s,
-                carrier: e,
+                carrier: Some(e),
             });
         }
     }
@@ -276,14 +316,17 @@ fn query_binding(q: &SuspendedQuery) -> String {
     hex::encode(&h.finalize()[..12])
 }
 
-/// `acl/suspended/list/0.1`: the suspended dependants the caller's live,
+/// `acl/suspended/list`: the suspended dependants the caller's live,
 /// unsuspended entry covers by its act scope, earliest deadline first
-/// (VTI-ACL-078). A caller with no such entry, or covering none, gets an empty
-/// list — never an error that says why.
+/// (VTI-ACL-078), as `reader` may be shown them: a 0.1 listing omits a
+/// dependant suspended with a cause AclEntry 0.5 cannot state, and the `entry`
+/// of a carrier it cannot render (CONVENTIONS §17). A caller with no such
+/// entry, or covering none, gets an empty list — never an error that says why.
 pub async fn list_suspended(
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     q: &SuspendedQuery,
+    reader: Reader,
 ) -> Result<Value, SuspendedError> {
     let binding = query_binding(q);
     let offset = match &q.cursor {
@@ -305,10 +348,25 @@ pub async fn list_suspended(
         .iter()
         .filter_map(|e| e.entry_id.clone().map(|id| (id, e.did.clone())))
         .collect();
+    // Creator records (VTI-CTX-029): disclosed to an administrator whose act
+    // scope covers the context. An unreadable one refuses the listing.
+    let creators = vti_common::acl::list_creator_records(acl_ks).await?;
+    let scope = me.act_scope();
     let mut found: Vec<Found<'_>> = entries
         .iter()
         .filter(|e| covers(&me, e))
         .flat_map(suspended_on)
+        .chain(creators.iter().filter_map(|(r, _)| {
+            r.suspension
+                .as_ref()
+                .filter(|_| scope.covers(&r.context))
+                .map(|s| Found {
+                    dependant: Dependant::creator_record(r.context.clone()),
+                    suspension: s,
+                    carrier: None,
+                })
+        }))
+        .filter(|f| reader.shows(f.suspension))
         .filter(|f| {
             q.departed
                 .as_deref()
@@ -334,11 +392,16 @@ pub async fn list_suspended(
         .skip(offset)
         .take(limit)
         .map(|f| {
-            json!({
+            let mut v = json!({
                 "dependant": dependant_json(&f.dependant),
                 "suspension": suspension_json(f.suspension),
-                "entry": render_v0_5(f.carrier, &subjects),
-            })
+            });
+            // `entry` for `kind: entry` and `kind: grant` only, and only
+            // where this reader can be shown the carrier's own suspension.
+            if let Some(carrier) = f.carrier.filter(|c| reader.shows_entry(c)) {
+                v["entry"] = render_v0_5(carrier, &subjects);
+            }
+            v
         })
         .collect();
     let mut body = json!({ "dependants": page });
@@ -376,8 +439,14 @@ pub async fn reestablish(
         (DependantKind::Grant, Some(_), Some(identity)) => Reestablish::Grant {
             identity: identity.clone(),
         },
-        // A creator record, appointment or binding is not held in this
-        // keyspace; nothing of that kind is suspended here.
+        (DependantKind::CreatorRecord, _, Some(context)) => {
+            return reestablish_creator_record(
+                acl_ks, audit, auth, dependant, context, departed, reason, channel,
+            )
+            .await;
+        }
+        // An appointment or binding is not held by this VTA; nothing of that
+        // kind is suspended here.
         _ => return Err(SuspendedError::NotFound),
     };
     let subject = dependant.subject.as_deref().unwrap_or_default();
@@ -475,24 +544,115 @@ pub async fn reestablish(
     )
     .await;
     let subjects = subjects_by_entry_id(acl_ks).await?;
+    let mut body = json!({
+        "dependant": dependant_json(dependant),
+        "adopter": auth.did,
+    });
+    // `acl/suspended/re-establish/0.1` is on AclEntry 0.5. A grant
+    // re-established on an entry itself suspended `removed` leaves that
+    // entry unrenderable to it; `entry` is optional, and is then left out
+    // (CONVENTIONS §17).
+    if Reader::AclEntry0_5.shows_entry(&stored) {
+        body["entry"] = render_v0_5(&stored, &subjects);
+    }
+    Ok(body)
+}
+
+/// [`reestablish`] for a context's creator record (VTI-ACL-077, VTI-CTX-029
+/// item 3): the caller's own stored entry becomes the context's creator.
+///
+/// Found only when it is suspended on `departed` and the caller's act scope
+/// covers the context; eligible only where the caller could itself have
+/// created the context now ([`could_adopt_creator_record`]). A creator record
+/// has no expiry, no subject and no `version`, so items 2 and 3 of the
+/// consumer rules have nothing to test, and the response carries no `entry`.
+#[allow(clippy::too_many_arguments)]
+async fn reestablish_creator_record(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    dependant: &Dependant,
+    context: &str,
+    departed: &str,
+    reason: Option<&str>,
+    channel: &str,
+) -> Result<Value, SuspendedError> {
+    let mut retry = vti_common::acl::AclWriteRetry::attempts();
+    loop {
+        let Some((me, me_bytes)) = querying_entry(acl_ks, auth).await? else {
+            return Err(SuspendedError::NotFound);
+        };
+        let Some((record, bytes)) =
+            vti_common::acl::get_creator_record_with_bytes(acl_ks, context).await?
+        else {
+            return Err(SuspendedError::NotFound);
+        };
+        // Item 1: suspended, on this departed subject, and covered.
+        if record
+            .suspension
+            .as_ref()
+            .is_none_or(|s| s.departed != departed)
+            || !me.act_scope().covers(context)
+        {
+            return Err(SuspendedError::NotFound);
+        }
+        // Item 4.
+        if !could_adopt_creator_record(&me, &record, now_epoch()) {
+            return Err(SuspendedError::AdopterIneligible(
+                "your entry could not itself have created this context now — it holds no \
+                 administrative role, or its act scope does not cover the context's parent \
+                 (VTI-ACL-075 item 1, VTI-CTX-020)"
+                    .into(),
+            ));
+        }
+        // Item 5.
+        if vti_common::acl::reestablish_creator_record_if_unchanged(acl_ks, bytes, (&me, me_bytes))
+            .await?
+            .is_some()
+        {
+            break;
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(context).into());
+        }
+    }
+    // Item 6 (VTI-ACL-079).
+    let _ = crate::acl_sweeper::audit_departure_events(acl_ks, audit).await;
+    crate::audit::record_with_detail_best_effort(
+        audit,
+        "acl.reestablish",
+        &auth.did,
+        Some(context),
+        "success",
+        Some(channel),
+        None,
+        Some(&format!(
+            "re-established the creator record of context {context} suspended by the departure \
+             of {departed} (VTI-ACL-077, VTI-CTX-029){}",
+            reason.map(|r| format!("; reason={r}")).unwrap_or_default()
+        )),
+    )
+    .await;
     Ok(json!({
         "dependant": dependant_json(dependant),
         "adopter": auth.did,
-        "entry": render_v0_5(&stored, &subjects),
     }))
 }
 
-/// `acl/show/0.5`: one entry as AclEntry 0.5, to a caller that may read it.
+/// `acl/show/0.5` and `0.6`: one entry as `reader`'s AclEntry, to a caller
+/// that may read it. To a 0.5 reader an entry suspended with a cause it
+/// cannot state is absent, `None` (CONVENTIONS §17).
 pub async fn show(
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     subject: &str,
+    reader: Reader,
 ) -> Result<Option<Value>, AppError> {
     auth.require_manage()?;
     let Some(e) = get_acl_entry(acl_ks, subject).await? else {
         return Ok(None);
     };
-    if !crate::acl::is_acl_entry_auditable(auth, &e) {
+    if !crate::acl::is_acl_entry_auditable(auth, &e) || !reader.shows_entry(&e) {
         return Ok(None);
     }
     let subjects = subjects_by_entry_id(acl_ks).await?;

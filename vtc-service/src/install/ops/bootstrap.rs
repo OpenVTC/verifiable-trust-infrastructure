@@ -198,6 +198,7 @@ pub(crate) async fn bootstrap(
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     };
     // Created only while the DID has no entry: a concurrent bootstrap of the
@@ -242,6 +243,7 @@ pub(crate) async fn bootstrap(
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             };
             // Never over an entry the DID already holds: that one is kept as it
