@@ -324,10 +324,6 @@ deny = [
 # enclave proxy's scan reads this file too and reports most entries that way,
 # since its graph is far smaller; only the root scan's report is the signal.)
 skip = [
-  # Messaging SDK 0.60 (delivery receipt policies) transition (temporary).
-  { crate = "affinidi-messaging-sdk:<0.60", reason = "via the mediator crates (affinidi-messaging-mediator/-admin, test-mediator 0.71.1) still on affinidi-messaging-sdk 0.59; drops with the mediator release carrying affinidi-messaging-mediator #491 (sdk 0.60)" },
-  { crate = "affinidi-tdk:<0.62", reason = "via the mediator crates (affinidi-messaging-mediator/-admin, test-mediator 0.71.1) still on affinidi-tdk 0.61; drops with the mediator release carrying affinidi-messaging-mediator #491" },
-  { crate = "affinidi-messaging-delivery:<0.4", reason = "via affinidi-messaging-sdk 0.59 under the mediator crates (test-mediator 0.71.1); drops with the mediator release carrying affinidi-messaging-mediator #491" },
   # The previous RustCrypto generation (digest 0.10, cipher 0.4, aead 0.5,
   # elliptic-curve 0.13, signature 2, rand_core 0.6) beside the workspace's own
   # (digest 0.11, elliptic-curve 0.14, ed25519-dalek 3). Pulled by crates that

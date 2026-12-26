@@ -62,8 +62,9 @@ dialoguer = { workspace = true }
 # 0.47 is on `affinidi-messaging-sdk` 0.43, so its types are the 0.2 ones.
 # 0.48 is on `affinidi-messaging-sdk` 0.44 / `trust-tasks-rs` 0.36.
 # 0.71.1 is on `affinidi-messaging-sdk` 0.59 and has the redesigned live monitor.
-affinidi-messaging-mediator-admin = "0.71.1"
-affinidi-messaging-mediator-tui = "0.71.1"
+# 0.72.0 is on `affinidi-messaging-sdk` 0.60 / `affinidi-tdk` 0.62.
+affinidi-messaging-mediator-admin = "0.72.0"
+affinidi-messaging-mediator-tui = "0.72.0"
 affinidi-secrets-resolver = { workspace = true }
 async-trait = { workspace = true }
 ratatui = { workspace = true }
