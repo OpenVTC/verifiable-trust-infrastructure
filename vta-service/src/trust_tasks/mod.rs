@@ -3207,6 +3207,14 @@ dispatch_table! {
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_ACL_SWAP_KEY_0_1 => acl::handle_swap_key
         [ Destructive None false ],
+    vta_sdk::trust_tasks::TASK_ACL_REVOKE_0_5 => acl::handle_revoke_v0_5
+        [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_ACL_SHOW_0_6 => acl::handle_show_v0_6
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_ACL_LIST_0_7 => acl::handle_list_v0_7
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_LIST_0_2 => acl::handle_suspended_list_v0_2
+        [ None Metadata false ],
     // ─── Device slice ─────────────────────────────────────────────
     vta_sdk::trust_tasks::TASK_DEVICE_REGISTER_0_2 => device::handle_register
         [ Mutating None false ],

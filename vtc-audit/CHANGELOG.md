@@ -2,6 +2,17 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.29.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.28.0...vtc-audit-v0.29.0) — 2026-12-26
+
+
+### Added
+
+- **vtc**: Carry out writer departure for entries, appointments and group bindings (VTI-VTC-055, VTI-ACL-074 – 079) ([#3522](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3522))
+
+* feat(vtc-audit): record a departed writer's dependant transferred, suspended, re-established or withdrawn
+
+
+
 ## [0.28.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.27.0...vtc-audit-v0.28.0) — 2026-12-23
 
 

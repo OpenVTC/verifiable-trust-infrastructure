@@ -381,6 +381,23 @@ pub const TASK_ACL_SHOW_0_5: &str = "https://trusttasks.org/spec/acl/show/0.5";
 /// (VTI-ACL-078).
 pub const TASK_ACL_SUSPENDED_LIST_0_1: &str = "https://trusttasks.org/spec/acl/suspended/list/0.1";
 
+/// `acl/revoke/0.5` — [`TASK_ACL_REVOKE_0_4`] on AclEntry 0.6: a narrowing
+/// answers with an entry whose suspension may be `removed`.
+pub const TASK_ACL_REVOKE_0_5: &str = "https://trusttasks.org/spec/acl/revoke/0.5";
+
+/// `acl/show/0.6` — read one entry as AclEntry 0.6, whose suspension may be
+/// `removed`: its writer departed by a removal that was not a revocation
+/// (VTI-ACL-078). [`TASK_ACL_SHOW_0_5`] answers such an entry as absent.
+pub const TASK_ACL_SHOW_0_6: &str = "https://trusttasks.org/spec/acl/show/0.6";
+
+/// `acl/list/0.7` — the entries as AclEntry 0.6, suspended ones included,
+/// with the filters of [`TASK_ACL_LIST_0_4`].
+pub const TASK_ACL_LIST_0_7: &str = "https://trusttasks.org/spec/acl/list/0.7";
+
+/// `acl/suspended/list/0.2` — [`TASK_ACL_SUSPENDED_LIST_0_1`] on AclEntry
+/// 0.6: every suspended dependant under its own cause, `removed` included.
+pub const TASK_ACL_SUSPENDED_LIST_0_2: &str = "https://trusttasks.org/spec/acl/suspended/list/0.2";
+
 /// `acl/suspended/re-establish/0.1` — the caller adopts one suspended
 /// dependant, unchanged, so it confers authority again (VTI-ACL-077).
 pub const TASK_ACL_SUSPENDED_REESTABLISH_0_1: &str =
@@ -5761,6 +5778,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ACL_SUSPENDED_LIST_0_1,
     TASK_ACL_SUSPENDED_REESTABLISH_0_1,
     TASK_ACL_SWAP_KEY_0_1,
+    TASK_ACL_REVOKE_0_5,
+    TASK_ACL_SHOW_0_6,
+    TASK_ACL_LIST_0_7,
+    TASK_ACL_SUSPENDED_LIST_0_2,
     // Contexts slice
     TASK_CONTEXTS_LIST_1_0,
     TASK_CONTEXTS_CREATE_1_0,

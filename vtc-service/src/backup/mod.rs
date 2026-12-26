@@ -458,6 +458,9 @@ pub async fn import_backup(
     if let Err(e) = crate::acl::rebuild_authority_index(&state.acl_ks).await {
         tracing::warn!(error = %e, "backup import: the ACL authority index could not be rebuilt; boot rebuilds it");
     }
+    if let Err(e) = crate::acl::departure::assign_entry_ids(&state.acl_ks).await {
+        tracing::warn!(error = %e, "backup import: ACL entry ids could not be assigned; boot assigns them");
+    }
     if let Err(e) = crate::relationships::storage::rebuild_hash_index(&state.relationships_ks).await
     {
         tracing::warn!(error = %e, "backup import: the relationship digest index could not be rebuilt; boot rebuilds it");

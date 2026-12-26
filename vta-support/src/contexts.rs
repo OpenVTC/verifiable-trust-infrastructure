@@ -251,6 +251,7 @@ pub async fn migrate_legacy_creator_records(
             ),
             Some(_) => None,
         };
+        let creator_expired = matches!(&creator, Some((e, _)) if e.is_expired(now));
         let applied = match (refusal, creator) {
             (None, Some((entry, bytes))) => {
                 let record = CreatorRecord::new(&id, &context.base_path, &entry)?;
@@ -267,13 +268,23 @@ pub async fn migrate_legacy_creator_records(
                 applied
             }
             (why, _) => {
-                let record = CreatorRecord::suspended_legacy(
-                    &id,
-                    &context.base_path,
-                    &did,
-                    SuspensionCause::Revoked,
-                    now,
-                );
+                // The cause the departure had, as far as this node can tell
+                // (`acl/_shared/0.6` CONVENTIONS §15 item 8): `revoked` only
+                // where a revocation record shows one was made (VTI-ACL-083),
+                // `expired` for an entry past its expiry, and otherwise
+                // `removed` — never `revoked` for what was not a revocation.
+                let cause = if vti_common::acl::get_revocation_record(acl, &did)
+                    .await?
+                    .is_some()
+                {
+                    SuspensionCause::Revoked
+                } else if creator_expired {
+                    SuspensionCause::Expired
+                } else {
+                    SuspensionCause::Removed
+                };
+                let record =
+                    CreatorRecord::suspended_legacy(&id, &context.base_path, &did, cause, now);
                 let applied =
                     vti_common::acl::record_migrated_creator_if_absent(acl, &record, None, ACTOR)
                         .await?;

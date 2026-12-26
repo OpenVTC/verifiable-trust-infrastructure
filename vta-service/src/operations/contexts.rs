@@ -4440,6 +4440,9 @@ mod tests {
         let record = creator_record(&acl_ks, "gw/agent-1").await.unwrap();
         let suspension = record.suspension.expect("suspended");
         assert_eq!(suspension.departed, caller.did);
+        // No revocation record for the DID, and not expired: no revocation
+        // was made, so it is not `revoked` (VTI-ACL-078, CONVENTIONS §15 item 8).
+        assert_eq!(suspension.cause, vti_common::acl::SuspensionCause::Removed);
         assert!(record.creator_entry.is_none());
         assert!(
             ks.prefix_keys(crate::contexts::LEGACY_PROVISIONER_PREFIX)
@@ -4786,6 +4789,9 @@ mod tests {
             .unwrap();
         let s = dep.suspension.expect("suspended");
         assert_eq!(s.departed, "did:key:zCtxWriter");
+        // Not a revocation, so not `revoked` (VTI-ACL-078, CONVENTIONS §15
+        // item 8).
+        assert_eq!(s.cause, vti_common::acl::SuspensionCause::Removed);
         assert!(
             vti_common::acl::get_revocation_record(&acl, "did:key:zCtxWriter")
                 .await
@@ -4798,6 +4804,7 @@ mod tests {
             e.as_ref().is_ok_and(|e| {
                 e.actor == CONTEXT_DELETE_ACTOR
                     && e.event == vti_common::acl::DepartureEventKind::Suspend
+                    && e.cause == Some(vti_common::acl::SuspensionCause::Removed)
             })
         }));
     }

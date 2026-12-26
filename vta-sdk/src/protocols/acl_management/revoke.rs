@@ -44,7 +44,12 @@ pub fn revoke_entry_payload(
 
 /// The `acl/revoke/0.4` response: the generated type, so the SDK never
 /// restates the specification's shape.
+///
+/// 0.4 is superseded by 0.5, which differs only in rendering a narrowed entry
+/// in AclEntry 0.6. A removal's answer carries only a revocation's causes, so
+/// the SDK keeps sending 0.4, which every VTA serving 0.5 also serves.
 #[cfg(feature = "specs-core")]
+#[allow(deprecated)]
 pub type RevokeEntryResult = vti_specs::acl::revoke::v0_4::Response;
 
 #[cfg(test)]

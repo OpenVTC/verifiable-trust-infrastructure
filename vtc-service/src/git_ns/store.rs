@@ -366,6 +366,11 @@ pub fn grant_of(
         break_glass: row.break_glass.clone(),
         review: row.review.clone(),
         single_admin: row.single_admin.clone(),
+        // A git right keeps its own departed-granter lifecycle (`git_ns`):
+        // it is not carried by the community's writer departure.
+        delegator_entry: None,
+        suspension: None,
+        delegator_departed: false,
     }
 }
 

@@ -426,6 +426,15 @@ async fn a_rollover_retires_the_holder_as_a_departure() {
         dep.is_suspended() || dep.writer_entry == admin.entry_id,
         "taken over by the admin entry or suspended: {dep:?}"
     );
+    // A rollover is a removal, not a revocation: suspended, it says so
+    // (VTI-ACL-078, `acl/_shared/0.6` CONVENTIONS §15 item 8).
+    if let Some(s) = &dep.suspension {
+        assert_eq!(
+            s.cause,
+            vti_common::acl::SuspensionCause::Removed,
+            "{dep:?}"
+        );
+    }
 }
 
 /// Run the reconciler over `deps` at the wall clock.
