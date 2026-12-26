@@ -43,6 +43,7 @@
 
 use super::routing::{Routes, on};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use trust_tasks_rs::{RejectReason, TrustTask, TrustTaskCode};
@@ -513,9 +514,9 @@ async fn handle_finalize_import(
                 // The staged bytes must outlive the approval they wait for:
                 // the bundle's own expiry is a five-minute conversation.
                 if let Some(at) = expires_at
-                    && at > chrono::DateTime::<chrono::Utc>::from(record.expires_at)
+                    && at > record.expires_at
                 {
-                    record.expires_at = std::time::SystemTime::from(at);
+                    record.expires_at = at;
                     record.state = BundleState::ImportPreviewed;
                     if let Err(e) =
                         bundle_store::store_bundle(&state.backup_bundles_ks, &record).await
@@ -592,7 +593,7 @@ enum RestoreGate {
     Refused(TrustTaskOutcome),
     /// Parked for approval: the error the dispatcher answers with, and the
     /// action's expiry.
-    Parked(AppError, Option<chrono::DateTime<chrono::Utc>>),
+    Parked(AppError, Option<SystemTime>),
 }
 
 /// The consent a restore needs before it commits (`vtc-admin-roles.md` §4,
@@ -658,8 +659,7 @@ async fn restore_consent(
             let expires = match &e {
                 AppError::ApprovalRequired { details, .. } => details["expiresAt"]
                     .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|t| t.with_timezone(&chrono::Utc)),
+                    .and_then(vti_rooms::clock::parse_rfc3339),
                 _ => None,
             };
             Err(RestoreGate::Parked(e, expires))
@@ -789,9 +789,10 @@ fn chunked_reject(doc: &TrustTask<Value>, err: ChunkedError) -> TrustTaskOutcome
             return reject_with(
                 doc,
                 RejectReason::Unavailable {
-                    retry_after: Some(vta_sdk::tt_time::stamp(
-                        chrono::Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-                    )),
+                    retry_after: Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+                        vti_rooms::clock::now(),
+                        Duration::from_secs(retry_after_secs),
+                    ))),
                 },
             );
         }
@@ -1201,8 +1202,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(
-            chrono::DateTime::<chrono::Utc>::from(staged.expires_at).timestamp() as u64
-                >= rec.expires_at,
+            affinidi_time::unix_seconds(staged.expires_at) as u64 >= rec.expires_at,
             "the staged bytes outlive the approval they wait for"
         );
 

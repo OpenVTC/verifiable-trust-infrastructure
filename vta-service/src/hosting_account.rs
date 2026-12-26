@@ -30,9 +30,9 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 use tokio::sync::watch;
 
 use crate::error::AppError;
@@ -61,16 +61,25 @@ pub struct HostingAccountRecord {
     pub server_did: String,
     /// The domain the account is on.
     pub domain: String,
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub registered_at: SystemTime,
     /// The account as the host last reported it (`HostingAccount`, as JSON).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<Value>,
     /// When `account` was last read from the host.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checked_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub checked_at: Option<SystemTime>,
     /// When the host last accepted a renewal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub renewed_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub renewed_at: Option<SystemTime>,
     /// The latest expiry notice the host sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_notice: Option<ExpiryNotice>,
@@ -85,7 +94,8 @@ pub struct HostingAccountRecord {
 pub struct ExpiryNotice {
     /// `disablePending`, `disabled` or `purgePending`.
     pub stage: String,
-    pub received_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub received_at: SystemTime,
 }
 
 impl HostingAccountRecord {
@@ -96,7 +106,7 @@ impl HostingAccountRecord {
         domain: &str,
         account: Option<Value>,
     ) -> Self {
-        let now = Utc::now();
+        let now = crate::clock::now();
         Self {
             server_id: server_id.into(),
             server_did: server_did.into(),
@@ -130,7 +140,7 @@ pub async fn refresh(state: &AppState, renew: bool) -> Result<HostingAccountReco
         ));
     };
     let outcome = talk_to_host(state, &record, renew).await;
-    let now = Utc::now();
+    let now = crate::clock::now();
     match outcome {
         Ok((account, renewed)) => {
             record.account = Some(account);
@@ -271,7 +281,7 @@ pub async fn receive_notice(
         );
         return Ok(false);
     }
-    let now = Utc::now();
+    let now = crate::clock::now();
     record.account = Some(account);
     record.checked_at = Some(now);
     record.last_notice = Some(ExpiryNotice {

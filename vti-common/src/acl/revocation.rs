@@ -1,8 +1,7 @@
 //! Revocation records (VTI-ACL-083 – VTI-ACL-089).
 //!
 //! Revoking an entry used to delete it and keep nothing, so a revoked key
-//! could be enrolled again — by a grant, a rotation, or as a hand-off's
-//! successor — and the node could not tell it from a key minted a moment
+//! could be enrolled again — by a grant or a rotation — and the node could not tell it from a key minted a moment
 //! earlier (#3248). A revocation now writes a record in the same store batch
 //! that removes the entry, and every write that would give the subject an
 //! entry reaching the revoked scope is refused with
@@ -23,9 +22,11 @@
 //! # Which removals are revocations
 //!
 //! Only the revoke operation's (the online `acl` delete and the offline
-//! `vta acl delete`). A rollover or rotation moves the grant to an identifier
+//! `vta acl delete`). A rotation moves the grant to an identifier
 //! the holder chose; an expiry, a context deletion, or a writer undoing its
-//! own incomplete write withdraws nothing anyone decided to withdraw. Those
+//! own incomplete write withdraws nothing anyone decided to withdraw, and
+//! neither does the lapse of an unrotated bootstrap entry at its `claimBy`
+//! deadline (VTI-ACL-083). Those
 //! keep calling [`super::delete_acl_entry_if_unchanged`] and write no record.
 //!
 //! # Storage
@@ -253,20 +254,18 @@ pub(super) fn require_record_as_read(batch: &mut Batch, did: &str, read: Option<
     };
 }
 
-/// Revoke `did`'s entry: remove it only while it still holds exactly
-/// `expected` (and `bound` is unchanged), and write or widen the subject's
-/// revocation record in the same batch (VTI-ACL-083). `Ok(false)` when the
-/// entry, the bound row or the record changed meanwhile; nothing is written,
-/// and the caller re-reads and retries. Nothing is removed without the record.
-pub async fn revoke_acl_entry_if_unchanged(
+/// Add to `batch` the write or widening of `did`'s revocation record for the
+/// removal of `entry` by `revoked_by` (VTI-ACL-083), with the record as read
+/// required unchanged (or still absent), so a revocation landing meanwhile
+/// refuses the batch rather than being narrowed by it.
+pub(super) async fn revocation_into_batch(
     acl: &KeyspaceHandle,
+    batch: &mut Batch,
     did: &str,
-    expected: Vec<u8>,
-    bound: BoundRow<'_>,
+    entry: &AclEntry,
     revoked_by: &str,
-) -> Result<bool, AppError> {
-    let entry: AclEntry = serde_json::from_slice(&expected)?;
-    let scope = Reach::of_entry(&entry);
+) -> Result<(), AppError> {
+    let scope = Reach::of_entry(entry);
     let existing = get_revocation_record_with_bytes(acl, did).await?;
     let event = RevocationEvent {
         revoked_by: revoked_by.to_string(),
@@ -288,21 +287,37 @@ pub async fn revoke_acl_entry_if_unchanged(
             None,
         ),
     };
-
-    let key = acl_key(did);
-    let mut batch = Batch::new();
-    batch.require_unchanged(key.clone(), expected);
-    if let Some((other, bytes)) = bound {
-        batch.require_unchanged(acl_key(other), bytes);
-    }
-    require_record_as_read(&mut batch, did, read);
-    batch.remove(key);
+    require_record_as_read(batch, did, read);
     batch.insert(revocation_key(did), &record)?;
-    if !acl.apply_batch(batch).await?.is_applied() {
-        return Ok(false);
-    }
-    crate::integrity::reseal_if_active().await?; // P0.2a
-    Ok(true)
+    Ok(())
+}
+
+/// Revoke `did`'s entry: remove it only while it still holds exactly
+/// `expected` (and `bound` is unchanged), and write or widen the subject's
+/// revocation record in the same batch (VTI-ACL-083). `Ok(false)` when the
+/// entry, the bound row, the record or any dependant changed meanwhile;
+/// nothing is written, and the caller re-reads and retries. Nothing is removed
+/// without the record.
+///
+/// A revocation is a departure (VTI-ACL-074): every dependant of the entry —
+/// the entries and `sign-attestation` grants it wrote — is **suspended** in the
+/// same batch, with the cause `revoked` (VTI-ACL-075 item 2). A caller that
+/// must let the revoker state a disposition, or name an adopting entry, uses
+/// [`super::depart_acl_entry_if_unchanged`] instead (VTI-ACL-076).
+pub async fn revoke_acl_entry_if_unchanged(
+    acl: &KeyspaceHandle,
+    did: &str,
+    expected: Vec<u8>,
+    bound: BoundRow<'_>,
+    revoked_by: &str,
+) -> Result<bool, AppError> {
+    let departure = super::Departure::revocation(did, expected, revoked_by);
+    let departure = super::Departure { bound, ..departure };
+    Ok(
+        super::depart_acl_entry_if_unchanged(acl, departure, |_, _| false)
+            .await?
+            .is_some(),
+    )
 }
 
 /// Remove `did`'s revocation record, only while it is still exactly
@@ -349,9 +364,12 @@ pub async fn undo_revocation(
         None => batch.remove(revocation_key(&entry.did)),
     };
     batch.insert(acl_key(&entry.did), entry)?;
+    let withdrawn =
+        super::secrets_holder::withdraw_in_batch(acl, &mut batch, None, Some(entry)).await?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Ok(false);
     }
+    super::secrets_holder::alert_withdrawn(&withdrawn);
     crate::integrity::reseal_if_active().await?;
     Ok(true)
 }
@@ -615,7 +633,7 @@ mod tests {
         );
     }
 
-    /// VTI-ACL-086, move: a rotation or a hand-off onto a revoked subject is
+    /// VTI-ACL-086, move: a rotation onto a revoked subject is
     /// refused and the source entry stays authoritative.
     #[tokio::test]
     async fn vti_acl_086_a_move_onto_a_revoked_subject_is_refused() {

@@ -15,7 +15,6 @@
 //! roster is `anonymous`, and leaves whether the registration holding the tag is `going` to the
 //! community, which refuses the seat request `notGoing` where it is not.
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTaskCode;
 use vti_specs::vta::calendar as spec;
@@ -260,7 +259,7 @@ pub(in crate::trust_tasks) async fn handle_agenda_add(
         }
     }
     // Item 4: held here alone.
-    let now = Utc::now();
+    let now = crate::clock::now();
     let item = AgendaItem {
         context_id: ctx.clone(),
         community: community.clone(),

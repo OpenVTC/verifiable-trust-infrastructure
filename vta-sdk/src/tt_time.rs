@@ -94,6 +94,19 @@ pub fn rfc3339_offset(instant: SystemTime) -> Result<String, TimeError> {
     Ok(text)
 }
 
+/// [`rfc3339_offset`] for an instant this process made or read back from its
+/// own store, where failing is not a case to handle.
+///
+/// # Panics
+///
+/// Only for a year outside 0000–9999.
+pub fn stamp_offset(instant: SystemTime) -> String {
+    match rfc3339_offset(instant) {
+        Ok(text) => text,
+        Err(e) => panic!("{instant:?} cannot be written as RFC 3339: {e}"),
+    }
+}
+
 /// The current time as [`rfc3339_offset`] writes it (chrono's
 /// `Utc::now().to_rfc3339()`).
 ///
@@ -189,6 +202,7 @@ mod tests {
         );
         // `to_rfc3339()`: `+00:00`, as many fractional digits as needed.
         assert_eq!(rfc3339_offset(t).unwrap(), "2026-12-13T05:00:00+00:00");
+        assert_eq!(stamp_offset(t), "2026-12-13T05:00:00+00:00");
         assert_eq!(
             rfc3339_offset(at(1_797_138_000, 250_000_000)).unwrap(),
             "2026-12-13T05:00:00.250+00:00"

@@ -19,7 +19,7 @@ fn envelope(issuer: &str) -> trust_tasks_rs::TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": issuer,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": { "did": DID_KEY },

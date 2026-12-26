@@ -70,7 +70,7 @@ impl From<AppError> for ProxyLoginError {
 pub(crate) async fn proxy_login(
     atm: &ATM,
     vault_ks: &KeyspaceHandle,
-    keys_ks: &KeyspaceHandle,
+    persona: crate::operations::persona::PersonaStores<'_>,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
@@ -98,26 +98,19 @@ pub(crate) async fn proxy_login(
             let ttl_secs = ttl_hint
                 .map(|t| (t as u64).min(super::PROXY_LOGIN_ID_TOKEN_TTL_SECS))
                 .unwrap_or(super::PROXY_LOGIN_ID_TOKEN_TTL_SECS);
-            let signer = super::load_entry_signer(
-                keys_ks,
+            let id_token = super::entry_siop_id_token(
+                persona,
                 imported_ks,
                 contexts_ks,
                 engine,
                 audit,
-                signing_key_id,
+                Some(holder_did),
                 &stored.entry.context_id,
-                super::EntrySigningPurpose::ProxyLogin,
-            )
-            .await?;
-            let iat = chrono::Utc::now().timestamp().max(0) as u64;
-            let id_token = super::build_siop_id_token(
                 siop_did,
                 signing_key_id,
                 &audience,
                 nonce.as_deref(),
-                iat,
                 ttl_secs,
-                &signer,
             )
             .await?;
             build_session_blob_with_bearer(id_token, bind_origin, ttl_secs)
@@ -184,7 +177,7 @@ pub(crate) async fn proxy_login(
 
     // Same lastUsedAt update as release — server-managed metadata, NOT a
     // version bump.
-    stored.entry.last_used_at = Some(chrono::Utc::now().to_rfc3339());
+    stored.entry.last_used_at = Some(vta_sdk::tt_time::now_rfc3339_offset());
     if let Err(e) = put_stored_vault_entry(vault_ks, &stored).await {
         tracing::warn!(
             entry_id = %stored.entry.id,
@@ -208,7 +201,10 @@ fn build_session_blob_with_bearer(
     ttl_secs: u64,
 ) -> (SessionBlob, String, String) {
     let session_id = uuid::Uuid::new_v4().to_string();
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl_secs as i64)).to_rfc3339();
+    let expires_at = crate::clock::rfc3339_offset(crate::clock::add(
+        crate::clock::now(),
+        std::time::Duration::from_secs(ttl_secs),
+    ));
     let blob = SessionBlob {
         session_id: session_id.clone(),
         expires_at: expires_at.clone(),
@@ -237,7 +233,10 @@ fn build_session_blob_with_cookies(
     ttl_secs: u64,
 ) -> (SessionBlob, String, String) {
     let session_id = uuid::Uuid::new_v4().to_string();
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl_secs as i64)).to_rfc3339();
+    let expires_at = crate::clock::rfc3339_offset(crate::clock::add(
+        crate::clock::now(),
+        std::time::Duration::from_secs(ttl_secs),
+    ));
     let blob = SessionBlob {
         session_id: session_id.clone(),
         expires_at: expires_at.clone(),

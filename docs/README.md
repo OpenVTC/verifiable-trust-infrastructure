@@ -334,6 +334,12 @@ area they cover:
   qualifiers.
 - **[ACL scope semantics](05-design-notes/acl-scope-semantics.md)** —
   the *act* vs *confer* axis on an ACL entry.
+- **[When a writer departs](05-design-notes/acl-writer-departure.md)** —
+  transferring or suspending what a revoked, lapsed or withdrawn
+  administrator wrote (VTI-ACL-074 – 079).
+- **[When a writer departs, at a community](05-design-notes/vtc-writer-departure.md)** —
+  the same for the VTC's entries, appointments and group bindings
+  (VTI-VTC-055).
 - **[Retry and idempotency](05-design-notes/retry-and-idempotency.md)** —
   which layer owns retry, and the `idempotencyKey` contract.
 - **[vta-service decomposition](05-design-notes/vta-service-decomposition.md)** —
@@ -493,6 +499,16 @@ Others:
 - **[Trigger links](05-design-notes/trigger-link-design.md)** —
   why a trigger link is an `https` URL with its parameters in the fragment,
   not a DIDComm out-of-band or VCALM interaction URL.
+- **[OIDC provider (proposal)](05-design-notes/oidc-provider.md)** —
+  a proposed optional sidecar that lets an existing web app offer wallet
+  sign-in (`auth/oob`) by configuration, as an OpenID Connect provider whose
+  ID tokens are signed ES256 or EdDSA with keys the VTA mints (no RS256, so
+  apps must be able to set the algorithm); with its step-by-step
+  [plan](05-design-notes/oidc-provider-plan.md), the
+  [assumptions made while building it](05-design-notes/oidc-provider-assumptions.md), the design for
+  [admission from VTC membership](05-design-notes/oidc-provider-vtc-admission.md), and the breakdown for
+  [naming the app in the wallet](05-design-notes/oidc-provider-app-naming.md), and the
+  [task 1e lab run](05-design-notes/oidc-provider-lab-results.md) (what ran against a real VTA and a real `serve`, and what did not). The [independent test review](05-design-notes/oidc-provider-test-review.md) holds the coverage numbers, the rule to test matrix and the mutations tried.
 
 ### Part VI — Host services
 

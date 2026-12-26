@@ -26,7 +26,9 @@
 //! Each records its event once, best effort (HCP 6.2.3): a notice is never
 //! held up, or answered differently, for want of an audit row.
 
-use chrono::{DateTime, Duration, Utc};
+use std::time::SystemTime;
+
+use crate::clock;
 
 use crate::ctx::HcpCtx;
 use crate::error::HcpError;
@@ -35,14 +37,10 @@ use crate::model::{DeliveryEvidence, GrantRecord, NoticeId, NoticeRecord, Notice
 use crate::policy::{NOTICE_GIVE_UP_AFTER, NOTICE_REQUEUE_AFTER};
 use crate::provider::{NoticeAnswer, NoticePlan};
 
-fn give_up_after() -> Duration {
-    Duration::from_std(NOTICE_GIVE_UP_AFTER).unwrap_or(Duration::hours(24))
-}
-
 /// When a notice first sent at `first_attempt_at` is abandoned unanswered.
 #[must_use]
-pub fn gives_up_at(first_attempt_at: DateTime<Utc>) -> DateTime<Utc> {
-    first_attempt_at + give_up_after()
+pub fn gives_up_at(first_attempt_at: SystemTime) -> SystemTime {
+    clock::add(first_attempt_at, NOTICE_GIVE_UP_AFTER)
 }
 
 /// The notice a revocation of `grant` owes, recorded `Pending`, or `None`
@@ -83,10 +81,6 @@ fn plan_of(record: NoticeRecord) -> NoticePlan {
     }
 }
 
-fn requeue_after() -> Duration {
-    Duration::from_std(NOTICE_REQUEUE_AFTER).unwrap_or(Duration::minutes(1))
-}
-
 /// Every notice still owed at `now` that no push carries (`in_flight` is
 /// false for it), so the spine queues it again: pending, inside its 24 hours,
 /// and planned at least [`NOTICE_REQUEUE_AFTER`] ago, so a revoke's own first
@@ -94,7 +88,7 @@ fn requeue_after() -> Duration {
 /// is still 24 hours from the first attempt.
 pub async fn unsent(
     stores: &crate::HcpStores,
-    now: DateTime<Utc>,
+    now: SystemTime,
     in_flight: impl Fn(&NoticeId) -> bool,
 ) -> Result<Vec<NoticePlan>, HcpError> {
     Ok(stores
@@ -104,7 +98,7 @@ pub async fn unsent(
         .filter(|n| {
             matches!(n.state, NoticeState::Pending { .. })
                 && now < gives_up_at(n.first_attempt_at)
-                && now >= n.first_attempt_at + requeue_after()
+                && now >= clock::add(n.first_attempt_at, NOTICE_REQUEUE_AFTER)
                 && !in_flight(&n.notice_id)
         })
         .map(plan_of)
@@ -116,7 +110,7 @@ pub async fn unsent(
 pub async fn still_owed(
     stores: &crate::HcpStores,
     notice: &NoticeId,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, HcpError> {
     Ok(stores.notice(notice).await?.is_some_and(|n| {
         matches!(n.state, NoticeState::Pending { .. }) && now < gives_up_at(n.first_attempt_at)
@@ -137,7 +131,7 @@ fn contended(notice: &NoticeId) -> HcpError {
 pub async fn attempted(
     stores: &crate::HcpStores,
     notice: &NoticeId,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<(), HcpError> {
     for _ in 0..CAS_ATTEMPTS {
         let Some(read) = stores.notice_for_update(notice).await? else {
@@ -271,7 +265,7 @@ pub const NOTICES_ABANDONED_METRIC: &str = "hcp_notices_abandoned_total";
 fn alert_abandoned(
     record: &NoticeRecord,
     attempts: u32,
-    last_use_until: Option<DateTime<Utc>>,
+    last_use_until: Option<SystemTime>,
     cause: EndCause,
 ) {
     tracing::warn!(
@@ -281,7 +275,7 @@ fn alert_abandoned(
         grant = %record.grant_id,
         client = %record.client,
         attempts,
-        last_use_until = last_use_until.map(|t| t.to_rfc3339()).as_deref().unwrap_or("none"),
+        last_use_until = last_use_until.map(clock::rfc3339_offset).as_deref().unwrap_or("none"),
         "hcp revocation notice abandoned: the revoked grant's client was not told (HCP 6.2.4)"
     );
     metrics::counter!(NOTICES_ABANDONED_METRIC, "cause" => cause.as_str()).increment(1);

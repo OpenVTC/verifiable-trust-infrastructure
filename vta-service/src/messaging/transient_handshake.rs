@@ -320,8 +320,7 @@ async fn ping_self(
     .created_time(now)
     .expires_time(now + timeout.as_secs())
     .finalize();
-    let (packed, _) = atm
-        .pack_encrypted(&ping, vta_did, Some(vta_did), Some(vta_did))
+    let packed = vti_common::didcomm_pack::pack_authcrypt(atm, &ping, vta_did, vta_did)
         .await
         .map_err(|e| ping_fail(format!("pack trust-ping: {e}")))?;
 
@@ -382,8 +381,7 @@ fn spawn_ping_answerer(
                     .to(to.clone())
                     .thid(msg.id.clone())
                     .finalize();
-                    if let Ok((packed, _)) = atm
-                        .pack_encrypted(&pong, &to, Some(&vta_did), Some(&vta_did))
+                    if let Ok(packed) = vti_common::didcomm_pack::pack_authcrypt(&atm, &pong, &to, &vta_did)
                         .await
                         && let Err(e) = service
                             .send(&to, packed.into_bytes(), Delivery::BestEffort)

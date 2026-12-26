@@ -7,6 +7,7 @@
 //! (`acl.grants.review`, `boardGrants`), and its withdrawal are
 //! [`crate::acl::appointment`]'s, shared with group managers.
 
+use crate::clock;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use vti_common::error::AppError;
@@ -89,7 +90,7 @@ pub async fn sweep(state: &AppState) -> Result<usize, AppError> {
             state,
             &granter,
             &items,
-            swept.deadline.timestamp().max(0) as u64,
+            clock::unix_secs(swept.deadline).max(0) as u64,
         )
         .await
         {

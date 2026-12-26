@@ -396,25 +396,17 @@ mod tests {
     /// back to the same instants and re-serialize byte for byte.
     #[test]
     fn rows_written_with_chrono_round_trip() {
-        let opened: chrono::DateTime<chrono::Utc> = "2026-12-13T05:00:00.123456Z".parse().unwrap();
-        let expires: chrono::DateTime<chrono::Utc> = "2026-12-13T05:10:00Z".parse().unwrap();
-        let session = format!(
-            r#"{{"identityDid":"did:example:w","sessionId":"urn:uuid:1","openerDid":"did:example:a","parties":["did:example:a","did:example:b"],"challenge":"c","domain":"did:example:w","document":"{{}}","openedAt":{},"expiresAt":{},"failedSubmits":0,"inconclusiveSubmits":1}}"#,
-            serde_json::to_string(&opened).unwrap(),
-            serde_json::to_string(&expires).unwrap(),
-        );
-        let row: SessionRecord = serde_json::from_str(&session).unwrap();
-        assert_eq!(row.opened_at, std::time::SystemTime::from(opened));
-        assert_eq!(row.expires_at, std::time::SystemTime::from(expires));
+        // Exactly the text chrono's serde wrote for these instants.
+        let session = r#"{"identityDid":"did:example:w","sessionId":"urn:uuid:1","openerDid":"did:example:a","parties":["did:example:a","did:example:b"],"challenge":"c","domain":"did:example:w","document":"{}","openedAt":"2026-12-13T05:00:00.123456Z","expiresAt":"2026-12-13T05:10:00Z","failedSubmits":0,"inconclusiveSubmits":1}"#;
+        let row: SessionRecord = serde_json::from_str(session).unwrap();
+        let at = |s: &str| affinidi_time::parse_rfc3339(s).unwrap();
+        assert_eq!(row.opened_at, at("2026-12-13T05:00:00.123456Z"));
+        assert_eq!(row.expires_at, at("2026-12-13T05:10:00Z"));
         assert_eq!(serde_json::to_string(&row).unwrap(), session);
 
-        let issued: chrono::DateTime<chrono::Utc> = "2026-12-13T05:00:01.5Z".parse().unwrap();
-        let attestation = format!(
-            r#"{{"vwcId":"urn:uuid:2","vwcDigestMultibase":"z","submitterDid":"did:example:a","sessionId":"urn:uuid:1","identityDid":"did:example:w","issuedAt":{}}}"#,
-            serde_json::to_string(&issued).unwrap(),
-        );
-        let row: AttestationRecord = serde_json::from_str(&attestation).unwrap();
-        assert_eq!(row.issued_at, std::time::SystemTime::from(issued));
+        let attestation = r#"{"vwcId":"urn:uuid:2","vwcDigestMultibase":"z","submitterDid":"did:example:a","sessionId":"urn:uuid:1","identityDid":"did:example:w","issuedAt":"2026-12-13T05:00:01.500Z"}"#;
+        let row: AttestationRecord = serde_json::from_str(attestation).unwrap();
+        assert_eq!(row.issued_at, at("2026-12-13T05:00:01.5Z"));
         assert_eq!(serde_json::to_string(&row).unwrap(), attestation);
     }
 }

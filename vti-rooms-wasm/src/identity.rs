@@ -217,10 +217,10 @@ impl MemberIdentity {
                 dtg_credentials::IssuerScope::Directed,
                 self.did.clone(),
                 vec![action.to_string()],
-                now.into(),
+                now,
                 // Required since 0.7, and rightly: a presentation that does not expire is a
                 // standing grant, which is the one thing a presentation exists not to be.
-                expires.into(),
+                expires,
                 None,
             )
             .map_err(|e| {

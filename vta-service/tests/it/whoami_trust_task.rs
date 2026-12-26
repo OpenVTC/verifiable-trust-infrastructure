@@ -72,7 +72,7 @@ async fn whoami_reports_live_session_acr_not_stale_token() {
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": "urn:uuid:whoami-itest-1",
         "type": "https://trusttasks.org/spec/auth/whoami/0.1",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": {},
@@ -190,7 +190,7 @@ async fn whoami_reports_effective_capabilities_including_an_additive_grant() {
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": "urn:uuid:whoami-caps-1",
         "type": "https://trusttasks.org/spec/auth/whoami/0.1",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": {},
@@ -282,7 +282,7 @@ async fn whoami_does_not_invent_a_capability_nobody_granted() {
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": "urn:uuid:whoami-caps-2",
         "type": "https://trusttasks.org/spec/auth/whoami/0.1",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": {},
@@ -316,7 +316,7 @@ async fn whoami_without_bearer_is_unauthorized() {
     let doc = json!({
         "id": "urn:uuid:whoami-itest-2",
         "type": "https://trusttasks.org/spec/auth/whoami/0.1",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": "did:key:z6MkAnon",
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": {},

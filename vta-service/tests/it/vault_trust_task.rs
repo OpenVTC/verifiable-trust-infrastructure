@@ -49,7 +49,7 @@ fn unsigned_envelope() -> Value {
         "type": "https://trusttasks.org/spec/acl/list/0.1",
         "issuer": "did:key:zTestIssuer",
         "recipient": "did:key:zTestRecipient",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {}
     })
 }
@@ -131,7 +131,7 @@ async fn post_vault(
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("tt-{}", uuid::Uuid::new_v4()),
         "type": uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": holder_did(),
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": payload,

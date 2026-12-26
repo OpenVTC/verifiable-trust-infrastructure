@@ -521,6 +521,7 @@ mod members_admin_tests {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )
@@ -750,6 +751,7 @@ mod members_admin_tests {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )
@@ -1186,16 +1188,12 @@ mod members_admin_tests {
             String::from_utf8_lossy(&out.body)
         );
 
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
         let again = fix
             .vtc
             .state
             .accepted_ids()
-            .claim(
-                &doc,
-                retain_until(&doc, now).map(std::time::SystemTime::from),
-                now.into(),
-            )
+            .claim(&doc, retain_until(&doc, now), now)
             .await
             .expect("the record is readable");
         assert!(

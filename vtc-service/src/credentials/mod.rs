@@ -60,6 +60,7 @@ pub mod ingress;
 pub mod invitation;
 pub mod invitation_registry;
 pub mod invitation_verify;
+pub mod issuer;
 pub mod lifecycle;
 pub mod present_challenge;
 pub(crate) mod proof_set;
@@ -77,8 +78,10 @@ pub use exchange::{
     credential_offer, issue_on_request, make_offer, redeem, verify_oid4vci_proof,
     verify_presentation, verify_presentation_entry, verify_vp_token, verify_vp_token_with_anchors,
 };
+pub use issuer::{IssuanceContext, Issuer};
 pub use signer::{DerivationRoot, LocalSigner};
 pub use statement::{StatementParams, build_statement};
+use std::time::Duration;
 pub use vac::{RoleVacParams, build_role_vac};
 pub use vmc::{CredentialStatusRef, VmcParams, build_vmc};
 
@@ -87,4 +90,4 @@ pub use vmc::{CredentialStatusRef, VmcParams, build_vmc};
 /// enough that a leaked credential expires in a useful window,
 /// long enough that legitimate verifiers don't trip over expiry
 /// on a casual cadence. Operators tighten via configuration.
-pub const DEFAULT_VMC_VALIDITY: chrono::Duration = chrono::Duration::days(30);
+pub const DEFAULT_VMC_VALIDITY: Duration = Duration::from_secs(2592000);

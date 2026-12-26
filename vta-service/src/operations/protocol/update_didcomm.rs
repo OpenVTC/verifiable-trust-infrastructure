@@ -22,10 +22,9 @@
 //!    rollbacks (`audit_kind` field).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use chrono::Utc;
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -90,7 +89,7 @@ pub struct UpdateDidcommResult {
     pub prior_mediator_did: String,
     pub active_mediator_did: String,
     pub active_mediator_endpoint: String,
-    pub drains_until: chrono::DateTime<chrono::Utc>,
+    pub drains_until: SystemTime,
     /// The VTA's own DID. See [`super::enable_rest::EnableRestResult`].
     pub vta_did: String,
     /// True when the VTA's DID is self-hosted.
@@ -295,9 +294,13 @@ pub async fn update_didcomm(
         }
     }
 
-    let deadline = Utc::now()
-        + chrono::Duration::from_std(params.drain_ttl).map_err(|e| {
-            UpdateDidcommError::ConfigPersistence(format!("drain TTL out of range: {e}"))
+    let deadline = crate::clock::now()
+        .checked_add(params.drain_ttl)
+        .ok_or_else(|| {
+            UpdateDidcommError::ConfigPersistence(format!(
+                "drain TTL out of range: {:?}",
+                params.drain_ttl
+            ))
         })?;
     let prior_endpoint = best_effort_endpoint(deps.did_resolver, &prior_mediator).await;
     deps.registry
@@ -782,7 +785,7 @@ mod tests {
                 &env.drains_ks,
                 "did:m:B",
                 "wss://B".into(),
-                Utc::now() + chrono::Duration::seconds(3600),
+                crate::clock::now() + std::time::Duration::from_secs(3600),
             )
             .await
             .unwrap();

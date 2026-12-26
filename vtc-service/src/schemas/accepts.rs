@@ -42,9 +42,9 @@
 //! `schemas:<type-uri>`).
 
 use affinidi_openid4vp::DcqlQuery;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_sdk::protocols::vetting::{CheckShape, VettingRequirements};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -170,7 +170,9 @@ pub struct AcceptsCriterion {
     /// docs.
     #[serde(default)]
     pub position: u64,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     /// Admin DID that registered the criterion (audit correlation).
     pub created_by_did: String,
 }
@@ -188,7 +190,7 @@ impl AcceptsCriterion {
             vetting: None,
             hidden_vetting: None,
             position: 0,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: by.into(),
         }
     }
@@ -200,7 +202,7 @@ impl AcceptsCriterion {
         let mut out = json!({
             "id": self.id,
             "admission": self.admission.as_str(),
-            "createdAt": self.created_at,
+            "createdAt": crate::clock::rfc3339(self.created_at),
             "createdByDid": self.created_by_did,
         });
         let map = out.as_object_mut().expect("object literal");
@@ -454,14 +456,15 @@ pub struct SupersededVersion {
     /// The criterion as it stood.
     pub criterion: AcceptsCriterion,
     /// When it stopped being the current version.
-    pub superseded_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub superseded_at: SystemTime,
 }
 
 impl SupersededVersion {
     /// Whether a submission citing this version is still decided under it:
     /// only within the `requirementsGrace` that version declared. No grace
     /// declared, none applies.
-    pub fn within_grace(&self, now: DateTime<Utc>) -> bool {
+    pub fn within_grace(&self, now: SystemTime) -> bool {
         self.criterion
             .vetting
             .as_ref()
@@ -494,7 +497,7 @@ async fn supersede(
             format!("{VERSION_PREFIX}{digest}"),
             &SupersededVersion {
                 criterion: old,
-                superseded_at: Utc::now(),
+                superseded_at: SystemTime::now(),
             },
         )
         .await
@@ -621,7 +624,10 @@ pub async fn seed_default_criteria(
         }
     }
     schemas_ks
-        .insert(SEEDED_KEY, &json!({ "seededAt": Utc::now() }))
+        .insert(
+            SEEDED_KEY,
+            &json!({ "seededAt": crate::clock::rfc3339(SystemTime::now()) }),
+        )
         .await?;
     Ok(stored)
 }
@@ -630,7 +636,7 @@ pub async fn seed_default_criteria(
 mod tests {
     use super::super::{SchemaEntry, SchemaKind, store_schema};
     use super::*;
-    use chrono::Utc;
+    use crate::clock;
     use serde_json::json;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -657,7 +663,7 @@ mod tests {
                 credential_schema: None,
                 kind: SchemaKind::Accepts,
                 description: None,
-                created_at: Utc::now(),
+                created_at: SystemTime::now(),
                 created_by_did: "did:key:zAdmin".into(),
             },
         )
@@ -970,8 +976,8 @@ mod tests {
                 .map(|v| u64::from(v.min_statements)),
             Some(2)
         );
-        assert!(kept.within_grace(Utc::now()));
-        assert!(!kept.within_grace(Utc::now() + chrono::Duration::days(15)));
+        assert!(kept.within_grace(SystemTime::now()));
+        assert!(!kept.within_grace(SystemTime::now() + clock::days(15)));
     }
 
     #[tokio::test]
@@ -988,7 +994,7 @@ mod tests {
             .digest;
         delete_accepts(&ks, "open").await.unwrap();
         let kept = superseded_version(&ks, &digest).await.unwrap().unwrap();
-        assert!(!kept.within_grace(Utc::now()));
+        assert!(!kept.within_grace(SystemTime::now()));
     }
 
     #[tokio::test]

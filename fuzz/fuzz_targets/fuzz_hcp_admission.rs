@@ -53,7 +53,7 @@ fuzz_target!(|data: &[u8]| {
             let Ok(parsed) = serde_json::from_value::<grants_request::Payload>(payload) else {
                 return;
             };
-            let now = chrono::Utc::now();
+            let now = std::time::SystemTime::now();
             let hold = HoldRecord {
                 key: HoldKey {
                     thread_id: text("threadId"),

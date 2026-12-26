@@ -118,7 +118,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::DateTime;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -378,9 +377,7 @@ fn base_disclosure() -> Value {
 /// with one relay decision.
 fn sample_received_notification() -> serde_json::Value {
     use crate::notifications::inbox::{ReceivedNotification, RelayDecision, Selection};
-    let at = DateTime::parse_from_rfc3339("2027-03-01T09:00:02Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let at = vti_rooms::clock::parse_rfc3339("2027-03-01T09:00:02Z").unwrap();
     let rec = ReceivedNotification {
         record_id: "rn-4Tq8Zr2Lw9Ks6Pm1".into(),
         originator: "did:web:community.example".into(),
@@ -425,9 +422,7 @@ fn sample_received_notification() -> serde_json::Value {
 /// `vtc/_shared/0.7` `NetworkMembership` — with its admins group registered.
 fn sample_network_membership() -> serde_json::Value {
     use crate::networks::{Membership, RegisteredGroup, State};
-    let at = DateTime::parse_from_rfc3339("2026-11-03T10:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let at = vti_rooms::clock::parse_rfc3339("2026-11-03T10:00:00Z").unwrap();
     let cred = |issuer: &str, subject: &str| {
         json!({
             "type": ["VerifiableCredential", "DTGCredential", "StatementCredential"],
@@ -468,9 +463,7 @@ fn sample_binding() -> crate::groups::bindings::Binding {
         group_id: "grp_W5k2N8xRb3Qz7TpLAAAAAA".into(),
         binding: json!({ "kind": "room", "roomId": "did:key:z6MkRoom", "actions": ["read"], "validFor": "P30D" }),
         state: "active".into(),
-        created_at: chrono::DateTime::parse_from_rfc3339("2026-10-20T09:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc),
+        created_at: vti_rooms::clock::parse_rfc3339("2026-10-20T09:00:00Z").unwrap(),
         created_by: "did:example:administrator".into(),
         reason: "The working group's room.".into(),
         delegated_by: None,
@@ -483,9 +476,9 @@ fn admin_note() -> crate::directory::notes::Note {
         note_id: "note_Q2xhcmFRMmxoY21GUk1t".into(),
         entry_id: DIRECTORY_ENTRY.into(),
         author: "did:example:administrator".into(),
-        created_at: "2026-10-19T09:00:00Z".parse().unwrap(),
+        created_at: affinidi_time::parse_rfc3339("2026-10-19T09:00:00Z").unwrap(),
         text: Some("Spoke at the June meetup.".into()),
-        follow_up: Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()),
+        follow_up: Some(jiff::civil::date(2026, 11, 1)),
         redacts: None,
         redacted_by: None,
     }
@@ -567,7 +560,7 @@ fn directory_card() -> Value {
         DID,
         &crate::directory::model::Settings::default(),
         Some("Carol"),
-        chrono::Utc::now(),
+        std::time::SystemTime::now(),
     );
     c.entry_id = DIRECTORY_ENTRY.into();
     c.visibility.insert(
@@ -872,6 +865,7 @@ fn role_set_entry() -> crate::acl::VtcAclEntry {
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     }
 }
@@ -912,7 +906,7 @@ fn community_profile() -> Value {
     p.contact_email = Some("ops@community.example".into());
     p.language = "en".into();
     p.relationship_identifier_default = "pairwise".into();
-    p.created_at = TS.parse().expect("fixture timestamp");
+    p.created_at = affinidi_time::parse_rfc3339(TS).expect("fixture timestamp");
     p.extensions = json!({ "tier": "gold" });
     serde_json::to_value(p).expect("CommunityProfile serialises")
 }
@@ -1005,7 +999,7 @@ fn endorsement() -> Value {
     serde_json::to_value(endorsement_row(
         crate::endorsements::ops::CredentialReference {
             credential_id: VEC_ID.into(),
-            issued_at: Some(TS.parse().expect("fixture timestamp")),
+            issued_at: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
             expires_at: None,
         },
     ))
@@ -1065,7 +1059,7 @@ fn schema_entry() -> Value {
         credential_schema: Some(json!({ "type": "object" })),
         kind: crate::schemas::SchemaKind::Accepts,
         description: Some("Membership evidence".into()),
-        created_at: TS.parse().expect("fixture timestamp"),
+        created_at: affinidi_time::parse_rfc3339(TS).expect("fixture timestamp"),
         created_by_did: OTHER_DID.into(),
     })
 }
@@ -1091,7 +1085,7 @@ fn accepts_criterion() -> Value {
     c.query = Some(dcql_query());
     c.credential_issuers = Some(crate::schemas::accepts::CredentialIssuers::Recognised);
     c.description = Some("A membership credential".into());
-    c.created_at = TS.parse().expect("fixture timestamp");
+    c.created_at = affinidi_time::parse_rfc3339(TS).expect("fixture timestamp");
     c.to_wire()
 }
 
@@ -1756,6 +1750,90 @@ fn table() -> Vec<Conformance> {
                 "changedAt": "2026-11-03T10:00:00Z", "changedBy": "did:key:z6MkAdmin",
             })) })
         ),
+        // ─── removal under the community's stated minimum (VTI-APV-025) ───
+        checked!(
+            s::rooms::community::list::v0_5::Payload,
+            s::rooms::community::list::v0_5::Response,
+            json!({ "limit": 10, "states": ["removalScheduled"] }),
+            json!({ "items": [sample_community_room_v3(json!({
+                "state": "removalScheduled", "access": "noAccess",
+                "changedAt": "2026-11-02T10:00:02Z", "changedBy": "did:key:z6MkAdmin",
+                "purgeAt": "2026-11-09T10:00:02Z",
+                "removal": {
+                    "requestedAt": "2026-11-02T10:00:02Z", "requestedBy": "did:key:z6MkAdmin",
+                    "minimumGraceDays": 7, "minimumPurgeAt": "2026-11-09T10:00:02Z",
+                    "expediteActionId": "act-3f2a9c41d0b74e2a9c6f1b8e5d3a7c20", "requestedPurgeAt": "2026-11-02T10:00:02Z",
+                    "noticeActionId": "act-9e1b77c2a4f04d1e8b3c6a9f2d5e7b10",
+                },
+            }))] })
+        ),
+        checked!(
+            s::rooms::community::get::v0_7::Payload,
+            s::rooms::community::get::v0_7::Response,
+            json!({ "roomId": "did:key:z6MkRoom" }),
+            json!({
+                "room": sample_community_room_v3(json!({
+                    "state": "removed", "changedAt": "2026-11-02T10:00:02Z",
+                    "changedBy": "did:key:z6MkAdmin", "purgeAt": "2026-11-02T10:00:02Z",
+                    "removedAt": "2026-11-02T10:01:00Z",
+                    "removal": {
+                        "requestedAt": "2026-11-02T09:00:00Z", "requestedBy": "did:key:z6MkAdmin",
+                        "minimumGraceDays": 7, "minimumPurgeAt": "2026-11-09T09:00:00Z",
+                        "expedited": true, "expeditedUnder": "agreement",
+                    },
+                    "retirement": { "state": "refused", "attempts": 1,
+                        "nextAttemptAt": "2026-11-03T10:01:00Z",
+                        "lastError": "the community's VTA refused: noAuthority",
+                        "refusal": { "code": "noAuthority", "message": "the authority lapsed" } },
+                })),
+                "signalDelay": "randomised",
+            })
+        ),
+        checked!(
+            s::rooms::community::remove::v0_2::Payload,
+            s::rooms::community::remove::v0_2::Response,
+            json!({ "roomId": "did:key:z6MkRoom", "graceDays": 0, "reason": "unlawful content" }),
+            json!({ "room": sample_community_room_v3(json!({
+                "state": "purging", "changedAt": "2026-11-02T10:00:02Z",
+                "changedBy": "did:key:z6MkAdmin", "purgeAt": "2026-11-02T10:00:02Z",
+                "purge": { "attempts": 0 },
+                "removal": {
+                    "requestedAt": "2026-11-02T10:00:02Z", "requestedBy": "did:key:z6MkAdmin",
+                    "minimumGraceDays": 0, "minimumPurgeAt": "2026-11-02T10:00:02Z",
+                },
+                "retirement": { "state": "retired", "retiredAt": "2026-11-02T10:00:03Z",
+                    "deactivated": true, "published": true },
+            })) })
+        ),
+        checked!(
+            s::rooms::community::removal::cancel::v0_2::Payload,
+            s::rooms::community::removal::cancel::v0_2::Response,
+            json!({ "roomId": "did:key:z6MkRoom", "reason": "removed by mistake" }),
+            json!({ "room": sample_community_room_v3(json!({
+                "state": "archived", "access": "noAccess",
+                "changedAt": "2026-11-03T10:00:00Z", "changedBy": "did:key:z6MkAdmin",
+            })) })
+        ),
+        checked!(
+            s::rooms::community::removal::settings::show::v0_1::Payload,
+            s::rooms::community::removal::settings::show::v0_1::Response,
+            json!({}),
+            json!({
+                "settings": { "minimumGraceDays": 7, "defaultGraceDays": 30,
+                    "pendingMinimum": { "minimumGraceDays": 0,
+                        "effectiveAt": "2026-11-09T10:00:00Z",
+                        "requestedBy": "did:key:z6MkAdmin" },
+                    "updatedAt": "2026-11-02T10:00:00Z", "updatedBy": "did:key:z6MkAdmin" },
+                "singleAdministratorMode": true,
+            })
+        ),
+        checked!(
+            s::rooms::community::removal::settings::update::v0_1::Payload,
+            s::rooms::community::removal::settings::update::v0_1::Response,
+            json!({ "minimumGraceDays": 14, "defaultGraceDays": 30, "reason": "more care" }),
+            json!({ "settings": { "minimumGraceDays": 14, "defaultGraceDays": 30,
+                "updatedAt": "2026-11-02T10:00:00Z", "updatedBy": "did:key:z6MkAdmin" } })
+        ),
         checked!(
             s::rooms::community::members::list::v0_2::Payload,
             s::rooms::community::members::list::v0_2::Response,
@@ -2335,8 +2413,8 @@ fn table() -> Vec<Conformance> {
             serde_json::to_value(crate::endorsements::ops::IssueResponse {
                 endorsement: endorsement_row(crate::endorsements::ops::CredentialReference {
                     credential_id: VEC_ID.into(),
-                    issued_at: Some(TS.parse().expect("fixture timestamp")),
-                    expires_at: Some(TS.parse().expect("fixture timestamp")),
+                    issued_at: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
+                    expires_at: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
                 }),
                 credential: credential(),
             })
@@ -2652,9 +2730,7 @@ fn table() -> Vec<Conformance> {
                 code: Some(jr::ADMIN_REJECT_CODE.into()),
                 reason: Some("insufficient evidence".into()),
                 decided_at: Some(
-                    std::time::SystemTime::from(chrono::DateTime::parse_from_rfc3339(TS)
-                        .expect("fixture ts")
-                        .with_timezone(&chrono::Utc)),
+                    vti_rooms::clock::parse_rfc3339(TS).expect("fixture ts"),
                 ),
                 credentials_delivered: None,
                 credential_resend: None,
@@ -3091,8 +3167,7 @@ fn table() -> Vec<Conformance> {
                     path: "index.html".into(),
                     size: 2048,
                     etag: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
-                    updated_at: DateTime::from_timestamp(1_755_946_800, 0)
-                        .expect("fixture timestamp"),
+                    updated_at: crate::clock::from_unix_secs(1_755_946_800).expect("fixture timestamp"),
                 }],
                 next_cursor: Some("styles/main.css".into()),
             })
@@ -3114,7 +3189,7 @@ fn table() -> Vec<Conformance> {
                 generations: vec![crate::website::ops::generations::GenerationRow {
                     generation: "1".into(),
                     current: false,
-                    deployed_at: TS.parse().expect("fixture timestamp"),
+                    deployed_at: affinidi_time::parse_rfc3339(TS).expect("fixture timestamp"),
                     size_bytes: 1_048_576,
                 }],
             })
@@ -3248,7 +3323,7 @@ fn table() -> Vec<Conformance> {
                             }))
                             .expect("vetting requirements"),
                         ),
-                        created_at: chrono::Utc::now(),
+                        created_at: std::time::SystemTime::now(),
                         created_by_did: DID.into(),
                     }],
                     Some(
@@ -4423,7 +4498,7 @@ fn table() -> Vec<Conformance> {
                 s::vetting::revoke_statement::v0_1::Response::try_from(
                     s::vetting::revoke_statement::v0_1::Response::builder()
                         .recorded_at(
-                            vta_sdk::tt_time::stamp(TS.parse::<DateTime<chrono::Utc>>().unwrap()),
+                            vta_sdk::tt_time::stamp(affinidi_time::parse_rfc3339(TS).unwrap()),
                         ),
                 )
                 .expect("revoke-statement response")
@@ -4439,12 +4514,10 @@ fn table() -> Vec<Conformance> {
                         .endorsement_id(REQUEST_ID)
                         .credential_id(format!("urn:uuid:{REQUEST_ID}"))
                         .valid_from(vta_sdk::tt_time::stamp(
-                            TS.parse::<DateTime<chrono::Utc>>().unwrap()
+                            affinidi_time::parse_rfc3339(TS).unwrap()
                         ))
                         .valid_until(vta_sdk::tt_time::stamp(
-                            "2027-08-23T00:00:00Z"
-                                .parse::<DateTime<chrono::Utc>>()
-                                .unwrap()
+                            affinidi_time::parse_rfc3339("2027-08-23T00:00:00Z").unwrap()
                         )),
                 )
                 .expect("grant response")
@@ -4467,7 +4540,7 @@ fn table() -> Vec<Conformance> {
                 s::vetting::vetters::profile::v0_1::Response::try_from(
                     s::vetting::vetters::profile::v0_1::Response::builder()
                         .listed(true)
-                        .updated_at(vta_sdk::tt_time::stamp(TS.parse::<DateTime<chrono::Utc>>().unwrap())),
+                        .updated_at(vta_sdk::tt_time::stamp(affinidi_time::parse_rfc3339(TS).unwrap())),
                 )
                 .expect("profile response")
             )
@@ -4491,7 +4564,7 @@ fn table() -> Vec<Conformance> {
                             .expect("grant id")
                         ))
                         .valid_until(Some(vta_sdk::tt_time::stamp(
-                            TS.parse::<DateTime<chrono::Utc>>().unwrap(),
+                            affinidi_time::parse_rfc3339(TS).unwrap(),
                         )))
                         .listed(Some(true)),
                 )
@@ -4540,7 +4613,7 @@ fn table() -> Vec<Conformance> {
                 s::vetting::vetters::resend::v0_2::Response::try_from(
                     s::vetting::vetters::resend::v0_2::Response::builder()
                         .credential_id(format!("urn:uuid:{REQUEST_ID}"))
-                        .valid_until(vta_sdk::tt_time::stamp(TS.parse::<DateTime<chrono::Utc>>().unwrap())),
+                        .valid_until(vta_sdk::tt_time::stamp(affinidi_time::parse_rfc3339(TS).unwrap())),
                 )
                 .expect("resend response")
             )
@@ -4657,7 +4730,7 @@ fn table() -> Vec<Conformance> {
                     kind: crate::schemas::SchemaKind::Accepts,
                     description: Some("Membership evidence".into()),
                     has_credential_schema: true,
-                    created_at: TS.parse().expect("fixture timestamp"),
+                    created_at: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                     created_by_did: OTHER_DID.into(),
                 })],
                 "nextCursor": "o1",
@@ -4750,7 +4823,7 @@ fn table() -> Vec<Conformance> {
                     statement_id: VEC_ID.into(),
                     statement_digest_multibase: "zQmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG".into(),
                     reason: Some("mistake".into()),
-                    recorded_at: TS.parse().expect("fixture timestamp"),
+                    recorded_at: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                     review_state: crate::vetting::ops::RevocationReviewState::NeedsReview,
                     affected_join_requests: vec![uuid()],
                     affected_members: vec![DID.into()],
@@ -4764,7 +4837,7 @@ fn table() -> Vec<Conformance> {
             to_v(crate::relationships::ops::LifecycleResponse {
                 id: uuid(),
                 state: crate::relationships::InForce::Suspended {
-                    since: TS.parse().expect("fixture timestamp"),
+                    since: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                 },
             })
         ),
@@ -4809,7 +4882,7 @@ fn table() -> Vec<Conformance> {
                         invitation_required: false,
                         satisfied: true,
                         needs: vec![],
-                        recorded_at: TS.parse().expect("fixture timestamp"),
+                        recorded_at: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                     }),
                 })
             }
@@ -5069,6 +5142,18 @@ fn election_witnesses() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r#"{"manifest": {"electionId": "eng-offsite-2026", "community": "did:webvh:QmCommunity:community.example", "title": "Engineering offsite 2026", "questions": [{"key": "venue", "type": "choice", "text": "Where should we meet?", "options": [{"key": "lisbon"}, {"key": "berlin"}], "minSelections": 1, "maxSelections": 1, "optional": true}], "secrecy": "open", "roll": {"rule": "credential", "memberOf": "did:webvh:QmGroupEng:community.example:groups:g7"}, "registrationOpensAt": "2026-11-01T00:00:00Z", "votingOpensAt": "2026-11-08T00:00:00Z", "votingClosesAt": "2026-11-15T00:00:00Z", "revote": "replace", "board": {"visibility": "public", "auditors": ["did:web:audit.example"]}, "ballotBox": "did:web:ballots.example", "binding": false, "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "manifestDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR", "state": "registration", "parameters": {"suite": "ps-ddh-bls12381", "votingKey": "z3Xef1JY2x1s2vY6yKWfLu8Ap2vKuoZGwaQLZ2tjq8QkEZbGeZyaNgtznZ8B7N1yf14"}, "disclosure": {"ballotBox": "did:web:ballots.example", "ballotBoxOperator": "Ballots Example Ltd", "sameOperator": false, "boardVisibility": "public", "auditors": ["did:web:audit.example"], "revote": "replace", "coercionResistance": false, "rollCredential": {"memberOf": "did:webvh:QmGroupEng:community.example:groups:g7", "memberOfKind": "communityGroup", "memberOfName": "Engineering", "presenterDisclosed": true}}, "checkpoints": []}"#).unwrap()
         ),
         checked!(
+            s::elections::list::v0_6::Payload,
+            s::elections::list::v0_6::Response,
+            serde_json::from_str::<Value>(r#"{"state": "voting", "limit": 20}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"elections": [{"electionId": "eng-offsite-2026", "title": "Engineering offsite 2026", "state": "voting", "votingOpensAt": "2026-11-08T00:00:00Z", "votingClosesAt": "2026-11-15T00:00:00Z", "binding": false, "ticketHeld": false, "ballotBoxAttention": "unreachable"}]}"#).unwrap()
+        ),
+        checked!(
+            s::elections::show::v0_7::Payload,
+            s::elections::show::v0_7::Response,
+            serde_json::from_str::<Value>(r#"{"electionId": "eng-offsite-2026", "presentation": {"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiablePresentation"], "holder": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "nonce": "urn:uuid:9e0f1a2b-3c4d-45e6-8f70-8192a3b4c5d6", "domain": "did:webvh:QmCommunity:community.example", "verifiableCredential": [{"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiableCredential", "MembershipCredential"], "issuer": "did:webvh:QmGroupEng:community.example:groups:g7", "validFrom": "2026-10-25T00:00:00Z", "validUntil": "2026-11-24T00:00:00Z", "credentialSubject": {"id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}, "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "proofValue": "z5vExampleCredentialProof"}}], "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "proofPurpose": "authentication", "proofValue": "z2pExamplePresentationProof"}}}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"manifest": {"electionId": "eng-offsite-2026", "community": "did:webvh:QmCommunity:community.example", "title": "Engineering offsite 2026", "questions": [{"key": "venue", "type": "choice", "text": "Where should we meet?", "options": [{"key": "lisbon"}, {"key": "berlin"}], "minSelections": 1, "maxSelections": 1, "optional": true}], "secrecy": "open", "roll": {"rule": "credential", "memberOf": "did:webvh:QmGroupEng:community.example:groups:g7"}, "registrationOpensAt": "2026-11-01T00:00:00Z", "votingOpensAt": "2026-11-08T00:00:00Z", "votingClosesAt": "2026-11-15T00:00:00Z", "revote": "replace", "board": {"visibility": "public", "auditors": ["did:web:audit.example"]}, "ballotBox": "did:web:ballots.example", "binding": false, "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "manifestDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR", "state": "registration", "parameters": {"suite": "ps-ddh-bls12381", "votingKey": "z3Xef1JY2x1s2vY6yKWfLu8Ap2vKuoZGwaQLZ2tjq8QkEZbGeZyaNgtznZ8B7N1yf14"}, "disclosure": {"ballotBox": "did:web:ballots.example", "ballotBoxOperator": "Ballots Example Ltd", "sameOperator": false, "boardVisibility": "public", "auditors": ["did:web:audit.example"], "revote": "replace", "coercionResistance": false, "rollCredential": {"memberOf": "did:webvh:QmGroupEng:community.example:groups:g7", "memberOfKind": "communityGroup", "memberOfName": "Engineering", "presenterDisclosed": true}}, "checkpoints": [], "ticketsIssued": 12, "ballotBox": {"lastAnsweredAt": "2026-11-08T06:00:02Z", "failingSince": "2026-11-08T12:00:00Z", "failures": 12, "lastError": "no answer within 30s", "attention": {"reason": "unreachable", "since": "2026-11-08T12:00:00Z"}}}"#).unwrap()
+        ),
+        checked!(
             s::elections::tickets::issue::v0_3::Payload,
             s::elections::tickets::issue::v0_3::Response,
             serde_json::from_str::<Value>(r#"{"electionId": "eng-offsite-2026", "manifestDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR", "request": {"label": "voter/eng-offsite-2026", "id": "z5jokfsiZx1sk1mJyQnBnR519B9mcQhw9a8LrF9VQdAjExwoLzcdVdZ2aXaH14a3mdF", "request": {"encoding": "z6P4jNSt4qHKYhSBGSWgr6VcQGMsjmfYGUBdYWNtS7xbpGsTuiY1PDfoce4yTApuqUm", "proof": "zSzFTCny3qaXpSHTsTE877ffQfSuF9T5zo53iuZkwx9NbLYSq3GeLZpRda286SBhqwJg"}}, "presentation": {"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiablePresentation"], "holder": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "nonce": "urn:uuid:9e0f1a2b-3c4d-45e6-8f70-8192a3b4c5d6", "domain": "did:webvh:QmCommunity:community.example", "verifiableCredential": [{"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiableCredential", "MembershipCredential"], "issuer": "did:webvh:QmGroupEng:community.example:groups:g7", "validFrom": "2026-10-25T00:00:00Z", "validUntil": "2026-11-24T00:00:00Z", "credentialSubject": {"id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}, "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "proofValue": "z5vExampleCredentialProof"}}], "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "proofPurpose": "authentication", "proofValue": "z2pExamplePresentationProof"}}}"#).unwrap(),
@@ -5232,7 +5317,7 @@ fn pcs_witnesses() -> Vec<Conformance> {
 
     const MB: &str = "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK";
     let date = |d: &str| {
-        crate::tt_dates::to_rfc3339_date(d.parse::<chrono::NaiveDate>().expect("fixture date"))
+        crate::tt_dates::to_rfc3339_date(d.parse::<vti_rooms::clock::Day>().expect("fixture date"))
             .expect("fixture date")
     };
     let window = || {
@@ -5342,7 +5427,7 @@ fn pcs_witnesses() -> Vec<Conformance> {
                 s::vetting::pcs_challenge::v0_1::Response::builder()
                     .challenge("0123456789abcdef0123456789abcdef")
                     .expires_at(vta_sdk::tt_time::stamp(
-                        TS.parse::<DateTime<chrono::Utc>>().unwrap()
+                        affinidi_time::parse_rfc3339(TS).unwrap()
                     ))
             ))
         ),
@@ -5566,12 +5651,8 @@ fn status_credential_delivery_speaks_its_published_schema() {
             decided_at: None,
             credentials_delivered: Some(resend == jr::CredentialResend::NotNeeded),
             credential_resend: Some(resend),
-            retry_after: ((resend == jr::CredentialResend::RateLimited).then(|| {
-                DateTime::parse_from_rfc3339(TS)
-                    .expect("fixture ts")
-                    .with_timezone(&chrono::Utc)
-            }))
-            .map(std::time::SystemTime::from),
+            retry_after: ((resend == jr::CredentialResend::RateLimited)
+                .then(|| vti_rooms::clock::parse_rfc3339(TS).expect("fixture ts"))),
         });
         parses::<R>(v.clone()).unwrap_or_else(|e| panic!("{resend:?}: {e}\n{v:#}"));
         validates::<R>(&v).unwrap_or_else(|e| panic!("{resend:?}: {e}\n{v:#}"));

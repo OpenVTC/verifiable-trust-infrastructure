@@ -291,6 +291,14 @@ fn shell_arg(value: &str) -> String {
 }
 
 /// Turn the VTA's bundle into the secrets a resolver takes.
+///
+/// Each entry goes through `vta_sdk::did_key::secret_from_entry`, the one rule
+/// for a released entry. The `mlkem768x25519` TSP key a `hybrid` or `pq`
+/// posture publishes has no multicodec, so `Secret::from_multibase` refused it,
+/// and with it the whole identity; it loads from its bare seed now. Every key
+/// keeps the verification method the VTA's bundle names, so the key the host
+/// holds and the method a counterparty resolves are the same one by
+/// construction.
 fn to_secrets(
     bundle: &vta_sdk::did_secrets::DidSecretsBundle,
 ) -> anyhow::Result<Vec<affinidi_secrets_resolver::secrets::Secret>> {
@@ -298,14 +306,8 @@ fn to_secrets(
         .secrets
         .iter()
         .map(|entry| {
-            // `(private, kid)` — the private key first, and the verification method it is
-            // published under second. The VTA's bundle names both, so the key the host holds
-            // and the method a counterparty resolves are the same one by construction.
-            affinidi_secrets_resolver::secrets::Secret::from_multibase(
-                &entry.private_key_multibase,
-                Some(&entry.key_id),
-            )
-            .map_err(|e| anyhow::anyhow!("`{}` is not a usable key: {e}", entry.key_id))
+            vta_sdk::did_key::secret_from_entry(entry)
+                .map_err(|e| anyhow::anyhow!("`{}` is not a usable key: {e}", entry.key_id))
         })
         .collect()
 }
@@ -446,5 +448,40 @@ mod tests {
             cmd_line.trim_end().ends_with('\\'),
             "the command wraps, so its first line must end in a continuation: {cmd_line:?}"
         );
+    }
+
+    /// The identity fetched for a `hybrid` host DID carries its `mlkem768x25519` TSP key
+    /// as a bare base64url seed. It loads as the key the DID publishes, under the id the
+    /// bundle names, beside the classical keys — where it used to fail the whole identity.
+    #[test]
+    fn the_hybrid_tsp_key_loads_with_the_identity() {
+        use affinidi_secrets_resolver::secrets::{KeyType, Secret};
+        use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+
+        let did = "did:webvh:QmAbc:example.com:host";
+        let ed = Secret::generate_ed25519(None, Some(&[3u8; 32]));
+        let published = Secret::generate_mlkem768_x25519(None, Some(&[4u8; 32]))
+            .get_public_keymultibase()
+            .unwrap();
+        let bundle = DidSecretsBundle {
+            did: did.to_string(),
+            secrets: vec![
+                SecretEntry {
+                    key_id: format!("{did}#key-0"),
+                    key_type: vta_sdk::keys::KeyType::Ed25519,
+                    private_key_multibase: ed.get_private_keymultibase().unwrap(),
+                },
+                SecretEntry {
+                    key_id: format!("{did}#tsp-kem-0"),
+                    key_type: vta_sdk::keys::KeyType::MlKem768X25519,
+                    private_key_multibase: multibase::encode(multibase::Base::Base64Url, [4u8; 32]),
+                },
+            ],
+        };
+        let secrets = to_secrets(&bundle).expect("the identity loads");
+        assert_eq!(secrets.len(), 2);
+        assert_eq!(secrets[1].id, format!("{did}#tsp-kem-0"));
+        assert_eq!(secrets[1].get_key_type(), KeyType::MlKem768X25519);
+        assert_eq!(secrets[1].get_public_keymultibase().unwrap(), published);
     }
 }

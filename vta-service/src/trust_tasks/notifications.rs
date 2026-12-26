@@ -87,7 +87,7 @@ async fn handle_delivery(state: &AppState, doc: TrustTask<Value>, relay: bool) -
     };
     let notification_id = delivery.notification().notification_id.to_string();
     let revision = delivery.notification().revision.get();
-    match engine::receive(state, &delivery, chrono::Utc::now()).await {
+    match engine::receive(state, &delivery, crate::clock::now()).await {
         Ok(disposition) => {
             // Every verified delivery leaves a trail here, whatever the policy decided: the
             // audit log is this VTA's own, never part of the answer (VTI-NTF-023).
@@ -231,7 +231,7 @@ pub(super) async fn handle_list(
         &filter,
         str_of(p, "cursor"),
         limit,
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .await
     {
@@ -289,7 +289,7 @@ pub(super) async fn handle_dismiss(
     let record_id = str_of(&doc.payload, "recordId")
         .unwrap_or_default()
         .to_string();
-    match engine::dismiss(state, auth, &context, &record_id, chrono::Utc::now()).await {
+    match engine::dismiss(state, auth, &context, &record_id, crate::clock::now()).await {
         Ok(changed) => {
             if changed {
                 audit(
@@ -361,7 +361,7 @@ pub(super) async fn handle_deposit(
         Ok(d) => d,
         Err(e) => return invalid(e.to_string()),
     };
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let first_seen = match super::admit_carried_document(state, &inner, now).await {
         Ok(claim) => claim,
         Err(RejectReason::Unavailable { retry_after }) => {

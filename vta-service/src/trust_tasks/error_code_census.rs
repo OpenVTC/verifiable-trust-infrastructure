@@ -224,6 +224,11 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         // (`evidenceRequired`); and it offers no `approverSigned` gate, so the
         // two approver-statement codes above are unreachable here.
         s::task_consent::decision::v0_2::error_codes::EVIDENCE_REQUIRED,
+        // decision/0.3's `evidenceLocked` answers a `pin` refused under a
+        // locked PIN verifier. This consent gate holds no PIN verifier — it
+        // refuses `pin`, like every kind, as `evidenceInvalid` — so it can
+        // never be locked. The vault follow-up that verifies PINs witnesses it.
+        s::task_consent::decision::v0_3::error_codes::EVIDENCE_LOCKED,
         s::task_consent::decision::v0_2::error_codes::NO_PENDING,
         s::task_consent::decision::v0_2::error_codes::NOT_AN_APPROVER,
         s::task_consent::decision::v0_2::error_codes::REQUESTER_EXCLUDED,
@@ -313,8 +318,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::backup::put_chunk::v1_0::error_codes::TERMINAL_STATE,
         s::vta::contexts::create::v1_0::error_codes::PARENT_NOT_FOUND,
         s::vta::contexts::preview_delete::v2_0::error_codes::NOT_FOUND,
-        s::vta::contexts::secrets::v1_0::error_codes::NOT_FOUND,
-        s::vta::contexts::secrets::v1_0::error_codes::NOT_RELEASABLE,
         s::vta::contexts::update::v1_0::error_codes::NOT_FOUND,
         s::vta::credentials::issue::v0_2::error_codes::HOLDER_INVALID,
         s::vta::credentials::issue::v0_2::error_codes::PROFILE_VIOLATION,
@@ -394,7 +397,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::webvh::agent_name::set::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::dids::create::v1_2::error_codes::PATH_TAKEN,
         s::vta::webvh::dids::create::v1_2::error_codes::TEMPLATE_NOT_FOUND,
-        s::vta::webvh::dids::delete::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::dids::get::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::dids::realign_keys::v1_0::error_codes::CONFLICT,
         s::vta::webvh::dids::realign_keys::v1_0::error_codes::NOT_FOUND,
@@ -440,6 +442,16 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         // when step 6 lands. (`recoveryCommitmentRequired` is rotate's too,
         // baselined above for create.)
         s::vta::dids::keys::rotate::v1_2::error_codes::RECOVERY_PROOF_INVALID,
+        // `vta/dids/_shared/0.6` §22 (upgrade/1.5, posture/set/1.1, keys/retire/1.5,
+        // keys/revoke/1.5): the VTA serves these versions for the held-key
+        // guard's codes (`holder_guard`), which are witnessed. `notOwner` (a
+        // caller other than the DID's owner rotating it) and
+        // `capabilityStranded` (a change leaving a published capability no
+        // key) need the lifecycle's ownership record and capability check,
+        // design note `did-key-change-lifecycle.md` phase A, not built yet.
+        // Witnessed when they are.
+        s::vta::dids::upgrade::v1_5::error_codes::CAPABILITY_STRANDED,
+        s::vta::dids::upgrade::v1_5::error_codes::NOT_OWNER,
         // BASELINE-END
     ]
 }
@@ -451,7 +463,11 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 /// 352: raised by one for `vta/dids/keys/rotate`'s `recoveryProofInvalid`,
 /// unreachable until key-roles step 6 builds the recovery key (see its row).
 /// Approved by a maintainer on 2026-12-12 (#3244).
-const UNWITNESSED_CEILING: usize = 352;
+///
+/// 354: raised by two for `vta/dids/_shared/0.6` §22's `notOwner` and
+/// `capabilityStranded` (see their rows), pending a maintainer's approval on
+/// the PR that serves those versions.
+const UNWITNESSED_CEILING: usize = 354;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.
 fn declared_in_scope() -> BTreeMap<&'static str, (&'static str, DeclaredErrorCode)> {

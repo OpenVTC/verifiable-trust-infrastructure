@@ -34,9 +34,9 @@
 use std::sync::Arc;
 
 use affinidi_openid4vp::DcqlQuery;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value as JsonValue, json};
+use std::time::SystemTime;
 use tracing::{info, warn};
 use uuid::Uuid;
 use vta_sdk::protocols::credential_exchange::{QUERY as CREDENTIAL_QUERY_TYPE, QueryBody};
@@ -83,7 +83,7 @@ pub async fn present_and_decide_join(
     thread_id: &str,
     criterion: Option<&str>,
     transport: JoinTransport,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<JoinSubmitOutcome, AppError> {
     // 0. A keyed vp_token answers the query's credential queries by `id`: a key
     //    naming none of them is refused (`credential-exchange/present/0.2`,
@@ -200,7 +200,7 @@ pub async fn prepare_join_query(
     state: &AppState,
     thread_id: &str,
     criterion_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<QueryBody, AppError> {
     let vtc_did = state.config.read().await.vtc_did.clone().ok_or_else(|| {
         AppError::Internal("VTC DID not configured — cannot bind a presentation challenge".into())
@@ -280,8 +280,13 @@ pub(crate) async fn send_query_inner(
     body: &vti_specs::vtc::join_requests::query::v0_1::Payload,
 ) -> Result<SendQueryResponse, AppError> {
     let thread_id = Uuid::new_v4().to_string();
-    let query =
-        prepare_join_query(state, &thread_id, body.criterion_id.as_str(), Utc::now()).await?;
+    let query = prepare_join_query(
+        state,
+        &thread_id,
+        body.criterion_id.as_str(),
+        vti_rooms::clock::now(),
+    )
+    .await?;
 
     // Best-effort DIDComm push. A failure (no mediator, unreachable holder) is not
     // fatal — the query is still returned for relay delivery.
@@ -477,7 +482,9 @@ fn credential_from_verified(
             .claims
             .get("exp")
             .and_then(JsonValue::as_i64)
-            .and_then(|s| DateTime::from_timestamp(s, 0)),
+            .and_then(affinidi_time::from_unix_seconds)
+            // Kept inside what RFC 3339 writes, so the facts always serialize.
+            .map(|t| t.clamp(std::time::UNIX_EPOCH, vti_rooms::clock::latest())),
         // Resolved by the caller, which has the keyspace this needs. Kept out
         // of the pure projection so it stays unit-testable without storage,
         // for the same reason `issuer_trusted` and `status` are parameters.

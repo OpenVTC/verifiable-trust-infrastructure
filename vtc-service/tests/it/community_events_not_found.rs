@@ -7,8 +7,9 @@
 //! The error-code census names this test for each of those codes (`show`'s is driven with
 //! its other refusals in `community_events.rs`).
 
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use crate::common::signed::{admin, call};
 use crate::community_events_meetings::{community, member};
@@ -34,14 +35,15 @@ fn tt_error_code(doc: &Value) -> &str {
 }
 
 fn when_in(days: i64) -> Value {
-    let start = (Utc::now() + Duration::days(days)).format("%Y-%m-%dT%H:%M:%S");
+    let start = clock::local_secs(clock::shift_days(SystemTime::now(), days));
     json!({ "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT1H" })
 }
 
 fn local_in(days: i64) -> String {
-    (Utc::now() + Duration::days(days))
-        .format("%Y-%m-%dT19:00:00")
-        .to_string()
+    format!(
+        "{}T19:00:00",
+        clock::date(clock::shift_days(SystemTime::now(), days))
+    )
 }
 
 fn template() -> Value {
@@ -148,7 +150,7 @@ async fn vti_evt_023_every_events_task_answers_its_declared_not_found() {
             "invitations/links/create/0.2",
             By::Admin,
             json!({ "eventId": EVT, "maxRedemptions": 5,
-                "expiresAt": (Utc::now() + Duration::days(3)).to_rfc3339() }),
+                "expiresAt": clock::rfc3339_offset(SystemTime::now() + clock::days(3)) }),
             e::invitations::links::create::v0_2::error_codes::NOT_FOUND.code,
         ),
         (

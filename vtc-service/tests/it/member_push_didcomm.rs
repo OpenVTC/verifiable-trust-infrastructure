@@ -14,6 +14,8 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use affinidi_tdk::dids::{
     DID, KeyType, OneOrMany, PeerKeyRole, PeerService, PeerServiceEndpoint, PeerServiceEndpointLong,
@@ -432,16 +434,14 @@ async fn an_unrecognised_transport_falls_back_to_the_shared_mediator() {
 /// A document as a push holds it once it has outlived its acceptance window:
 /// signed by the VTC, issued more than `ACCEPTANCE_WINDOW` ago, keyed.
 async fn stale_signed_document(mock: &MockVtcTransport, recipient: &str) -> Value {
-    let issued = chrono::Utc::now()
-        - vti_common::trust_task::ACCEPTANCE_WINDOW
-        - chrono::TimeDelta::minutes(5);
+    let issued = SystemTime::now() - vti_common::trust_task::ACCEPTANCE_WINDOW - clock::minutes(5);
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let mut doc = json!({
         "id": id,
         "type": "https://trusttasks.org/spec/vtc/members/removal-notice/0.1",
         "issuer": mock.vtc_did(),
         "recipient": recipient,
-        "issuedAt": issued.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(issued),
         "idempotencyKey": id,
         "payload": { "note": "member push freshness test" },
     });
@@ -468,14 +468,15 @@ fn assert_new_attempt_at(got: &Value, original: &Value) {
         "one key across every attempt (VTI-OPS-064)"
     );
     assert_eq!(got["payload"], original["payload"]);
-    let issued: chrono::DateTime<chrono::Utc> = got["issuedAt"]
+    let issued: SystemTime = got["issuedAt"]
         .as_str()
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
         .expect("an issuedAt");
     assert!(
-        chrono::Utc::now() - issued
-            < chrono::Duration::from_std(vti_common::trust_task::ACCEPTANCE_WINDOW).unwrap(),
-        "issued inside the window the recipient accepts: {issued}"
+        vtc_service::clock::since(SystemTime::now(), issued)
+            < vti_common::trust_task::ACCEPTANCE_WINDOW,
+        "issued inside the window the recipient accepts: {}",
+        vtc_service::clock::display(issued)
     );
     assert_eq!(
         got["proof"]["proofPurpose"], "authentication",
@@ -596,7 +597,7 @@ async fn a_push_inside_its_freshness_window_is_sent_unchanged() {
     let (base, received) = trust_task_server().await;
     let peer = mint_peer(vec![service("TrustTaskHTTPS", &base)]);
     let mut doc = document(&peer);
-    doc["issuedAt"] = json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    doc["issuedAt"] = json!(clock::secs(SystemTime::now()));
 
     let id =
         member_push::push_trust_task(&mock.vtc.state, &peer, doc.clone(), Duration::from_secs(60))

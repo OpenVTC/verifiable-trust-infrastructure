@@ -28,6 +28,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
 use vtc_audit::{AuditEnvelope, AuditEvent};
 
@@ -101,6 +102,7 @@ async fn build_fixture() -> Fixture {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -127,6 +129,7 @@ async fn build_fixture() -> Fixture {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -153,6 +156,7 @@ async fn build_fixture() -> Fixture {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -378,7 +382,7 @@ async fn revoke_admin_flips_member_row_and_emits_audit() {
         .unwrap()
         .unwrap();
     m.personhood = true;
-    m.personhood_asserted_at = Some(chrono::Utc::now());
+    m.personhood_asserted_at = Some(SystemTime::now());
     m.status_list_index = Some(7); // pre-allocated for re-mint
     store_member(&fix.members_ks, &m).await.unwrap();
 
@@ -418,7 +422,7 @@ async fn revoke_self_emits_audit_reason_self() {
         .unwrap()
         .unwrap();
     m.personhood = true;
-    m.personhood_asserted_at = Some(chrono::Utc::now());
+    m.personhood_asserted_at = Some(SystemTime::now());
     m.status_list_index = Some(8);
     store_member(&fix.members_ks, &m).await.unwrap();
 
@@ -449,7 +453,7 @@ async fn revoke_unauthorized_when_member_revokes_someone_else() {
         .unwrap()
         .unwrap();
     m.personhood = true;
-    m.personhood_asserted_at = Some(chrono::Utc::now());
+    m.personhood_asserted_at = Some(SystemTime::now());
     m.status_list_index = Some(9);
     store_member(&fix.members_ks, &m).await.unwrap();
 

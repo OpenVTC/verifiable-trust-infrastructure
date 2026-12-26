@@ -8,8 +8,8 @@
 
 #![allow(deprecated)] // the superseded versions are exercised to show they are unchanged.
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 use crate::check::{Demand, verify_grant};
 use crate::ctx::{ManagementAuthority, RequestOrigin, Vid};
@@ -61,12 +61,7 @@ async fn rows(h: &Harness, kind: HcpEventKind) -> Vec<IndexRow> {
 }
 
 /// A grant whose access is `actions` on `preferences` under [`PURPOSE`].
-async fn issue_with(
-    h: &Harness,
-    thread: &str,
-    actions: &[&str],
-    now: DateTime<Utc>,
-) -> IssuedGrant {
+async fn issue_with(h: &Harness, thread: &str, actions: &[&str], now: SystemTime) -> IssuedGrant {
     let origin = agent_origin(thread);
     let payload: grants_request::Payload = serde_json::from_value(json!({
         "access": [{
@@ -94,7 +89,7 @@ async fn issue_with(
     }
 }
 
-async fn revoke(h: &Harness, issued: &IssuedGrant, now: DateTime<Utc>) {
+async fn revoke(h: &Harness, issued: &IssuedGrant, now: SystemTime) {
     let admin = admin_origin();
     let p: grants_revoke::Payload =
         serde_json::from_value(json!({ "grantId": issued.grant.grant_id.to_string() })).unwrap();
@@ -111,8 +106,8 @@ async fn agent_creates(
     origin: &RequestOrigin,
     issued: &IssuedGrant,
     value: &str,
-    checked_at: DateTime<Utc>,
-    now: DateTime<Utc>,
+    checked_at: SystemTime,
+    now: SystemTime,
 ) -> Result<entries_create_0_2::Response, HcpError> {
     let grant = verify_grant(
         &h.ctx(origin, checked_at),
@@ -154,7 +149,7 @@ fn hcp_6_1_5_2_purpose_is_required_by_every_new_write_version() {
 #[tokio::test]
 async fn hcp_6_1_5_2_a_client_write_under_a_purpose_its_grant_lacks_is_permission_denied() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-p", now).await;
     let origin = agent_origin("t-p");
     let ctx = h.ctx(&origin, now);
@@ -187,7 +182,7 @@ async fn hcp_6_1_5_2_a_client_write_under_a_purpose_its_grant_lacks_is_permissio
 #[tokio::test]
 async fn hcp_5_2_3_a_client_create_0_2_records_its_purpose_and_answers_a_disclosure() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-c", now).await;
     let origin = agent_origin("t-c");
     let r = agent_creates(&h, &origin, &issued, "Vegetarian", now, now)
@@ -204,7 +199,7 @@ async fn hcp_5_2_3_a_client_create_0_2_records_its_purpose_and_answers_a_disclos
 #[tokio::test]
 async fn question_70_the_management_clients_purpose_is_recorded_not_checked() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let origin = admin_origin();
     let ctx = h.ctx(&origin, now);
     // A purpose no grant approves: the Management Client holds no grant.
@@ -260,7 +255,7 @@ async fn question_70_the_management_clients_purpose_is_recorded_not_checked() {
 #[tokio::test]
 async fn hcp_6_1_5_2_a_client_revise_and_withdraw_0_3_record_their_purpose() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let issued = issue(&h, "t-1", now).await;
     let r#ref = disclose(&h, &issued, "seat", now).await.remove(0);
@@ -308,7 +303,7 @@ async fn hcp_6_1_5_2_a_client_revise_and_withdraw_0_3_record_their_purpose() {
 #[tokio::test]
 async fn hcp_5_6_a_write_only_client_is_answered_completion_only() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue_with(&h, "t-wo", &["write"], now).await;
     let origin = agent_origin("t-wo");
     let r = agent_creates(&h, &origin, &issued, "Vegetarian", now, now)
@@ -325,18 +320,15 @@ async fn hcp_5_6_a_write_only_client_is_answered_completion_only() {
 #[tokio::test]
 async fn question_71_a_redelivered_create_at_or_after_use_until_is_completion_only() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-q71", now).await;
     let origin = agent_origin("t-q71");
     let first = agent_creates(&h, &origin, &issued, "Vegetarian", now, now)
         .await
         .unwrap();
     let first = serde_json::to_value(&first).unwrap();
-    let until: DateTime<Utc> = first["entry"]["useUntil"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let until: SystemTime =
+        crate::clock::parse(first["entry"]["useUntil"].as_str().unwrap()).unwrap();
 
     // Before `useUntil`, the copy is the original answer.
     let before = agent_creates(
@@ -345,14 +337,14 @@ async fn question_71_a_redelivered_create_at_or_after_use_until_is_completion_on
         &issued,
         "Vegetarian",
         now,
-        now + Duration::seconds(30),
+        now + Duration::from_secs(30),
     )
     .await
     .unwrap();
     assert_eq!(serde_json::to_value(&before).unwrap(), first);
 
     // At `useUntil`, and after, it is completion only; still one entry, one event.
-    for at in [until, until + Duration::minutes(5)] {
+    for at in [until, until + Duration::from_mins(5)] {
         let again = agent_creates(&h, &origin, &issued, "Vegetarian", now, at)
             .await
             .unwrap();
@@ -366,7 +358,7 @@ async fn question_71_a_redelivered_create_at_or_after_use_until_is_completion_on
 #[tokio::test]
 async fn hcp_5_6_a_redelivered_create_after_revocation_is_completion_only() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-rv", now).await;
     let origin = agent_origin("t-rv");
     let first = agent_creates(&h, &origin, &issued, "Vegetarian", now, now)
@@ -401,7 +393,7 @@ async fn hcp_5_6_a_redelivered_create_after_revocation_is_completion_only() {
 #[tokio::test]
 async fn hcp_5_6_a_revision_or_withdrawal_committed_as_the_grant_ends_is_completion_only() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let issued = issue(&h, "t-1", now).await;
     let r#ref = disclose(&h, &issued, "seat", now).await.remove(0);
@@ -453,7 +445,7 @@ fn hcp_5_6_the_completion_only_result_is_valid_for_every_new_version() {
 #[tokio::test]
 async fn the_superseded_create_0_1_is_unchanged_no_purpose_and_never_completion() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     // Write-only: 0.2 would answer completion only; 0.1 answers as it always did.
     let issued = issue_with(&h, "t-01", &["write"], now).await;
     let origin = agent_origin("t-01");

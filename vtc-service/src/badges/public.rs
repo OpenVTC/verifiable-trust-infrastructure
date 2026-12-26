@@ -20,6 +20,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+use std::time::SystemTime;
 
 use super::{Badge, share};
 use crate::server::AppState;
@@ -168,12 +169,12 @@ struct Verification {
 }
 
 async fn verify(state: &AppState, credential: &serde_json::Value) -> Verification {
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     let valid_until = credential["validUntil"].as_str().map(str::to_string);
     let in_period = |key: &str, after: bool| {
         credential[key]
             .as_str()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
             .is_none_or(|t| if after { now >= t } else { now < t })
     };
     let valid_now = in_period("validFrom", true) && in_period("validUntil", false);

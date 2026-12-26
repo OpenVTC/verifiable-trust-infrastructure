@@ -17,9 +17,10 @@
 //!   repairing any recognition record whose card pointer is not the card now
 //!   published (`card/publish` items 7 and 8).
 
+use crate::clock;
 use std::time::Duration;
+use std::time::SystemTime;
 
-use chrono::Utc;
 use tracing::{info, warn};
 use vtc_audit::{AuditEvent, DirectoryCardChangedData, DirectoryFieldChangedData};
 use vti_common::error::AppError;
@@ -41,7 +42,7 @@ fn purged_key(field: &str) -> Vec<u8> {
 pub async fn purge_due(state: &AppState) -> Result<Vec<String>, AppError> {
     let ks = state.directory.ks();
     let mut done = Vec::new();
-    for key in fields::due_for_purge(ks, Utc::now()).await? {
+    for key in fields::due_for_purge(ks, SystemTime::now()).await? {
         if ks.get_raw(purged_key(&key)).await?.is_some() {
             continue;
         }
@@ -61,8 +62,11 @@ pub async fn purge_due(state: &AppState) -> Result<Vec<String>, AppError> {
             .await?;
         }
         let cards_held = cards::purge_field(ks, &key).await?;
-        ks.insert_raw(purged_key(&key), Utc::now().to_rfc3339().into_bytes())
-            .await?;
+        ks.insert_raw(
+            purged_key(&key),
+            clock::rfc3339_offset(SystemTime::now()).into_bytes(),
+        )
+        .await?;
         info!(field = %key, cards_held, "erased a retired directory field's values");
         done.push(key);
     }
@@ -83,13 +87,17 @@ pub async fn settle(state: &AppState) -> Result<(usize, usize, usize), AppError>
         warn!(error = %e, "could not review board facilitator appointments; the next pass will");
     }
     // Badge offers past their expiry lapse, and badge pictures no badge holds go.
-    if let Err(e) = crate::badges::expire_offers(&state.badges_ks, Utc::now()).await {
+    if let Err(e) = crate::badges::expire_offers(&state.badges_ks, SystemTime::now()).await {
         warn!(error = %e, "could not expire badge offers; the next pass will");
     }
-    let erased = super::images::collect(state.directory.ks(), Utc::now()).await?
-        + crate::badges::collect_images(&state.badge_images_ks, &state.badges_ks, Utc::now())
-            .await?
-        + super::notes::sweep_departed(state.directory.ks(), Utc::now()).await?;
+    let erased = super::images::collect(state.directory.ks(), SystemTime::now()).await?
+        + crate::badges::collect_images(
+            &state.badge_images_ks,
+            &state.badges_ks,
+            SystemTime::now(),
+        )
+        .await?
+        + super::notes::sweep_departed(state.directory.ks(), SystemTime::now()).await?;
     let withdrawn = super::external::reconcile_all(state).await?;
     let repaired = repair_pointers(state).await?;
     Ok((erased, withdrawn, repaired))
@@ -101,7 +109,7 @@ pub async fn settle(state: &AppState) -> Result<(usize, usize, usize), AppError>
 pub async fn withdraw_lapsed(state: &AppState) -> Result<usize, AppError> {
     let ks = state.directory.ks();
     let schema = fields::schema(ks).await?;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut changed = 0;
     for card in cards::all(ks).await? {
         let Some(applied) = cards::without_lapsed(&card, &schema, now) else {

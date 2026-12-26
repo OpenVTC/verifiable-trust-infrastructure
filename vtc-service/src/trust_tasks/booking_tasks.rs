@@ -26,8 +26,9 @@
 //! (VTI-BKG-032, VTI-TRN-029). Member acts as a booker accept the member portal's delegated key
 //! for the member's live session (VTI-EVT-095); a host's acts take the signer's own key only.
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_audit::EventChangedData;
 use vti_common::error::AppError;
 use vti_specs::vtc::booking::{
@@ -151,10 +152,8 @@ async fn booking_on(state: &AppState) -> bool {
     cfg.events.enabled && cfg.events.booking_pages
 }
 
-fn instant(v: &Value, key: &str) -> Option<DateTime<Utc>> {
-    str_of(v, key)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+fn instant(v: &Value, key: &str) -> Option<SystemTime> {
+    str_of(v, key).and_then(|s| affinidi_time::parse_rfc3339(s).ok())
 }
 
 fn change(page_id: &str, what: &str) -> EventChangedData {
@@ -257,7 +256,7 @@ pub(super) async fn booker(
         &doc.id.to_string(),
         &community,
         &who.did,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     {
@@ -296,7 +295,7 @@ async fn proven(
                 &state.relationships_ks,
                 &state.relationships_by_did_ks,
                 &community,
-                Utc::now(),
+                SystemTime::now(),
             )
             .await?
             .contains(&who.did),
@@ -435,15 +434,16 @@ async fn booker_wire(
 
 /// A booking's `when`: the slot's start as local time in the page's zone, or — where that local
 /// time does not name the instant exactly (the hour a zone repeats) — in UTC.
-pub(super) fn when_for(start: DateTime<Utc>, tz: chrono_tz::Tz, minutes: u64) -> When {
+pub(super) fn when_for(
+    start: impl Into<std::time::SystemTime>,
+    tz: &jiff::tz::TimeZone,
+    minutes: u64,
+) -> When {
+    let start = start.into();
     let duration = format!("PT{minutes}M");
     let local = When {
-        start: start
-            .with_timezone(&tz)
-            .naive_local()
-            .format("%Y-%m-%dT%H:%M:%S")
-            .to_string(),
-        time_zone: tz.name().to_string(),
+        start: crate::clock::format_local(crate::clock::local_in(start, tz)),
+        time_zone: crate::clock::zone_name(tz).to_string(),
         duration: duration.clone(),
         show_without_time: None,
     };
@@ -451,7 +451,7 @@ pub(super) fn when_for(start: DateTime<Utc>, tz: chrono_tz::Tz, minutes: u64) ->
         return local;
     }
     When {
-        start: start.naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        start: crate::clock::local_secs(start),
         time_zone: "Etc/UTC".into(),
         duration,
         show_without_time: None,
@@ -461,12 +461,12 @@ pub(super) fn when_for(start: DateTime<Utc>, tz: chrono_tz::Tz, minutes: u64) ->
 /// `details.nextSlots` for `slotTaken`: the next free slots after `start`, at most five.
 fn next_slots(
     offer: &Offer<'_>,
-    start: DateTime<Utc>,
+    start: SystemTime,
     hosts: &[bk::Clearing],
     mode: bk::TeamMode,
 ) -> Value {
     let next: Vec<Value> = offer
-        .team_slots(start, start + Duration::days(14), hosts, mode)
+        .team_slots(start, start + clock::days(14), hosts, mode)
         .iter()
         .take(5)
         .map(bk::interval_wire)
@@ -571,7 +571,7 @@ async fn page_policy(
         state,
         &ce::policy::PageFacts {
             operation,
-            now: Utc::now(),
+            now: SystemTime::now(),
             actor_did: &who.did,
             actor_role: who.subject.as_ref().map(|s| s.role.as_str()),
             actor_runs_all: who.runs_all(),
@@ -681,7 +681,7 @@ async fn handle_page_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
         return r;
     }
     let entry = tri!(&doc, booker_id_of(state, &who).await);
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 6 (VTI-BKG-060, 061): a team names other active members, each `invited`; checked
     // before the policy, which is asked last (item 4).
     let team = match p.get("team") {
@@ -855,7 +855,7 @@ async fn handle_page_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
     ) {
         return declared(&doc, PG_UPDATE_ERR_TEAM_INVALID, why);
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     page.updated_at = now;
     tri!(&doc, bk::put_page(&state.events_ks, &page).await);
     let mut departed = bk::Departed::default();
@@ -945,7 +945,7 @@ async fn handle_page_delete(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
     let reason = str_of(&doc.payload, "reason").map(str::to_string);
     let cancelled = tri!(
         &doc,
-        bk::delete_page(&state.events_ks, &page, reason, Utc::now()).await
+        bk::delete_page(&state.events_ks, &page, reason, SystemTime::now()).await
     );
     drop(_guard);
     for h in &cancelled {
@@ -1083,7 +1083,7 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     let (Some(from), Some(to)) = (instant(p, "from"), instant(p, "to")) else {
         return malformed(&doc, "`from` and `to` are instants");
     };
-    if to <= from || to - from > Duration::days(bk::MAX_SLOT_RANGE_DAYS) {
+    if to <= from || clock::since(to, from) > clock::days(bk::MAX_SLOT_RANGE_DAYS) {
         return declared(
             &doc,
             SLOTS_ERR_RANGE_INVALID,
@@ -1128,8 +1128,8 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         );
     };
     let key = tri!(&doc, booker_id_of(state, &who).await);
-    let offer = match Offer::new(&placed.page, mt, rule, Some(&key), None, Utc::now()) {
-        Ok(o) => o,
+    let offer = match Offer::new(&placed.page, mt, rule, Some(&key), None, SystemTime::now()) {
+        Ok(o) => o.for_tier(tier),
         Err((_, why)) => return app_error_to_reject(&doc, &AppError::Internal(why)),
     };
     // VTI-BKG-062: each bookable host free by their own time; never an invitee.
@@ -1144,7 +1144,7 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         json!({
             "meetingTypeId": mt_id,
             "tier": tier.as_str(),
-            "timeZone": offer.page_availability.tz.name(),
+            "timeZone": crate::clock::zone_name(&offer.page_availability.tz),
             "slots": slots,
         }),
     )
@@ -1207,13 +1207,49 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         return declared(&doc, BOOK_ERR_ANSWERS_INVALID, problem);
     }
     let key = tri!(&doc, booker_id_of(state, &who).await);
-    let now = Utc::now();
+    let now = SystemTime::now();
     let offer = match Offer::new(page, mt, rule, Some(&key), None, now) {
-        Ok(o) => o,
+        Ok(o) => o.for_tier(tier),
         Err((_, why)) => return app_error_to_reject(&doc, &AppError::Internal(why)),
     };
     let hosts = tri!(&doc, bk::clearings(state, page).await);
     let mode = bk::mode_of(page);
+    let pending = bk::needs_approval(rule, tier);
+    // VTI-BKG-051: the pending bookings one booker holds on a page, and the guests' pending
+    // bookings a page holds, are bounded at the limits `booking` states.
+    if pending {
+        let ks = &state.events_ks;
+        let on_page = tri!(
+            &doc,
+            bk::held_all(ks, tri!(&doc, bk::bookings_on(ks, &page.page_id).await)).await
+        );
+        let waiting = |h: &&Held| {
+            h.live()
+                && h.registration
+                    .as_ref()
+                    .is_some_and(|r| r.status == RegStatus::Pending)
+        };
+        let mine = on_page
+            .iter()
+            .filter(waiting)
+            .filter(|h| h.booking.booker_id == key)
+            .count();
+        let guests = on_page
+            .iter()
+            .filter(waiting)
+            .filter(|h| h.booking.tier == Tier::Guests)
+            .count();
+        if mine >= bk::MAX_PENDING_PER_BOOKER
+            || (tier == Tier::Guests && guests >= bk::MAX_GUEST_PENDING_PER_PAGE)
+        {
+            return declared(
+                &doc,
+                BOOK_ERR_LIMIT_REACHED,
+                "Too many bookings on this page are waiting for the host; try again once they \
+                 are decided.",
+            );
+        }
+    }
     let (verdict, free) = offer.team_judge(start, &hosts, mode);
     match verdict {
         Verdict::Offered => {}
@@ -1245,9 +1281,16 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     let ks = &state.events_ks;
     let upcoming = tri!(&doc, bk::upcoming_by_host(ks, page, now).await);
     let booked = bk::hosts_to_book(page, &free, &upcoming, None);
+    // VTI-BKG-051: a guest's pending booking the slot would collide with, on the time of a host
+    // this booking takes, yields to a booker in the `members` tier.
+    let mut displaced = std::collections::BTreeSet::new();
+    for c in hosts.iter().filter(|c| booked.contains(&c.entry)) {
+        for t in offer.displaced(start, &c.clear) {
+            displaced.insert(t.booking_id.clone());
+        }
+    }
     // Item 3: the booking is an event in the community's calendar (VTI-BKG-050).
     let cal = tri!(&doc, ce::community_calendar(ks).await);
-    let pending = bk::needs_approval(rule, tier);
     let minutes = mt
         .get("lengthMinutes")
         .and_then(Value::as_u64)
@@ -1264,7 +1307,7 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         status: Lifecycle::Published,
         title: str_of(mt, "title").unwrap_or("Meeting").to_string(),
         description: str_of(mt, "description").map(str::to_string),
-        when: when_for(start, offer.page_availability.tz, minutes),
+        when: when_for(start, &offer.page_availability.tz, minutes),
         place_summary: None,
         access: mt.get("place").cloned(),
         // VTI-BKG-050: answered as its parties alone, never as every member.
@@ -1310,6 +1353,7 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
             persona: false,
             checked_in: None,
             ticket: None,
+            ticket_slot: None,
             occurrence: None,
             occurrence_check_ins: Default::default(),
             status,
@@ -1361,9 +1405,21 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     }
     tri!(&doc, ce::put_registration(ks, &booker_reg).await);
     tri!(&doc, bk::put_booking(ks, &booking).await);
+    let mut declined = Vec::new();
+    for id in &displaced {
+        if let Some(h) = tri!(&doc, bk::decline_displaced(ks, id, now).await) {
+            declined.push(h);
+        }
+    }
     let regs = tri!(&doc, ce::registrations_of(ks, &ev.event_id).await);
     drop(_guard);
     ce::kick();
+    for h in &declined {
+        tri!(
+            &doc,
+            audit(state, &who.did, booking_change(h, "declinedDisplaced")).await
+        );
+    }
     let h = Held {
         booking,
         event: ev,
@@ -1467,10 +1523,12 @@ async fn handle_reschedule(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
             "Your tier is offered this meeting type no more.",
         );
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 2 (VTI-BKG-052).
-    let notice = Duration::minutes(bk::notice_minutes(mt, rule));
-    if h.interval().is_none_or(|(s, _)| s - now < notice) {
+    let notice = clock::minutes(bk::notice_minutes(mt, rule));
+    if h.interval()
+        .is_none_or(|(s, _)| s < clock::add(now, notice))
+    {
         return declared(
             &doc,
             RESCHED_ERR_NOTICE_PASSED,
@@ -1519,7 +1577,7 @@ async fn handle_reschedule(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
     let upcoming = tri!(&doc, bk::upcoming_by_host(ks, &page, now).await);
     let keep = h.booking.booked_hosts(&page.host_entry).first().cloned();
     let booked = bk::hosts_to_book(&page, &free, &upcoming, keep.as_deref());
-    h.event.when = when_for(start, offer.page_availability.tz, minutes);
+    h.event.when = when_for(start, &offer.page_availability.tz, minutes);
     h.event.booking_hosts = bk::event_hosts(&page, &booked);
     h.event.sequence += 1;
     h.event.updated_at = now;
@@ -1562,7 +1620,7 @@ async fn handle_cancel(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             json!({ "booking": bk::booking_wire(&h, host), "changed": false }),
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 2: the booker within the tier's notice; never the host.
     if !host {
         let page = tri!(&doc, bk::get_page(ks, &h.booking.page_id).await);
@@ -1572,7 +1630,7 @@ async fn handle_cancel(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             .and_then(|mt| bk::rule_for(mt, h.booking.tier).map(|r| bk::notice_minutes(mt, r)))
             .unwrap_or(0);
         if h.interval()
-            .is_some_and(|(s, _)| s - now < Duration::minutes(notice))
+            .is_some_and(|(s, _)| s < clock::add(now, clock::minutes(notice)))
         {
             return declared(
                 &doc,
@@ -1642,7 +1700,7 @@ async fn handle_bookings(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
         let key = tri!(&doc, booker_id_of(state, &who).await);
         bookings = tri!(&doc, bk::bookings_by(ks, &key).await);
     }
-    let mut rows: Vec<(DateTime<Utc>, Held)> = Vec::new();
+    let mut rows: Vec<(SystemTime, Held)> = Vec::new();
     for h in tri!(&doc, bk::held_all(ks, bookings).await) {
         let Some((s, e)) = h.interval() else {
             continue;
@@ -1716,7 +1774,7 @@ async fn handle_busy_put(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
         };
         intervals.push(Interval { start, end });
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 2 (VTI-CAL-061).
     let intervals = match bk::check_busy(intervals, now) {
         Ok(v) => v,
@@ -1748,7 +1806,7 @@ async fn handle_busy_put(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
         json!({
             "pageId": page.page_id,
             "intervals": held,
-            "suppliedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "suppliedAt": clock::secs(now),
         }),
     )
 }
@@ -1799,7 +1857,7 @@ async fn handle_hosts_accept(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     let entry = who.entry_id.clone().unwrap_or_default();
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 3: accepted with the time; a repeat changes nothing.
     let mut changed = false;
     if let Some(h) = page
@@ -1872,7 +1930,7 @@ async fn handle_hosts_leave(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
     // Item 3 (VTI-BKG-066).
     let departed = tri!(
         &doc,
-        bk::remove_host(state, &mut page, &entry, Utc::now()).await
+        bk::remove_host(state, &mut page, &entry, SystemTime::now()).await
     );
     drop(_guard);
     let changed = departed.is_some();

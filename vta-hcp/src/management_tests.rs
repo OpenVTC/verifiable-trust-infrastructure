@@ -6,8 +6,8 @@
 
 #![allow(deprecated)] // the superseded versions are still served and still tested.
 
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 use crate::VtaHcp;
 use crate::check::{Demand, sweep_ended_tokens, verify_grant};
@@ -37,7 +37,7 @@ fn admin() -> Vid {
     Vid::new(ADMIN)
 }
 
-async fn mint(h: &Harness, now: chrono::DateTime<Utc>) -> IssuedManagementToken {
+async fn mint(h: &Harness, now: SystemTime) -> IssuedManagementToken {
     let origin = origin_from(ADMIN, true);
     let by = ManagementAuthority::from_enrolled_admin(&origin, &admin()).unwrap();
     issue(&h.ctx(&origin, now), &by).await.unwrap()
@@ -47,7 +47,7 @@ async fn by_token(
     h: &Harness,
     token: &AccessToken,
     from: &RequestOrigin,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<ManagementAuthority>, HcpError> {
     authority(
         &h.ctx(from, now),
@@ -71,11 +71,11 @@ fn invalid_token(err: &HcpError) {
 #[tokio::test]
 async fn hcp_3_2_3_a_management_token_is_honoured_from_its_holder_and_stored_hashed() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = mint(&h, now).await;
     assert_eq!(
         issued.expires_at,
-        now + Duration::from_std(crate::policy::MANAGEMENT_TOKEN_LIFETIME).unwrap()
+        now + crate::policy::MANAGEMENT_TOKEN_LIFETIME
     );
     let by = by_token(&h, &issued.token, &origin_from(ADMIN, true), now)
         .await
@@ -96,7 +96,7 @@ async fn hcp_3_2_3_a_management_token_is_honoured_from_its_holder_and_stored_has
 #[tokio::test]
 async fn question_53_a_management_token_without_a_proof_is_refused() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = mint(&h, now).await;
     let err = by_token(&h, &issued.token, &origin_from(ADMIN, false), now)
         .await
@@ -107,9 +107,9 @@ async fn question_53_a_management_token_without_a_proof_is_refused() {
 #[tokio::test]
 async fn question_49_a_management_token_from_another_vid_is_permission_denied_live_or_not() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = mint(&h, now).await;
-    for at in [now, now + Duration::days(1)] {
+    for at in [now, now + Duration::from_hours(24)] {
         let err = by_token(&h, &issued.token, &origin_from(OTHER, true), at)
             .await
             .unwrap_err();
@@ -121,7 +121,7 @@ async fn question_49_a_management_token_from_another_vid_is_permission_denied_li
 #[tokio::test]
 async fn hcp_9_3_an_expired_management_token_is_invalid_token_and_swept() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = mint(&h, now).await;
     let later = issued.expires_at;
     let err = by_token(&h, &issued.token, &origin_from(ADMIN, true), later)
@@ -147,7 +147,7 @@ async fn hcp_9_3_an_expired_management_token_is_invalid_token_and_swept() {
 #[tokio::test]
 async fn hcp_4_4_a_token_minted_for_a_did_that_no_longer_manages_is_permission_denied() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = mint(&h, now).await;
     let origin = origin_from(ADMIN, true);
     for enrolled in [
@@ -167,7 +167,7 @@ async fn hcp_4_4_a_token_minted_for_a_did_that_no_longer_manages_is_permission_d
 #[tokio::test]
 async fn hcp_6_1_9_a_grant_token_is_never_a_management_token_and_the_reverse() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let grant = crate::tests::issue(&h, "t-g", now).await;
     // A grant token is not found as a management token: the caller goes on to
     // the per-request check.
@@ -194,7 +194,7 @@ async fn hcp_6_1_9_a_grant_token_is_never_a_management_token_and_the_reverse() {
 
 // ---- the Management Client's entry operations ------------------------------------
 
-async fn managed(h: &Harness, now: chrono::DateTime<Utc>) -> (ManagementAuthority, RequestOrigin) {
+async fn managed(h: &Harness, now: SystemTime) -> (ManagementAuthority, RequestOrigin) {
     let issued = mint(h, now).await;
     let origin = origin_from(ADMIN, true);
     let by = by_token(h, &issued.token, &origin, now)
@@ -218,7 +218,7 @@ fn get_body(name: Value) -> entries_get_0_3::Payload {
 #[tokio::test]
 async fn question_60_the_management_client_reads_with_or_without_a_purpose() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let id = person_creates(&h, "Prefers an aisle seat", &["preferences"], now).await;
     let (by, origin) = managed(&h, now).await;
     let ctx = h.ctx(&origin, now);
@@ -262,7 +262,7 @@ async fn question_60_the_management_client_reads_with_or_without_a_purpose() {
 #[tokio::test]
 async fn hcp_5_2_2_the_management_client_gets_any_entry_whole_by_its_id_in_every_state() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let id = person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let (by, origin) = managed(&h, now).await;
     let ctx = h.ctx(&origin, now);
@@ -314,7 +314,7 @@ async fn hcp_5_2_2_the_management_client_gets_any_entry_whole_by_its_id_in_every
 #[tokio::test]
 async fn question_6_the_management_client_naming_a_ref_is_permission_denied() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let id = person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let grant = crate::tests::issue(&h, "t-1", now).await;
     let refs = disclose(&h, &grant, "seat", now).await;
@@ -352,7 +352,7 @@ async fn question_6_the_management_client_naming_a_ref_is_permission_denied() {
 #[tokio::test]
 async fn hcp_5_2_4_the_management_client_revises_an_entry_by_id_under_no_grant() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let id = person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let (by, origin) = managed(&h, now).await;
     let ctx = h.ctx(&origin, now);
@@ -402,7 +402,7 @@ async fn hcp_5_2_4_the_management_client_revises_an_entry_by_id_under_no_grant()
 #[tokio::test]
 async fn hcp_5_2_5_the_management_client_withdraws_by_id_and_a_repeat_succeeds() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let id = person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let (by, origin) = managed(&h, now).await;
     let ctx = h.ctx(&origin, now);

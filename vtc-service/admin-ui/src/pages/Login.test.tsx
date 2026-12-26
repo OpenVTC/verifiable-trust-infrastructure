@@ -157,7 +157,7 @@ describe("operator console login", () => {
     });
   });
 
-  it("tells an identity that is not an administrator so", async () => {
+  it("tells an identity that approved but is not an administrator so", async () => {
     stubDaemon((doc) => {
       if (doc.type.endsWith("/request/0.2")) {
         return json(200, {
@@ -169,21 +169,42 @@ describe("operator console login", () => {
           },
         });
       }
-      return json(422, {
-        type: "https://trusttasks.org/spec/trust-task-error/0.6",
-        payload: {
-          code: "auth/oob/redeem:declined",
-          message: "This identity isn't an administrator of this community.",
-          details: { state: "declined", reason: "notAnAdmin" },
-        },
+      // redeem 0.7: a decline after approval is a response with its reason;
+      // the page says it in its own words.
+      return json(200, {
+        type: "https://trusttasks.org/spec/auth/oob/redeem/0.7#response",
+        payload: { state: "declined", reason: "notAdministrator" },
       });
     });
     renderLogin();
     await waitFor(() =>
       expect(
-        screen.getByText("This identity isn't an administrator of this community."),
+        screen.getByText("This identity is not an administrator of this community."),
       ).toBeTruthy(),
     );
+    expect(screen.queryByText("notAdministrator")).toBeNull();
+  });
+
+  it("says only that the sign-in was declined when no reason is told", async () => {
+    stubDaemon((doc) => {
+      if (doc.type.endsWith("/request/0.2")) {
+        return json(200, {
+          type: `${doc.type}#response`,
+          payload: {
+            requestId: RID,
+            claimClosesAt: new Date(Date.now() + 120_000).toISOString(),
+            ext: { "org.openvtc.session": { audience: "admin" } },
+          },
+        });
+      }
+      return json(200, {
+        type: "https://trusttasks.org/spec/auth/oob/redeem/0.7#response",
+        payload: { state: "declined" },
+      });
+    });
+    renderLogin();
+    await waitFor(() => expect(screen.getByText("The sign-in was declined.")).toBeTruthy());
+    expect(screen.queryByText(/not an administrator/i)).toBeNull();
   });
 
   it("refuses to show a code when the community ignores the console audience", async () => {

@@ -54,7 +54,7 @@ pub async fn list_drain(
         .map(|e| vta_sdk::protocol::services::DrainEntry {
             mediator_did: e.mediator_did,
             endpoint: e.endpoint,
-            drains_until: e.drains_until.to_rfc3339(),
+            drains_until: crate::clock::rfc3339_offset(e.drains_until),
         })
         .collect();
     Ok(DrainListResponse { entries })
@@ -64,7 +64,7 @@ pub async fn list_drain(
 mod tests {
     use super::*;
     use crate::store::Store;
-    use chrono::{Duration, Utc};
+
     use vti_common::config::StoreConfig;
 
     async fn empty_drains_ks() -> (tempfile::TempDir, KeyspaceHandle) {
@@ -99,7 +99,7 @@ mod tests {
     #[tokio::test]
     async fn populated_drain_set_round_trips() {
         let (_dir, ks) = empty_drains_ks().await;
-        let deadline = Utc::now() + Duration::hours(24);
+        let deadline = crate::clock::now() + std::time::Duration::from_secs(24 * 3600);
         drain_store::store_drain(
             &ks,
             &drain_store::PersistedDrainEntry {

@@ -47,7 +47,6 @@
 //! resolve it refuses rather than proceeding.
 
 use affinidi_secrets_resolver::secrets::KeyType;
-use std::time::SystemTime;
 
 use base64::Engine as _;
 use dtg_credentials::authority::{AuthorityError, verify_chain};
@@ -312,7 +311,7 @@ pub fn credential_facts(c: &DTGCredential) -> CredentialFacts {
         id: c.id().map(str::to_string),
         subject: c.subject().to_string(),
         issuer: c.issuer().to_string(),
-        valid_from: Some(SystemTime::from(c.valid_from())),
+        valid_from: Some(c.valid_from()),
     }
 }
 
@@ -405,7 +404,7 @@ impl ChainVerifier for DtgChainVerifier {
             &room.room_id,
             action.as_str(),
             presenter,
-            now.into(),
+            now,
         )
         .map_err(|e| chain_refusal(&room.room_id, e))?;
 
@@ -474,10 +473,8 @@ impl ChainVerifier for DtgChainVerifier {
                 // not yet valid — still paired with a live chain. Same rule, same clock, no
                 // skew: `validFrom` ≤ now ≤ `validUntil` (a VMC's `validUntil` is optional,
                 // and absent means open-ended).
-                if SystemTime::from(membership.valid_from()) > now
-                    || membership
-                        .valid_until()
-                        .is_some_and(|until| SystemTime::from(until) < now)
+                if membership.valid_from() > now
+                    || membership.valid_until().is_some_and(|until| until < now)
                 {
                     return Err(AppError::Forbidden(
                         "the membership credential is not valid now".into(),
@@ -507,7 +504,7 @@ impl ChainVerifier for DtgChainVerifier {
                     )));
                 }
                 presented.membership = Some(credential_facts(&membership));
-                membership_until = membership.valid_until().map(SystemTime::from);
+                membership_until = membership.valid_until();
                 Some(root.subject().to_string())
             }
         };
@@ -517,7 +514,7 @@ impl ChainVerifier for DtgChainVerifier {
         // proved, not read, so its own validity is not known here.
         let valid_until = chain
             .iter()
-            .filter_map(|c| c.valid_until().map(SystemTime::from))
+            .filter_map(|c| c.valid_until())
             .chain(membership_until)
             .min();
 
@@ -619,8 +616,8 @@ mod tests {
             subject.into(),
             scope.into(),
             actions.iter().map(|s| s.to_string()).collect(),
-            (vti_rooms::clock::now() - Duration::from_secs(3600)).into(),
-            (vti_rooms::clock::now() + Duration::from_secs(3600)).into(),
+            vti_rooms::clock::now() - Duration::from_secs(3600),
+            vti_rooms::clock::now() + Duration::from_secs(3600),
         )
         .expect("build a VAC");
 
@@ -861,8 +858,8 @@ mod signed {
             owner_did.clone(),
             room_did.clone(),
             vec!["read".into(), "write".into()],
-            (now - Duration::from_secs(60)).into(),
-            (now + Duration::from_secs(86_400 * 30)).into(),
+            now - Duration::from_secs(60),
+            now + Duration::from_secs(86_400 * 30),
         )
         .expect("owner VAC")
         .with_id("urn:uuid:vac-owner");
@@ -875,8 +872,8 @@ mod signed {
                 IssuerScope::Directed,
                 agent_did.clone(),
                 vec!["read".into()],
-                (now - Duration::from_secs(60)).into(),
-                (now + Duration::from_secs(3600 * 4)).into(),
+                now - Duration::from_secs(60),
+                now + Duration::from_secs(3600 * 4),
                 None,
             )
             .expect("attenuate")
@@ -887,8 +884,8 @@ mod signed {
             room_did.clone(),
             dtg_credentials::IssuerScope::Public,
             owner_did.clone(),
-            (now - Duration::from_secs(60)).into(),
-            Some((now + Duration::from_secs(86_400 * 30)).into()),
+            now - Duration::from_secs(60),
+            Some(now + Duration::from_secs(86_400 * 30)),
             false,
         );
         vmc.sign(&room_secret, None).await.expect("sign");
@@ -1161,8 +1158,8 @@ mod issuer_binding {
             issuer.into(),
             dtg_credentials::IssuerScope::Public,
             subject.into(),
-            from.into(),
-            until.map(Into::into),
+            from,
+            until,
             false,
         );
         vmc.sign(&signer.secret, None).await.expect("sign the VMC");
@@ -1183,8 +1180,8 @@ mod issuer_binding {
             subject.into(),
             issuer.into(),
             actions.iter().map(|a| a.to_string()).collect(),
-            (now - Duration::from_secs(60)).into(),
-            (now + Duration::from_secs(86_400)).into(),
+            now - Duration::from_secs(60),
+            now + Duration::from_secs(86_400),
         )
         .expect("build a VAC")
         .with_id("urn:uuid:vac-root");
@@ -1274,8 +1271,8 @@ mod issuer_binding {
                 IssuerScope::Directed,
                 mallory.did.clone(),
                 vec!["read".into(), "write".into()],
-                (now - Duration::from_secs(60)).into(),
-                (now + Duration::from_secs(3600)).into(),
+                now - Duration::from_secs(60),
+                now + Duration::from_secs(3600),
                 None,
             )
             .expect("attenuate")
@@ -1300,8 +1297,8 @@ mod issuer_binding {
                 IssuerScope::Directed,
                 f.agent.did.clone(),
                 vec!["read".into()],
-                (now - Duration::from_secs(60)).into(),
-                (now + Duration::from_secs(60 * 30)).into(),
+                now - Duration::from_secs(60),
+                now + Duration::from_secs(60 * 30),
                 None,
             )
             .expect("attenuate the forged link")
@@ -1547,8 +1544,8 @@ pub mod test_support {
                     "curate".into(),
                     "admin".into(),
                 ],
-                (now - Duration::from_secs(60)).into(),
-                (now + Duration::from_secs(86_400 * 30)).into(),
+                now - Duration::from_secs(60),
+                now + Duration::from_secs(86_400 * 30),
             )
             .expect("owner VAC")
             .with_id("urn:uuid:vac-owner");
@@ -1564,8 +1561,8 @@ pub mod test_support {
                     IssuerScope::Directed,
                     agent.did.clone(),
                     vec!["read".into()],
-                    (now - Duration::from_secs(60)).into(),
-                    (now + Duration::from_secs(3600 * 4)).into(),
+                    now - Duration::from_secs(60),
+                    now + Duration::from_secs(3600 * 4),
                     None,
                 )
                 .expect("attenuate to the agent")
@@ -1579,8 +1576,8 @@ pub mod test_support {
                 room_key.did.clone(),
                 dtg_credentials::IssuerScope::Public,
                 owner.did.clone(),
-                (now - Duration::from_secs(60)).into(),
-                Some((now + Duration::from_secs(86_400 * 30)).into()),
+                now - Duration::from_secs(60),
+                Some(now + Duration::from_secs(86_400 * 30)),
                 false,
             );
             vmc.sign(&room_key.secret, None)
@@ -1593,8 +1590,8 @@ pub mod test_support {
                 successor.did.clone(),
                 room_key.did.clone(),
                 vec!["read".into()],
-                (now - Duration::from_secs(60)).into(),
-                (now + Duration::from_secs(86_400 * 30)).into(),
+                now - Duration::from_secs(60),
+                now + Duration::from_secs(86_400 * 30),
             )
             .expect("successor VAC")
             .with_id("urn:uuid:vac-successor");
@@ -1607,8 +1604,8 @@ pub mod test_support {
                 room_key.did.clone(),
                 dtg_credentials::IssuerScope::Public,
                 successor.did.clone(),
-                (now - Duration::from_secs(60)).into(),
-                Some((now + Duration::from_secs(86_400 * 30)).into()),
+                now - Duration::from_secs(60),
+                Some(now + Duration::from_secs(86_400 * 30)),
                 false,
             );
             successor_vmc
@@ -1710,8 +1707,8 @@ pub mod test_support {
                     IssuerScope::Directed,
                     self.agent.did.clone(),
                     vec!["read".into()],
-                    (now - Duration::from_secs(60)).into(),
-                    (now + Duration::from_secs(3600 * 4)).into(),
+                    now - Duration::from_secs(60),
+                    now + Duration::from_secs(3600 * 4),
                     None,
                 )
                 .expect("attenuate to the agent")
@@ -1761,8 +1758,8 @@ pub mod test_support {
                 successor.to_string(),
                 self.room_key.did.clone(),
                 vec![crate::ACTION_SUCCEED.into()],
-                (now - Duration::from_secs(60)).into(),
-                (now + Duration::from_secs(3600 * hours.max(0).unsigned_abs())).into(),
+                now - Duration::from_secs(60),
+                now + Duration::from_secs(3600 * hours.max(0).unsigned_abs()),
             )
             .expect("nomination VAC")
             .with_id("urn:uuid:vac-nomination");

@@ -27,8 +27,9 @@
 //! [`boards::Who::may_post`]).
 
 use super::routing::{Routes, on};
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use trust_tasks_rs::{Payload, RejectReason, StandardCode, TrustTask, TrustTaskCode};
 use vtc_audit::{AuditEvent, BoardChangedData};
 use vti_common::error::AppError;
@@ -391,7 +392,7 @@ fn audience(v: &Value) -> Option<BoardAudience> {
 
 #[cfg(feature = "voting")]
 async fn template_check(state: &AppState, board: &Board) -> Result<(), (&'static str, String)> {
-    crate::boards::ops::check_template(state, board, Utc::now()).await
+    crate::boards::ops::check_template(state, board, SystemTime::now()).await
 }
 
 #[cfg(not(feature = "voting"))]
@@ -513,7 +514,7 @@ async fn idea_answer(
 }
 
 fn placeholder_board() -> Board {
-    let t = DateTime::<Utc>::UNIX_EPOCH;
+    let t = UNIX_EPOCH;
     Board {
         board_id: String::new(),
         title: String::new(),
@@ -633,7 +634,7 @@ async fn handle_create(
         }
         Err(e) => return app_error_to_reject(&doc, &e),
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let board = Board {
         board_id: boards::new_board_id(),
         title: str_of(p, "title").unwrap_or_default().to_string(),
@@ -719,7 +720,7 @@ async fn handle_update(
             "This board is archived and takes no change.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut fields = Vec::new();
     if let Some(a) = p.get("audience") {
         let Some(a) = audience(a) else {
@@ -911,10 +912,7 @@ async fn handle_update(
 /// that head is the one a voter checks a receipt against once only the tombstone is left
 /// (VTI-BRD-008) — so until it is kept, the election has not closed for this purpose.
 #[cfg(feature = "voting")]
-fn ended(
-    rec: &crate::elections::store::ElectionRecord,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
+fn ended(rec: &crate::elections::store::ElectionRecord, now: SystemTime) -> bool {
     match rec.state(now) {
         "cancelled" => true,
         "closed" | "tallied" => rec.pending_end.is_none() && rec.final_checkpoint,
@@ -943,7 +941,7 @@ async fn handle_delete(
     let p = &doc.payload;
     let board_id = str_of(p, "boardId").unwrap_or_default().to_string();
     let reason = str_of(p, "reason").unwrap_or_default().to_string();
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 1.
     let board = match visible_board(state, &who, &board_id).await {
         Ok(Some(b)) => b,
@@ -1075,7 +1073,7 @@ async fn handle_delete(
     if kept > 0
         && let Some(at) = remove_at
     {
-        tombstones["removeAt"] = json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        tombstones["removeAt"] = json!(crate::clock::secs(at));
     }
     success_response(
         &doc,
@@ -1195,7 +1193,7 @@ async fn handle_show(
     let facilitator = who.facilitates(&board.board_id);
     let states = string_list(p, "state");
     let topic = str_of(p, "topic");
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut ideas: Vec<(Idea, &'static str)> = Vec::new();
     match boards::ideas_of(&state.boards_ks, &board.board_id).await {
         Ok(all) => {
@@ -1313,7 +1311,7 @@ async fn handle_propose(
             "ideas are proposed by the members this board's audience admits",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 2.
     if board.status != BoardStatus::Open || !board.proposals.contains(now) {
         return declared(
@@ -1618,7 +1616,7 @@ async fn handle_decide(
     let p = &doc.payload;
     let decision = str_of(p, "decision").unwrap_or_default();
     let reason = str_of(p, "reason").map(str::to_string);
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 1: nobody decides their own idea while another facilitator exists.
     let own_idea = who.is(&idea.proposer);
     if own_idea {
@@ -1865,7 +1863,7 @@ async fn handle_select(
         Err(r) => return r,
     };
     let p = &doc.payload;
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 2.
     let view = match boards::view(state, &idea, true, now).await {
         Ok(v) => v,
@@ -1983,19 +1981,19 @@ async fn handle_select(
 
 /// At most this many notes per author in [`NOTE_WINDOW`] (VTI-BRD-020's SHOULD).
 const NOTES_PER_WINDOW: usize = 10;
-const NOTE_WINDOW: chrono::Duration = chrono::Duration::minutes(1);
+const NOTE_WINDOW: Duration = clock::minutes(1);
 
 static NOTE_TIMES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, Vec<DateTime<Utc>>>>,
+    std::sync::Mutex<std::collections::HashMap<String, Vec<SystemTime>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Whether `entry_id` may add a note now; records it when so.
-fn note_allowed(entry_id: &str, now: DateTime<Utc>) -> bool {
+fn note_allowed(entry_id: &str, now: SystemTime) -> bool {
     let mut map = NOTE_TIMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     map.retain(|_, v| {
-        v.retain(|t| now - *t < NOTE_WINDOW);
+        v.retain(|t| clock::since(now, *t) < NOTE_WINDOW);
         !v.is_empty()
     });
     let times = map.entry(entry_id.to_string()).or_default();
@@ -2094,7 +2092,7 @@ async fn handle_note_add(
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     who.entry_id = Some(entry_id.clone());
-    let now = Utc::now();
+    let now = SystemTime::now();
     if !note_allowed(&entry_id, now) {
         return declared(
             &doc,
@@ -2594,6 +2592,6 @@ async fn handle_facilitators_list(
     )
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }

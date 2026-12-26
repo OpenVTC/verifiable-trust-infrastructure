@@ -38,9 +38,9 @@
 //! fjall key — keeps colons and slashes in operator-supplied
 //! URIs from colliding with the keyspace prefix discipline.
 
-use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use tracing::info;
 use vtc_audit::{AuditEvent, EndorsementTypeDeletedData, EndorsementTypeRegisteredData};
 use vti_common::error::AppError;
@@ -224,7 +224,7 @@ pub(crate) async fn register_inner(
         type_uri: uri.to_string(),
         claim_schema,
         description: body.description.clone().map(String::from),
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         created_by_did: actor_did.to_string(),
     };
     store_type(&state.endorsement_types_ks, &row).await?;
@@ -324,7 +324,7 @@ pub(crate) async fn delete_inner(
         .filter(|c| {
             c.vetting
                 .as_ref()
-                .is_some_and(|v| v.statement_type == type_uri)
+                .is_some_and(|v| *v.statement_type == type_uri)
         })
         .map(|c| c.id)
         .collect();

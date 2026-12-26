@@ -131,12 +131,12 @@ without a relationship; the send being accepted answers it (3c). Plain
 and a `--fresh` cold send reached the VTA (`TSP trust-task dispatched … 403`) —
 both prove the relationship-free routed send. 3c holds on real infrastructure.
 
-Read the **"VTA TSP → Trust-ping"** line:
+Read **TSP** in the VTA's **Reach** row (it was the "VTA TSP → Trust-ping" line before the output was tidied):
 
-- **`✓ pong (Nms)`** → a cold routed TSP send to a peer we have no relationship
+- **`✓ TSP Nms`** → a cold routed TSP send to a peer we have no relationship
   with *did not* hard-fail → **§3 resolves to 3c** for the routed path. PR 7
   proceeds with no relationship store / FSM (drop PR 7c); treat TSP like DIDComm.
-- **`✗ TSP ping failed: <error>`** → capture the error. If it names a
+- **`✗ TSP (failed)`** → capture the error from the **Failed** list below it. If it names a
   relationship / not-authorized / VID-unknown precondition, relationships are
   required → adopt **3a** (lazy establish-on-first-send) and keep PR 7c.
 

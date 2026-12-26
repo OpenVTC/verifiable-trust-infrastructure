@@ -17,9 +17,10 @@
 //! before any of this runs (VTI-RES-011, 062, VTI-TRN-029). A member booking standalone may use
 //! the member portal's delegated key; a manager's or a host's act takes the signer's own key only.
 
+use crate::clock;
 use std::collections::BTreeSet;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use vtc_audit::EventChangedData;
 use vti_common::error::AppError;
@@ -130,10 +131,8 @@ async fn resources_on(state: &AppState) -> bool {
     cfg.events.enabled && cfg.events.resources
 }
 
-fn instant(v: &Value, key: &str) -> Option<DateTime<Utc>> {
-    str_of(v, key)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+fn instant(v: &Value, key: &str) -> Option<SystemTime> {
+    str_of(v, key).and_then(|s| affinidi_time::parse_rfc3339(s).ok())
 }
 
 fn resource_change(id: &str, what: &str, extra: Vec<String>) -> EventChangedData {
@@ -200,7 +199,7 @@ async fn proven_for(
                 &state.relationships_ks,
                 &state.relationships_by_did_ks,
                 &community,
-                Utc::now(),
+                SystemTime::now(),
             )
             .await?
             .contains(&who.did),
@@ -404,7 +403,7 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         );
     }
     let p = doc.payload.clone();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut r = Resource {
         resource_id: rs::new_resource_id(),
         name: String::new(),
@@ -545,7 +544,7 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             changed.push("linkRevoked".into());
         }
     }
-    r.updated_at = Utc::now();
+    r.updated_at = SystemTime::now();
     tri!(&doc, rs::put_resource(&state.events_ks, &r).await);
     drop(_guard);
     // Item 5.
@@ -589,7 +588,7 @@ async fn handle_retire(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             "This resource is already retired.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 3.
     r.status = rs::Status::Retired;
     r.retired_at = Some(now);
@@ -649,14 +648,12 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     if !r.active() {
         return not_found(&doc, "resource");
     }
+    // VTI-RES-014: a partner this resource does not admit learns nothing of it — the answer
+    // is the one for a resource that does not exist.
     if let Some(p) = &partner
         && !rs::names_partner(&r, p)
     {
-        return declared(
-            &doc,
-            SHOW_ERR_PRESENTATION_INVALID,
-            "The presentation names no partner this resource admits.",
-        );
+        return not_found(&doc, "resource");
     }
     match tri!(
         &doc,
@@ -725,10 +722,10 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
 }
 
 /// `from` and `to` as a range no wider than `max_days`, or `None` where it is not one.
-fn range(p: &Value, max_days: i64) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+fn range(p: &Value, max_days: i64) -> Option<(SystemTime, SystemTime)> {
     let from = instant(p, "from")?;
     let to = instant(p, "to")?;
-    (to > from && to - from <= Duration::days(max_days)).then_some((from, to))
+    (to > from && clock::since(to, from) <= clock::days(max_days)).then_some((from, to))
 }
 
 async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
@@ -748,15 +745,12 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     if !r.active() && !manages {
         return not_found(&doc, "resource");
     }
+    // VTI-RES-014: as for a resource that does not exist.
     if let Some(pt) = &partner
         && !manages
         && !rs::names_partner(&r, pt)
     {
-        return declared(
-            &doc,
-            SLOTS_ERR_PRESENTATION_INVALID,
-            "The presentation names no partner this resource admits.",
-        );
+        return not_found(&doc, "resource");
     }
     let placed = tri!(
         &doc,
@@ -798,7 +792,7 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
                 "This resource is booked for events only; it offers no standalone slots.",
             );
         }
-        let length = Duration::minutes(minutes as i64);
+        let length = clock::minutes(minutes as i64);
         if !r.takes(length) {
             return declared(
                 &doc,
@@ -812,7 +806,7 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         }
         let key = tri!(&doc, booker_id_of(state, &who).await);
         let rule = booker.as_ref().map(|(_, rule)| rule);
-        let offer = match Offer::new(&r, rule, Utc::now()) {
+        let offer = match Offer::new(&r, rule, SystemTime::now()) {
             Ok(o) => o,
             Err((_, why)) => return event_reject(&doc, &AppError::Internal(why)),
         };
@@ -831,19 +825,13 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
 /// `details.nextSlots` for `slotTaken`: the next free slots of the same length, at most five.
 fn next_slots(
     offer: &Offer<'_>,
-    start: DateTime<Utc>,
+    start: SystemTime,
     length: Duration,
     key: &str,
     bookings: &[Booking],
 ) -> Value {
     let next: Vec<Value> = offer
-        .slots(
-            start,
-            start + Duration::days(14),
-            length,
-            Some(key),
-            bookings,
-        )
+        .slots(start, start + clock::days(14), length, Some(key), bookings)
         .iter()
         .take(5)
         .map(bk::interval_wire)
@@ -874,25 +862,57 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     }
 }
 
-/// The resource a booking names: `resourcesOff`, `notFound`, `resourceRetired` as the codes
-/// state.
-async fn bookable(state: &AppState, doc: &Doc) -> Result<Resource, TrustTaskOutcome> {
+/// The resource a booking names. `resourcesOff` and `resourceRetired` are answered only to a
+/// manager of it: to anyone else both are the answer for a resource that does not exist, so
+/// the refusal reveals neither the resource nor what became of it (VTI-RES-014).
+async fn bookable(state: &AppState, who: &Viewer, doc: &Doc) -> Result<Resource, TrustTaskOutcome> {
+    let id = str_of(&doc.payload, "resourceId").unwrap_or_default();
+    let manages = who.manages_resource(Some(id));
     if !resources_on(state).await {
+        if !manages {
+            return Err(not_found(doc, "resource"));
+        }
         return Err(declared(
             doc,
             BOOK_ERR_RESOURCES_OFF,
             "This community offers no bookable resources.",
         ));
     }
-    let id = str_of(&doc.payload, "resourceId").unwrap_or_default();
     match rs::get_resource(&state.events_ks, id).await {
         Ok(Some(r)) if r.active() => Ok(r),
-        Ok(Some(_)) => Err(declared(
+        Ok(Some(_)) if manages => Err(declared(
             doc,
             BOOK_ERR_RESOURCE_RETIRED,
             "This resource is retired.",
         )),
-        Ok(None) => Err(not_found(doc, "resource")),
+        Ok(_) => Err(not_found(doc, "resource")),
+        Err(e) => Err(event_reject(doc, &e)),
+    }
+}
+
+/// The tier `who` books `r` in, and its rule (VTI-RES-011, 020): a caller the resource's tiers
+/// do not admit is answered `tierNotOffered` only when they manage it, and otherwise as for a
+/// resource that does not exist (VTI-RES-014).
+async fn booker_tier(
+    state: &AppState,
+    doc: &Doc,
+    who: &Viewer,
+    partner: Option<String>,
+    r: &Resource,
+    link_code: Option<&str>,
+) -> Result<(Tier, Value), TrustTaskOutcome> {
+    match place(state, who, partner, r, link_code).await {
+        Ok(Placed::Booker(tier, rule)) => Ok((tier, rule)),
+        Ok(Placed::TierNotOffered | Placed::Nothing)
+            if who.manages_resource(Some(&r.resource_id)) =>
+        {
+            Err(declared(
+                doc,
+                BOOK_ERR_TIER_NOT_OFFERED,
+                "Your tier may not book this resource.",
+            ))
+        }
+        Ok(_) => Err(not_found(doc, "resource")),
         Err(e) => Err(event_reject(doc, &e)),
     }
 }
@@ -928,8 +948,14 @@ async fn book_for_event(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
     }
     let p = doc.payload.clone();
     let _guard = ce::WRITE_LOCK.lock().await;
-    let r = match bookable(state, &doc).await {
+    let r = match bookable(state, &who, &doc).await {
         Ok(r) => r,
+        Err(refusal) => return refusal,
+    };
+    // VTI-RES-020: a host books for an event in a tier of the resource that admits them, and
+    // that tier's windows, notice, approval and limit apply as to a standalone booking.
+    let (tier, rule) = match booker_tier(state, &doc, &who, None, &r, None).await {
+        Ok(x) => x,
         Err(refusal) => return refusal,
     };
     if !r.for_events() {
@@ -949,7 +975,7 @@ async fn book_for_event(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
     if !who.hosts(&ev, cal.as_ref()) {
         return not_found(&doc, "event");
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if ev.status == Lifecycle::Cancelled || ev.ended(now) {
         return declared(
             &doc,
@@ -967,7 +993,7 @@ async fn book_for_event(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
         );
     };
     // VTI-RES-012.
-    if !r.takes(end - start) {
+    if !r.takes(end.duration_since(start).unwrap_or_default()) {
         return declared(
             &doc,
             BOOK_ERR_LENGTH_INVALID,
@@ -978,24 +1004,32 @@ async fn book_for_event(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
             ),
         );
     }
-    let offer = match Offer::new(&r, None, now) {
+    let offer = match Offer::new(&r, Some(&rule), now) {
         Ok(o) => o,
         Err((_, why)) => return event_reject(&doc, &AppError::Internal(why)),
     };
-    // Item 4.
+    // Item 4: within the tier's windows and notice (VTI-RES-020).
     if !offer.fits(start, end) {
         return declared(
             &doc,
             BOOK_ERR_SLOT_NOT_OFFERED,
-            "The event's time is not one this resource is offered.",
+            "The event's time is not one your tier is offered this resource.",
         );
     }
+    let key = tri!(&doc, booker_id_of(state, &who).await);
     let bookings = tri!(&doc, rs::bookings_of(ks, &r.resource_id).await);
     if !rs::free(&r, &bookings, &BTreeSet::new(), start, end) {
         return declared(
             &doc,
             BOOK_ERR_SLOT_TAKEN,
             "Another booking holds that time; nothing was stored.",
+        );
+    }
+    if offer.over_limit(Some(&key), start, &bookings) {
+        return declared(
+            &doc,
+            BOOK_ERR_LIMIT_REACHED,
+            "You have made your tier's limit of bookings for the period.",
         );
     }
     // Item 5, VTI-RES-030.
@@ -1009,10 +1043,8 @@ async fn book_for_event(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
             format!("This room holds {cap}; the event's places could be more."),
         );
     }
-    // Item 6: a host books in the members' tier, under its rule's approval.
-    let pending = bk::rule_for(&r.as_type(), Tier::Members)
-        .is_some_and(|rule| bk::needs_approval(rule, Tier::Members));
-    let key = tri!(&doc, booker_id_of(state, &who).await);
+    // Item 6: under the booker's tier's approval (VTI-RES-020, 022).
+    let pending = bk::needs_approval(&rule, tier);
     let booking = Booking {
         booking_id: rs::new_booking_id(),
         resource_id: r.resource_id.clone(),
@@ -1021,7 +1053,7 @@ async fn book_for_event(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
         event_id: Some(ev.event_id.clone()),
         occurrence: occurrence.map(str::to_string),
         standalone: false,
-        tier: Tier::Members,
+        tier,
         status: if pending {
             BookingStatus::Pending
         } else {
@@ -1052,34 +1084,23 @@ async fn book_standalone(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
         return malformed(&doc, "`start` and `end` are instants");
     };
     let _guard = ce::WRITE_LOCK.lock().await;
-    let r = match bookable(state, &doc).await {
+    let r = match bookable(state, &who, &doc).await {
         Ok(r) => r,
         Err(refusal) => return refusal,
     };
-    // Item 3.
+    // Item 3; VTI-RES-014: a partner this resource does not admit is answered as for a
+    // resource that does not exist.
     if let Some(pt) = &partner
         && !rs::names_partner(&r, pt)
+        && !who.manages_resource(Some(&r.resource_id))
     {
-        return declared(
-            &doc,
-            BOOK_ERR_PRESENTATION_INVALID,
-            "The presentation names no partner this resource admits.",
-        );
+        return not_found(&doc, "resource");
     }
-    let (tier, rule) = match tri!(
-        &doc,
-        place(state, &who, partner, &r, str_of(&p, "linkCode")).await
-    ) {
-        Placed::Booker(tier, rule) => (tier, rule),
-        Placed::TierNotOffered => {
-            return declared(
-                &doc,
-                BOOK_ERR_TIER_NOT_OFFERED,
-                "Your tier may not book this resource.",
-            );
-        }
-        Placed::Nothing => return not_found(&doc, "resource"),
-    };
+    let (tier, rule) =
+        match booker_tier(state, &doc, &who, partner, &r, str_of(&p, "linkCode")).await {
+            Ok(x) => x,
+            Err(refusal) => return refusal,
+        };
     if !r.standalone() {
         return declared(
             &doc,
@@ -1087,13 +1108,13 @@ async fn book_standalone(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
             "This resource is booked for events only.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let offer = match Offer::new(&r, Some(&rule), now) {
         Ok(o) => o,
         Err((_, why)) => return event_reject(&doc, &AppError::Internal(why)),
     };
     // Item 4, VTI-RES-012.
-    let length = end - start;
+    let length = end.duration_since(start).unwrap_or_default();
     if !r.takes(length) || !offer.on_step(start) {
         return declared(
             &doc,
@@ -1143,7 +1164,7 @@ async fn book_standalone(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
     let event = if member {
         let entry = tri!(&doc, super::own_entry(state, &who).await);
         let cal = tri!(&doc, ce::community_calendar(ks).await);
-        let minutes = length.num_minutes().max(1) as u64;
+        let minutes = (length.as_secs() / 60).max(1);
         let ev = EventRecord {
             event_id: ce::new_event_id(),
             calendar_id: cal.calendar_id.clone(),
@@ -1260,7 +1281,7 @@ async fn handle_decide(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         return declared(&doc, DECIDE_ERR_NOT_PENDING, "This booking is not pending.");
     }
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let approve = str_of(&doc.payload, "decision") == Some("approve");
     if approve {
         // Item 3, VTI-RES-030.
@@ -1363,7 +1384,7 @@ async fn handle_cancel(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             "This booking is already declined, cancelled or released.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if b.start <= now {
         return declared(
             &doc,

@@ -35,14 +35,15 @@
 //! - The `VtcKeyBundle` — the VTC's DID + integration keys stay
 //!   put, only the admin ACL state resets.
 
+use crate::clock;
 use crate::store::keyspaces;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use crate::acl::{delete_acl_entry, list_acl_entries};
+use crate::acl::list_acl_entries;
 use async_trait::async_trait;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -170,7 +171,7 @@ impl OperatorMessages for VtcRecoveryMessages {
     fn pnm_admin_command_hint(&self, context_id: &str, setup_did: &str) -> String {
         format!(
             "pnm acl create --did {setup_did} --role admin --contexts {context_id} \\\n  \
-             --expires 1h --handoff"
+             --claim-by 1h"
         )
     }
 }
@@ -279,7 +280,7 @@ pub async fn run_emergency_bootstrap_with_store(
     install_store
         .mark_emergency_pending(PendingEmergencyBootstrap {
             operator_hostname: operator_hostname.clone(),
-            invoked_at: Utc::now(),
+            invoked_at: SystemTime::now(),
             dids,
         })
         .await?;
@@ -289,7 +290,10 @@ pub async fn run_emergency_bootstrap_with_store(
     let mut admin_entries_cleared = 0;
     for entry in list_acl_entries(&acl_ks).await? {
         if entry.admin.is_administrator() {
-            delete_acl_entry(&acl_ks, &entry.did).await?;
+            // A departure: what it wrote outside the administrators cleared
+            // here (appointments, members' grants) is suspended (VTI-ACL-075).
+            crate::acl::departure::remove_offline(&acl_ks, &entry.did, "vtc:emergency-bootstrap")
+                .await?;
             admin_entries_cleared += 1;
         }
     }
@@ -347,7 +351,7 @@ pub async fn run_emergency_bootstrap_with_store(
     let minted = mint_passkey_install_token(&signer, &issuer, INSTALL_TOKEN_DEFAULT_TTL_SECS)?;
     let claim_code = crate::install::claim_secret::generate();
     let claim_code_hash = crate::install::claim_secret::hash(&claim_code)?;
-    let exp = Utc::now() + chrono::Duration::seconds(INSTALL_TOKEN_DEFAULT_TTL_SECS as i64);
+    let exp = SystemTime::now() + clock::seconds(INSTALL_TOKEN_DEFAULT_TTL_SECS as i64);
     install_store
         .record_issued_passkey(
             &minted.jti,

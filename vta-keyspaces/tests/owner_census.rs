@@ -212,11 +212,6 @@ const REACHES: &[(&str, &str, &str)] = &[
     ),
     (
         "vta-tee",
-        "acl",
-        "TEE Mode B admin bootstrap enrols the first administrator's ACL entry (TEE, set aside under D10)",
-    ),
-    (
-        "vta-tee",
         "bootstrap",
         "the KMS-protected boot keyspace holds the TEE integrity manifest and anchor MAC (TEE, set aside under D10)",
     ),
@@ -229,6 +224,11 @@ const REACHES: &[(&str, &str, &str)] = &[
         "vta-tee",
         "keys",
         "TEE bootstrap mints the VTA's own DID keys and the first administrator's key (TEE, set aside under D10)",
+    ),
+    (
+        "vta-tee",
+        "webvh",
+        "the level-1 first boot reads the own-raise marker (`webvh_store::own_raised`) to tell an interrupted level-2 boot from its own (TEE, set aside under D10)",
     ),
 ];
 

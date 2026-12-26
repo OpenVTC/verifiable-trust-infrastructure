@@ -16,8 +16,8 @@
 //! emission stays adjacent to the state mutation.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -63,8 +63,8 @@ pub struct RegistryHealth {
 #[derive(Debug, Default)]
 struct RegistryHealthInner {
     status: HealthStatus,
-    last_success_at: Option<DateTime<Utc>>,
-    last_failure_at: Option<DateTime<Utc>>,
+    last_success_at: Option<SystemTime>,
+    last_failure_at: Option<SystemTime>,
     last_error: Option<String>,
 }
 
@@ -98,7 +98,7 @@ impl RegistryHealth {
         let mut guard = self.inner.write().await;
         let prior = guard.status;
         guard.status = HealthStatus::Active;
-        guard.last_success_at = Some(Utc::now());
+        guard.last_success_at = Some(vti_rooms::clock::now());
         guard.last_error = None;
         drop(guard);
 
@@ -121,7 +121,7 @@ impl RegistryHealth {
         let mut guard = self.inner.write().await;
         let prior = guard.status;
         guard.status = HealthStatus::Degraded;
-        guard.last_failure_at = Some(Utc::now());
+        guard.last_failure_at = Some(vti_rooms::clock::now());
         guard.last_error = Some(error.clone());
         drop(guard);
 
@@ -152,9 +152,11 @@ impl RegistryHealth {
 pub struct RegistryHealthSnapshot {
     pub status: HealthStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_success_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub last_success_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_failure_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub last_failure_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -315,5 +317,24 @@ mod tests {
         assert_eq!(HealthStatus::Degraded.as_str(), "degraded");
         let v = serde_json::to_value(HealthStatus::Active).unwrap();
         assert_eq!(v, serde_json::json!("active"));
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn a_stored_health_snapshot_written_by_chrono_round_trips() {
+        round_trips::<RegistryHealthSnapshot>(
+            r#"{"status":"active","lastSuccessAt":"2026-03-04T05:06:07.250Z","lastFailureAt":"2026-03-04T05:00:00Z","lastError":"timeout"}"#,
+        );
+        round_trips::<RegistryHealthSnapshot>(r#"{"status":"active"}"#);
     }
 }

@@ -126,7 +126,11 @@ fn sign_as(who: &Approver, doc_json: Value) -> Value {
         Base::Base58Btc,
         who.sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
     serde_json::to_value(&doc).unwrap()
 }
 
@@ -146,7 +150,7 @@ fn envelope(type_uri: &str, issuer: &Approver, recipient: &str, payload: Value) 
             "type": type_uri,
             "issuer": issuer.did,
             "recipient": recipient,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }),
     )
@@ -197,6 +201,7 @@ async fn a_did_update_is_approved_by_a_human_and_the_keys_they_saw_are_the_keys_
     let requester = approver(REQUESTER_SEED);
     let token = ctx.mint_token(&requester.did, "admin", vec![]).await;
     let ops = approver(7);
+    enrol_approver(&ctx, &ops.did).await;
 
     // A real DID, minted over the wire by the VTA that holds its key.
     let (did, _scid) = create_did(&router, &ctx, &token, &requester).await;
@@ -366,6 +371,7 @@ async fn an_approval_authorizes_exactly_one_execution() {
     let requester = approver(REQUESTER_SEED);
     let token = ctx.mint_token(&requester.did, "admin", vec![]).await;
     let ops = approver(9);
+    enrol_approver(&ctx, &ops.did).await;
 
     let (did, _scid) = create_did(&router, &ctx, &token, &requester).await;
     {
@@ -466,11 +472,12 @@ async fn the_requester_cannot_approve_its_own_task() {
     let (_, rejected) = post(&router, &token, &update).await;
     let d = &rejected["payload"]["details"];
 
-    // Nobody was even asked: the only member of the set is the requester.
+    // Nobody was even asked: the only member of the set is the requester, so
+    // the request is refused as unsatisfiable rather than raised to nobody.
     assert_eq!(
-        d["consentRequests"].as_array().map(Vec::len),
-        Some(0),
-        "there is nobody eligible to ask, and we must not pretend otherwise"
+        d["consentRequests"].as_array().map_or(0, Vec::len),
+        0,
+        "there is nobody eligible to ask, and we must not pretend otherwise: {rejected}"
     );
 
     // And if they sign one anyway, the executor refuses it.
@@ -705,6 +712,17 @@ async fn an_unsatisfiable_elevation_is_refused_before_any_consent_ceremony() {
 
 // ─── setup ───────────────────────────────────────────────────────────────────
 
+/// Make `did` a least-privilege approver (VTI-ACL-041): no act authority,
+/// approve scope `all`, so its approval counts wherever a task reaches
+/// (VTI-APV-006).
+async fn enrol_approver(ctx: &TestAppContext, did: &str) {
+    let mut entry = vta_service::acl::AclEntry::new(did, vta_service::acl::Role::Monitor, "test");
+    entry.approve_scope = vta_sdk::acl::ApproveScope::All;
+    vta_service::acl::store_acl_entry(&ctx.acl_ks, &entry)
+        .await
+        .unwrap();
+}
+
 async fn install_policy(ctx: &TestAppContext, rego: &str) {
     use vta_service::policy::PolicyModule;
     let module = PolicyModule {
@@ -779,6 +797,7 @@ async fn rest_and_trust_task_reach_the_same_consent_decision() {
     let requester = approver(REQUESTER_SEED);
     let token = ctx.mint_token(&requester.did, "admin", vec![]).await;
     let ops = approver(11);
+    enrol_approver(&ctx, &ops.did).await;
 
     vta_service::contexts::create_context(&ctx.contexts_ks, "default", "Default")
         .await
@@ -931,6 +950,7 @@ async fn a_reprovision_is_refused_pending_consent_and_executes_once_approved() {
     let requester = approver(REQUESTER_SEED);
     let token = ctx.mint_token(&requester.did, "admin", vec![]).await;
     let ops = approver(23);
+    enrol_approver(&ctx, &ops.did).await;
 
     vta_service::contexts::create_context(&ctx.contexts_ks, "default", "Default")
         .await
@@ -1062,6 +1082,9 @@ async fn a_consent_refusal_keeps_its_coordinates_however_many_approvers() {
         let set: Vec<String> = (0..approvers)
             .map(|i| approver(0x60 + i as u8).did)
             .collect();
+        for did in &set {
+            enrol_approver(&ctx, did).await;
+        }
         {
             let mut cfg = ctx.config.write().await;
             cfg.policy.enforcement = true;
@@ -1156,6 +1179,7 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
     let requester = approver(REQUESTER_SEED);
     let token = ctx.mint_token(&requester.did, "admin", vec![]).await;
     let ops = approver(0x31);
+    enrol_approver(&ctx, &ops.did).await;
 
     let (did, _scid) = create_did(&router, &ctx, &token, &requester).await;
     {
@@ -1183,15 +1207,10 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
     let requests = extract_requests(&rejected["payload"]);
     assert_eq!(requests.len(), 1, "{rejected}");
     let resolver = vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only();
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
 
     let wrong = ConsentRequest::new(requests[0].clone())
-        .verify(
-            &ctx.vta_did,
-            &requester.did,
-            &resolver,
-            std::time::SystemTime::from(now),
-        )
+        .verify(&ctx.vta_did, &requester.did, &resolver, now)
         .await;
     assert!(
         matches!(wrong, Err(TaskConsentError::WrongRecipient { .. })),
@@ -1200,12 +1219,7 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
     let mut tampered = requests[0].clone();
     tampered["payload"]["requester"] = json!(approver(0x32).did);
     let wrong = ConsentRequest::new(tampered)
-        .verify(
-            &ctx.vta_did,
-            &ops.did,
-            &resolver,
-            std::time::SystemTime::from(now),
-        )
+        .verify(&ctx.vta_did, &ops.did, &resolver, now)
         .await;
     assert!(
         matches!(wrong, Err(TaskConsentError::ProofInvalid)),
@@ -1213,12 +1227,7 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
     );
 
     let verified = ConsentRequest::new(requests[0].clone())
-        .verify(
-            &ctx.vta_did,
-            &ops.did,
-            &resolver,
-            std::time::SystemTime::from(now),
-        )
+        .verify(&ctx.vta_did, &ops.did, &resolver, now)
         .await
         .expect("the VTA's own request verifies");
     assert_eq!(verified.payload().requester, requester.did);

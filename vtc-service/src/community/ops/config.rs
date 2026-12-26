@@ -20,9 +20,9 @@
 //! applying silently.
 
 use std::collections::HashMap;
+use std::time::SystemTime;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -550,7 +550,8 @@ pub const EXPORT_SCHEMA_VERSION: u32 = 1;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfigExportDocument {
     pub schema_version: u32,
-    pub exported_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub exported_at: SystemTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub community_profile: Option<CommunityProfile>,
     pub config_overrides: HashMap<String, Value>,
@@ -585,7 +586,7 @@ pub(crate) async fn export_inner(state: &AppState) -> Result<ExportResponse, App
     Ok(ExportResponse {
         document: ConfigExportDocument {
             schema_version: EXPORT_SCHEMA_VERSION,
-            exported_at: Utc::now(),
+            exported_at: SystemTime::now(),
             community_profile,
             config_overrides,
             ext: None,

@@ -5,12 +5,13 @@
 //! gained — is driven here and asserted by its code (the error-code census names these tests).
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::{
     AdminAuthority, AdminRole, Capability, CapabilityGrant, CapabilityScope, ResourceQualifier,
     VtcRole, store_acl_entry,
 };
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 
@@ -36,6 +37,7 @@ const RETIRE_ERR_RESOURCES_OFF: &str = r::retire::v0_1::error_codes::RESOURCES_O
 const RETIRE_ERR_RESOURCE_RETIRED: &str = r::retire::v0_1::error_codes::RESOURCE_RETIRED.code;
 const SHOW_ERR_PRESENTATION_INVALID: &str = r::show::v0_2::error_codes::PRESENTATION_INVALID.code;
 const SHOW_NOT_FOUND: &str = r::show::v0_2::error_codes::NOT_FOUND.code;
+const BOOK_NOT_FOUND: &str = r::bookings::book::v0_1::error_codes::NOT_FOUND.code;
 const LIST_ERR_PRESENTATION_INVALID: &str = r::list::v0_2::error_codes::PRESENTATION_INVALID.code;
 const SLOTS_ERR_RANGE_INVALID: &str = r::slots::list::v0_1::error_codes::RANGE_INVALID.code;
 const SLOTS_ERR_LENGTH_INVALID: &str = r::slots::list::v0_1::error_codes::LENGTH_INVALID.code;
@@ -101,22 +103,18 @@ fn tt_error_code(doc: &Value) -> &str {
     error_code(doc).unwrap_or_default()
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// `hh:00` UTC on the day `days` from today.
-fn at(days: i64, h: i64) -> DateTime<Utc> {
-    let d = (Utc::now() + Duration::days(days)).date_naive();
-    d.and_hms_opt(0, 0, 0).unwrap().and_utc() + Duration::hours(h)
+fn at(days: i64, h: i64) -> SystemTime {
+    clock::start_of_day(clock::utc_day(clock::shift_days(SystemTime::now(), days)))
+        + clock::hours(h)
 }
 
-fn local(t: DateTime<Utc>) -> String {
-    t.naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string()
-}
-
-fn local_naive(t: NaiveDateTime) -> String {
-    t.format("%Y-%m-%dT%H:%M:%S").to_string()
+fn local(t: SystemTime) -> String {
+    clock::local_secs(t)
 }
 
 // ─── fixtures ────────────────────────────────────────────────────────────
@@ -134,6 +132,33 @@ async fn community() -> TestVtc {
     .await
     .unwrap();
     tv
+}
+
+/// An administrator who is also an active member: an event's host books a resource for it only
+/// in a tier the resource admits them by (VTI-RES-020), and an administrator who is not a member
+/// is in none.
+pub(crate) async fn member_host(tv: &TestVtc) -> Party {
+    let host = admin(tv).await;
+    make_member(tv, &host).await;
+    host
+}
+
+/// Record `p` as an active member with a directory card.
+pub(crate) async fn make_member(tv: &TestVtc, p: &Party) {
+    vtc_service::members::store_member(
+        &tv.state.members_ks,
+        &vtc_service::members::Member::fresh(p.did.clone()),
+    )
+    .await
+    .unwrap();
+    vtc_service::directory::cards::ensure(
+        tv.state.directory.ks(),
+        &p.did,
+        &vtc_service::directory::model::Settings::default(),
+        None,
+    )
+    .await
+    .unwrap();
 }
 
 async fn member(tv: &TestVtc) -> Party {
@@ -215,7 +240,7 @@ async fn create(tv: &TestVtc, who: &Party, body: Value) -> String {
         .to_string()
 }
 
-async fn event(tv: &TestVtc, who: &Party, start: DateTime<Utc>, extra: Value) -> String {
+async fn event(tv: &TestVtc, who: &Party, start: SystemTime, extra: Value) -> String {
     let mut body = json!({
         "title": "Intro to soldering",
         "when": { "start": local(start), "timeZone": "Etc/UTC", "duration": "PT2H" },
@@ -316,7 +341,7 @@ async fn vti_res_002_resource_refusals() {
     }
 
     // VTI-RES-004: an event of fifteen booked into it holds the capacity at fifteen or more.
-    let host = admin(&tv).await;
+    let host = member_host(&tv).await;
     let ev = event(
         &tv,
         &host,
@@ -524,7 +549,7 @@ async fn vti_res_010_slots_and_booked_time() {
     assert_eq!(p["tier"], "members");
     assert_eq!(
         p["booked"],
-        json!([{ "start": stamp(at(4, 10)), "end": stamp(at(4, 12) + Duration::minutes(30)) }])
+        json!([{ "start": stamp(at(4, 10)), "end": stamp(at(4, 12) + clock::minutes(30)) }])
     );
     let slots = p["slots"].as_array().unwrap();
     assert!(
@@ -579,21 +604,21 @@ async fn vti_res_021_booking_refusals() {
     let boss = manager(&tv, None).await;
     let alice = member(&tv).await;
     let ben = member(&tv).await;
-    let host = admin(&tv).await;
+    let host = member_host(&tv).await;
     let id = create(&tv, &boss, workshop()).await;
 
     // Standalone.
     let doc = book(
         &tv,
         &alice,
-        json!({ "resourceId": id, "start": stamp(at(4, 10)), "end": stamp(at(4, 10) + Duration::minutes(5)) }),
+        json!({ "resourceId": id, "start": stamp(at(4, 10)), "end": stamp(at(4, 10) + clock::minutes(5)) }),
     )
     .await;
     assert_eq!(tt_error_code(&doc), BOOK_ERR_LENGTH_INVALID, "{doc}");
     let doc = book(
         &tv,
         &alice,
-        json!({ "resourceId": id, "start": stamp(at(4, 10) + Duration::minutes(7)), "end": stamp(at(4, 11) + Duration::minutes(7)) }),
+        json!({ "resourceId": id, "start": stamp(at(4, 10) + clock::minutes(7)), "end": stamp(at(4, 11) + clock::minutes(7)) }),
     )
     .await;
     assert_eq!(tt_error_code(&doc), BOOK_ERR_LENGTH_INVALID, "{doc}");
@@ -601,7 +626,7 @@ async fn vti_res_021_booking_refusals() {
     let doc = book(
         &tv,
         &alice,
-        json!({ "resourceId": id, "start": stamp(at(4, 23) + Duration::minutes(30)), "end": stamp(at(5, 0) + Duration::minutes(30)) }),
+        json!({ "resourceId": id, "start": stamp(at(4, 23) + clock::minutes(30)), "end": stamp(at(5, 0) + clock::minutes(30)) }),
     )
     .await;
     assert_eq!(tt_error_code(&doc), BOOK_ERR_SLOT_NOT_OFFERED, "{doc}");
@@ -652,6 +677,14 @@ async fn vti_res_021_booking_refusals() {
     let doc = book(
         &tv,
         &alice,
+        json!({ "resourceId": known_only, "start": stamp(at(6, 10)), "end": stamp(at(6, 11)) }),
+    )
+    .await;
+    // VTI-RES-014: a member no tier admits learns nothing of the resource; its manager is told.
+    assert_eq!(tt_error_code(&doc), BOOK_NOT_FOUND, "{doc}");
+    let doc = book(
+        &tv,
+        &boss,
         json!({ "resourceId": known_only, "start": stamp(at(6, 10)), "end": stamp(at(6, 11)) }),
     )
     .await;
@@ -810,7 +843,7 @@ async fn vti_res_022_decisions_and_cancellations() {
     let tv = community().await;
     let boss = manager(&tv, None).await;
     let alice = member(&tv).await;
-    let host = admin(&tv).await;
+    let host = member_host(&tv).await;
     let mut body = workshop();
     body["tiers"] = json!([{ "tier": "members", "approvalRequired": true }]);
     let id = create(&tv, &boss, body).await;
@@ -927,12 +960,12 @@ async fn vti_res_022_decisions_and_cancellations() {
     assert_eq!(status, StatusCode::OK, "{doc}");
 
     // A booking that has started stands.
-    let now = Utc::now();
+    let now = SystemTime::now();
     let started = vtc_service::resources::Booking {
         booking_id: vtc_service::resources::new_booking_id(),
         resource_id: id.clone(),
-        start: now - Duration::minutes(30),
-        end: now + Duration::minutes(30),
+        start: now - clock::minutes(30),
+        end: now + clock::minutes(30),
         event_id: None,
         occurrence: None,
         standalone: true,
@@ -966,7 +999,7 @@ async fn vti_res_050_who_reads_a_booking() {
     let boss = manager(&tv, None).await;
     let alice = member(&tv).await;
     let ben = member(&tv).await;
-    let host = admin(&tv).await;
+    let host = member_host(&tv).await;
     let id = create(&tv, &boss, workshop()).await;
     let ev = event(&tv, &host, at(6, 18), json!({})).await;
     let doc = book(&tv, &host, json!({ "resourceId": id, "eventId": ev })).await;
@@ -1033,7 +1066,7 @@ async fn vti_res_050_who_reads_a_booking() {
 async fn vti_res_040_a_booking_follows_its_event() {
     let tv = community().await;
     let boss = manager(&tv, None).await;
-    let host = admin(&tv).await;
+    let host = member_host(&tv).await;
     let id = create(&tv, &boss, workshop()).await;
 
     let a = event(
@@ -1147,7 +1180,7 @@ fn weekly(days: i64, count: u32) -> Value {
 }
 
 fn nth(days: i64, k: i64) -> String {
-    local_naive((at(days, 18) + Duration::weeks(k)).naive_utc())
+    local(at(days, 18) + 7 * clock::days(k))
 }
 
 /// VTI-RES-012, 040, 041: a series is booked one occurrence at a time; a booking moves with its
@@ -1157,7 +1190,7 @@ fn nth(days: i64, k: i64) -> String {
 async fn vti_res_040_a_booking_follows_its_occurrence() {
     let tv = community().await;
     let boss = manager(&tv, None).await;
-    let host = admin(&tv).await;
+    let host = member_host(&tv).await;
     let id = create(&tv, &boss, workshop()).await;
 
     let (status, doc) = call(&tv, &host, &events_uri("create"), weekly(3, 4)).await;
@@ -1179,11 +1212,11 @@ async fn vti_res_040_a_booking_follows_its_occurrence() {
         booking_id(&doc);
     }
     // Something else holds the workshop the evening after the second occurrence.
-    let other = event(&tv, &host, at(3 + 7, 18) + Duration::days(1), json!({})).await;
+    let other = event(&tv, &host, at(3 + 7, 18) + clock::days(1), json!({})).await;
     let doc = book(&tv, &host, json!({ "resourceId": id, "eventId": other })).await;
     booking_id(&doc);
 
-    let clash = local(at(3 + 7, 18) + Duration::days(1));
+    let clash = local(at(3 + 7, 18) + clock::days(1));
     let doc = call(
         &tv,
         &host,
@@ -1210,7 +1243,7 @@ async fn vti_res_040_a_booking_follows_its_occurrence() {
     assert_eq!(tt_error_code(&doc), SPLIT_ERR_RESOURCE_TAKEN, "{doc}");
 
     // Two days later is free: carried, renamed to the continuation's occurrences.
-    let moved = local(at(3 + 7, 18) + Duration::days(2));
+    let moved = local(at(3 + 7, 18) + clock::days(2));
     let (status, doc) = call(
         &tv,
         &host,
@@ -1232,7 +1265,7 @@ async fn vti_res_040_a_booking_follows_its_occurrence() {
         .unwrap();
     assert_eq!(carried.len(), 3, "{carried:?}");
     assert_eq!(carried[0].occurrence.as_deref(), Some(moved.as_str()));
-    assert_eq!(carried[0].start, at(3 + 7, 18) + Duration::days(2));
+    assert_eq!(carried[0].start, at(3 + 7, 18) + clock::days(2));
 
     // A cancelled occurrence releases its booking.
     let (status, doc) = call(
@@ -1499,4 +1532,78 @@ async fn vti_res_014_rotation_and_revocation() {
     // Retiring revokes it.
     let (_, doc) = call(&tv, &boss, &uri("retire"), json!({ "resourceId": id })).await;
     assert!(payload(&doc)["resource"].get("link").is_none(), "{doc}");
+}
+
+/// VTI-RES-014: a party no tier of a resource admits, and who manages none of it, is answered
+/// exactly as for a resource that does not exist — never `resourceRetired`, `resourcesOff`,
+/// `tierNotOffered` or a partner refusal that would show the resource is there.
+#[tokio::test]
+async fn vti_res_014_refusals_reveal_no_resource() {
+    let tv = community().await;
+    let boss = manager(&tv, None).await;
+    let alice = member(&tv).await;
+    let slot = json!({ "start": stamp(at(5, 10)), "end": stamp(at(5, 11)) });
+    let with = |id: &str| {
+        let mut p = slot.clone();
+        p["resourceId"] = json!(id);
+        p
+    };
+
+    let retired = create(&tv, &boss, workshop()).await;
+    let (status, _) = call(&tv, &boss, &uri("retire"), json!({ "resourceId": retired })).await;
+    assert_eq!(status, StatusCode::OK);
+    let doc = book(&tv, &alice, with(&retired)).await;
+    assert_eq!(tt_error_code(&doc), BOOK_NOT_FOUND, "retired: {doc}");
+
+    let mut guests_only = workshop();
+    guests_only["tiers"] = json!([{ "tier": "guests" }]);
+    let guests_only = create(&tv, &boss, guests_only).await;
+    let doc = book(&tv, &alice, with(&guests_only)).await;
+    assert_eq!(tt_error_code(&doc), BOOK_NOT_FOUND, "no tier: {doc}");
+
+    let live = create(&tv, &boss, workshop()).await;
+    tv.state.config.write().await.events.resources = false;
+    let doc = book(&tv, &alice, with(&live)).await;
+    assert_eq!(tt_error_code(&doc), BOOK_NOT_FOUND, "off: {doc}");
+    tv.state.config.write().await.events.resources = true;
+}
+
+/// VTI-RES-020: a host books for an event only in a tier of the resource that admits them, and
+/// that tier's notice and approval apply to the booking — not the members' tier by default.
+#[tokio::test]
+async fn vti_res_020_an_event_booking_takes_the_hosts_tier() {
+    let tv = community().await;
+    let boss = manager(&tv, None).await;
+    let host = member_host(&tv).await;
+    let outsider = admin(&tv).await;
+    let mut body = workshop();
+    body["tiers"] = json!([{ "tier": "members", "minimumNoticeMinutes": 20160 }]);
+    let fortnight = create(&tv, &boss, body).await;
+    let mut body = workshop();
+    body["tiers"] = json!([{ "tier": "members", "approvalRequired": true }]);
+    let approved = create(&tv, &boss, body).await;
+
+    // The members' tier wants two weeks' notice: an event in three days is not offered.
+    let ev = event(&tv, &host, at(3, 18), json!({})).await;
+    let doc = book(
+        &tv,
+        &host,
+        json!({ "resourceId": fortnight, "eventId": ev }),
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), BOOK_ERR_SLOT_NOT_OFFERED, "{doc}");
+    // The tier's approval: the booking waits for a manager.
+    let doc = book(&tv, &host, json!({ "resourceId": approved, "eventId": ev })).await;
+    assert_eq!(payload(&doc)["booking"]["status"], "pending", "{doc}");
+    assert_eq!(payload(&doc)["booking"]["tier"], "members", "{doc}");
+
+    // An administrator hosting an event, whom no tier admits, books nothing.
+    let ev = event(&tv, &outsider, at(4, 18), json!({})).await;
+    let doc = book(
+        &tv,
+        &outsider,
+        json!({ "resourceId": approved, "eventId": ev }),
+    )
+    .await;
+    assert!(payload(&doc).get("booking").is_none(), "{doc}");
 }

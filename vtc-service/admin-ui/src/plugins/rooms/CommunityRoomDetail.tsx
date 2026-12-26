@@ -1,5 +1,5 @@
 // One room the community owns, `/rooms/community/<roomId>` — the owner's view
-// (`vtc/rooms/community/get/0.6`), its details, signal delay and record members (`…/update/0.5`), its state in its
+// (`vtc/rooms/community/get/0.7`), its details, signal delay and record members (`…/update/0.5`), its state in its
 // owner's lifecycle (archive, unarchive, remove — `CommunityRoomLifecycle.tsx`)
 // and its members (`…/members/{list,add,remove}`).
 //

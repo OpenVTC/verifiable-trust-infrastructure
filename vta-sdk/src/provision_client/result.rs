@@ -16,7 +16,9 @@ use crate::provision_integration::http::{ProvisionIntegrationResponse, Provision
 use crate::provision_integration::payload::{
     DidKeyMaterial, TemplateBootstrapPayload, TemplateOutput,
 };
-use crate::sealed_transfer::template_bootstrap::{DidKeyMaterialV2, TemplateBootstrapPayloadV2};
+use crate::sealed_transfer::template_bootstrap::{
+    DidKeyMaterialV2, RoleKeyMaterial, TemplateBootstrapPayloadV2,
+};
 use crate::sealed_transfer::{
     OpenedBundle, PinnedOnlyPolicy, SealedPayloadV1, SealedTransferError, armor,
     open_requested_bundle,
@@ -141,7 +143,18 @@ pub struct ProvisionResultV2 {
     /// Summary block the VTA includes on the response.
     pub summary: ProvisionSummary,
     /// Full payload, in the shape that can carry more than one signing key.
+    ///
+    /// For a key-role integration (a `TemplateBootstrapKeyRoles` bundle) the
+    /// integration's entry here is [`RoleKeyMaterial::as_pair`]: its Ed25519
+    /// `operational` key as `signing_key` and its X25519 `messaging` key as
+    /// `ka_key`, so a consumer that reads the pair keeps working. The full
+    /// set, roles included, is [`Self::role_keys`].
     pub payload: TemplateBootstrapPayloadV2,
+    /// The integration's keys by role, when it was minted from a key-role
+    /// template (level 2): only its `operational` and `messaging` keys, since
+    /// its `attestation` and `update` keys never leave the VTA (VTI-VTA-033).
+    /// `None` for every other bundle.
+    pub role_keys: Option<RoleKeyMaterial>,
 }
 
 impl ProvisionResultV2 {
@@ -194,10 +207,17 @@ impl ProvisionResultV2 {
     /// ([`DidKeyMaterialV2::secrets_bundle`]): what a host service stores and
     /// signs its Trust Tasks from. `None` when no integration DID was minted.
     pub fn integration_secrets_bundle(&self) -> Option<crate::did_secrets::DidSecretsBundle> {
-        Some(
-            self.integration_key()?
-                .secrets_bundle(&self.payload.config.did_document),
-        )
+        let document = &self.payload.config.did_document;
+        if let Some(role_keys) = &self.role_keys {
+            return Some(role_keys.secrets_bundle(document));
+        }
+        Some(self.integration_key()?.secrets_bundle(document))
+    }
+
+    /// The integration's keys by role, for a key-role integration (see
+    /// [`Self::role_keys`]).
+    pub fn integration_role_keys(&self) -> Option<&RoleKeyMaterial> {
+        self.role_keys.as_ref()
     }
 
     /// The authorization VC. Opaque JSON.
@@ -228,8 +248,38 @@ pub fn response_to_result_v2(
 ) -> Result<ProvisionResultV2, ProvisionError> {
     let (bundle_id_hex, digest, opened_payload) = open_provision_bundle(seed, vp, &response)?;
 
+    let mut role_keys = None;
     let payload = match opened_payload {
         SealedPayloadV1::TemplateBootstrapV2(boxed) => *boxed,
+        // A key-role integration (level 2). Refused unless it carries exactly
+        // what a provisioning bundle may (VTI-VTA-033), and named for the DID
+        // the summary says was minted, so a holder never installs role keys
+        // for a DID it did not ask for.
+        SealedPayloadV1::TemplateBootstrapKeyRoles(boxed) => {
+            let p = *boxed;
+            p.integration
+                .check_deliverable()
+                .map_err(ProvisionError::Armor)?;
+            if response.summary.integration_did.as_deref() != Some(p.integration.did.as_str()) {
+                return Err(ProvisionError::Armor(format!(
+                    "the bundle's role keys are for {}, and the VTA's summary names {:?} as the \
+                     integration DID",
+                    p.integration.did, response.summary.integration_did
+                )));
+            }
+            let mut secrets = p.secrets;
+            let pair = p
+                .integration
+                .as_pair()
+                .expect("check_deliverable holds the pair");
+            secrets.insert(p.integration.did.clone(), pair);
+            role_keys = Some(p.integration);
+            TemplateBootstrapPayloadV2 {
+                authorization: p.authorization,
+                secrets,
+                config: p.config,
+            }
+        }
         SealedPayloadV1::TemplateBootstrap(boxed) => {
             let v1 = *boxed;
             let mut secrets = std::collections::BTreeMap::new();
@@ -254,6 +304,7 @@ pub fn response_to_result_v2(
         digest,
         summary: response.summary,
         payload,
+        role_keys,
     })
 }
 

@@ -30,11 +30,12 @@
 //! Both are injected, so `verify_foreign_role` is unit-testable
 //! without a live DID resolver or status-list host.
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use affinidi_vc::VerifiableCredential;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 use vta_sdk::http::ForeignFetchError;
@@ -168,7 +169,7 @@ pub struct VerifiedForeignCredential {
     /// The **earliest** `validUntil` across VAC + VMC. The
     /// route layer clamps session TTL to `min(jwt_default,
     /// this)` per spec §8.4.
-    pub earliest_valid_until: DateTime<Utc>,
+    pub earliest_valid_until: SystemTime,
 }
 
 /// Run the four-step verification. See module docs for the
@@ -179,7 +180,7 @@ pub async fn verify_foreign_role(
     resolver: &dyn PurposeVmResolver,
     status_fetcher: &dyn StatusListFetcher,
     registry: Arc<dyn TrustRegistryClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedForeignCredential, RecognitionError> {
     // Spec §6.1 requires both credentials share an issuer.
     let issuer = vac.issuer.id();
@@ -221,7 +222,8 @@ pub async fn verify_foreign_role(
             .map_err(|e| RecognitionError::ValidityWindow(format!("VAC validFrom: {e}")))?;
         if vf > now {
             return Err(RecognitionError::ValidityWindow(format!(
-                "VAC validFrom {vf} is in the future"
+                "VAC validFrom {} is in the future",
+                clock::display(vf)
             )));
         }
     }
@@ -230,18 +232,21 @@ pub async fn verify_foreign_role(
             .map_err(|e| RecognitionError::ValidityWindow(format!("VMC validFrom: {e}")))?;
         if vf > now {
             return Err(RecognitionError::ValidityWindow(format!(
-                "VMC validFrom {vf} is in the future"
+                "VMC validFrom {} is in the future",
+                clock::display(vf)
             )));
         }
     }
     if vac_until <= now {
         return Err(RecognitionError::ValidityWindow(format!(
-            "VAC validUntil {vac_until} is in the past"
+            "VAC validUntil {} is in the past",
+            clock::display(vac_until)
         )));
     }
     if vmc_until <= now {
         return Err(RecognitionError::ValidityWindow(format!(
-            "VMC validUntil {vmc_until} is in the past"
+            "VMC validUntil {} is in the past",
+            clock::display(vmc_until)
         )));
     }
 
@@ -348,7 +353,7 @@ async fn check_status_list(
 fn parse_valid_until(
     vc: &VerifiableCredential,
     label: &str,
-) -> Result<DateTime<Utc>, RecognitionError> {
+) -> Result<SystemTime, RecognitionError> {
     let raw = vc
         .valid_until
         .as_deref()
@@ -357,10 +362,8 @@ fn parse_valid_until(
         .map_err(|e| RecognitionError::ValidityWindow(format!("{label} validUntil: {e}")))
 }
 
-fn parse_rfc3339(raw: &str) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| format!("parse RFC3339 {raw}: {e}"))
+fn parse_rfc3339(raw: &str) -> Result<SystemTime, String> {
+    affinidi_time::parse_rfc3339(raw).map_err(|e| format!("parse RFC3339 {raw}: {e}"))
 }
 
 /// Extract `credentialSubject.id` from a credential (the first subject if
@@ -692,7 +695,7 @@ impl StatusListFetcher for HttpStatusListFetcher {
             issuer,
             resolver,
             &self.x509_anchors,
-            chrono::Utc::now().timestamp(),
+            clock::unix_secs(SystemTime::now()),
         )
         .await
         .map_err(|e| RecognitionError::StatusListFailed(e.to_string()))
@@ -1129,16 +1132,18 @@ mod tests {
         let pubkey = signer.public_bytes().to_vec();
 
         let vac_params = RoleVacParams::new(subject_did, role)
-            .with_validity(chrono::Duration::seconds(validity_secs))
+            .with_validity(std::time::Duration::from_secs(validity_secs.unsigned_abs()))
             .with_id("urn:vac:test");
-        let vac_vc = build_role_vac(&signer, vac_params)
+        let vac_vc = build_role_vac(&signer.issuer(), vac_params)
             .await
             .expect("build vac");
 
         let vmc_params = VmcParams::new(subject_did)
-            .with_validity(chrono::Duration::seconds(validity_secs))
+            .with_validity(std::time::Duration::from_secs(validity_secs.unsigned_abs()))
             .with_id("urn:vmc:test");
-        let vmc_vc = build_vmc(&signer, vmc_params).await.expect("build vmc");
+        let vmc_vc = build_vmc(&signer.issuer(), vmc_params)
+            .await
+            .expect("build vmc");
 
         (vac_vc, vmc_vc, pubkey)
     }
@@ -1155,13 +1160,13 @@ mod tests {
         mock_reg.set_recognised(issuer).await;
         let reg: Arc<dyn TrustRegistryClient> = Arc::new(mock_reg);
 
-        let verified = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, Utc::now())
+        let verified = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, SystemTime::now())
             .await
             .expect("happy path");
         assert_eq!(verified.foreign_issuer_did, issuer);
         assert_eq!(verified.subject_did, subject);
         assert_eq!(verified.foreign_role, "moderator");
-        assert!(verified.earliest_valid_until > Utc::now());
+        assert!(verified.earliest_valid_until > SystemTime::now());
     }
 
     #[tokio::test]
@@ -1175,17 +1180,17 @@ mod tests {
         let pubkey = signer.public_bytes().to_vec();
 
         let vac_vc = build_role_vac(
-            &signer,
+            &signer.issuer(),
             RoleVacParams::new("did:key:zAlice", VtcRole::Moderator)
-                .with_validity(chrono::Duration::seconds(3600))
+                .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vac:test"),
         )
         .await
         .expect("build vac");
         let vmc_vc = build_vmc(
-            &signer,
+            &signer.issuer(),
             VmcParams::new("did:key:zBob") // different subject than the VAC
-                .with_validity(chrono::Duration::seconds(3600))
+                .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vmc:test"),
         )
         .await
@@ -1197,9 +1202,16 @@ mod tests {
         mock_reg.set_recognised(issuer).await;
         let reg: Arc<dyn TrustRegistryClient> = Arc::new(mock_reg.clone());
 
-        let err = verify_foreign_role(&vac_vc, &vmc_vc, &resolver, &fetcher, reg, Utc::now())
-            .await
-            .expect_err("mismatched VAC/VMC subjects must be rejected");
+        let err = verify_foreign_role(
+            &vac_vc,
+            &vmc_vc,
+            &resolver,
+            &fetcher,
+            reg,
+            SystemTime::now(),
+        )
+        .await
+        .expect_err("mismatched VAC/VMC subjects must be rejected");
         assert!(matches!(err, RecognitionError::Malformed(_)), "got {err:?}");
         assert!(format!("{err}").contains("subject"), "got {err}");
         assert_eq!(
@@ -1220,7 +1232,7 @@ mod tests {
         // Mock registry: NO recognised issuers.
         let reg: Arc<dyn TrustRegistryClient> = Arc::new(MockRegistryClient::new());
 
-        let err = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, Utc::now())
+        let err = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, SystemTime::now())
             .await
             .expect_err("must reject");
         assert!(matches!(err, RecognitionError::IssuerNotRecognised(_)));
@@ -1240,7 +1252,7 @@ mod tests {
         mock_reg.set_recognised(issuer).await;
         let reg: Arc<dyn TrustRegistryClient> = Arc::new(mock_reg.clone());
 
-        let err = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, Utc::now())
+        let err = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, SystemTime::now())
             .await
             .expect_err("must reject");
         assert!(matches!(err, RecognitionError::ProofInvalid(_)));
@@ -1265,9 +1277,9 @@ mod tests {
         let pubkey = signer.public_bytes().to_vec();
 
         let vac_vc = build_role_vac(
-            &signer,
+            &signer.issuer(),
             RoleVacParams::new(subject, VtcRole::Member)
-                .with_validity(chrono::Duration::seconds(3600))
+                .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vac:fresh"),
         )
         .await
@@ -1276,9 +1288,9 @@ mod tests {
         let status_url = "https://peer.example/status-lists/revocation";
         let status_ref = CredentialStatusRef::revocation(status_url, 42);
         let vmc_vc = build_vmc(
-            &signer,
+            &signer.issuer(),
             VmcParams::new(subject)
-                .with_validity(chrono::Duration::seconds(3600))
+                .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vmc:revoked")
                 .with_status_ref(status_ref),
         )
@@ -1292,9 +1304,16 @@ mod tests {
         mock_reg.set_recognised(issuer).await;
         let reg: Arc<dyn TrustRegistryClient> = Arc::new(mock_reg);
 
-        let err = verify_foreign_role(&vac_vc, &vmc_vc, &resolver, &fetcher, reg, Utc::now())
-            .await
-            .expect_err("must reject");
+        let err = verify_foreign_role(
+            &vac_vc,
+            &vmc_vc,
+            &resolver,
+            &fetcher,
+            reg,
+            SystemTime::now(),
+        )
+        .await
+        .expect_err("must reject");
         assert!(matches!(err, RecognitionError::StatusListFailed(_)));
         assert_eq!(err.reason_code(), "status-list-failed");
     }
@@ -1311,7 +1330,7 @@ mod tests {
         let reg: Arc<dyn TrustRegistryClient> = Arc::new(mock_reg.clone());
 
         // Verify 10 minutes in the future → both expired.
-        let now = Utc::now() + chrono::Duration::minutes(10);
+        let now = SystemTime::now() + clock::minutes(10);
         let err = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, now)
             .await
             .expect_err("must reject");
@@ -1336,7 +1355,7 @@ mod tests {
         let fetcher = StubStatusFetcher::new();
         let reg: Arc<dyn TrustRegistryClient> = Arc::new(MockRegistryClient::new());
 
-        let err = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, Utc::now())
+        let err = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, SystemTime::now())
             .await
             .expect_err("must reject");
         assert!(matches!(err, RecognitionError::Malformed(_)));
@@ -1355,7 +1374,7 @@ mod tests {
             .await;
         let reg: Arc<dyn TrustRegistryClient> = Arc::new(mock_reg);
 
-        let err = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, Utc::now())
+        let err = verify_foreign_role(&vac, &vmc, &resolver, &fetcher, reg, SystemTime::now())
             .await
             .expect_err("must reject");
         assert!(matches!(err, RecognitionError::RegistryUnreachable(_)));
@@ -1373,17 +1392,17 @@ mod tests {
         // VAC valid 1h, VMC valid 30min — expected earliest =
         // VMC's window.
         let vac_vc = build_role_vac(
-            &signer,
+            &signer.issuer(),
             RoleVacParams::new(subject, VtcRole::Member)
-                .with_validity(chrono::Duration::hours(1))
+                .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vac:long"),
         )
         .await
         .unwrap();
         let vmc_vc = build_vmc(
-            &signer,
+            &signer.issuer(),
             VmcParams::new(subject)
-                .with_validity(chrono::Duration::minutes(30))
+                .with_validity(std::time::Duration::from_secs(30 * 60))
                 .with_id("urn:vmc:short"),
         )
         .await
@@ -1395,13 +1414,13 @@ mod tests {
         mock_reg.set_recognised(issuer).await;
         let reg: Arc<dyn TrustRegistryClient> = Arc::new(mock_reg);
 
-        let now = Utc::now();
+        let now = SystemTime::now();
         let verified = verify_foreign_role(&vac_vc, &vmc_vc, &resolver, &fetcher, reg, now)
             .await
             .unwrap();
 
         // Earliest expiry is the VMC's 30-min window.
-        let delta_minutes = (verified.earliest_valid_until - now).num_minutes();
+        let delta_minutes = clock::secs_between(verified.earliest_valid_until, now) / 60;
         assert!(
             (28..=32).contains(&delta_minutes),
             "earliest valid_until ({delta_minutes} min) should be around 30",
@@ -1591,16 +1610,29 @@ mod tests {
         let fetcher = StubStatusFetcher::new();
 
         let full = resign(&vac, &[0, 1]).await;
-        verify_foreign_role(&full, &vmc, &hybrid, &fetcher, reg.clone(), Utc::now())
-            .await
-            .expect("the whole set is recognised");
+        verify_foreign_role(
+            &full,
+            &vmc,
+            &hybrid,
+            &fetcher,
+            reg.clone(),
+            SystemTime::now(),
+        )
+        .await
+        .expect("the whole set is recognised");
 
         for kept in [&[0usize][..], &[1usize][..]] {
             let stripped = resign(&vac, kept).await;
-            let err =
-                verify_foreign_role(&stripped, &vmc, &hybrid, &fetcher, reg.clone(), Utc::now())
-                    .await
-                    .expect_err("a stripped set is refused");
+            let err = verify_foreign_role(
+                &stripped,
+                &vmc,
+                &hybrid,
+                &fetcher,
+                reg.clone(),
+                SystemTime::now(),
+            )
+            .await
+            .expect_err("a stripped set is refused");
             assert!(
                 matches!(&err, RecognitionError::ProofInvalid(m) if m.contains("VTI-KEY-222")),
                 "kept {kept:?}: {err:?}"

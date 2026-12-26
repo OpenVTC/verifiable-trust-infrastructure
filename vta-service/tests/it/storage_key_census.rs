@@ -90,8 +90,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     // ── The TEE paths, deferred (D10) ───────────────────────────────────
     (
         "vta-service/src/tee_webvh.rs",
-        1,
-        "TEE did:webvh mint before the enclave's store is sealed (D10: TEE paths move with the TEE work)",
+        2,
+        "TEE did:webvh backfill and the level-2 first-boot mint, before the enclave's store is sealed (D10: TEE paths move with the TEE work)",
     ),
     (
         "vta-service/src/tee_webs.rs",

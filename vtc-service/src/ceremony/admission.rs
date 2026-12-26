@@ -566,7 +566,7 @@ async fn check_make_membership(
                      takes. Re-admit them through the join flow, or revoke the entry and add \
                      them with vtc/members/admit, which the admission policy decides",
                     m.removed_at
-                        .map(|t| format!(" on {}", t.to_rfc3339()))
+                        .map(|t| format!(" on {}", crate::clock::rfc3339_offset(t)))
                         .unwrap_or_default()
                 ),
             ));

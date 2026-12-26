@@ -151,7 +151,10 @@ async fn a_commit_never_overwrites_a_change_made_since_its_plan() {
         refused.map(|(_, e)| e)
     );
     let after = entry(&f, &f.carol.did).await.unwrap();
+    // The store counts the narrowing's write in the version (VTI-ACL-074).
+    narrowed.lineage = after.lineage.clone();
     assert_eq!(after, narrowed, "the narrowing stands; nothing was written");
+    assert_eq!(after.lineage.version, carol.lineage.version + 1);
 
     // A creation, planned while the DID had no entry.
     let did = "did:key:z6MkCreatedMeanwhile";
@@ -335,7 +338,7 @@ async fn vti_acl_071_a_departed_granters_git_grants_are_reviewed_then_withdrawn(
         .review
         .as_mut()
         .unwrap()
-        .deadline = "2020-01-01T00:00:00Z".parse().unwrap();
+        .deadline = affinidi_time::parse_rfc3339("2020-01-01T00:00:00Z").unwrap();
     store_acl_entry(&f.vtc.state.acl_ks, &stranger)
         .await
         .unwrap();

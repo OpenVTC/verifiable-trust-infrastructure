@@ -2,7 +2,7 @@
 //! items 1 – 3; CONVENTIONS §2.1, §2.2, §14; VTI-KEY-071, VTI-KEY-150).
 
 use serde_json::{Value, json};
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use super::*;
 use crate::{RevokedKey, RoleKey, check_key_role_identity, fragment_for, render};

@@ -136,19 +136,22 @@ VTA DID:
 Point it at wherever you plan to host the `did.jsonl` (a DID-hosting server,
 static host, or a `did:web`-style URL). Choose **Simple** mode.
 
-Simple mode then asks for the identity's **key assurance level**. Level 2
-(the default) mints role-separated keys from the `vta-key-roles` template —
-an Ed25519 and an ML-DSA-44 `attestation` key, an `operational` key, a
-`messaging` key (X25519, plus ML-KEM-1024 when DIDComm is on) and a
-pre-rotated `update` key — and declares level 2 in the document
-(VTI-KEY-196). Its credentials and attestations carry an ML-DSA-44 + Ed25519
-proof set, which a peer verifies only with **vta-sdk 0.112.0 or later**
-(#3328); the VTA's mediator must run such an SDK too. Provisioning an
-integration from a level-2 VTA also needs a super-admin, since the
-authorization credential is signed through the VTA's attestation door.
-Level 1 is the opt-out: one key that signs and updates the DID, the
-single-key layout every SDK verifies. A level-1 VTA can be raised later with
-`vta/dids/upgrade/1.3`. The advanced modes are level 1 only and do not ask.
+Simple mode then asks for the identity's **key assurance level**. Level 1
+(the default; press Enter) is one key that signs and updates the DID, the
+single-key layout every SDK verifies; the wizard then asks whether the DID is
+portable and how many pre-rotation keys to publish. Level 2 mints
+role-separated keys from the `vta-key-roles` template — an Ed25519 and an
+ML-DSA-44 `attestation` key, an `operational` key, a `messaging` key (X25519,
+plus ML-KEM-1024 when DIDComm is on) and a pre-rotated `update` key — and
+declares level 2 in the document (VTI-KEY-196). Choose it only when
+everything around the VTA can take it: its credentials and attestations carry
+an ML-DSA-44 + Ed25519 proof set, which a peer verifies only with **vta-sdk
+0.112.0 or later** (#3328), and the VTA's mediator must run such an SDK too.
+Provisioning an integration from a level-2 VTA also needs a super-admin,
+since the authorization credential is signed through the VTA's attestation
+door, and the VTC does not support a level-2 VTA yet. A level-1 VTA can be
+raised later with `vta/dids/upgrade/1.3`. The advanced modes are level 1 only
+and do not ask.
 
 If you skip this, the VTA will use `did:key` as its identity; clients
 still resolve it fine, but there's no stable DID log.
@@ -312,6 +315,34 @@ If the VTA is unreachable partway through, nothing is half-done: every
 step before the swap leaves the temp DID authoritative, so the whole
 thing is safe to retry.
 
+### Optional: move the session onto a post-quantum identity
+
+A VTA whose own posture is `pq` requires a request that changes a posture or
+creates an identity to carry a verifying ML-DSA proof from the caller's own
+DID. A did:key holds one key, so it cannot. Once the session has rotated, move
+it onto a post-quantum identity:
+
+```bash
+cargo run --package pnm-cli -- auth upgrade-pq
+```
+
+This mints a `did:peer:2` holding an Ed25519, an X25519, an ML-DSA-65, an
+ML-KEM-1024 (DIDComm) and an `MLKEM768-X25519` (TSP) key, with a DIDComm service
+through the VTA's mediator accepting `didcomm/v2;env=pq-hybrid` (about 6,800
+characters; no service when the VTA names no DIDComm mediator), moves the session's ACL entry onto it with the same
+`acl/swap-key/0.1` as step 5 (role, scope, expiry and granter unchanged),
+signs in as it to confirm, and only then replaces the stored session. From
+then on every Trust Task the session sends carries an Ed25519 + ML-DSA-65
+proof set, DIDComm to the session can be sealed in the hybrid envelope
+(`pnm health` reports `pqHybridDidcomm`), and TSP to it is sealed with the hybrid
+KEM. Re-run it on a post-quantum session minted before the ML-KEM or the TSP key
+was added to move onto one that has both. The mediator must be one that resolves
+such a DID (affinidi-messaging-mediator 0.71 or later), and a proxy in front of
+it must accept a request header of about 10 KB. A
+post-quantum session rotates to a fresh post-quantum did:peer, never back to a
+did:key. It goes over the VTA's REST endpoint; `pnm rooms`
+does not sign as a post-quantum session yet.
+
 ## That's it
 
 A fresh VTA with a rotated admin identity on the operator's workstation.
@@ -339,7 +370,7 @@ vta import-did --did <did> --role admin [--label <text>] [--context <id>]...
 vta acl list [--context <id>] [--direction acting-in|subtree|any] [--role <role>]
 vta acl get <did>
 vta acl update <did> [--role <role>] [--label <text>] [--contexts <id,...>]
-vta acl delete <did>
+vta acl delete <did> [--suspend-dependants]   # required when <did> wrote other entries
 
 # Manage keys offline
 vta keys list [--context <id>] [--status active|revoked]

@@ -64,94 +64,107 @@ Layer 0 (leaves: no internal dependencies):
   vti-webauthn
 
 Layer 1 (longest internal chain 1):
-  vti-specs              → vti-specs-core, vti-specs-hcp, vti-specs-rooms,
-                           vti-specs-vta, vti-specs-vtc, vti-specs-vtn
+  vti-specs                      → vti-specs-core, vti-specs-hcp,
+                                   vti-specs-rooms, vti-specs-vta,
+                                   vti-specs-vtc, vti-specs-vtn
 
 Layer 2 (longest internal chain 2):
-  vta-sdk                → vta-signing, vti-specs
+  vta-sdk                        → vta-signing, vti-specs, vti-specs-rooms
 
 Layer 3 (longest internal chain 3):
-  vta-hcp-client         → vta-sdk
-  vta-mobile-core        → vta-sdk, vti-specs
-  vti-common             → vta-sdk
-  vti-vetting-pcs        → vta-sdk
-  vti-vtn                → vta-sdk, vti-specs-vtn
+  vta-hcp-client                 → vta-sdk
+  vta-mobile-core                → vta-sdk, vti-specs
+  vti-common                     → vta-sdk
+  vti-vetting-pcs                → vta-sdk
+  vti-vtn                        → vta-sdk, vti-specs-vtn
 
 Layer 4 (longest internal chain 4):
-  didcomm-test           → vta-sdk, vti-common
-  vta-audit              → vta-sdk, vti-common
-  vta-key-roles          → vta-sdk, vti-common
-  vta-keyspaces          → vti-common
-  vta-persona            → vti-common
-  vta-policy             → vta-sdk, vti-common
-  vta-vault              → vta-sdk, vti-common
-  vta-webvh              → vta-sdk, vti-common
-  vtc-audit              → vti-common
-  vti-passkey            → vta-sdk, vti-common, vti-webauthn
-  vti-rooms              → vti-common, vti-specs-rooms
-  vti-secrets            → vta-sdk, vti-common
-  vti-trust-task-server  → vta-sdk, vti-common
-  vti-voting             → vti-specs, vti-vetting-pcs
+  didcomm-test                   → vta-sdk, vti-common
+  vta-audit                      → vta-sdk, vti-common
+  vta-key-roles                  → vta-sdk, vti-common
+  vta-keyspaces                  → vti-common
+  vta-persona                    → vti-common
+  vta-policy                     → vta-sdk, vti-common
+  vta-vault                      → vta-sdk, vti-common
+  vta-webvh                      → vta-sdk, vti-common
+  vtc-audit                      → vti-common
+  vti-passkey                    → vta-sdk, vti-common, vti-webauthn
+  vti-rooms                      → vti-common, vti-specs-rooms
+  vti-secrets                    → vta-sdk, vti-common
+  vti-trust-task-server          → vta-sdk, vti-common
+  vti-voting                     → vti-specs, vti-vetting-pcs
 
 Layer 5 (longest internal chain 5):
-  vta-config             → vta-sdk, vti-common, vti-passkey, vti-secrets
-  vta-hcp                → vta-audit, vta-keyspaces, vta-sdk, vti-common,
-                           vti-specs-hcp
-  vta-sweepers           → vta-audit, vta-sdk, vta-vault, vti-common
-  vtc-client             → vta-sdk, vti-rooms, vti-specs
-  vti-oob-server         → vti-common, vti-specs-core, vti-trust-task-server
-  vti-rooms-dtg          → vta-sdk, vti-common, vti-rooms
-  vti-rooms-wasm         → vti-rooms
-  vti-voting-service     → vta-sdk, vti-common, vti-secrets, vti-specs,
-                           vti-trust-task-server, vti-voting
-  vti-witness            → vta-sdk, vti-common, vti-secrets, vti-specs,
-                           vti-trust-task-server
+  vta-config                     → vta-sdk, vti-common, vti-passkey,
+                                   vti-secrets
+  vta-hcp                        → vta-audit, vta-keyspaces, vta-sdk,
+                                   vti-common, vti-specs-hcp
+  vta-sweepers                   → vta-audit, vta-sdk, vta-vault, vti-common
+  vtc-client                     → vta-sdk, vti-rooms, vti-specs
+  vti-oob-server                 → vti-common, vti-specs-core,
+                                   vti-trust-task-server
+  vti-rooms-dtg                  → vta-sdk, vti-common, vti-rooms
+  vti-rooms-wasm                 → vti-rooms
+  vti-voting-service             → vta-sdk, vti-common, vti-secrets, vti-specs,
+                                   vti-trust-task-server, vti-voting
+  vti-witness                    → vta-sdk, vti-common, vti-secrets, vti-specs,
+                                   vti-trust-task-server
 
 Layer 6 (longest internal chain 6):
-  vta-cli-common         → vta-sdk, vtc-client, vti-common, vti-rooms,
-                           vti-specs
-  vta-keys               → vta-config, vta-sdk, vta-signing, vti-common,
-                           vti-secrets
-  vta-support            → vta-config, vta-keyspaces, vta-sdk, vti-common
-  vtc-mcp                → vta-sdk, vtc-client, vti-mcp-common, vti-specs
-  vti-rooms-host         → vti-common, vti-rooms, vti-rooms-dtg,
-                           vti-specs-rooms, vti-trust-task-server
+  vta-cli-common                 → vta-key-roles, vta-sdk, vtc-client,
+                                   vti-common, vti-rooms, vti-specs
+  vta-keys                       → vta-config, vta-sdk, vta-signing,
+                                   vti-common, vti-secrets
+  vta-support                    → vta-config, vta-keyspaces, vta-sdk,
+                                   vti-common
+  vtc-mcp                        → vta-sdk, vtc-client, vti-mcp-common,
+                                   vti-specs
+  vti-oidc-provider              → vta-sdk, vta-signing, vtc-client,
+                                   vti-common, vti-oob-server, vti-secrets,
+                                   vti-specs-core, vti-trust-task-server
+  vti-rooms-host                 → vti-common, vti-rooms, vti-rooms-dtg,
+                                   vti-specs-rooms, vti-trust-task-server
 
 Layer 7 (longest internal chain 7):
-  cnm-cli                → vta-cli-common, vta-sdk, vtc-client, vti-specs,
-                           vti-voting
-  pnm-cli                → vta-cli-common, vta-sdk
-  room-host              → vta-sdk, vtc-client, vti-common, vti-rooms,
-                           vti-rooms-dtg, vti-rooms-host, vti-secrets,
-                           vti-specs, vti-trust-task-server
-  vta-backup             → vta-config, vta-keys, vta-keyspaces, vta-sdk,
-                           vta-support, vti-common
-  vta-external           → vta-keys, vta-sdk, vti-common, vti-specs
-  vta-tee                → vta-config, vta-keys, vta-keyspaces, vta-support,
-                           vti-common
-  vtc-service            → vta-sdk, vtc-audit, vti-common, vti-oob-server,
-                           vti-passkey, vti-rooms, vti-rooms-dtg,
-                           vti-rooms-host, vti-secrets, vti-specs,
-                           vti-trust-task-server, vti-vetting-pcs, vti-voting,
-                           vti-vtn
+  cnm-cli                        → vta-cli-common, vta-sdk, vtc-client,
+                                   vti-specs, vti-voting
+  pnm-cli                        → vta-cli-common, vta-sdk
+  room-host                      → vta-sdk, vtc-client, vti-common, vti-rooms,
+                                   vti-rooms-dtg, vti-rooms-host, vti-secrets,
+                                   vti-specs, vti-trust-task-server
+  vta-backup                     → vta-config, vta-keys, vta-keyspaces,
+                                   vta-sdk, vta-support, vti-common
+  vta-external                   → vta-keys, vta-sdk, vti-common, vti-specs
+  vta-tee                        → vta-config, vta-keys, vta-keyspaces,
+                                   vta-support, vta-webvh, vti-common
+  vtc-service                    → vta-sdk, vtc-audit, vti-common,
+                                   vti-oob-server, vti-passkey, vti-rooms,
+                                   vti-rooms-dtg, vti-rooms-host, vti-secrets,
+                                   vti-specs, vti-trust-task-server,
+                                   vti-vetting-pcs, vti-voting, vti-vtn
+  vti-oidc-provider-conformance  → vta-sdk, vti-common, vti-oidc-provider,
+                                   vti-oob-server
 
 Layer 8 (longest internal chain 8):
-  vta-service            → vta-audit, vta-backup, vta-cli-common, vta-config,
-                           vta-external, vta-hcp, vta-key-roles, vta-keys,
-                           vta-keyspaces, vta-persona, vta-policy, vta-sdk,
-                           vta-signing, vta-support, vta-sweepers, vta-tee,
-                           vta-vault, vta-webvh, vti-common, vti-passkey,
-                           vti-rooms, vti-rooms-dtg, vti-secrets, vti-specs,
-                           vti-trust-task-server, vti-vetting-pcs, vti-voting,
-                           vti-webauthn
+  vta-service                    → vta-audit, vta-backup, vta-cli-common,
+                                   vta-config, vta-external, vta-hcp,
+                                   vta-key-roles, vta-keys, vta-keyspaces,
+                                   vta-persona, vta-policy, vta-sdk,
+                                   vta-signing, vta-support, vta-sweepers,
+                                   vta-tee, vta-vault, vta-webvh, vti-common,
+                                   vti-passkey, vti-rooms, vti-rooms-dtg,
+                                   vti-secrets, vti-specs,
+                                   vti-trust-task-server, vti-vetting-pcs,
+                                   vti-voting, vti-webauthn
 
 Layer 9 (longest internal chain 9):
-  vta-enclave            → vta-service, vta-tee
-  vta-test-support       → vta-sdk, vta-service, vti-common, vti-specs
+  vta-enclave                    → vta-service, vta-tee
+  vta-test-support               → vta-sdk, vta-service, vti-common, vti-specs
 
 Layer 10 (longest internal chain 10):
-  vta-mcp                → vta-hcp, vta-hcp-client, vta-sdk, vta-service,
-                           vta-test-support, vti-mcp-common
+  vta-mcp                        → vta-hcp, vta-hcp-client, vta-sdk,
+                                   vta-service, vta-test-support,
+                                   vti-mcp-common
 ```
 <!-- crate-map:end -->
 
@@ -162,7 +175,7 @@ Layer 10 (longest internal chain 10):
 | `vti-specs` | Facade: re-exports every family at its (deprecated) `trust_tasks_rs::specs` path and merges the six `schema_index` tables (`schema_for`, `spec_policy_for`, `error_codes_for`, `max_document_bytes_for`, `is_pinned`). `vta-sdk` re-exports it as `vta_sdk::specs` |
 | `vti-common` | Shared foundation: `host_session` (a host service identity's mediator session), JWT auth, ACL, `Store` (local fjall + vsock), `AppError`, config types, identifier validation, `secure_file`, telemetry sink, `SeedStore`, `guards` |
 | `vta-sdk` | Public SDK: types, REST + DIDComm client, `sealed_transfer`, `did_templates`, `provision_integration`, attestation verification, `protocol` (DIDComm protocol-management types) |
-| `vta-signing` | **The signing core**: Ed25519 / P-256 / ML-DSA-44, -65, -87 keys (`SigningSecret`, `PublicKey`, the `Signer` trait), the opaque-signing framing, and the bytes and artefacts of `keys/sign-jws` (JWS), `keys/sign-document` (`eddsa-jcs-2022`, `mldsa44-jcs-2024`, `mldsa65-jcs-2024`, `mldsa87-jcs-2024`; through 0.5, whose 4,096-character `signerDid` admits an ML-DSA-65 or -87 `did:key`) `keys/sign-sshsig` and `keys/sign-http-message` (RFC 9421, Ed25519 / P-256), each as `prepare_*` / `finish_*` / `sign_*` plus verification, the rules for which key may sign as which DID, and the specification's refusal codes. No async, I/O, storage or workspace dependency, so a service that signs with keys of its own (the agent gateway) depends on it without compiling the VTA. The VTA wraps its gates, custody, quota and audit *around* it (detail: `vta-signing/CLAUDE.md`) |
+| `vta-signing` | **The signing core**: Ed25519 / P-256 / ML-DSA-44, -65, -87 keys (`SigningSecret`, `PublicKey`, the `Signer` trait), the opaque-signing framing, and the bytes and artefacts of `keys/sign-jws` (JWS), `keys/sign-document` (`eddsa-jcs-2022`, `mldsa44-jcs-2024`, `mldsa65-jcs-2024`, `mldsa87-jcs-2024`; through 0.6: 0.5's 4,096-character `signerDid` admits an ML-DSA-65 or -87 `did:key`, 0.6's 8,192 a post-quantum `did:peer`) `keys/sign-sshsig` and `keys/sign-http-message` (RFC 9421, Ed25519 / P-256), each as `prepare_*` / `finish_*` / `sign_*` plus verification, the rules for which key may sign as which DID, and the specification's refusal codes. No async, I/O, storage or workspace dependency, so a service that signs with keys of its own (the agent gateway) depends on it without compiling the VTA. The VTA wraps its gates, custody, quota and audit *around* it (detail: `vta-signing/CLAUDE.md`) |
 | `vti-secrets` | Shared secret-store backends (AWS / GCP / Azure / Vault / Kubernetes / keyring / config-seed / TEE-KMS / plaintext) + the `create_seed_store(&secrets, &data_dir)` factory + `SecretsConfig`, all behind the same feature flags, shared by the VTA (`vta-keys::seed_store`) and the VTC (its own factory, `vtc-service::keys::seed_store`). `setup`: the host probe, seed-backend menu and `encrypted_file` questions both setup wizards ask through (no cleartext backend without the caller's development opt-in). Feature `onboarding`: `IntegrationOnboarding`, the ephemeral-`did:key` → ACL-grant → auto-rotate cold-start helper for external integrations |
 | `vta-keyspaces` | Keyspace-name registry — the `const` names every `store.keyspace(..)` call uses, plus the backup partition (`ALL` / `BACKED_UP` / `EXCLUDED_FROM_BACKUP`, pinned by a census test). Depends only on `vti-common` |
 | `vta-key-roles` | **Key roles for durable identities** (VTI-KEY-070 onward), the method-neutral pure part of `vta/dids/*`: the method profiles and the eligibility gate (`require_eligible`: `did:webvh` / `did:scid:vh` eligible, `did:webs` refused until its creation lands, `did:key` / `jwk` / `peer` / `web` refused naming the §3.2 criteria they miss — VTI-KEY-170 – 173), `methodParameters` validated against the profile's vendored schema; the role registry (CONVENTIONS §2.1, §2.2), the renderer (`render`: role keys → `verificationMethod`, relationships, top-level `keyRoles` and `keyAssurance`, the VTI-KEY-096 / 198 terms in `@context`, CID `revoked`, fragments derived from the key) and the key-role-identity check (`check_key_role_identity` → `notKeyRoleIdentity`, never a guess; `is_single_key_identity`, which keeps `vta/webvh/dids/update/1.x` and `rotate-keys/1.0` to level-1 identities); and preview plans (`plan`: the request digest, `previewStale`, the step-up binding and the §6.5 approval floor — VTI-KEY-180; the store is `vta-service`'s `operations::dids::plans`); and role keys by level (`role_keys`: what a change may mint — level 2 derived, level 3 refused until generated keys land — the pending key a plan holds, and the custodian record and export policy of a published role key, CONVENTIONS §2.1 item 6, §5.5; minting, activation and destruction are `vta-service`'s `operations::dids::role_keys` through `key_custody`) (detail: `vta-key-roles/CLAUDE.md`). Plan: `docs/05-design-notes/key-roles-implementation.md` |
@@ -196,6 +209,8 @@ Layer 10 (longest internal chain 10):
 | `vti-mcp-common` | What the MCP bridges share: the local per-operation guard (risk classifier, allow/deny globs, confirm levels), the redacting call recorder and the `--listen` loopback HTTP server (bearer token, no browsers, the protocol-version cap), with a census holding every pinned request URI to a classified verb. `publish = false` (detail: `vti-mcp-common/CLAUDE.md`) |
 | `vta-mcp` | MCP server bridging a VTA's agent capabilities to MCP tools over stdio (or, with `--listen`, loopback HTTP shared by every host on the machine), through the guard in `vti-mcp-common` because a host approves a tool, not a call. `publish = false` (detail: `vta-mcp/CLAUDE.md`) |
 | `vtc-mcp` | MCP server bridging a VTC to MCP tools over stdio (or, with `--listen`, loopback HTTP shared by every host on the machine) for a member's or an administrator's assistant: a native Trust Task client over TSP > DIDComm > HTTPS (`VtcClient::connect_resolved`), never a CLI subprocess; `vtc_call` by Type URI with a catalog read from the pinned specification bundles; the guard in `vti-mcp-common`. `publish = false` (detail: `vtc-mcp/CLAUDE.md`) |
+| `vti-oidc-provider` | **Optional OIDC provider** (`publish = false`, not a default member): wallet sign-in (`auth/oob`) for web apps that accept a generic OpenID Connect provider; closed by default (a DID allow list), ES256/EdDSA tokens signed with VTA-minted keys, never RS256. Tasks 1a and 1c of `docs/05-design-notes/oidc-provider-plan.md` are built: configuration, admission, store, keyring, setup, ID-token signer and JWKS, pairwise subject; step 6 (admission from the members of a VTC, continuity ledger, `check --online`) is built (detail: `vti-oidc-provider/CLAUDE.md`) |
+| `vti-oidc-provider-conformance` | **Conformance harness** for the OIDC provider (`publish = false`, not a default member, nothing depends on it): serves the production provider behind a layer that plays the sign-in page and a wallet for generated `did:key` DIDs so the OpenID conformance suite can run; never shipped (detail: `vti-oidc-provider/conformance/CLAUDE.md`) |
 | `vti-witness` | **Witness host service** (`publish = false`): up to 10 `did:webvh` witness identities from the `dtg-witness` template, one mediator session each (detail: `vti-witness/CLAUDE.md`) |
 | `didcomm-test` | Standalone DIDComm connectivity harness (test tool, `publish = false`) |
 | `vti-e2e-tests` | End-to-end tests across the workspace (VTA + `pnm` + mediator + webvh host), at `tests/e2e/` (`publish = false`) |
@@ -561,8 +576,9 @@ docs — lives in the CLAUDE.md of the crate that owns it. **Read that entry
 before changing the flow.** When adding a flow, add its entry there and a
 line here.
 
-- **`vta-service/CLAUDE.md`**: VTA first-boot setup; Mediator connection; Delivery receipts and waking a device through its mediator; Admin credential cold-start; Deferred VTA-DID setup; TEE Mode B bootstrap; DIDComm challenge-response auth; Context + context-admin bootstrap; Provision-integration; Runtime service management; Sealed-transfer envelope format; Signing oracle; Approvals + task consent; External accounts; Room revocation; Hidden-vetting PCS engine; Witnessed party; Vault archival lifecycle; Backup / restore; Promote a serverless DID to a server-managed one; Provision a DID into a specific hosting domain; DID template management; A room's own profile; Room records: provenance, retention and prune, the epoch floor; Post-quantum member DIDs in `rooms/*`; Watching rooms for a client (`rooms/keys/watch`); Room scope on an ACL entry (`ext["org.openvtc.rooms"]`); A member's read marker (`rooms/keys/read-marker`); Held notifications (and deposit); Collection for the principal's identifiers (claims, per-context setting, operator suspension); The member's calendar (`vta/calendar/*`: sync, reminders, feeds, receipts); Calendar connectors (`vta/calendar/connectors/*`: Google, Microsoft by a redirect or a device code, CalDAV, busy time from a private iCal address); Events hosted by a person (`vta/events/*`); Finding a time with contacts (`vta/findtime/*`); HCP provider (`hcp/*`, feature `hcp`).
-- **`vtc-service/CLAUDE.md`**: first-boot setup; community-owned rooms; room file migration; member directory; community groups; administrator action list; member portal; direct admission; trusted witnesses; step-up: passkeys and approver devices; role-based administration; admin console live channel; git namespaces; capability modules; community elections; community boards; member badges; community events; booking pages; bookable resources; notifications: the election notice, receiving, the administrators' view and relay decisions.
+- **`vta-service/CLAUDE.md`**: VTA first-boot setup; Mediator connection; Delivery receipts and waking a device through its mediator; Admin credential cold-start; Deferred VTA-DID setup; TEE Mode B bootstrap; DIDComm challenge-response auth; Context + context-admin bootstrap; Provision-integration; Runtime service management; Sealed-transfer envelope format; Signing oracle; Cryptographic posture (`vta/dids/posture/set`); Held-key guard; Approvals + task consent; External accounts; Room revocation; Room retirement (`rooms/owner/retire`); Hidden-vetting PCS engine; Witnessed party; Vault archival lifecycle; Backup / restore; Promote a serverless DID to a server-managed one; Provision a DID into a specific hosting domain; DID template management; A room's own profile; Room records: provenance, retention and prune, the epoch floor; Post-quantum member DIDs in `rooms/*`; Watching rooms for a client (`rooms/keys/watch`); Room scope on an ACL entry (`ext["org.openvtc.rooms"]`); A member's read marker (`rooms/keys/read-marker`); Held notifications (and deposit); Collection for the principal's identifiers (claims, per-context setting, operator suspension); The member's calendar (`vta/calendar/*`: sync, reminders, feeds, receipts); Calendar connectors (`vta/calendar/connectors/*`: Google, Microsoft by a redirect or a device code, CalDAV, busy time from a private iCal address); Events hosted by a person (`vta/events/*`); Finding a time with contacts (`vta/findtime/*`); HCP provider (`hcp/*`, feature `hcp`).
+- **`vtc-service/CLAUDE.md`**: first-boot setup; the link to its VTA (health); community-owned rooms; room file migration; member directory; community groups; administrator action list; member portal; direct admission; trusted witnesses; step-up: passkeys and approver devices; role-based administration; admin console live channel; git namespaces; capability modules; community elections; community boards; member badges; community events; booking pages; bookable resources; notifications: the election notice, receiving, the administrators' view and relay decisions.
+- **`vti-oidc-provider/CLAUDE.md`**: Optional OIDC provider (design and plan: `docs/05-design-notes/oidc-provider*.md`).
 - **`vti-witness/CLAUDE.md`**: Witness host service.
 
 ## Runtime guards to preserve
@@ -578,6 +594,16 @@ These are load-bearing — know they exist before adjusting nearby code.
   yet moved (certificate requests, Trust Task and holder proofs, rooms, voting,
   `did:webvh` updates) are listed in `vta-signing/README.md`.
 
+- **DIDComm is sent authcrypt only, never sign-then-encrypt.** Pack through
+  `vti_common::didcomm_pack::pack_authcrypt`, never `pack_encrypted(.., Some(from),
+  Some(signer))`: DIDComm v2.1 says `authcrypt(sign(plaintext))` "SHOULD NOT be
+  emitted", and its plaintext is a JWS with no `from`, which a receiver binding
+  `from` to the authcrypt `skid` refuses — the browser wallet's JS library did,
+  after the messaging SDK began honouring `sign_by` (0.57, #3377). Authcrypt
+  already authenticates the sender. A flow that needs third-party provable
+  origin uses `anoncrypt(sign(plaintext))` (no sender, a signer).
+  `vta-service/tests/it/authcrypt_only_census.rs` enforces it workspace-wide,
+  in both test binaries (`vtc-service` includes it by path).
 - **Never test `allowed_contexts.is_empty()`.** An empty context list on
   an ACL entry means *unrestricted* for `Role::Admin` and *authorized
   nowhere* for every other role, so any check that omits the role gets
@@ -695,7 +721,7 @@ Mechanics: [`RELEASING.md`](RELEASING.md).
   baseline resolves without a lockfile. Read what
   `scripts/semver-build-failure.py` attributes it to before blaming our crate
   (#1667).
-- **45 of 56 crates publish**; the eleven that do not set `publish = false`
+- **45 of 58 crates publish**; the thirteen that do not set `publish = false`
   with a comment saying why. `vtc-service` publishes as a binary with pre-built web
   bundles — a new `include_dir!` / `include_str!` outside tests must sit inside
   its `include` list. `vta-service` publishes because `openvtc-core`

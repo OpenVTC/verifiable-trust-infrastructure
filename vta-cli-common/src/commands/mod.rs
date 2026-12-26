@@ -16,6 +16,7 @@ pub mod contexts;
 pub mod cred_vault;
 pub mod credentials;
 pub mod device;
+pub mod did_raise;
 pub mod did_templates;
 pub mod dids;
 pub mod elections;
@@ -39,6 +40,8 @@ pub mod rooms;
 /// The room's credentials (`rooms owner …`) and the joiner's key holder (`rooms keys …`).
 pub mod rooms_custody;
 pub mod services;
+/// Which Trust Tasks a VTA or a VTC serves (`trust-task-discovery`).
+pub mod tasks;
 pub mod vault;
 pub mod webs;
 pub mod webvh;

@@ -31,11 +31,12 @@
 //! admission whose credential the VTA did not issue is retried on a capped,
 //! jittered backoff kept in memory.
 
+use crate::clock;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+use std::time::SystemTime;
 
-use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -55,12 +56,8 @@ const RETRY_CAP: Duration = Duration::from_secs(6 * 60 * 60);
 // ─── the rule ─────────────────────────────────────────────────────────────
 
 /// A date fact or value: `YYYY-MM-DD`, or an RFC 3339 instant read as its date.
-fn date(v: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(v, "%Y-%m-%d").ok().or_else(|| {
-        DateTime::parse_from_rfc3339(v)
-            .ok()
-            .map(|t| t.with_timezone(&Utc).date_naive())
-    })
+fn date(v: &str) -> Option<jiff::civil::Date> {
+    clock::parse_date(v).or_else(|| clock::parse(v).map(clock::utc_day))
 }
 
 /// A stored card value as the rule compares it: a credential-sourced value
@@ -186,7 +183,7 @@ pub fn admits_counting(
                 Some(&role)
             }
             Some("joinedAt") => {
-                joined = Value::String(subject.joined_at.format("%Y-%m-%d").to_string());
+                joined = Value::String(clock::date(subject.joined_at));
                 Some(&joined)
             }
             Some("personhood") => {
@@ -208,7 +205,7 @@ pub fn admits_counting(
                     c.get("withinDays")
                         .and_then(Value::as_u64)
                         .map(|d| u32::try_from(d).unwrap_or(u32::MAX)),
-                    chrono::Utc::now(),
+                    SystemTime::now(),
                 );
                 return op == "atLeast"
                     && c.get("count")
@@ -340,10 +337,10 @@ pub struct Report {
     pub failed: usize,
 }
 
-static RETRIES: LazyLock<Mutex<HashMap<String, (u32, DateTime<Utc>)>>> =
+static RETRIES: LazyLock<Mutex<HashMap<String, (u32, SystemTime)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn due(step: &str, now: DateTime<Utc>) -> bool {
+fn due(step: &str, now: SystemTime) -> bool {
     RETRIES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -351,7 +348,7 @@ fn due(step: &str, now: DateTime<Utc>) -> bool {
         .is_none_or(|(_, next)| *next <= now)
 }
 
-fn failed(step: &str, now: DateTime<Utc>) -> u32 {
+fn failed(step: &str, now: SystemTime) -> u32 {
     use rand::RngExt as _;
     let mut map = RETRIES.lock().unwrap_or_else(|p| p.into_inner());
     let attempts = map.get(step).map_or(0, |(a, _)| *a) + 1;
@@ -363,7 +360,7 @@ fn failed(step: &str, now: DateTime<Utc>) -> u32 {
     let secs = half + rand::rng().random_range(0..=ceiling - half);
     map.insert(
         step.to_string(),
-        (attempts, now + chrono::Duration::seconds(secs as i64)),
+        (attempts, now + clock::seconds(secs as i64)),
     );
     attempts
 }
@@ -380,7 +377,7 @@ fn succeeded(step: &str) {
 pub async fn recompute(
     state: &AppState,
     group: &Group,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Report, AppError> {
     if group.kind != GroupKind::Dynamic || group.rule.is_none() {
         return Ok(Report::default());
@@ -397,7 +394,7 @@ async fn recompute_over(
     state: &AppState,
     group: &Group,
     subjects: &[crate::directory::project::Subject],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Report, AppError> {
     let mut report = Report::default();
     let (GroupKind::Dynamic, Some(rule)) = (group.kind, &group.rule) else {
@@ -502,7 +499,7 @@ pub async fn admit(
     group: &Group,
     did: &str,
     entry_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     let issued = if group.issues_credentials {
         let issued = super::credential::issue_admitting(state, group, did, entry_id, None)
@@ -579,7 +576,7 @@ async fn audit(state: &AppState, group: &Group, report: &Report) {
 ///
 /// The members are read once for the pass ([`recompute_over`]), and not at
 /// all while no dynamic group exists.
-pub async fn recompute_all(state: &AppState, now: DateTime<Utc>) -> Result<(), AppError> {
+pub async fn recompute_all(state: &AppState, now: SystemTime) -> Result<(), AppError> {
     let dynamic: Vec<Group> = super::all(state.directory.ks())
         .await?
         .into_iter()
@@ -634,7 +631,7 @@ pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) 
                 }
             }
             wait = TICK;
-            if let Err(e) = recompute_all(&state, Utc::now()).await {
+            if let Err(e) = recompute_all(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "dynamic groups could not be recomputed");
             }
         }

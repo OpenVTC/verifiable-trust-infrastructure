@@ -1,7 +1,9 @@
+use crate::clock;
 use crate::error::AppError;
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 
 // Re-export shared config types
 pub use vti_common::config::{
@@ -480,20 +482,20 @@ impl GroupsConfig {
     /// [`Self::authority_renew_within_days`], defaulted, and never more than
     /// half the authority's own life: a renewal due again as soon as it landed
     /// would renew on every pass.
-    pub fn authority_renew_within(&self) -> chrono::Duration {
+    pub fn authority_renew_within(&self) -> Duration {
         let days = self
             .authority_renew_within_days
             .unwrap_or_else(|| 30.max(self.credential_valid_days()))
             .min(self.authority_valid_days() / 2)
             .max(1);
-        chrono::Duration::days(i64::from(days))
+        clock::days(i64::from(days))
     }
 
     /// How long before a member's group credential lapses it is renewed: a
     /// third of its life (ten days of a 30-day credential), at least an hour.
-    pub fn credential_renew_within(&self) -> chrono::Duration {
-        let life = chrono::Duration::days(i64::from(self.credential_valid_days()));
-        (life / 3).max(chrono::Duration::hours(1))
+    pub fn credential_renew_within(&self) -> Duration {
+        let life = clock::days(i64::from(self.credential_valid_days()));
+        (life / 3).max(clock::hours(1))
     }
 
     /// [`Self::authority_valid_days`], defaulted and at least one day.
@@ -684,12 +686,23 @@ pub struct CommunityRoomsConfig {
     /// lands (`rooms::community_renewal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority_renew_within_days: Option<u32>,
-    /// How long a removed room's content is kept before it is purged, in days, when the
-    /// removal names no grace period (`vtc/rooms/community/remove/0.1` `graceDays`).
-    /// Default 30; at most 365. During it the room admits nobody and the removal can be
-    /// cancelled.
+    /// The community's **initial** default grace period for a room removal that names
+    /// none, in days (`defaultGraceDays`, `vtc/rooms/community/remove/0.2`). Default 30; at
+    /// most 365; never below the minimum. Read only while the community has stated no
+    /// removal settings of its own: once an administrator sets them with
+    /// `vtc/rooms/community/removal/settings/update/0.1`, the stored ones apply
+    /// (`rooms::community_removal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal_grace_days: Option<u32>,
+    /// The community's **initial** minimum delay between a room removal's request and its
+    /// purge, in days (`minimumGraceDays`, VTI-APV-025). Default 7, as VTI-APV-025
+    /// recommends; `0` states no minimum, so any administrator may purge a room at once
+    /// (retire, then delete — for content that must not stay). At most 365. Like
+    /// [`Self::removal_grace_days`], read only until the community stores settings of its
+    /// own; lowering a stored minimum is an administrator's act with another's agreement
+    /// (or, in single-administrator mode, their bound step-up), never this file's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_minimum_grace_days: Option<u32>,
 }
 
 impl CommunityRoomsConfig {
@@ -697,6 +710,13 @@ impl CommunityRoomsConfig {
     pub fn removal_grace_days(&self) -> u32 {
         self.removal_grace_days
             .unwrap_or(crate::rooms::community_lifecycle::DEFAULT_REMOVAL_GRACE_DAYS)
+            .min(crate::rooms::community_lifecycle::MAX_REMOVAL_GRACE_DAYS)
+    }
+
+    /// [`Self::removal_minimum_grace_days`], defaulted and bounded.
+    pub fn removal_minimum_grace_days(&self) -> u32 {
+        self.removal_minimum_grace_days
+            .unwrap_or(crate::rooms::community_lifecycle::DEFAULT_REMOVAL_MINIMUM_GRACE_DAYS)
             .min(crate::rooms::community_lifecycle::MAX_REMOVAL_GRACE_DAYS)
     }
 
@@ -708,12 +728,12 @@ impl CommunityRoomsConfig {
     /// [`Self::authority_renew_within_days`], defaulted, and never more than half the
     /// authority's own life: a renewal that was due again as soon as it landed would ask
     /// the VTA for a fresh credential on every pass.
-    pub fn authority_renew_within(&self) -> chrono::Duration {
-        let configured = chrono::Duration::days(i64::from(
+    pub fn authority_renew_within(&self) -> Duration {
+        let configured = clock::days(i64::from(
             self.authority_renew_within_days
                 .unwrap_or(crate::rooms::community_renewal::DEFAULT_RENEW_WITHIN_DAYS),
         ));
-        let half_life = chrono::Duration::days(i64::from(self.authority_valid_days())) / 2;
+        let half_life = clock::days(i64::from(self.authority_valid_days())) / 2;
         configured.min(half_life)
     }
 }

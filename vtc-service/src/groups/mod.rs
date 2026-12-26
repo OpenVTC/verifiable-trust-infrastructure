@@ -42,8 +42,8 @@ pub mod policy;
 pub mod renewal;
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
@@ -142,7 +142,8 @@ impl JoinPolicy {
 pub struct Authority {
     /// The credential's `id`.
     pub credential_id: String,
-    pub valid_until: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub valid_until: SystemTime,
     /// Its slot in the community's revocation list, flipped when the group is
     /// deleted.
     pub status_list_index: u32,
@@ -189,11 +190,13 @@ pub struct Group {
     /// community's groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge_id: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// The creating administrator's directory entry, where they have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 /// One member of a group, as stored (`GroupMember`).
@@ -204,13 +207,15 @@ pub struct Membership {
     pub entry_id: String,
     /// `added` | `joined` | `requestApproved`.
     pub source: String,
-    pub since: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub since: SystemTime,
     /// `active` | `pending`.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_valid_until: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub credential_valid_until: Option<SystemTime>,
 }
 
 /// A member's request to join a `request` group (`GroupJoinRequest`).
@@ -223,11 +228,13 @@ pub struct JoinRequest {
     /// The requester's own note, shown to the group's managers only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// `pending` | `approved` | `declined` | `withdrawn`.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decided_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub decided_at: Option<SystemTime>,
     /// The manager who decided, by DID: shown to managers only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
@@ -244,11 +251,11 @@ impl JoinRequest {
             "requestId": self.request_id,
             "groupId": self.group_id,
             "entryId": self.entry_id,
-            "createdAt": self.created_at,
+            "createdAt": crate::clock::rfc3339(self.created_at),
             "state": self.state,
         });
         if let Some(at) = self.decided_at {
-            out["decidedAt"] = json!(at);
+            out["decidedAt"] = json!(crate::clock::rfc3339(at));
         }
         if to_manager {
             if let Some(m) = &self.message {
@@ -326,7 +333,7 @@ pub async fn on_departure(ks: &KeyspaceHandle, entry_id: &str) -> Result<usize, 
     for mut r in all_requests(ks).await? {
         if r.entry_id == entry_id && r.state == "pending" {
             r.state = "withdrawn".into();
-            r.decided_at = Some(Utc::now());
+            r.decided_at = Some(SystemTime::now());
             put_request(ks, &r).await?;
         }
     }
@@ -415,7 +422,7 @@ pub async fn remove(ks: &KeyspaceHandle, group_id: &str) -> Result<usize, AppErr
     for mut r in all_requests(ks).await? {
         if r.group_id == group_id && r.state == "pending" {
             r.state = "withdrawn".into();
-            r.decided_at = Some(Utc::now());
+            r.decided_at = Some(SystemTime::now());
             put_request(ks, &r).await?;
         }
     }
@@ -556,7 +563,7 @@ impl Standing {
         let manages_all = entry
             .as_ref()
             .is_some_and(|e| e.can(Capability::GroupsManage, None));
-        let now = Utc::now();
+        let now = SystemTime::now();
         let manages = entry
             .as_ref()
             .map(|e| {
@@ -675,7 +682,7 @@ pub fn member_wire(m: &Membership, standing: &Standing, fields: Option<Value>) -
     let mut out = json!({
         "entryId": m.entry_id,
         "source": m.source,
-        "since": m.since,
+        "since": crate::clock::rfc3339(m.since),
         "state": m.state,
     });
     if let Some(f) = fields {
@@ -687,7 +694,7 @@ pub fn member_wire(m: &Membership, standing: &Standing, fields: Option<Value>) -
             out["credentialId"] = json!(c);
         }
         if let Some(u) = m.credential_valid_until {
-            out["credentialValidUntil"] = json!(u);
+            out["credentialValidUntil"] = json!(crate::clock::rfc3339(u));
         }
     }
     out
@@ -707,8 +714,8 @@ pub async fn wire(state: &AppState, group: &Group, standing: &Standing) -> Resul
         "issuesCredentials": group.issues_credentials,
         // A `grants` or `role` binding, in any state (bindings/remove item 4).
         "carriesAuthority": authority::carries_authority(state, &group.group_id).await?,
-        "createdAt": group.created_at,
-        "updatedAt": group.updated_at,
+        "createdAt": crate::clock::rfc3339(group.created_at),
+        "updatedAt": crate::clock::rfc3339(group.updated_at),
     });
     if let Some(d) = &group.description {
         out["description"] = json!(d);
@@ -734,7 +741,7 @@ pub async fn wire(state: &AppState, group: &Group, standing: &Standing) -> Resul
     if standing.manages(&group.group_id) {
         out["managers"] = json!(managers(state, &group.group_id).await?);
         if let Some(a) = &group.authority {
-            out["credentialAuthorityValidUntil"] = json!(a.valid_until);
+            out["credentialAuthorityValidUntil"] = json!(crate::clock::rfc3339(a.valid_until));
         }
     }
     Ok(out)

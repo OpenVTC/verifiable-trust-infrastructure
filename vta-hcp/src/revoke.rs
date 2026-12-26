@@ -56,7 +56,7 @@ pub async fn last_use_until(
     ctx: &HcpCtx<'_>,
     grant_id: &GrantId,
     client: &crate::Vid,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>, HcpError> {
+) -> Result<Option<std::time::SystemTime>, HcpError> {
     Ok(events::index_rows(ctx.stores())
         .await?
         .iter()
@@ -248,7 +248,7 @@ pub const RESTORE_REVOKER: &str = "urn:openvtc:hcp:restore";
 /// ([`record_restore_revocations`]).
 pub async fn end_restored_grants(
     stores: &crate::HcpStores,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<usize, HcpError> {
     let mut ended = 0;
     for grant in stores.grants().await? {

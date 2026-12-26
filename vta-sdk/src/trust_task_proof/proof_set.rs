@@ -836,6 +836,21 @@ mod tests {
         );
     }
 
+    /// VTI-KEY-222 binds attestation proofs only. A signer publishing Ed25519
+    /// and ML-DSA-65 `authentication` keys — a `hybrid` key-role identity,
+    /// whose ML-DSA-65 key signs TSP (VTI-KEY-223) — still has a single
+    /// Ed25519 authentication proof on a Trust Task document accepted.
+    #[tokio::test]
+    async fn an_authentication_proof_is_not_held_to_every_published_algorithm() {
+        let ed = Secret::generate_ed25519(Some(&format!("{ISSUER}#key-0")), Some(&[0x43; 32]));
+        let pq = Secret::generate_ml_dsa_65(Some(&format!("{ISSUER}#key-3")), Some(&[0x44; 32]));
+        let resolver = FixedKeys(vec![key_of(&ed), key_of(&pq)]);
+        let signed = sign_set(doc(), &[&ed], "authentication").await;
+        verify_proof_set(&signed, ProofPurpose::Authentication, &resolver)
+            .await
+            .expect("one Ed25519 authentication proof from a hybrid signer");
+    }
+
     /// VTI-KEY-222 binds only where more than one algorithm is published: a
     /// classical-only signer's single proof is unaffected.
     #[tokio::test]

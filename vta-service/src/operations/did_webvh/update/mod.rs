@@ -31,6 +31,7 @@
 //! - `rotate` — `rotate_did_webvh_keys` (composes `update_did_webvh`
 //!   under a `RecordSnapshot` CAS guard).
 
+mod deactivate;
 mod errors;
 pub(in crate::operations::did_webvh) mod keys;
 mod legacy;
@@ -44,6 +45,10 @@ mod state;
 mod validate;
 mod xwing;
 
+pub(crate) use deactivate::{DeactivateFailure, deactivate_classified};
+pub use deactivate::{
+    Deactivated, NotDeactivatable, check_deactivatable, deactivate, publish_deactivation,
+};
 pub use errors::{DID_NOT_REACHABLE, UpdateDidWebvhError};
 pub(crate) use ml_kem::report as ml_kem_1024_report;
 pub use options::{
@@ -88,7 +93,6 @@ mod tests {
     use affinidi_tdk::secrets_resolver::secrets::Secret;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    use chrono::Utc;
 
     /// `into_response` reads back as the right HTTP status — we exercise
     /// the wire mapping rather than just the enum branch to catch any
@@ -472,7 +476,7 @@ mod tests {
                 seed_id: Some(1),
                 role: WebvhKeyRole::UpdateKey,
                 label: "test".into(),
-                created_at: Utc::now(),
+                created_at: crate::clock::now(),
             },
         )
         .await
@@ -516,8 +520,8 @@ mod tests {
             seed_id: Some(1),
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            updated_at: std::time::SystemTime::from(Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         };
         ks.insert(format!("key:{key_id}"), &record).await.unwrap();
 
@@ -598,7 +602,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: Utc::now().into(),
+                created_at: crate::clock::now(),
                 retired_at: None,
             },
         )
@@ -749,7 +753,6 @@ mod pre_rotation_e2e_tests {
     use super::ml_kem;
     use crate::operations::did_webvh::{OwnPqHybrid, ml_kem_1024_report};
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
-    use chrono::Utc;
     use serde_json::json;
     use tokio::time::sleep;
 
@@ -848,7 +851,7 @@ mod pre_rotation_e2e_tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: Utc::now().into(),
+                created_at: crate::clock::now(),
                 retired_at: None,
             },
         )
@@ -1728,7 +1731,7 @@ mod pre_rotation_e2e_tests {
 
         // Mutate on disk to simulate the racing op.
         record.server_id = "webvh-prod-imaginary".into();
-        record.updated_at = std::time::SystemTime::from(chrono::Utc::now());
+        record.updated_at = crate::clock::now();
         crate::webvh_store::store_did(&ts.webvh_ks, &record)
             .await
             .expect("store_did");
@@ -1835,8 +1838,7 @@ mod pre_rotation_e2e_tests {
         // can run concurrently). This unit-level test pins the
         // helper-call wiring.
         let snapshot = crate::operations::did_webvh::RecordSnapshot::capture(&record);
-        record.updated_at =
-            std::time::SystemTime::from(chrono::Utc::now() + chrono::Duration::seconds(1));
+        record.updated_at = crate::clock::now() + std::time::Duration::from_secs(1);
         crate::webvh_store::store_did(&ts.webvh_ks, &record)
             .await
             .unwrap();
@@ -1858,6 +1860,7 @@ mod pre_rotation_e2e_tests {
             RotateDidWebvhKeysOptions {
                 pre_rotation_count: None,
                 label: None,
+                acknowledge_holder_break: None,
             },
             None,
             None,
@@ -3289,7 +3292,7 @@ mod pre_rotation_e2e_tests {
             )
             .from(self.sender.clone())
             .to(vta_did.to_string())
-            .created_time(Utc::now().timestamp() as u64)
+            .created_time(crate::clock::now_secs() as u64)
             .finalize();
             let (packed, _) = atm
                 .pack_encrypted(&msg, vta_did, Some(&self.sender), None)
@@ -5926,6 +5929,7 @@ mod pre_rotation_e2e_tests {
             RotateDidWebvhKeysOptions {
                 pre_rotation_count: Some(0),
                 label: None,
+                acknowledge_holder_break: None,
             },
             None,
             None,

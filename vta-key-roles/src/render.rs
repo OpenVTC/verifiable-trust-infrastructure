@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 use vta_sdk::key_assurance::{KeyAssuranceLevel, RecoveryCommitment};
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use crate::registry::{self, RELATIONSHIPS};
 
@@ -166,6 +166,7 @@ pub fn sdk_key_type(key_type: KeyType) -> Option<vta_sdk::keys::KeyType> {
         KeyType::Mldsa65 => K::MlDsa65,
         KeyType::Mldsa87 => K::MlDsa87,
         KeyType::Mlkem1024 => K::MlKem1024,
+        KeyType::Mlkem768x25519 => K::MlKem768X25519,
         _ => return None,
     })
 }
@@ -183,6 +184,7 @@ pub fn key_type_of_multikey(public_key_multibase: &str) -> Option<KeyType> {
         K::MlDsa65 => KeyType::Mldsa65,
         K::MlDsa87 => KeyType::Mldsa87,
         K::MlKem1024 => KeyType::Mlkem1024,
+        K::MlKem768X25519 => KeyType::Mlkem768x25519,
         _ => return None,
     })
 }
@@ -195,6 +197,9 @@ fn well_formed(key_type: KeyType, key: &[u8]) -> bool {
         KeyType::Mldsa65 => key.len() == 1952,
         KeyType::Mldsa87 => key.len() == 2592,
         KeyType::Mlkem1024 => key.len() == 1568,
+        // The ML-KEM-768 encapsulation key and the X25519 public key
+        // (keys/_shared/0.5 §10.1).
+        KeyType::Mlkem768x25519 => key.len() == 1216,
         _ => false,
     }
 }
@@ -279,8 +284,11 @@ fn with_terms(context: Option<&Value>) -> Value {
         Some(other) => vec![other.clone()],
     };
     entries.retain(|e| {
-        !e.as_object()
-            .is_some_and(|o| o.contains_key("keyRoles") || o.contains_key("keyAssurance"))
+        !e.as_object().is_some_and(|o| {
+            o.contains_key("keyRoles")
+                || o.contains_key("keyAssurance")
+                || o.contains_key("cryptoPosture")
+        })
     });
     if !entries.iter().any(|e| e.as_str() == Some(MULTIKEY_CONTEXT)) {
         entries.push(json!(MULTIKEY_CONTEXT));
@@ -451,7 +459,21 @@ pub fn render(
     }
 
     let key_assurance = key_assurance_value(assurance)?;
-    let context = with_terms(doc.get("@context"));
+    let mut context = with_terms(doc.get("@context"));
+    // A declared posture's term sits beside the key-role terms (CONVENTIONS
+    // §21.1); only a document declaring one carries it, so every other
+    // document renders as it did.
+    if doc.contains_key("cryptoPosture")
+        && let Some(terms) = context
+            .as_array_mut()
+            .and_then(|a| a.last_mut())
+            .and_then(Value::as_object_mut)
+    {
+        terms.insert(
+            "cryptoPosture".into(),
+            crate::posture::crypto_posture_term(),
+        );
+    }
     doc.insert("@context".into(), context);
     doc.insert("verificationMethod".into(), Value::Array(methods));
     for rel in RELATIONSHIPS {

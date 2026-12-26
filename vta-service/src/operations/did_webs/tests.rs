@@ -501,6 +501,12 @@ async fn a_key_role_did_webs_has_distinct_role_keys_found_by_role() {
     let keys = crate::self_keys::self_keys(&created.did, None, Some(&f.ts.webs_ks)).await;
     assert_eq!(keys.signing.record_id, attestation);
     assert_eq!(keys.authentication.record_id, operational);
+    // Its summary's level is the key-role identity's, read off its document
+    // (VTI-KEY-194), not level 1.
+    assert_eq!(
+        super::bindings::assurance_level(&stored).unwrap(),
+        vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated
+    );
 }
 
 /// S6 decision 3: setup mints a VTA's did:webs without its host, and the
@@ -884,7 +890,7 @@ async fn rotating_this_vtas_own_role_keys_switches_to_the_new_ids_in_process() {
         "type": "https://example.org/t/0.1#request",
         "issuer": created.did,
         "recipient": "did:example:peer",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {},
     });
     assert!(
@@ -914,7 +920,7 @@ async fn rotating_this_vtas_own_role_keys_switches_to_the_new_ids_in_process() {
         "type": "https://example.org/t/0.1#request",
         "issuer": created.did,
         "recipient": "did:example:peer",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {},
     });
     assert!(
@@ -992,7 +998,7 @@ async fn an_unreadable_own_document_after_a_rotation_leaves_the_old_keys_refused
             "type": "https://example.org/t/0.1#request",
             "issuer": created.did,
             "recipient": "did:example:peer",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         })
     };
@@ -1167,6 +1173,10 @@ async fn a_did_webs_without_key_roles_has_no_role_keys() {
     let published = host.published.lock().unwrap().clone();
     let doc = document(&created.did, &published[0].1);
     assert!(doc.get("keyRoles").is_none(), "{doc}");
+    assert_eq!(
+        super::bindings::assurance_level(&record(&f, &created.did).await).unwrap(),
+        vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey
+    );
 }
 
 // ── Update, rotate, delete ────────────────────────────────────────────────
@@ -1850,7 +1860,7 @@ async fn a_did_webs_persona_signs_a_trust_task_a_verifier_accepts() {
         );
         task.issuer = Some(did.to_string());
         task.recipient = Some("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into());
-        task.issued_at = Some(vta_sdk::tt_time::stamp(chrono::Utc::now()));
+        task.issued_at = Some(vta_sdk::tt_time::stamp(crate::clock::now()));
         let mut doc = serde_json::to_value(&task).unwrap();
         let signer = VtaKeySigner::new(
             SigningContext {
@@ -2123,6 +2133,7 @@ async fn a_did_webs_persona_sends_and_receives_didcomm_through_its_mediator() {
             imported_ks: &f.ts.imported_ks,
             audit: &f.audit,
             acl_ks: &f.ts.acl_ks,
+            plans_ks: &f.ts.dids_plans_ks,
             #[cfg(feature = "webvh")]
             webvh_ks: &f.ts.webvh_ks,
             webs_ks: &f.ts.webs_ks,
@@ -3248,4 +3259,144 @@ async fn vti_key_125_a_role_rotation_refused_while_its_event_is_served_keeps_its
     for old in [&attestation, &operational] {
         assert_eq!(key(&f, old).await.status, vta_sdk::keys::KeyStatus::Revoked);
     }
+}
+
+/// VTI-KEY-125 / VTI-KEY-022: a vault entry acting as a level-1 did:webs and
+/// naming its key follows the identity's rotation. The did:webs document
+/// publishes its keys as `publicKeyJwk`, matched to the key record by key
+/// bytes; afterwards an operational document and a grant (signed for
+/// `assertionMethod`) are signed with the installed key, the persona's
+/// document lists that key under `assertionMethod` where it no longer lists
+/// the old one, and the old key, named directly, is refused.
+#[tokio::test]
+async fn a_vault_entry_follows_a_level_one_did_webs_rotation() {
+    use crate::operations::persona::Relationship;
+    use vti_common::vault::{
+        SecretKind, SiteTarget, StoredVaultEntry, VaultEntry, VaultSecret, VaultStatus,
+    };
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let c = created(&f, &host).await;
+    let acme = admin_claims_for_context("acme");
+    let stamp = "2026-01-01T00:00:00Z".to_string();
+    let entry = StoredVaultEntry {
+        entry: VaultEntry {
+            id: "webs-entry".into(),
+            context_id: "acme".into(),
+            targets: vec![SiteTarget::WebOrigin {
+                origin: "https://rp.example".into(),
+            }],
+            label: "webs".into(),
+            secret_kind: SecretKind::DidSelfIssued,
+            tags: Vec::new(),
+            notes: None,
+            favicon: None,
+            selectors: Vec::new(),
+            custom_field_names: Vec::new(),
+            attachments: Vec::new(),
+            expires_at: None,
+            breached_at: None,
+            password_changed_at: None,
+            created_at: stamp.clone(),
+            created_by: None,
+            updated_at: stamp,
+            updated_by: None,
+            last_used_at: None,
+            version: 1,
+            principal_did: Some(c.did.clone()),
+            status: VaultStatus::Active,
+            archived_at: None,
+            deleted_at: None,
+            grace_until: None,
+        },
+        secret: VaultSecret::DidSelfIssued {
+            did: c.did.clone(),
+            signing_key_id: c.signing_key_id.clone(),
+            secure_notes: None,
+        },
+    };
+    let sign = async |type_uri: &str| {
+        let envelope = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": type_uri,
+            "issuer": c.did,
+            "recipient": "did:web:rp.example",
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
+            "payload": {},
+        });
+        let signed = crate::operations::vault::sign_trust_task::sign_envelope(
+            &f.ts.keys_ks,
+            &f.ts.imported_ks,
+            &f.ts.contexts_ks,
+            &f.audit,
+            &f.key_engine,
+            persona_stores(&f),
+            "acme",
+            &entry.secret,
+            &envelope,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{type_uri} is signed"));
+        let proof = signed.signed["proof"].clone();
+        (
+            proof["verificationMethod"].as_str().unwrap().to_string(),
+            proof["proofPurpose"].as_str().unwrap().to_string(),
+        )
+    };
+    const OPERATIONAL: &str = "https://trusttasks.org/spec/auth/authenticate/0.3";
+    const GRANT: &str = "https://trusttasks.org/spec/auth/oob/grant/0.4";
+    assert_eq!(sign(OPERATIONAL).await.0, c.signing_key_id);
+
+    let rotated = rotate_did_webs_keys(&f.deps(), &acme, &c.did, None, &host, "test")
+        .await
+        .expect("rotated");
+    assert_ne!(rotated.signing_key_id, c.signing_key_id);
+
+    for relationship in [Relationship::Authentication, Relationship::AssertionMethod] {
+        let chosen = crate::operations::vault::entry_signing_key(
+            persona_stores(&f),
+            &c.did,
+            &c.signing_key_id,
+            relationship,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen.key_id, rotated.signing_key_id, "{relationship:?}");
+        assert_eq!(chosen.verification_method, rotated.signing_key_id);
+        assert!(chosen.replaced_entry_key);
+    }
+    assert_eq!(
+        sign(OPERATIONAL).await,
+        (rotated.signing_key_id.clone(), "authentication".to_string())
+    );
+    assert_eq!(
+        sign(GRANT).await,
+        (
+            rotated.signing_key_id.clone(),
+            "assertionMethod".to_string()
+        )
+    );
+    let doc = crate::operations::persona::own_document(persona_stores(&f), &c.did)
+        .await
+        .unwrap()
+        .expect("its document");
+    use crate::operations::vault::oob_sign_in::check_document_assertion_method;
+    assert!(check_document_assertion_method(doc.clone(), &c.did, &rotated.signing_key_id).is_ok());
+    assert!(check_document_assertion_method(doc, &c.did, &c.signing_key_id).is_err());
+
+    let Err(err) = crate::operations::vault::load_entry_signer(
+        &f.ts.keys_ks,
+        &f.ts.imported_ks,
+        &f.ts.contexts_ks,
+        &f.key_engine,
+        &f.audit,
+        &c.signing_key_id,
+        "acme",
+        crate::operations::vault::EntrySigningPurpose::SignTrustTask,
+    )
+    .await
+    else {
+        panic!("the retired key must be refused");
+    };
+    assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
 }

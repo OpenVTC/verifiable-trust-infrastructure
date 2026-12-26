@@ -1,4 +1,3 @@
-use chrono::Utc;
 use tracing::info;
 
 use vta_sdk::protocols::context_management::{
@@ -49,6 +48,10 @@ fn to_result_body(r: &ContextRecord) -> CreateContextResultBody {
 pub enum CreateAuthority {
     Admin,
     Provisioner,
+    /// A standing service owner creating a context beneath its service root,
+    /// which needs no `context-create` (VTI-CTX-041 item 1). Recorded as an
+    /// administrator's create: the owner's authority over it is its reach.
+    ServiceOwner,
 }
 
 /// The create gate: the caller must be an admin **or** hold
@@ -70,6 +73,16 @@ pub async fn ensure_may_create_context(
 ) -> Result<CreateAuthority, AppError> {
     if auth.require_admin().is_ok() {
         return Ok(CreateAuthority::Admin);
+    }
+    // A service owner creates contexts within its reach (VTI-CTX-041 item 1);
+    // `create_context` then requires the parent to be reached, which for a
+    // service owner is its service root or beneath it. A store read that fails
+    // refuses rather than falling through.
+    if crate::operations::acl_service::service_root_for(acl_ks, auth)
+        .await?
+        .is_some()
+    {
+        return Ok(CreateAuthority::ServiceOwner);
     }
     if crate::operations::acl::caller_has_capability(
         acl_ks,
@@ -99,8 +112,8 @@ pub async fn ensure_may_create_context(
 ///   must reach it (`require_context(parent)` passes for a caller scoped to the
 ///   parent or any ancestor, and for a super-admin) — VTI-CTX-020.
 ///
-/// A context created under the capability is recorded as that provisioner's
-/// ([`crate::contexts::store_new_provisioned_context`]).
+/// A context created under the capability is recorded as created by the
+/// caller's **entry** ([`record_context_creator`], VTI-CTX-029).
 ///
 /// The sub-context's BIP-32 base nests under the parent's, and the path depth is
 /// bounded by [`vti_common::context_path::child_path`].
@@ -167,7 +180,7 @@ pub async fn create_context(
     let (index, base_path) =
         allocate_context_index(contexts_ks, &base_prefix, &counter_key).await?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let record = ContextRecord {
         id: full_id,
         name,
@@ -176,8 +189,8 @@ pub async fn create_context(
         parent: parent_field,
         base_path,
         index,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
         context_policy: None,
     };
 
@@ -185,21 +198,74 @@ pub async fn create_context(
     // path, but two concurrent creates with the same id both pass it.
     // The loser's counter slot stays as a gap — safe; record overwrite
     // would not be (it re-points the context's BIP-32 base path).
-    let stored = match authority {
-        CreateAuthority::Admin => crate::contexts::store_new_context(contexts_ks, &record).await?,
-        CreateAuthority::Provisioner => {
-            crate::contexts::store_new_provisioned_context(contexts_ks, &record, &auth.did).await?
-        }
-    };
-    if !stored {
+    if !crate::contexts::store_new_context(contexts_ks, &record).await? {
         return Err(ContextError::Other(AppError::Conflict(format!(
             "context already exists: {}",
             record.id
         ))));
     }
+    if matches!(authority, CreateAuthority::Provisioner) {
+        record_context_creator(acl_ks, auth, &record).await?;
+    }
 
     info!(channel, id = %record.id, parent = ?record.parent, index, "context created");
     Ok(to_result_body(&record))
+}
+
+/// Record that the caller's entry created `record` under `context-create`
+/// (VTI-CTX-028, VTI-CTX-029), after the context row is claimed.
+///
+/// The record lives in the ACL keyspace, beside the entries, so that the
+/// creator's departure transfers or suspends it in the batch that removes the
+/// creator (VTI-ACL-075; `vti_common::acl::CreatorRecord`). It is written only
+/// while the caller's row is as read, and only for an entry that still stands
+/// and still holds the capability. A caller changed or removed meanwhile, or a
+/// crash before this write, leaves the context with **no** creator: only an
+/// administrator then names its primary DID, which is what VTI-CTX-028 states
+/// for a context whose creator cannot be established.
+async fn record_context_creator(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    record: &ContextRecord,
+) -> Result<(), AppError> {
+    let mut retry = vti_common::acl::AclWriteRetry::attempts();
+    loop {
+        let now = crate::auth::session::now_epoch();
+        let entry = vti_common::acl::get_acl_entry_with_bytes(acl_ks, &auth.did).await?;
+        let Some((entry, bytes)) = entry else {
+            break;
+        };
+        if !vti_common::acl::entry_stands(acl_ks, &entry, now).await
+            || !vti_common::acl::entry_has_capability(
+                &entry,
+                vti_common::acl::Capability::ContextCreate,
+            )
+        {
+            break;
+        }
+        let creator = vti_common::acl::CreatorRecord::new(&record.id, &record.base_path, &entry)?;
+        if vti_common::acl::record_context_creator_if_unchanged(
+            acl_ks,
+            &creator,
+            (&auth.did, bytes),
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        if !retry.another() {
+            break;
+        }
+    }
+    tracing::warn!(
+        security_alert = true,
+        caller = %auth.did,
+        context = %record.id,
+        "context created, but its creator could not be recorded: the caller's entry changed, \
+         departed or no longer holds context-create; only an administrator can name its DID \
+         (VTI-CTX-028)"
+    );
+    Ok(())
 }
 
 pub async fn get_context_op(
@@ -254,7 +320,7 @@ pub async fn update_context(
     if let Some(context_policy) = params.context_policy {
         record.context_policy = Some(context_policy);
     }
-    record.updated_at = std::time::SystemTime::from(Utc::now());
+    record.updated_at = crate::clock::now();
 
     store_context(contexts_ks, &record).await?;
 
@@ -262,10 +328,19 @@ pub async fn update_context(
     Ok(to_result_body(&record))
 }
 
-/// Whether `auth` is the provisioner of context `id`: it reaches the context,
-/// still holds [`Capability::ContextCreate`](vti_common::acl::Capability::ContextCreate),
-/// and is the DID recorded as having created it under that capability
-/// ([`crate::contexts::context_provisioner`]).
+/// Whether `auth` is the creator of context `id` under `context-create`
+/// (VTI-CTX-028, VTI-CTX-029): it reaches the context, its stored entry stands
+/// and still holds [`Capability::ContextCreate`](vti_common::acl::Capability::ContextCreate),
+/// and the context's creator record names that **entry** — by `entryId`, not
+/// by DID — is not suspended, and is bound to the context as stored
+/// ([`vti_common::acl::CreatorRecord::makes_creator`]).
+///
+/// So a rotated creator is still the creator, a subject removed and enrolled
+/// again is not, a record whose creator departed makes no one the creator
+/// even before the departure rewrites it (the departed entry is no longer
+/// stored), and a suspended record makes no one the creator until it is
+/// re-established. A legacy DID-keyed row is not read: until the boot
+/// migration moves it, it makes no one the creator.
 ///
 /// The provisioning case: an automated caller creates a context and must then
 /// make it usable — give it a DID. Only the context it created: reaching a
@@ -273,6 +348,8 @@ pub async fn update_context(
 /// identity of `gw` itself, or of any context an administrator made beneath it.
 ///
 /// Returning `false` is not a refusal; it means the ordinary admin gate decides.
+/// A failed read is an error, which refuses (VTI-CTX-028: "including ... when
+/// reading either record fails").
 async fn is_provisioner_of(
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
@@ -284,19 +361,35 @@ async fn is_provisioner_of(
     if auth.require_context(id).is_err() {
         return Ok(false);
     }
-    if crate::contexts::context_provisioner(contexts_ks, id)
-        .await?
-        .as_deref()
-        != Some(&auth.did)
-    {
+    let Some((record, _)) = vti_common::acl::get_creator_record_with_bytes(acl_ks, id).await?
+    else {
+        return Ok(false);
+    };
+    let Some(context) = get_context(contexts_ks, id).await? else {
+        return Ok(false);
+    };
+    let Some(entry) = vti_common::acl::get_acl_entry(acl_ks, &auth.did).await? else {
+        return Ok(false);
+    };
+    if !record.makes_creator(&entry, &context.base_path) {
+        if record.suspension.is_some() {
+            tracing::warn!(
+                security_alert = true,
+                caller = %auth.did,
+                context = %id,
+                "context creator record is suspended; it makes no entry the creator until it is \
+                 re-established (VTI-CTX-029 item 3, VTI-ACL-075)"
+            );
+        }
         return Ok(false);
     }
-    Ok(crate::operations::acl::caller_has_capability(
-        acl_ks,
-        auth,
-        vti_common::acl::Capability::ContextCreate,
+    Ok(
+        vti_common::acl::entry_stands(acl_ks, &entry, crate::auth::session::now_epoch()).await
+            && vti_common::acl::entry_has_capability(
+                &entry,
+                vti_common::acl::Capability::ContextCreate,
+            ),
     )
-    .await)
 }
 
 /// A provisioner may name only the `did:key` of an active Ed25519 key that lives
@@ -386,7 +479,7 @@ pub async fn update_context_did(
     // has no DID is not an error — the requested state already holds. The DID
     // itself is untouched: it can be assigned again, or now deleted.
     let previous = std::mem::replace(&mut record.did, did);
-    record.updated_at = std::time::SystemTime::from(Utc::now());
+    record.updated_at = crate::clock::now();
 
     store_context(contexts_ks, &record).await?;
 
@@ -527,7 +620,7 @@ async fn provision_context_did(
     require_did_is_a_context_key(keys_ks, auth, id, &did).await?;
 
     record.did = Some(did);
-    record.updated_at = std::time::SystemTime::from(Utc::now());
+    record.updated_at = crate::clock::now();
     if !crate::contexts::store_context_if_unchanged(contexts_ks, &record, raw).await? {
         // Someone wrote the record after it was read. Not necessarily its DID —
         // a rename also counts — so this is a conflict to re-read and retry,
@@ -1136,6 +1229,18 @@ pub async fn delete_context(
         webs_ks: ks.webs,
     };
     let contents = collect_subtree_resources(stores, acl_ks, did_templates_ks, &to_delete).await?;
+    // Deleting a context removes or narrows the entries acting in it: an
+    // unclaimed bootstrap entry does that to no other subject (VTI-ACL-053).
+    super::acl::refuse_if_unclaimed_for_others(
+        acl_ks,
+        auth,
+        contents
+            .acl_entries_removed
+            .iter()
+            .chain(&contents.acl_entries_updated)
+            .map(String::as_str),
+    )
+    .await?;
     let holds = NotEmpty {
         sub_contexts: to_delete.len() - 1,
         keys: contents.keys.len(),
@@ -1336,6 +1441,10 @@ pub async fn delete_context(
         // Everything held *for* the context, keyed by its id: left behind, a
         // context later created under the same id inherits it.
         rows += purge_context_rows(ks, ctx_id).await?;
+        // Its creator record first (VTI-CTX-029 item 4): a crash between the
+        // two leaves a context without a creator, never a creator record
+        // outliving its context.
+        vti_common::acl::remove_creator_record(acl_ks, ctx_id).await?;
         delete_context_store(contexts_ks, ctx_id).await?;
     }
 
@@ -1556,6 +1665,9 @@ async fn purge_context_resources(
 /// believing the other context remains, cannot both remove theirs and leave
 /// the entry with an empty list. An empty list on an admin entry is
 /// unrestricted (a super-admin), so it is never written here.
+/// The actor a context deletion's departures name in their audit rows.
+const CONTEXT_DELETE_ACTOR: &str = "system:context-delete";
+
 pub(crate) async fn drop_context_from_entry(
     acl: &KeyspaceHandle,
     did: &str,
@@ -1578,7 +1690,9 @@ pub(crate) async fn drop_context_from_entry(
         #[cfg(test)]
         super::acl::write_hook::run().await;
         let written = if entry.allowed_contexts.is_empty() {
-            vti_common::acl::delete_acl_entry_if_unchanged(acl, did, bytes, None).await?
+            // A removal, and so a departure (VTI-ACL-074): what the entry wrote
+            // is suspended with it, never left standing on it (VTI-ACL-075).
+            super::acl::remove_entry_departing(acl, did, bytes, None, CONTEXT_DELETE_ACTOR).await?
         } else {
             entry.version = entry.version.saturating_add(1);
             vti_common::acl::replace_acl_entry_if_unchanged(acl, bytes, &entry, None).await?
@@ -2758,7 +2872,7 @@ mod tests {
     async fn seed_context_rows(ks: &OwnedKs, ctx: &str) {
         use vta_persona::storage as ps;
         let tag = ctx.replace('/', "-");
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         // A key record, with material in both secret stores under its id —
         // an imported key's wrapped secret, an internal key's material.
@@ -2777,8 +2891,8 @@ mod tests {
             exportable: None,
             origin: vta_sdk::keys::KeyOrigin::Imported,
             purpose: None,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         ks.keys
             .insert(crate::keys::store_key(&key_id), &record)
@@ -2823,7 +2937,7 @@ mod tests {
             status: vta_vault::CredentialStatus::Valid,
             valid_from: None,
             valid_until: None,
-            received_at: now.to_rfc3339(),
+            received_at: crate::clock::rfc3339_offset(now),
             source: None,
             tags: Default::default(),
             body: b"opaque".to_vec(),
@@ -2839,7 +2953,7 @@ mod tests {
                     "id": format!("entry-{tag}"), "contextId": ctx,
                     "targets": [{"kind": "web-origin", "origin": "https://example.org"}],
                     "label": "login", "secretKind": "password",
-                    "createdAt": now.to_rfc3339(), "updatedAt": now.to_rfc3339(),
+                    "createdAt": crate::clock::rfc3339_offset(now), "updatedAt": crate::clock::rfc3339_offset(now),
                     "version": 1, "status": "active"
                 },
                 "secret": {"kind": "password", "password": "hunter2"}
@@ -2961,8 +3075,8 @@ mod tests {
             bindings: vec![],
             provider_setup_required: false,
             last_probe: None,
-            created_at: now.into(),
-            updated_at: now.into(),
+            created_at: now,
+            updated_at: now,
         };
         assert!(
             vta_external::store::insert_new(&ks.external_accounts, &account)
@@ -3230,8 +3344,8 @@ mod tests {
             exportable: None,
             origin: vta_sdk::keys::KeyOrigin::Imported,
             purpose: None,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            updated_at: std::time::SystemTime::from(Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         };
         ks.keys
             .insert(crate::keys::store_key("acme-imported"), &record)
@@ -3372,9 +3486,14 @@ mod tests {
             presentation_rooms: None,
             presentation_room_until: Default::default(),
             presentation_lifetime_secs: None,
-            handoff: None,
+            claim_by: None,
             purposes: Default::default(),
             attestation_grants: Vec::new(),
+            entry_id: Some(vti_common::acl::new_entry_id()),
+            writer_entry: None,
+            writer_subject: None,
+            suspension: None,
+            sub_service: false,
         };
         vti_common::acl::store_acl_entry(acl_ks, &entry)
             .await
@@ -4029,15 +4148,16 @@ mod tests {
         assert!(get_context(&ks, "gw/sneaky").await.unwrap().is_none());
     }
 
-    /// A context an administrator creates records no provisioner, and deleting
-    /// a provisioned context removes its provisioner record — so an id reused
-    /// later does not inherit the old provisioner's right to finish it.
-    #[tokio::test]
-    async fn the_provisioner_record_follows_the_context() {
-        let (_d, _s, ks, acl_ks) = fresh_contexts_and_acl();
+    /// `gw` by a super-admin, then `gw/agent-1` by a provisioner holding
+    /// `context-create` in `gw`, with an Ed25519 key in it to name.
+    async fn provisioned(
+        ks: &KeyspaceHandle,
+        acl_ks: &KeyspaceHandle,
+        keys_ks: &KeyspaceHandle,
+    ) -> AuthClaims {
         create_context(
-            &ks,
-            &acl_ks,
+            ks,
+            acl_ks,
             &super_admin(),
             "gw",
             "Gateway".into(),
@@ -4047,16 +4167,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            crate::contexts::context_provisioner(&ks, "gw")
-                .await
-                .unwrap(),
-            None
-        );
-        let caller = provisioner(&acl_ks, "did:key:zProvisioner", "gw").await;
+        let caller = provisioner(acl_ks, "did:key:zProvisioner", "gw").await;
         create_context(
-            &ks,
-            &acl_ks,
+            ks,
+            acl_ks,
             &caller,
             "agent-1",
             "Agent 1".into(),
@@ -4066,22 +4180,292 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            crate::contexts::context_provisioner(&ks, "gw/agent-1")
+        seed_key(keys_ks, "agent-1-key", Some("gw/agent-1")).await;
+        caller
+    }
+
+    async fn name_did(
+        ks: &KeyspaceHandle,
+        keys_ks: &KeyspaceHandle,
+        acl_ks: &KeyspaceHandle,
+        caller: &AuthClaims,
+    ) -> Result<CreateContextResultBody, ContextError> {
+        update_context_did(
+            ks,
+            keys_ks,
+            acl_ks,
+            caller,
+            "gw/agent-1",
+            Some(format!("did:key:{SEEDED_PUBLIC_KEY}")),
+            "t",
+        )
+        .await
+    }
+
+    async fn creator_record(
+        acl_ks: &KeyspaceHandle,
+        id: &str,
+    ) -> Option<vti_common::acl::CreatorRecord> {
+        vti_common::acl::get_creator_record_with_bytes(acl_ks, id)
+            .await
+            .unwrap()
+            .map(|(r, _)| r)
+    }
+
+    /// VTI-CTX-029: a context an administrator creates has no creator record;
+    /// one created under `context-create` names the creating **entry**, bound
+    /// to that context; deleting the context deletes it (item 4), so an id
+    /// reused later does not inherit the old creator's right to finish it.
+    #[tokio::test]
+    async fn vti_ctx_029_the_creator_record_names_the_entry_and_follows_the_context() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let keys_ks = s.keyspace(crate::keyspaces::KEYS).unwrap();
+        let caller = provisioned(&ks, &acl_ks, &keys_ks).await;
+        assert!(creator_record(&acl_ks, "gw").await.is_none());
+        let entry = vti_common::acl::get_acl_entry(&acl_ks, &caller.did)
+            .await
+            .unwrap()
+            .unwrap();
+        let record = creator_record(&acl_ks, "gw/agent-1")
+            .await
+            .expect("recorded");
+        assert_eq!(record.creator_entry, entry.entry_id);
+        let context = get_context(&ks, "gw/agent-1").await.unwrap().unwrap();
+        assert_eq!(record.context_base_path, context.base_path);
+        // No legacy DID-keyed row is written.
+        assert!(
+            ks.prefix_keys(crate::contexts::LEGACY_PROVISIONER_PREFIX)
                 .await
                 .unwrap()
-                .as_deref(),
-            Some("did:key:zProvisioner")
+                .is_empty()
         );
+
+        // The deletion's own order: the creator record, then the context.
+        vti_common::acl::remove_creator_record(&acl_ks, "gw/agent-1")
+            .await
+            .unwrap();
         crate::contexts::delete_context(&ks, "gw/agent-1")
             .await
             .unwrap();
-        assert_eq!(
+        assert!(creator_record(&acl_ks, "gw/agent-1").await.is_none());
+    }
+
+    /// VTI-CTX-029 item 4 by binding: a record left for an earlier context
+    /// under the same id makes no one the creator of the one there now.
+    #[tokio::test]
+    async fn vti_ctx_029_a_record_for_an_earlier_context_makes_no_one_the_creator() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let keys_ks = s.keyspace(crate::keyspaces::KEYS).unwrap();
+        let caller = provisioned(&ks, &acl_ks, &keys_ks).await;
+        let mut context = get_context(&ks, "gw/agent-1").await.unwrap().unwrap();
+        context.base_path = format!("{}/9'", context.base_path);
+        store_context(&ks, &context).await.unwrap();
+        assert!(name_did(&ks, &keys_ks, &acl_ks, &caller).await.is_err());
+    }
+
+    /// VTI-CTX-029 items 1 and 2: a rotated creator is still the creator; the
+    /// same subject enrolled again is a different entry and is not.
+    #[tokio::test]
+    async fn vti_ctx_029_the_creator_is_the_entry_not_the_subject() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let keys_ks = s.keyspace(crate::keyspaces::KEYS).unwrap();
+        let caller = provisioned(&ks, &acl_ks, &keys_ks).await;
+        let mut entry = vti_common::acl::get_acl_entry(&acl_ks, &caller.did)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Enrolled again: same DID, new entry.
+        let original = entry.entry_id.clone();
+        entry.entry_id = Some(vti_common::acl::new_entry_id());
+        vti_common::acl::store_acl_entry(&acl_ks, &entry)
+            .await
+            .unwrap();
+        assert!(
+            name_did(&ks, &keys_ks, &acl_ks, &caller).await.is_err(),
+            "a re-enrolled subject is not the creator"
+        );
+
+        // Rotated: the original entry, under a new DID.
+        vti_common::acl::delete_acl_entry(&acl_ks, &caller.did)
+            .await
+            .unwrap();
+        let rotated = provisioner(&acl_ks, "did:key:zRotated", "gw").await;
+        let mut moved = vti_common::acl::get_acl_entry(&acl_ks, &rotated.did)
+            .await
+            .unwrap()
+            .unwrap();
+        moved.entry_id = original;
+        vti_common::acl::store_acl_entry(&acl_ks, &moved)
+            .await
+            .unwrap();
+        name_did(&ks, &keys_ks, &acl_ks, &rotated)
+            .await
+            .expect("the rotated entry is still the creator");
+    }
+
+    /// VTI-CTX-029 item 3, VTI-ACL-075 item 2: a suspended creator record
+    /// makes no entry the creator — not even the one it names.
+    #[tokio::test]
+    async fn vti_ctx_029_a_suspended_creator_record_confers_nothing() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let keys_ks = s.keyspace(crate::keyspaces::KEYS).unwrap();
+        let caller = provisioned(&ks, &acl_ks, &keys_ks).await;
+        let (record, raw) = vti_common::acl::get_creator_record_with_bytes(&acl_ks, "gw/agent-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut suspended: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        suspended["suspension"] = serde_json::json!({
+            "departed": "did:key:zSomeWriter",
+            "cause": "revoked",
+            "suspended_at": 0,
+            "withdraw_after": u64::MAX,
+        });
+        acl_ks
+            .insert(
+                vti_common::acl::creator_record_key(&record.context),
+                &suspended,
+            )
+            .await
+            .unwrap();
+        assert!(
+            creator_record(&acl_ks, "gw/agent-1")
+                .await
+                .unwrap()
+                .suspension
+                .is_some()
+        );
+        assert!(name_did(&ks, &keys_ks, &acl_ks, &caller).await.is_err());
+        assert!(
+            get_context(&ks, "gw/agent-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .did
+                .is_none()
+        );
+    }
+
+    /// A creator whose entry departed is the creator of nothing, even before
+    /// anything rewrites its record: its entry is no longer stored, and a new
+    /// entry for its subject is a different entry.
+    #[tokio::test]
+    async fn vti_ctx_029_a_departed_creator_is_not_the_creator() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let keys_ks = s.keyspace(crate::keyspaces::KEYS).unwrap();
+        let caller = provisioned(&ks, &acl_ks, &keys_ks).await;
+        vti_common::acl::delete_acl_entry(&acl_ks, &caller.did)
+            .await
+            .unwrap();
+        assert!(name_did(&ks, &keys_ks, &acl_ks, &caller).await.is_err());
+        let again = provisioner(&acl_ks, &caller.did, "gw").await;
+        assert!(name_did(&ks, &keys_ks, &acl_ks, &again).await.is_err());
+    }
+
+    /// A legacy DID-keyed row is not read by the check: until the boot
+    /// migration moves it, it makes no one the creator.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn vti_ctx_029_an_unmigrated_legacy_row_confers_nothing() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let keys_ks = s.keyspace(crate::keyspaces::KEYS).unwrap();
+        let caller = provisioned(&ks, &acl_ks, &keys_ks).await;
+        vti_common::acl::remove_creator_record(&acl_ks, "gw/agent-1")
+            .await
+            .unwrap();
+        ks.insert("ctx_provisioner:gw/agent-1", &caller.did)
+            .await
+            .unwrap();
+        assert!(name_did(&ks, &keys_ks, &acl_ks, &caller).await.is_err());
+
+        // Migrated, it is bound to the entry that existed before the context.
+        let report = crate::contexts::migrate_legacy_creator_records(
+            &ks,
+            &acl_ks,
+            crate::auth::session::now_epoch(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.bound.len(), 1, "{report:?}");
+        assert!(
             crate::contexts::context_provisioner(&ks, "gw/agent-1")
                 .await
-                .unwrap(),
-            None
+                .unwrap()
+                .is_none()
         );
+        name_did(&ks, &keys_ks, &acl_ks, &caller)
+            .await
+            .expect("bound to its creating entry");
+    }
+
+    /// The boot migration of legacy rows fails closed: a row whose DID's
+    /// entry was enrolled after the context (a different entry) is recorded
+    /// suspended, for an administrator to re-establish, with its audit event;
+    /// a row whose context is gone is dropped.
+    #[tokio::test]
+    async fn vti_ctx_029_legacy_rows_bind_only_to_an_entry_that_could_be_the_creator() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let keys_ks = s.keyspace(crate::keyspaces::KEYS).unwrap();
+        let caller = provisioned(&ks, &acl_ks, &keys_ks).await;
+        vti_common::acl::remove_creator_record(&acl_ks, "gw/agent-1")
+            .await
+            .unwrap();
+        ks.insert("ctx_provisioner:gw/agent-1", &caller.did)
+            .await
+            .unwrap();
+        ks.insert("ctx_provisioner:gw/gone", &caller.did)
+            .await
+            .unwrap();
+        // Enrolled again after the context was created.
+        let mut entry = vti_common::acl::get_acl_entry(&acl_ks, &caller.did)
+            .await
+            .unwrap()
+            .unwrap();
+        entry.created_at = u64::MAX / 2;
+        vti_common::acl::store_acl_entry(&acl_ks, &entry)
+            .await
+            .unwrap();
+
+        let report = crate::contexts::migrate_legacy_creator_records(
+            &ks,
+            &acl_ks,
+            crate::auth::session::now_epoch(),
+        )
+        .await
+        .unwrap();
+        assert!(report.bound.is_empty(), "{report:?}");
+        assert_eq!(report.suspended.len(), 1, "{report:?}");
+        assert_eq!(report.dropped, 1, "{report:?}");
+        let record = creator_record(&acl_ks, "gw/agent-1").await.unwrap();
+        let suspension = record.suspension.expect("suspended");
+        assert_eq!(suspension.departed, caller.did);
+        // No revocation record for the DID, and not expired: no revocation
+        // was made, so it is not `revoked` (VTI-ACL-078, CONVENTIONS §15 item 8).
+        assert_eq!(suspension.cause, vti_common::acl::SuspensionCause::Removed);
+        assert!(record.creator_entry.is_none());
+        assert!(
+            ks.prefix_keys(crate::contexts::LEGACY_PROVISIONER_PREFIX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            vti_common::acl::list_departure_events(&acl_ks)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(_, e)| e.as_ref().is_ok_and(
+                    |e| e.dependant == vti_common::acl::Dependant::creator_record("gw/agent-1")
+                ))
+        );
+        assert!(name_did(&ks, &keys_ks, &acl_ks, &caller).await.is_err());
+
+        // A second boot changes nothing.
+        let again = crate::contexts::migrate_legacy_creator_records(&ks, &acl_ks, 0)
+            .await
+            .unwrap();
+        assert!(again.bound.is_empty() && again.suspended.is_empty() && again.dropped == 0);
     }
 
     const SEEDED_PUBLIC_KEY: &str = "z6MkTestPublicKey";
@@ -4119,8 +4503,8 @@ mod tests {
             exportable: Some(false),
             origin: vta_sdk::keys::KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            updated_at: std::time::SystemTime::from(Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         };
         keys_ks
             .insert(crate::keys::store_key(key_id), &record)
@@ -4164,7 +4548,7 @@ mod tests {
                         default_category: "general_preferences".into(),
                     }],
                     set_by: PERSON.into(),
-                    set_at: Utc::now(),
+                    set_at: std::time::SystemTime::now(),
                     request: None,
                 })
                 .await
@@ -4309,7 +4693,7 @@ mod tests {
                 .put_context_sources(&ContextSourcesRecord {
                     sources: vec![],
                     set_by: PERSON.into(),
-                    set_at: Utc::now(),
+                    set_at: std::time::SystemTime::now(),
                     request: None,
                 })
                 .await
@@ -4374,6 +4758,55 @@ mod tests {
         .unwrap()
         .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         (store.keyspace(crate::keyspaces::ACL).unwrap(), dir)
+    }
+
+    /// VTI-ACL-074, VTI-ACL-075: a context's deletion that removes an
+    /// entry's last context removes it as a departure — what it wrote is
+    /// suspended, with an audit event, never left standing on it.
+    #[tokio::test]
+    async fn a_context_deletion_suspends_what_the_removed_entry_wrote() {
+        let (acl, _dir) = purge_acl_ks();
+        let writer = crate::acl::AclEntry::new("did:key:zCtxWriter", Role::Admin, "seed")
+            .with_contexts(vec!["ctx-a".into()]);
+        crate::acl::store_acl_entry(&acl, &writer).await.unwrap();
+        let dep = crate::acl::AclEntry::new("did:key:zCtxDep", Role::Admin, "did:key:zCtxWriter")
+            .with_contexts(vec!["ctx-b".into()])
+            .written_by(&writer);
+        crate::acl::store_acl_entry(&acl, &dep).await.unwrap();
+
+        drop_context_from_entry(&acl, "did:key:zCtxWriter", "ctx-a")
+            .await
+            .unwrap();
+        assert!(
+            crate::acl::get_acl_entry(&acl, "did:key:zCtxWriter")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let dep = crate::acl::get_acl_entry(&acl, "did:key:zCtxDep")
+            .await
+            .unwrap()
+            .unwrap();
+        let s = dep.suspension.expect("suspended");
+        assert_eq!(s.departed, "did:key:zCtxWriter");
+        // Not a revocation, so not `revoked` (VTI-ACL-078, CONVENTIONS §15
+        // item 8).
+        assert_eq!(s.cause, vti_common::acl::SuspensionCause::Removed);
+        assert!(
+            vti_common::acl::get_revocation_record(&acl, "did:key:zCtxWriter")
+                .await
+                .unwrap()
+                .is_none(),
+            "a removal, not a revocation"
+        );
+        let events = vti_common::acl::list_departure_events(&acl).await.unwrap();
+        assert!(events.iter().any(|(_, e)| {
+            e.as_ref().is_ok_and(|e| {
+                e.actor == CONTEXT_DELETE_ACTOR
+                    && e.event == vti_common::acl::DepartureEventKind::Suspend
+                    && e.cause == Some(vti_common::acl::SuspensionCause::Removed)
+            })
+        }));
     }
 
     async fn seed_admin(acl: &KeyspaceHandle, did: &str, contexts: &[&str]) {
@@ -4447,5 +4880,108 @@ mod tests {
         drop_context_from_entry(&acl, did, "ctx-b").await.unwrap();
         let left = crate::acl::get_acl_entry(&acl, did).await.unwrap().unwrap();
         assert_eq!(left.allowed_contexts, vec!["ctx-c".to_string()]);
+    }
+
+    /// A standing service owner of `root` (VTI-CTX-039), stored.
+    async fn service_owner(acl_ks: &KeyspaceHandle, did: &str, root: &str) -> AuthClaims {
+        let entry = vti_common::acl::AclEntry::new(did, Role::Initiator, "test")
+            .with_contexts(vec![root.to_string()])
+            .with_capabilities(vec![vti_common::acl::Capability::ServiceOwner]);
+        vti_common::acl::store_acl_entry(acl_ks, &entry)
+            .await
+            .expect("store the service owner");
+        AuthClaims {
+            did: did.to_string(),
+            role: Role::Initiator,
+            allowed_contexts: vec![root.to_string()],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_041_a_service_owner_creates_contexts_beneath_its_root_only() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let acl = s.keyspace(crate::keyspaces::ACL).unwrap();
+        for top in ["svc", "other"] {
+            create_context(&ks, &acl, &super_admin(), top, top.into(), None, None, "t")
+                .await
+                .expect("super-admin seeds a top-level context");
+        }
+        let owner = service_owner(&acl_ks, "did:key:zOwner", "svc").await;
+        assert_eq!(
+            ensure_may_create_context(&acl_ks, &owner).await.unwrap(),
+            CreateAuthority::ServiceOwner
+        );
+        let a = create_context(
+            &ks,
+            &acl,
+            &owner,
+            "a",
+            "A".into(),
+            None,
+            Some("svc".into()),
+            "t",
+        )
+        .await
+        .expect("beneath its root, without context-create");
+        assert_eq!(a.id, "svc/a");
+        create_context(
+            &ks,
+            &acl,
+            &owner,
+            "b",
+            "B".into(),
+            None,
+            Some("svc/a".into()),
+            "t",
+        )
+        .await
+        .expect("and beneath a descendant");
+        assert!(
+            create_context(
+                &ks,
+                &acl,
+                &owner,
+                "x",
+                "X".into(),
+                None,
+                Some("other".into()),
+                "t"
+            )
+            .await
+            .is_err(),
+            "never beside its root (VTI-CTX-040)"
+        );
+        assert!(
+            create_context(&ks, &acl, &owner, "top", "T".into(), None, None, "t")
+                .await
+                .is_err(),
+            "never a top-level context"
+        );
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_040_an_owner_whose_capability_is_gone_creates_nothing() {
+        let (_d, s, ks, acl_ks) = fresh_contexts_and_acl();
+        let acl = s.keyspace(crate::keyspaces::ACL).unwrap();
+        create_context(
+            &ks,
+            &acl,
+            &super_admin(),
+            "svc",
+            "svc".into(),
+            None,
+            None,
+            "t",
+        )
+        .await
+        .unwrap();
+        let owner = service_owner(&acl_ks, "did:key:zOwner", "svc").await;
+        let narrowed = vti_common::acl::AclEntry::new("did:key:zOwner", Role::Initiator, "test")
+            .with_contexts(vec!["svc".into()]);
+        vti_common::acl::store_acl_entry(&acl_ks, &narrowed)
+            .await
+            .unwrap();
+        assert!(ensure_may_create_context(&acl_ks, &owner).await.is_err());
     }
 }

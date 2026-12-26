@@ -448,11 +448,7 @@ macro_rules! event_handler {
                 Ok(a) => a,
                 Err(r) => return r,
             };
-            let r = match doc
-                .issued_at
-                .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
-            {
+            let r = match doc.issued_at.as_ref().map(|t| t.system_time()) {
                 Some(at) => $op(&ctx.state, &actor, at, doc.payload.clone()).await,
                 None => Err(OpError::Malformed(
                     "a bridge event carries `issuedAt`".into(),

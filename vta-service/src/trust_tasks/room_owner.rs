@@ -70,7 +70,48 @@ pub(super) async fn require_owner_room_scope(
 ) -> Result<(), TrustTaskOutcome> {
     room_member::require_room_in_scope(state, auth, room_id)
         .await
-        .map_err(|e| app_error_to_reject(doc, e))
+        .map_err(|e| app_error_to_reject(doc, e))?;
+    refuse_retired_room(state, doc, room_id).await
+}
+
+/// Refuse every `rooms/owner/*` act for a room this agent is retiring or has retired
+/// (`rooms/owner/retire/0.1` item 3, VTI-VTA-021): from the moment the retirement is recorded
+/// the room issues, revokes, registers, advances and signs nothing more — a credential signed
+/// after the final list would be honoured by a host holding it. Refused as a request naming a
+/// key this agent does not hold is: the task's own `noSigningKey` where it declares one,
+/// `permissionDenied` otherwise — the same answer as for any other key it will not name. A
+/// store error refuses too. `rooms/owner/retire` itself takes the room scope alone and reads
+/// the record to answer a repeat.
+pub(super) async fn refuse_retired_room(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    room_id: &str,
+) -> Result<(), TrustTaskOutcome> {
+    let retiring = crate::operations::room_retirement::is_retiring(
+        &state.room_groups_ks,
+        &state.keys_ks,
+        room_id,
+    )
+    .await;
+    if matches!(retiring, Ok(false)) {
+        return Ok(());
+    }
+    if let Err(e) = retiring {
+        return Err(app_error_to_reject(doc, e));
+    }
+    let uri = doc.type_uri.to_string();
+    let message = format!("this agent will not act for room `{room_id}`: it holds no key for it");
+    let declared = vti_specs::schema_index::error_codes_for(&uri)
+        .into_iter()
+        .flatten()
+        .find(|c| c.local() == "noSigningKey")
+        .copied();
+    Err(match declared {
+        Some(code) => {
+            super::helpers::reject_with_code(doc, super::room_group::declared(code), message, None)
+        }
+        None => app_error_to_reject(doc, vti_common::error::AppError::Forbidden(message)),
+    })
 }
 
 /// Give the credential an `id` before signing.
@@ -142,10 +183,8 @@ pub(super) async fn handle_invite(
         req.room_id.clone(),
         dtg_credentials::IssuerScope::Public,
         req.subject.clone(),
-        chrono::Utc::now(),
-        req.valid_until
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+        std::time::SystemTime::now(),
+        req.valid_until.as_ref().map(|t| t.system_time()),
     );
     issue(
         state,
@@ -193,10 +232,8 @@ pub(super) async fn handle_issue_membership(
         req.room_id.clone(),
         dtg_credentials::IssuerScope::Public,
         req.subject.clone(),
-        chrono::Utc::now(),
-        req.valid_until
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+        std::time::SystemTime::now(),
+        req.valid_until.as_ref().map(|t| t.system_time()),
         // `personhood: false` — a room admits parties, and makes no claim about whether
         // one is a person. That is a community's question, asked through its own
         // personhood machinery, and a room asserting it would be a room speaking about
@@ -247,7 +284,7 @@ pub(super) async fn handle_issue_authority(
             signing_key_id: req.signing_key_id.to_string(),
             subject: req.subject,
             actions,
-            valid_until: chrono::DateTime::<chrono::Utc>::from(req.valid_until.system_time()),
+            valid_until: req.valid_until.system_time(),
             purposes: None,
         },
     )
@@ -302,7 +339,7 @@ pub(super) async fn handle_issue_authority_v0_3(
             signing_key_id: req.signing_key_id.to_string(),
             subject: req.subject,
             actions,
-            valid_until: chrono::DateTime::<chrono::Utc>::from(req.valid_until.system_time()),
+            valid_until: req.valid_until.system_time(),
             purposes,
         },
     )
@@ -315,7 +352,7 @@ struct AuthorityGrant {
     signing_key_id: String,
     subject: String,
     actions: Vec<String>,
-    valid_until: chrono::DateTime<chrono::Utc>,
+    valid_until: std::time::SystemTime,
     /// The purposes the credential states, or `None` for a credential stating none.
     purposes: Option<dtg_credentials::purposes::PurposeScope>,
 }
@@ -364,7 +401,7 @@ async fn issue_authority(
         subject.clone(),
         room_id.clone(),
         actions,
-        chrono::Utc::now(),
+        std::time::SystemTime::now(),
         valid_until,
     ) {
         Ok(v) => v,

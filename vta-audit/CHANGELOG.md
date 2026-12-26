@@ -2,7 +2,22 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.59.0...vta-audit-v0.60.0) — 2026-12-16
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.66.0...vta-audit-v0.67.0) — 2026-12-26
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.65.0...vta-audit-v0.66.0) — 2026-12-23
+
+
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.64.0...vta-audit-v0.65.0) — 2026-12-20
+
+
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.62.0...vta-audit-v0.64.0) — 2026-12-18
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.61.0...vta-audit-v0.62.0) — 2026-12-17
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.59.0...vta-audit-v0.61.0) — 2026-12-16
 
 
 ## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.58.0...vta-audit-v0.59.0) — 2026-12-15

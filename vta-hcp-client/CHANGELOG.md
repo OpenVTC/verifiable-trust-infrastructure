@@ -2,6 +2,78 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.14.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.13.0...vta-hcp-client-v0.14.0) — 2026-12-26
+
+
+### Fixed
+
+- **vta**: Harden ACL bootstrap, step-up writes and auth challenges (VTI-ACL-059, ACL-053, SES-005/007, AUD-001, LNK-145) ([#3499](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3499))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+
+
+## [0.13.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.12.0...vta-hcp-client-v0.13.0) — 2026-12-23
+
+
+### Added
+
+- **hcp-client**: Native HCP client steps 2 to 14 - grant store, connect scan, create entries, open scan, persistent grants ([#3448](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3448))
+
+* feat(vta-sdk): sealed records over the session store's backends
+
+  A RecordStore keeps opaque records on the backends SessionStore uses. Secret-store backends hold them as they are; the plaintext file backend, or a custom backend that does not declare itself a secret store, takes a record only sealed under an operator-supplied key (AES-256-GCM, a fresh nonce per write, the storage key as associated data), and writes nothing without one.
+
+
+
+### Fixed
+
+- **vta-hcp-client**: Refuse a non-canonical request id and fix the one-scan vector's id (VTI-LNK-033) ([#3418](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3418))
+
+A one-scan fetch link's request id (`_id`) is 16 to 32 bytes of unpadded
+  base64url, 22 to 43 characters, with the unused bits of its last character zero
+  (VTI-LNK-033). `FetchCode::with_request_id` and `FetchCode::parse` now refuse
+  any other id: a length of 1 mod 4, more than 43 characters, or a last character
+  that sets unused bits. The `hcp/grants/fetch-request` handler and the leg-B
+  reader keep the schema's wider range, so no Trust Task peer is refused; every id
+  `FetchCode::new` generates (32 random bytes) is canonical.
+
+  The published one-scan vector's id did not round-trip (42 characters with an
+  unused bit set); it is replaced by a canonical 43-character id and the fixture
+  regenerated, which is now the source of truth over the plugin's generator. The
+  VTA's HCP fetch tests use the same canonical id in place of 33-character ones.
+
+
+
+## [0.12.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.11.0...vta-hcp-client-v0.12.0) — 2026-12-20
+
+
+## [0.11.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.9.0...vta-hcp-client-v0.11.0) — 2026-12-18
+
+
+## [0.9.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.8.0...vta-hcp-client-v0.9.0) — 2026-12-17
+
+
+## [0.8.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.7.0...vta-hcp-client-v0.8.0) — 2026-12-17
+
+
 ## [0.7.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.6.0...vta-hcp-client-v0.7.0) — 2026-12-16
 
 

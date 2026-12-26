@@ -6,10 +6,11 @@
 
 use axum::body::Body;
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 
@@ -66,7 +67,7 @@ fn assert_not_found(doc: &Value) {
 }
 
 fn when_in(days: i64) -> Value {
-    let start = (Utc::now() + Duration::days(days)).format("%Y-%m-%dT%H:%M:%S");
+    let start = clock::local_secs(clock::shift_days(SystemTime::now(), days));
     json!({ "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT1H" })
 }
 
@@ -412,7 +413,9 @@ async fn vti_evt_274_a_poll_tells_its_audience_and_withdraws_on_close() {
     let poll = open_poll(&tv, &chair, "hidden").await;
     let ks = &tv.state.events_ks;
 
-    poll_notices::settle(&tv.state, Utc::now()).await.unwrap();
+    poll_notices::settle(&tv.state, SystemTime::now())
+        .await
+        .unwrap();
     let held = poll_notices::notices_of(ks, &poll).await.unwrap();
     for entry in [&ada_entry, &bo_entry] {
         let n = held
@@ -423,7 +426,9 @@ async fn vti_evt_274_a_poll_tells_its_audience_and_withdraws_on_close() {
         assert!(!n.withdrawn);
     }
     // Settling again tells nobody twice.
-    poll_notices::settle(&tv.state, Utc::now()).await.unwrap();
+    poll_notices::settle(&tv.state, SystemTime::now())
+        .await
+        .unwrap();
     assert_eq!(
         poll_notices::notices_of(ks, &poll).await.unwrap().len(),
         held.len()
@@ -431,7 +436,9 @@ async fn vti_evt_274_a_poll_tells_its_audience_and_withdraws_on_close() {
 
     let (status, doc) = call(&tv, &chair, &uri("polls/close"), json!({ "pollId": poll })).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
-    poll_notices::settle(&tv.state, Utc::now()).await.unwrap();
+    poll_notices::settle(&tv.state, SystemTime::now())
+        .await
+        .unwrap();
     let after = poll_notices::notices_of(ks, &poll).await.unwrap();
     assert!(
         after.is_empty(),

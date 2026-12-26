@@ -332,6 +332,9 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
                     "{RED}\u{2717}{RESET} Conflict: {}",
                     extract_human_message(msg)
                 );
+                if let Some(hint) = held_key_hint(msg) {
+                    eprintln!("  {hint}");
+                }
             }
             VtaError::Gone(msg) => {
                 // Same treatment as the `Conflict` arm below: the SDK keeps
@@ -374,10 +377,10 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
             } => {
                 let (headline, hints) = rate_limit_message(
                     *limited_by,
-                    (*retry_after).map(chrono::DateTime::<chrono::Utc>::from),
+                    *retry_after,
                     limiter.as_deref(),
                     url.as_deref(),
-                    chrono::Utc::now(),
+                    affinidi_time::now(),
                     bin_name(),
                 );
                 eprintln!("{RED}\u{2717}{RESET} {headline}");
@@ -421,8 +424,24 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
             VtaError::UnsignedReply(msg) => {
                 eprintln!("{RED}\u{2717}{RESET} Unverified reply: {msg}");
             }
-            VtaError::Rejected { code, message, .. } => {
+            VtaError::Rejected {
+                code,
+                message,
+                details,
+            } => {
                 eprintln!("{RED}\u{2717}{RESET} Refused [{code}]: {message}");
+                // The code and the message: whether a `heldElsewhere` takes the
+                // acknowledgement is in the message (`held_key_hint`).
+                if let Some(hint) = held_key_hint(&format!("{code}: {message}")) {
+                    eprintln!("  {hint}");
+                    if let Some(safe) = details
+                        .as_ref()
+                        .and_then(|d| d.get("safeSequence"))
+                        .and_then(|s| s.as_str())
+                    {
+                        eprintln!("  Safe sequence: {safe}");
+                    }
+                }
                 if let Some(fix) = vta_sdk::client::webs_refusal_fix(vta_err) {
                     eprintln!("  {DIM}{fix}{RESET}");
                 }
@@ -498,6 +517,12 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
                      instead of rollback.{RESET}"
                 );
             }
+            VtaError::UnsupportedTaskType { type_uri, .. } => {
+                eprintln!("{RED}\u{2717}{RESET} Error: {vta_err}");
+                if let Some(hint) = unsupported_task_hint(bin_name(), type_uri) {
+                    eprintln!("  {DIM}{hint}{RESET}");
+                }
+            }
             other => eprintln!("{RED}\u{2717}{RESET} Error: {other}"),
         }
         return;
@@ -508,6 +533,23 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
         eprintln!("  {DIM}caused by: {s}{RESET}");
         source = s.source();
     }
+}
+
+/// The pointer printed under a VTA's `unsupportedType` / `unsupportedVersion`
+/// refusal: the command that lists what that VTA serves for the same slug.
+/// `pnm` only — it is the CLI with `vta tasks`; `cnm`'s VTA errors get none.
+fn unsupported_task_hint(bin: &str, type_uri: &str) -> Option<String> {
+    if bin != "pnm" {
+        return None;
+    }
+    // Only a Trust Task type has a slug to check; anything else gets no hint.
+    let uri = type_uri.split('#').next().unwrap_or(type_uri);
+    let short = uri.strip_prefix(crate::commands::tasks::SPEC_PREFIX)?;
+    let query = crate::commands::tasks::parse_query(short).ok()?;
+    Some(format!(
+        "See which versions this VTA serves: `{bin} vta tasks --check {}`.",
+        query.slug
+    ))
 }
 
 /// The operator-facing text for [`VtaError::NoMatchingProtocol`]: a headline,
@@ -583,10 +625,10 @@ fn no_matching_protocol_message(
 /// `vta_sdk::rate_limit`, which holds every one of them once.
 fn rate_limit_message(
     limited_by: vta_sdk::rate_limit::RateLimitSource,
-    retry_after: Option<chrono::DateTime<chrono::Utc>>,
+    retry_after: Option<std::time::SystemTime>,
     limiter: Option<&str>,
     url: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
     bin: &str,
 ) -> (String, Vec<String>) {
     use vta_sdk::rate_limit::{self as rl, RateLimitSource};
@@ -602,9 +644,10 @@ fn rate_limit_message(
     hints.push(match retry_after {
         Some(at) => {
             // Round up: "wait 0s" for a 400 ms hint would invite an immediate,
-            // refused, retry.
-            let ms = (at - now).num_milliseconds().max(0);
-            let secs = (ms + 999) / 1000;
+            // refused, retry. A hint already past (or a clock ahead of the
+            // server's) is no wait.
+            let ms = at.duration_since(now).map_or(0, |d| d.as_millis());
+            let secs = ms.div_ceil(1000);
             format!("Wait {secs}s before retrying.")
         }
         None => "No wait was given; wait a few seconds before retrying.".to_string(),
@@ -704,6 +747,51 @@ fn rate_limit_message(
 /// `Gone` (the backup blob slots). Mirrors the server's wording in
 /// `vta_service::routes::bootstrap::carve_out_closed_error`.
 const CARVE_OUT_MARKER: &str = "carve-out";
+
+/// The fix for a held-key refusal (VTI-KEY-230, VTI-KEY-231, VTI-KEY-233):
+/// the VTA refuses a key change that would strand a DID's holder outside it
+/// with the declared code at a `vta/dids/_shared/0.6` §22 version
+/// ([`VtaError::Rejected`](vta_sdk::error::VtaError::Rejected)), and before it
+/// as a `conflict` whose message starts with the code. `body` is either.
+fn held_key_hint(body: &str) -> Option<&'static str> {
+    if body.contains("vta/dids:wouldStrandTransport")
+        || body.contains("vta/webvh:wouldStrandTransport")
+    {
+        return Some(
+            "The DID is the mediator this VTA connects through; there is no online override. \
+             Stop the VTA and make the change offline, then re-deliver the mediator's keys \
+             (`vta contexts reprovision`) and restart both.",
+        );
+    }
+    // `heldElsewhere` for a change no acknowledgement overrides — a §22
+    // version that does not declare `lastKeyOfRole` (`upgrade/1.5` with
+    // `previousKeys: revoke`) answers it for the last key of a role — is told
+    // as that, never offered the override (VTI-KEY-230, §22.4).
+    let no_override = crate::commands::did_raise::NO_OVERRIDE_MARKERS
+        .iter()
+        .any(|m| body.contains(m));
+    if body.contains("vta/dids:lastKeyOfRole")
+        || (no_override
+            && (body.contains("vta/dids:heldElsewhere")
+                || body.contains("vta/webvh:heldElsewhere")))
+    {
+        return Some(
+            "Add a second key to the role first and let the holder load it, then revoke; \
+             there is no online override for the last key.",
+        );
+    }
+    if body.contains("vta/dids:heldElsewhere") || body.contains("vta/webvh:heldElsewhere") {
+        return Some(
+            "Re-deliver the keys to the holder right after the change (`vta contexts \
+             reprovision`), or, if you accept the break, re-send with \
+             `acknowledgeHolderBreak: true` (`--acknowledge-holder-break` on `dids \
+             upgrade` and `dids posture`; the SDK's `acknowledge_holder_break`; \
+             ext[\"org.openvtc.holder-break\"] = {\"acknowledge\": true} on a VTA \
+             before vta/dids/_shared/0.6).",
+        );
+    }
+    None
+}
 
 fn extract_human_message(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
@@ -866,17 +954,17 @@ mod rate_limit_render_tests {
     use super::rate_limit_message;
     use vta_sdk::rate_limit::RateLimitSource;
 
-    fn now() -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339("2026-09-16T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc)
+    use std::time::{Duration, SystemTime};
+
+    fn now() -> SystemTime {
+        affinidi_time::parse_rfc3339("2026-09-16T12:00:00Z").unwrap()
     }
 
     #[test]
     fn a_vta_refusal_names_the_vta_the_wait_and_every_knob() {
         let (headline, hints) = rate_limit_message(
             RateLimitSource::Vta,
-            Some(now() + chrono::Duration::milliseconds(3_200)),
+            Some(now() + Duration::from_millis(3_200)),
             Some("auth"),
             Some("https://vta.example.com/auth/challenge"),
             now(),
@@ -906,7 +994,7 @@ mod rate_limit_render_tests {
     fn an_operation_budget_refusal_names_the_budget_not_the_per_ip_knobs() {
         let (headline, hints) = rate_limit_message(
             RateLimitSource::Vta,
-            Some(now() + chrono::Duration::seconds(1)),
+            Some(now() + Duration::from_secs(1)),
             Some("operations"),
             None,
             now(),
@@ -963,7 +1051,7 @@ mod rate_limit_render_tests {
     fn a_mediator_refusal_names_the_mediator_limits_not_the_vta_config() {
         let (headline, hints) = rate_limit_message(
             RateLimitSource::Mediator,
-            Some(now() - chrono::Duration::seconds(5)),
+            Some(now() - Duration::from_secs(5)),
             None,
             None,
             now(),
@@ -986,7 +1074,73 @@ mod rate_limit_render_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_human_message, no_matching_protocol_message, render_widget};
+    use super::{
+        extract_human_message, held_key_hint, no_matching_protocol_message, render_widget,
+        unsupported_task_hint,
+    };
+
+    /// A VTA that does not serve a task points `pnm` at the command that lists
+    /// the versions it does serve, for the same slug.
+    #[test]
+    fn unsupported_task_points_pnm_at_vta_tasks() {
+        assert_eq!(
+            unsupported_task_hint("pnm", "https://trusttasks.org/spec/rooms/owner/retire/0.1")
+                .as_deref(),
+            Some("See which versions this VTA serves: `pnm vta tasks --check rooms/owner/retire`.")
+        );
+        assert_eq!(
+            unsupported_task_hint("cnm", "https://trusttasks.org/spec/a/b/0.1"),
+            None
+        );
+    }
+
+    /// VTI-KEY-230, VTI-KEY-231, VTI-KEY-233: each held-key refusal gets its
+    /// fix, and only the overridable one names the override.
+    #[test]
+    fn held_key_refusals_name_their_fix() {
+        let held =
+            held_key_hint(r#"{"message":"vta/dids:heldElsewhere: did:webvh:x ..."}"#).unwrap();
+        assert!(held.contains("org.openvtc.holder-break"));
+        assert!(held.contains("acknowledgeHolderBreak"));
+        let webvh = held_key_hint("vta/webvh:heldElsewhere: did:webvh:x").unwrap();
+        assert!(webvh.contains("org.openvtc.holder-break"));
+        // A §22 version's refusal: the declared code alone (`Rejected`).
+        assert_eq!(held_key_hint("vta/webvh:heldElsewhere"), Some(webvh));
+        assert!(held_key_hint("vta/dids:lastKeyOfRole").is_some());
+        for code in [
+            "vta/dids:wouldStrandTransport",
+            "vta/webvh:wouldStrandTransport",
+            "vta/dids:lastKeyOfRole",
+        ] {
+            let hint = held_key_hint(&format!("{code}: did:webvh:x")).unwrap();
+            assert!(!hint.contains("holder-break"), "{code}");
+            assert!(hint.contains("no online override"), "{code}");
+        }
+        assert!(held_key_hint("context already exists").is_none());
+    }
+
+    /// VTI-KEY-230, §22.4: `upgrade/1.5` answers `heldElsewhere` for a raise
+    /// with `previousKeys: revoke` on a held DID — the last key of every role
+    /// — and no acknowledgement overrides it, so the hint offers none.
+    #[test]
+    fn a_held_elsewhere_refusal_for_the_last_key_offers_no_override() {
+        let last_key = "vta/dids:heldElsewhere: did:webvh:x's keys are held outside this VTA \
+                        (provisioned), and the raise revokes ...: it would leave the holder no \
+                        key of that type in the role (VTI-KEY-230). Add a second key ... There \
+                        is no online path: stop the VTA ...";
+        let hint = held_key_hint(last_key).unwrap();
+        assert!(!hint.contains("acknowledgeHolderBreak"), "{hint}");
+        assert!(!hint.contains("holder-break"), "{hint}");
+        assert!(hint.contains("no online override"), "{hint}");
+        let planned = "vta/dids:heldElsewhere: did:webvh:x's keys are held outside this VTA \
+                       (provisioned), and the raise replaces ...; To proceed anyway, re-send \
+                       with `acknowledgeHolderBreak: true` (VTI-KEY-233)";
+        assert!(
+            held_key_hint(planned)
+                .unwrap()
+                .contains("acknowledgeHolderBreak")
+        );
+    }
 
     /// The live case: a persona-signed room request from a VTA that can only
     /// use REST for it, to a host advertising DIDComm alone. The operator is

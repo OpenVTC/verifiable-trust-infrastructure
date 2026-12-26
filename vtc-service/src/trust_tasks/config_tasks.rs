@@ -141,7 +141,10 @@ pub(super) async fn handle_did_hosting_list(
         .await;
     let answer = match answer {
         Ok(a) => a,
-        Err(crate::rooms::community::HolderError::Unavailable(why)) => {
+        Err(
+            crate::rooms::community::HolderError::Unavailable(why)
+            | crate::rooms::community::HolderError::NoAnswer(why),
+        ) => {
             return reject_with_code(
                 &doc,
                 extended_code(DID_HOSTING_ERR_KEY_HOLDER_UNAVAILABLE),

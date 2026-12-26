@@ -31,10 +31,10 @@
 //! `dedup:<digest>` → `<ctx>\0<recordId>`; `orig:<digest>:<ctx>\0<recordId>` and
 //! `dlv:<digest>:<ctx>\0<recordId>` count the bounds. Written in one batch.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vta_sdk::notifications::{VerifiedDelivery, identity};
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
@@ -80,16 +80,29 @@ pub struct HeldRecord {
     pub kind: String,
     pub held_by: String,
     pub withdrawn: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_until: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub valid_until: Option<SystemTime>,
     pub state: HeldState,
-    pub received_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dismissed_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub received_at: SystemTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub dismissed_at: Option<SystemTime>,
     /// When the record lapsed — withdrawn, or its `validUntil` — and so when the retention
     /// period before discarding it starts (VTI-NTF-052).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lapsed_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub lapsed_at: Option<SystemTime>,
     /// The delivering document, exactly as received.
     pub document: Value,
 }
@@ -97,7 +110,7 @@ pub struct HeldRecord {
 impl HeldRecord {
     /// Whether the thing can no longer be acted on: withdrawn, or past its `validUntil`.
     #[must_use]
-    pub fn is_lapsed(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_lapsed(&self, now: SystemTime) -> bool {
         self.withdrawn || self.valid_until.is_some_and(|until| until <= now)
     }
 
@@ -112,10 +125,10 @@ impl HeldRecord {
             "relayedBy": self.relayed_by,
             "notification": self.notification,
             "state": match self.state { HeldState::Active => "active", HeldState::Dismissed => "dismissed" },
-            "receivedAt": self.received_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "receivedAt": crate::clock::rfc3339_secs(self.received_at),
         });
         if let Some(at) = self.dismissed_at {
-            v["dismissedAt"] = Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            v["dismissedAt"] = Value::String(crate::clock::rfc3339_secs(at));
         }
         v
     }
@@ -226,7 +239,7 @@ pub async fn standing_of(
     if let Some(entry) = vti_common::acl::get_acl_entry(&state.acl_ks, &party).await? {
         let live = entry
             .expires_at
-            .is_none_or(|at| at > u64::try_from(Utc::now().timestamp()).unwrap_or(0));
+            .is_none_or(|at| at > u64::try_from(crate::clock::now_secs()).unwrap_or(0));
         if live {
             return Ok(Some(Standing::AclEntry));
         }
@@ -347,14 +360,11 @@ pub enum Disposition {
 pub async fn receive(
     state: &AppState,
     delivery: &VerifiedDelivery,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Disposition, AppError> {
     let n = delivery.notification();
     // As an instant, whatever offset the notification wrote it in.
-    let valid_until = n
-        .valid_until
-        .as_ref()
-        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
+    let valid_until = n.valid_until.as_ref().map(|t| t.system_time());
     // VTI-NTF-032: a notification whose period has ended is discarded, never held.
     if valid_until.is_some_and(|until| until <= now) {
         return Ok(Disposition::Lapsed);
@@ -504,7 +514,7 @@ impl ListFilter {
             .to_string()
     }
 
-    fn admits(&self, rec: &HeldRecord, now: DateTime<Utc>) -> bool {
+    fn admits(&self, rec: &HeldRecord, now: SystemTime) -> bool {
         self.kind.as_deref().is_none_or(|k| rec.kind == k)
             && self
                 .held_by
@@ -544,7 +554,8 @@ pub struct Page {
 #[derive(Serialize, Deserialize)]
 struct Cursor {
     f: String,
-    t: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    t: SystemTime,
     r: String,
 }
 
@@ -562,7 +573,7 @@ pub async fn list(
     filter: &ListFilter,
     cursor: Option<&str>,
     limit: Option<usize>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Page, ReadError> {
     if !auth.has_context_access(context) {
         return Err(ReadError::PermissionDenied);
@@ -643,7 +654,7 @@ pub async fn dismiss(
     auth: &AuthClaims,
     context: &str,
     record_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, ReadError> {
     if !auth.has_context_access(context) {
         return Err(ReadError::PermissionDenied);
@@ -669,9 +680,12 @@ pub async fn dismiss(
 pub async fn sweep_lapsed(
     ks: &KeyspaceHandle,
     retain_days: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
-    let horizon = now - chrono::Duration::days(i64::from(retain_days));
+    let horizon = crate::clock::sub(
+        now,
+        std::time::Duration::from_secs(u64::from(retain_days) * 86_400),
+    );
     let _guard = WRITE_LOCK.lock().await;
     let mut removed = 0;
     for rec in records_in(ks.prefix_iter_raw("held:").await?) {
@@ -717,4 +731,14 @@ async fn discard(ks: &KeyspaceHandle, rec: &HeldRecord) -> Result<(), AppError> 
         .remove(format!("{}{location}", deliverer_prefix(&rec.delivered_by)));
     ks.apply_batch(batch).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod chrono_form_tests {
+    #[test]
+    fn list_cursors_keep_their_chrono_form() {
+        crate::clock::assert_chrono_forms_round_trip::<super::Cursor>(
+            r#"{"f":"did:o","t":"{T}","r":"r"}"#,
+        );
+    }
 }

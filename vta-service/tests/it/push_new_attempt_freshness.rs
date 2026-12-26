@@ -64,11 +64,11 @@ fn sign(doc: Value) -> Value {
 }
 
 /// A signed `keys/create`, issued at `issued_at`, optionally keyed.
-fn create_doc(id: &str, issued_at: chrono::DateTime<chrono::Utc>, key: Option<&str>) -> Value {
+fn create_doc(id: &str, issued_at: std::time::SystemTime, key: Option<&str>) -> Value {
     let mut doc = json!({
         "id": format!("urn:uuid:{id}"),
         "type": KEYS_CREATE,
-        "issuedAt": issued_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::stamp_secs(issued_at),
         "issuer": producer(),
         "recipient": RECIPIENT,
         "payload": {
@@ -86,19 +86,16 @@ fn create_doc(id: &str, issued_at: chrono::DateTime<chrono::Utc>, key: Option<&s
 
 /// What the engine does to a stale document: a new attempt, signed again.
 fn engine_new_attempt(previous: &Value) -> Value {
-    sign(
-        new_attempt(previous, std::time::SystemTime::from(chrono::Utc::now()))
-            .expect("a new attempt"),
-    )
+    sign(new_attempt(previous, affinidi_time::now()).expect("a new attempt"))
 }
 
 /// A document past the window: issued the window plus the skew tolerance plus
 /// a minute ago.
-fn stale_time() -> chrono::DateTime<chrono::Utc> {
-    chrono::Utc::now()
+fn stale_time() -> std::time::SystemTime {
+    affinidi_time::now()
         - ACCEPTANCE_WINDOW
         - trust_tasks_rs::DEFAULT_SKEW
-        - chrono::TimeDelta::minutes(1)
+        - std::time::Duration::from_mins(1)
 }
 
 async fn post(router: &axum::Router, token: &str, doc: &Value) -> (StatusCode, Value) {
@@ -124,7 +121,7 @@ async fn key_count(router: &axum::Router, token: &str) -> usize {
     let doc = sign(json!({
         "id": format!("urn:uuid:list-{}", N.fetch_add(1, Ordering::Relaxed)),
         "type": KEYS_LIST,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": producer(),
         "recipient": RECIPIENT,
         "payload": { "contextId": CONTEXT },
@@ -211,7 +208,7 @@ async fn re_signing_under_the_same_id_is_refused_as_an_id_conflict() {
     let (router, token) = app().await;
     let doc = create_doc(
         "push-same-id",
-        chrono::Utc::now() - chrono::TimeDelta::minutes(2),
+        affinidi_time::now() - std::time::Duration::from_mins(2),
         Some("urn:uuid:push-same-id"),
     );
     let (status, body) = post(&router, &token, &doc).await;
@@ -219,8 +216,7 @@ async fn re_signing_under_the_same_id_is_refused_as_an_id_conflict() {
     let before = key_count(&router, &token).await;
 
     let mut restamped = doc.clone();
-    restamped["issuedAt"] =
-        json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    restamped["issuedAt"] = json!(vta_sdk::tt_time::now_rfc3339_secs());
     restamped.as_object_mut().unwrap().remove("proof");
     let restamped = sign(restamped);
     let (_, body) = post(&router, &token, &restamped).await;

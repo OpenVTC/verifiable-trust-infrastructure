@@ -129,6 +129,7 @@ impl VtaClient {
                         private_key_multibase: input.private_key_multibase.to_string(),
                         vta_did: input.vta_did.to_string(),
                         verification_method: None,
+                        ml_dsa_65: None,
                     },
                     token.access_token.clone(),
                 )

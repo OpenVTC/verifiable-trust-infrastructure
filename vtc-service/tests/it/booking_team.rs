@@ -5,9 +5,10 @@
 //! here and asserted by their codes (the error-code census names these tests).
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::VtcRole;
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 
@@ -37,14 +38,15 @@ fn tt_error_code(doc: &Value) -> &str {
     error_code(doc).unwrap_or_default()
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// `hh:mm` UTC on the day `days` from today.
-fn at(days: i64, h: i64, m: i64) -> DateTime<Utc> {
-    let d = (Utc::now() + Duration::days(days)).date_naive();
-    d.and_hms_opt(0, 0, 0).unwrap().and_utc() + Duration::hours(h) + Duration::minutes(m)
+fn at(days: i64, h: i64, m: i64) -> SystemTime {
+    clock::start_of_day(clock::utc_day(clock::shift_days(SystemTime::now(), days)))
+        + clock::hours(h)
+        + clock::minutes(m)
 }
 
 async fn community() -> TestVtc {
@@ -136,7 +138,7 @@ async fn accept(tv: &TestVtc, who: &Party, page: &str) -> (StatusCode, Value) {
     .await
 }
 
-async fn book(tv: &TestVtc, who: &Party, page: &str, start: DateTime<Utc>) -> (StatusCode, Value) {
+async fn book(tv: &TestVtc, who: &Party, page: &str, start: SystemTime) -> (StatusCode, Value) {
     call(
         tv,
         who,
@@ -146,7 +148,7 @@ async fn book(tv: &TestVtc, who: &Party, page: &str, start: DateTime<Utc>) -> (S
     .await
 }
 
-async fn busy(tv: &TestVtc, host: &Party, page: &str, from: DateTime<Utc>, to: DateTime<Utc>) {
+async fn busy(tv: &TestVtc, host: &Party, page: &str, from: SystemTime, to: SystemTime) {
     let (status, doc) = call(
         tv,
         host,

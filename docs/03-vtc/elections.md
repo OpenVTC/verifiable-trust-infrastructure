@@ -137,8 +137,9 @@ pnm elections verify agm-2027 --vtc … --vtc-did … --member … --context …
 `verify` is VTI-VOT-053's check. The VTA keeps every receipt (`vta/pcs/voter/receipts/list`);
 `pnm` reads the head the community kept at close, fetches each cast's inclusion proof from the
 ballot box over its own connection, and the VTA answers `included` or `notIncluded`. A cast the
-head omits is printed in red and the command fails: the VTA keeps the receipt as the evidence to
-raise with the community. It works until the VTA sweeps the receipts, 30 days after close.
+head omits is printed in red and the command fails: the VTA keeps the receipt, with the head and
+the proof that omit it, as the evidence to raise with the community. It works until the VTA sweeps
+the receipts, 30 days after close.
 
 Taking the ticket and voting are separate runs: the community knows when it issued a ticket and
 the ballot box when a cast arrived, so a cast sent straight after its ticket can be paired by
@@ -147,8 +148,10 @@ time. `vote` with no ticket held takes one and stops; `--now` casts in the same 
 The VTA signs the community's reads and the ticket request as the member
 (`vta/pcs/voter/read`, `vta/pcs/voter/register` with `member`), unblinds the ticket, and
 builds the cast under a key made for it alone; `pnm` posts the cast to the ballot box from
-its own connection after a random pause. Running `vote` again after a lost answer resends;
-where the manifest allows, a later vote replaces the earlier one. In a sealed or
+its own connection after a random pause. If the ballot box does not answer, `pnm` sends the same
+cast again a few times, and it is counted once however often it arrives. The cast is never written
+to disk, so running `vote` again makes a new one: where the manifest allows, it replaces the
+earlier vote, and where it does not, it is refused if the earlier one arrived. In a sealed or
 tallied-encrypted election the VTA encrypts the ballot (`vta/pcs/vote-encrypted`) under the
 election key `show` carries: once the trustees have formed it, the community reads the board,
 verifies every step of the ceremony as its trustee's signed request, and keeps the key only if
@@ -321,6 +324,57 @@ a claim carries a presentation, checked first (see [Credential rolls](#credentia
 The community reads and keeps the ballot box's signed board head when voting opens, every six
 hours while it is open, and at close. Certification proves the final board consistent with
 every one, so a ballot box that rewrote its board after a checkpoint is caught.
+
+### Closing early
+
+No ticket is issued from the moment a close is sent until the community knows what came of it. If
+the ballot box does not answer, the close may still have taken effect, so members asking for a
+ticket are told the election is not open while the community asks the ballot box for the
+election's state, about once a minute. If voting is over, the close is recorded with the final head; if
+voting is still open, tickets are issued again once the unanswered close is too old for the
+ballot box to accept (about 12 minutes). None of this needs an administrator, and asking to close
+again is safe.
+
+### When the ballot box stops answering
+
+The community keeps what it hears from each election's ballot box. Every head request is
+recorded, and so is a probe sent every 6 hours before voting opens, when no head is read yet
+(hourly while the box is failing): when it last answered, when it stopped answering, and why.
+The log shows a warning for each unanswered registration, on the first unanswered request for a
+registered election, and when the box says it no longer holds an election. It shows an info line
+when the box answers again.
+
+When a ballot box answers `electionUnknown` for a registered election (for example, its
+journal was lost), the community registers the election again **by itself** only while nothing
+can have been cast or kept: voting has not opened, no board head was kept, and no trustee key
+was formed. The manifest is unchanged, so tickets already issued still hold. Once voting has
+opened or a head was kept, a new board would not be the one voters cast on, and would not be
+consistent with the heads the community kept (VTI-VOT-050, VTI-VOT-051). So it is left to an
+administrator.
+
+An administrator holding `vtc.elections.manage` is asked through the action list
+(`elections.ballotBox.review`):
+
+| Raised when | Approve | Closes by itself when |
+|---|---|---|
+| a registration has gone unanswered for a day | deliver it now | the box registers it |
+| the box refused a registration on a later delivery | deliver it again (after fixing what it refused, such as the community's DID in the service's `[communities] allowed`) | it is registered, or cancelled |
+| the box has not answered for a registered election for a day | ask it now | it answers |
+| the box no longer holds an election the community cannot register again | ask it now (after restoring its `journal/`) | it answers for the election |
+
+Declining dismisses the item for that trouble. A new outage or refusal raises a new item. The
+item names the usual causes: the voting service not running with its configuration, not
+connected to its mediator, or not listing this community.
+
+The same is shown on the election itself, to holders of `vtc.elections.manage` only
+(`vtc/elections/show/0.7` `ballotBox`, `vtc/elections/list/0.6` `ballotBoxAttention`): when the
+box last answered, the outage it is in (since when, how many requests, the last error), when it
+said it no longer holds the election, when the community last checked before voting opened, and
+under `attention` the trouble above, with its reason. `attention` stays while the trouble does,
+even after an administrator dismissed the item, and is never shown for a cancelled or tallied
+election. Members are never shown any of it. The console shows it as the election's *Ballot box*
+card and as a warning in the list; `cnm elections show` and `list` print it. `show/0.6` and
+`list/0.5` are still served, without it.
 
 ### Certification
 

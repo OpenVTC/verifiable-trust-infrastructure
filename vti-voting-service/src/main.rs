@@ -64,8 +64,9 @@ enum Command {
         #[arg(long, conflicts_with_all = ["data_dir", "listen"])]
         config: Option<PathBuf>,
         /// Without --config: serve as a did:key minted into this directory, over HTTPS only
-        /// (for tests).
-        #[arg(long)]
+        /// (for tests). One of --config and --data-dir is required, so a forgotten --config
+        /// never starts a box no community can reach.
+        #[arg(long, required_unless_present = "config")]
         data_dir: Option<PathBuf>,
         /// Without --config: the address to serve the HTTPS binding on.
         #[arg(long)]
@@ -95,18 +96,54 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Run {
             config: Some(path), ..
-        } => run::run(VotingConfig::load(&path)?).await,
+        } => {
+            let config = VotingConfig::load(&path)?;
+            tracing::info!(config = %path.display(), "configuration loaded");
+            run::run(config).await
+        }
         Command::Run {
-            data_dir, listen, ..
+            data_dir: Some(dir),
+            listen,
+            ..
         } => {
             let mut config = VotingConfig::from_toml_str("data_dir = \"./voting-data\"\n")?;
-            if let Some(dir) = data_dir {
-                config.data_dir = dir;
-            }
+            config.data_dir = dir;
             if let Some(listen) = listen {
                 config.listen = listen;
             }
             run::run(config).await
         }
+        // Unreachable: clap requires --data-dir when --config is absent.
+        Command::Run { .. } => {
+            anyhow::bail!("name --config <config.toml>, or --data-dir <dir> for a test did:key")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bare `run` once started a test did:key that no community could reach, while the
+    /// provisioned identity's messages piled up at its mediator.
+    #[test]
+    fn run_requires_config_or_an_explicit_data_dir() {
+        assert!(Args::try_parse_from(["vti-voting-service", "run"]).is_err());
+        assert!(
+            Args::try_parse_from(["vti-voting-service", "run", "--listen", "0.0.0.0:1"]).is_err()
+        );
+        assert!(Args::try_parse_from(["vti-voting-service", "run", "--config", "c.toml"]).is_ok());
+        assert!(Args::try_parse_from(["vti-voting-service", "run", "--data-dir", "d"]).is_ok());
+        assert!(
+            Args::try_parse_from([
+                "vti-voting-service",
+                "run",
+                "--config",
+                "c",
+                "--data-dir",
+                "d"
+            ])
+            .is_err()
+        );
     }
 }

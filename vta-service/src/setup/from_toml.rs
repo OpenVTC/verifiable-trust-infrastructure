@@ -26,7 +26,6 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-use chrono::Utc;
 use didwebvh_rs::url::WebVHURL;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -782,9 +781,11 @@ pub enum VtaDidInput {
         /// Without it the DID is serverless: this VTA serves its own log.
         #[serde(default)]
         hosting: Option<HostingRegistrationInput>,
-        /// The key assurance level of the VTA's own identity: `2` (the
-        /// default for a new VTA, by the user's decision of 2026-12-16) or
-        /// `1` (VTI-KEY-196).
+        /// The key assurance level of the VTA's own identity: `1` (the
+        /// default for a new VTA, by the user's decision of 2026-12-17) or
+        /// `2`, the explicit choice (VTI-KEY-196). Level 1 stays the default
+        /// until peers ship vta-sdk 0.112.0 or later and the VTC runs against
+        /// a level-2 VTA.
         ///
         /// Level 1 is one key: `#key-0` signs and updates the log, `#key-1`
         /// agrees keys. Level 2 mints a key-role identity from the built-in
@@ -797,12 +798,11 @@ pub enum VtaDidInput {
         /// the advanced modes (`did_document_file`, `did_log_file`,
         /// `signing_key_id`, `ka_key_id`) when asked for explicitly.
         ///
-        /// Left out of a `vta setup --from` file, the level is 2 unless the
-        /// file sets an advanced mode, which keeps level 1
-        /// ([`parse_setup_inputs`]); `portable = true` or a
-        /// `pre_rotation_count` other than 1 with the level left out is
-        /// refused, naming both fixes. Deserialized any other way, an unset
-        /// level is 2.
+        /// Left out, the level is 1, and `portable`, `pre_rotation_count`
+        /// and the advanced modes apply as they always have. An explicit `2`
+        /// beside `portable = true`, a `pre_rotation_count` other than 1 or
+        /// an advanced mode is refused, naming both fixes
+        /// ([`parse_setup_inputs`]).
         ///
         /// A level-2 VTA signs its credentials and attestations with every
         /// attestation key, an ML-DSA-44 + Ed25519 proof set, which a peer
@@ -810,7 +810,8 @@ pub enum VtaDidInput {
         /// mediator included. `key_assurance_level = 1` keeps the single-key
         /// layout every SDK verifies. Provisioning an integration from a
         /// level-2 VTA also needs a super-admin, who alone holds
-        /// `sign-attestation` for the VTA's own identity.
+        /// `sign-attestation` for the VTA's own identity, and the VTC does
+        /// not support a level-2 VTA yet.
         #[serde(default = "default_key_assurance_level")]
         key_assurance_level: u8,
     },
@@ -857,11 +858,12 @@ struct AdvancedWebvhOptions {
     ka_key_id: Option<String>,
 }
 
-/// Level 2: a new VTA's own did:webvh holds role-separated keys (the user's
-/// decision of 2026-12-16; vta-sdk 0.112.0 verifies its proof sets).
-/// `key_assurance_level = 1` is the opt-out.
+/// Level 1: a new VTA's own did:webvh is the single-key identity every SDK
+/// verifies (the user's decision of 2026-12-17, reversing the level-2
+/// default of 2026-12-16 until peers ship vta-sdk 0.112.0 or later and the
+/// VTC runs against a level-2 VTA). `key_assurance_level = 2` opts in.
 fn default_key_assurance_level() -> u8 {
-    2
+    1
 }
 
 fn default_pre_rotation_count() -> u32 {
@@ -879,32 +881,15 @@ fn default_pre_rotation_count() -> u32 {
 /// update key), and their defaults make an explicit value invisible after
 /// parsing. So the raw table is read first.
 ///
-/// The same raw read tells an unset `key_assurance_level` from an explicit
-/// one. Unset, a file that sets an advanced mode keeps level 1 (those modes
-/// cannot be level 2, and say so in their own fields); a file that sets
-/// `portable = true` or a `pre_rotation_count` other than 1 is refused,
-/// naming both fixes — a file written before level 2 became the default
-/// must choose (#3349 review, S1). An explicit 2 beside any of them is
-/// refused.
+/// An unset `key_assurance_level` is level 1 (the default again since
+/// 2026-12-17), which takes `portable`, `pre_rotation_count` and the advanced
+/// modes. An explicit 2 beside any of them is refused, naming both fixes.
 pub(crate) fn parse_setup_inputs(raw: &str) -> Result<WizardInputs, String> {
     let table: toml::Table = toml::from_str(raw).map_err(|e| e.to_string())?;
-    let level_one_by_settings = match table.get("vta_did").and_then(toml::Value::as_table) {
-        Some(vta_did) => {
-            refuse_ignored_vta_did_keys(vta_did)?;
-            unset_level_means_one(vta_did)
-        }
-        None => false,
-    };
-    let mut inputs: WizardInputs = toml::from_str(raw).map_err(|e| e.to_string())?;
-    if level_one_by_settings
-        && let VtaDidInput::CreateWebvh {
-            key_assurance_level,
-            ..
-        } = &mut inputs.vta_did
-    {
-        *key_assurance_level = 1;
+    if let Some(vta_did) = table.get("vta_did").and_then(toml::Value::as_table) {
+        refuse_ignored_vta_did_keys(vta_did)?;
     }
-    Ok(inputs)
+    toml::from_str(raw).map_err(|e| e.to_string())
 }
 
 /// The advanced-mode fields: each supplies a document, a log or a key that a
@@ -917,14 +902,27 @@ const ADVANCED_MODE_FIELDS: [&str; 4] = [
     "ka_key_id",
 ];
 
-/// Whether a `create_webvh` table that leaves `key_assurance_level` out sets
-/// an advanced mode, so the level it gets is 1, not the default 2.
-fn unset_level_means_one(vta_did: &toml::Table) -> bool {
-    vta_did.get("kind").and_then(toml::Value::as_str) == Some("create_webvh")
-        && !vta_did.contains_key("key_assurance_level")
-        && ADVANCED_MODE_FIELDS
-            .iter()
-            .any(|k| vta_did.contains_key(*k))
+/// Why a `create_webvh` identity is at level 1, for setup's notice: every
+/// advanced-mode field that is set, in [`ADVANCED_MODE_FIELDS`] order (`set`
+/// lines up with it), else the default. `ka_key_id` is named with the
+/// rest, though it never stands alone here: `validate_inputs` refuses it
+/// without `signing_key_id`.
+fn level_one_cause(set: [bool; 4]) -> String {
+    let names: Vec<&str> = ADVANCED_MODE_FIELDS
+        .iter()
+        .zip(set)
+        .filter_map(|(name, set)| set.then_some(*name))
+        .collect();
+    match names.as_slice() {
+        [] => "level 1 is the default for now; key_assurance_level = 2 (in the wizard: \
+               Level 2) opts in to role-separated keys"
+            .to_string(),
+        [one] => format!("{one} is set, and an advanced mode is level 1 only"),
+        many => format!(
+            "{} are set, and an advanced mode is level 1 only",
+            many.join(" and ")
+        ),
+    }
 }
 
 fn refuse_ignored_vta_did_keys(vta_did: &toml::Table) -> Result<(), String> {
@@ -952,15 +950,12 @@ fn refuse_ignored_vta_did_keys(vta_did: &toml::Table) -> Result<(), String> {
             ))
         }
         Some("create_webvh") => {
-            let level = vta_did
+            // Level 2 only when stated: an unset level is 1, which takes
+            // both settings.
+            let level_two = vta_did
                 .get("key_assurance_level")
-                .and_then(toml::Value::as_integer);
-            // Level 2: stated, or the default (an advanced mode keeps an
-            // unset level at 1, and level 1 takes both settings).
-            let level_two = match level {
-                Some(n) => n == 2,
-                None => !unset_level_means_one(vta_did),
-            };
+                .and_then(toml::Value::as_integer)
+                == Some(2);
             if !level_two {
                 return Ok(());
             }
@@ -989,15 +984,11 @@ fn refuse_ignored_vta_did_keys(vta_did: &toml::Table) -> Result<(), String> {
             let settings: Vec<&str> = found.iter().map(|(s, _, _)| s.as_str()).collect();
             let fields: Vec<&str> = found.iter().map(|(_, f, _)| *f).collect();
             let keeps: Vec<&str> = found.iter().map(|(_, _, k)| *k).collect();
-            let stated = if level.is_some() {
-                "key_assurance_level = 2"
-            } else {
-                "key assurance level 2, the default when key_assurance_level is left out,"
-            };
             Err(format!(
-                "vta_did: {} has no effect at {stated}: a level-2 identity is not portable \
-                 and commits exactly one successor update key. Either add \
-                 `key_assurance_level = 1` to keep {}, or remove {} to get level 2.",
+                "vta_did: {} has no effect at key_assurance_level = 2: a level-2 identity is \
+                 not portable and commits exactly one successor update key. Either remove \
+                 key_assurance_level = 2 (level 1 is the default) to keep {}, or remove {} \
+                 to get level 2.",
                 settings.join(" and "),
                 keeps.join(" and "),
                 fields.join(" and ")
@@ -1259,7 +1250,7 @@ pub async fn apply_inputs(
         id: 0,
         seed_hex: None,
         seed_enc: None,
-        created_at: Utc::now().into(),
+        created_at: crate::clock::now(),
         retired_at: None,
     };
     save_seed_record(&keys_ks, &initial_seed_record).await?;
@@ -1484,7 +1475,7 @@ pub async fn apply_inputs(
                     inputs.public_url.as_deref(),
                     messaging.as_ref().map(|m| m.mediator_did.as_str()),
                     didcomm,
-                    didcomm && wizard_config.crypto.pq_hybrid_didcomm,
+                    didcomm && wizard_config.crypto.own_pq_hybrid_didcomm(),
                 );
                 let plans_ks = store.keyspace(crate::keyspaces::DIDS_PLANS)?;
                 create_vta_did_webvh_level2(
@@ -1504,17 +1495,12 @@ pub async fn apply_inputs(
                 )
                 .await?
             } else {
-                let because = [
-                    (did_document_file.is_some(), "did_document_file"),
-                    (did_log_file.is_some(), "did_log_file"),
-                    (signing_key_id.is_some(), "signing_key_id"),
-                ]
-                .into_iter()
-                .find_map(|(set, name)| set.then_some(name))
-                .map_or_else(
-                    || "key_assurance_level = 1".to_string(),
-                    |name| format!("{name} is set, and an advanced mode is level 1 only"),
-                );
+                let because = level_one_cause([
+                    did_document_file.is_some(),
+                    did_log_file.is_some(),
+                    signing_key_id.is_some(),
+                    ka_key_id.is_some(),
+                ]);
                 say!(
                     ui,
                     "\n  The VTA's own did:webvh is at key assurance level 1 (one key signs and \
@@ -1612,7 +1598,7 @@ pub async fn apply_inputs(
     };
     if let Some(ref did) = vta_did {
         vta_ctx.did = Some(did.clone());
-        vta_ctx.updated_at = std::time::SystemTime::from(Utc::now());
+        vta_ctx.updated_at = crate::clock::now();
         store_context(&contexts_ks, &vta_ctx)
             .await
             .map_err(|e| format!("{e}"))?;
@@ -1984,18 +1970,18 @@ fn validate_inputs(inputs: &WizardInputs) -> Result<(), Box<dyn std::error::Erro
                 // inputs a setup file did not carry too (#3349 review).
                 if *portable == Some(true) {
                     errors.push(
-                        "vta_did.portable = true has no effect at key_assurance_level = 2 \
-                         (the default): add `key_assurance_level = 1` to keep a portable \
-                         single-key identity, or remove portable to get level 2"
+                        "vta_did.portable = true has no effect at key_assurance_level = 2: \
+                         remove key_assurance_level = 2 (level 1 is the default) to keep a \
+                         portable single-key identity, or remove portable to get level 2"
                             .into(),
                     );
                 }
                 if *pre_rotation_count != 1 {
                     errors.push(format!(
                         "vta_did.pre_rotation_count = {pre_rotation_count} has no effect at \
-                         key_assurance_level = 2 (the default): add `key_assurance_level = 1` \
-                         to keep a single-key identity with that many pre-rotated successor \
-                         keys, or remove pre_rotation_count to get level 2"
+                         key_assurance_level = 2: remove key_assurance_level = 2 (level 1 is \
+                         the default) to keep a single-key identity with that many pre-rotated \
+                         successor keys, or remove pre_rotation_count to get level 2"
                     ));
                 }
                 // VTI-KEY-196: a level-2 identity is minted whole from the
@@ -2010,10 +1996,10 @@ fn validate_inputs(inputs: &WizardInputs) -> Result<(), Box<dyn std::error::Erro
                 ] {
                     if set {
                         errors.push(format!(
-                            "vta_did.{name} cannot be used with key_assurance_level = 2 (the \
-                             default): a level-2 VTA's keys and document come from the \
-                             `vta-key-roles` template; remove {name}, or set \
-                             key_assurance_level = 1"
+                            "vta_did.{name} cannot be used with key_assurance_level = 2: a \
+                             level-2 VTA's keys and document come from the `vta-key-roles` \
+                             template; remove {name}, or remove key_assurance_level = 2 (level \
+                             1 is the default)"
                         ));
                     }
                 }
@@ -2616,15 +2602,15 @@ async fn register_vta_did_on_host(
         .clone()
         .unwrap_or_else(|| DEFAULT_HOSTING_SERVER_ID.to_string());
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     crate::webvh_store::store_server(
         webvh_ks,
         &vta_sdk::webvh::WebvhServerRecord {
             id: server_id.clone(),
             did: hosting.server_did.clone(),
             label: Some("DID hosting (self-registered)".into()),
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         },
     )
     .await?;
@@ -2858,50 +2844,21 @@ async fn create_simple_webvh_did(
     Ok(final_did)
 }
 
-/// The services a level-2 VTA's own document advertises: exactly a level-1
-/// VTA's (`#tsp` and `#vta-rest` from [`super::build_vta_additional_services`],
-/// `#vta-didcomm` at the mediator when this VTA speaks DIDComm), in the
-/// canonical order (TSP > DIDComm > REST), with the hybrid post-quantum
-/// DIDComm profile accepted when `pq_hybrid` (the VTA holds the ML-KEM-1024
-/// key it is minted with, loaded at boot; `did_webvh::pq_accept`).
-pub(crate) fn own_level2_services(
-    services: &crate::config::ServicesConfig,
-    public_url: Option<&str>,
-    mediator_did: Option<&str>,
-    didcomm: bool,
-    pq_hybrid: bool,
-) -> Vec<serde_json::Value> {
-    let mut list = super::build_vta_additional_services(services, public_url, mediator_did)
-        .unwrap_or_default();
-    if didcomm && let Some(mediator) = mediator_did {
-        list.push(json!({
-            "id": "{DID}#vta-didcomm",
-            "type": "DIDCommMessaging",
-            "serviceEndpoint": [{
-                "accept": ["didcomm/v2"],
-                "uri": mediator,
-            }],
-        }));
-    }
-    let mut doc = json!({ "service": list });
-    crate::operations::protocol::document::sort_services_canonical(&mut doc);
-    if pq_hybrid {
-        vta_sdk::did_templates::set_pq_hybrid_accept(&mut doc, true);
-    }
-    match doc["service"].take() {
-        serde_json::Value::Array(list) => list,
-        _ => Vec::new(),
-    }
-}
+/// The services a level-2 VTA's own document advertises, shared with the TEE
+/// first boot so both mint the same document.
+pub(crate) use crate::operations::did_webvh::key_roles::own_level2_services;
 
 /// What setup tells the operator about a level-2 VTA's peers: shown, never
-/// a refusal (the default is level 2 by the user's decision of 2026-12-16).
+/// a refusal (level 2 is an explicit choice; level 1 is the default again by
+/// the user's decision of 2026-12-17).
 pub(crate) const LEVEL_TWO_PEER_WARNING: &str = "  \
     Note: this VTA's credentials and attestations carry an ML-DSA-44 + Ed25519 proof set,\n  \
     which a peer verifies only with vta-sdk 0.112.0 or later (#3328). Its mediator must\n  \
-    run such an SDK too. key_assurance_level = 1 (in the wizard: Level 1) keeps the\n  \
-    single-key layout older peers verify. Provisioning an integration from a level-2\n  \
-    VTA needs a super-admin.";
+    run such an SDK too. Provisioning an integration from a level-2 VTA needs a\n  \
+    super-admin (pnm acl create --did <did> --role admin --claim-by 1h, with\n  \
+    no --contexts), and the VTC does not support a level-2 VTA yet. Leaving\n  \
+    key_assurance_level out (in the wizard: Level 1) keeps the single-key layout every\n  \
+    peer verifies.";
 
 /// Mint this VTA's own did:webvh at key assurance level 2 (VTI-KEY-196)
 /// through `did_webvh::key_roles::create_own_identity`, on the first-boot
@@ -2947,7 +2904,7 @@ async fn create_vta_did_webvh_level2(
         #[cfg(feature = "tsp")]
         tsp: None,
     };
-    let authority = super::FirstBootAuthority::setup();
+    let authority = crate::first_boot::FirstBootAuthority::setup();
     let created = create_own_identity(
         &deps,
         plans_ks,
@@ -3511,7 +3468,7 @@ mod tests {
     /// generation 0. Used to prove a wipe produced fresh key material and
     /// that a refusal left the existing material alone.
     #[cfg(feature = "keyring")]
-    async fn seed_record_created_at(data_dir: &Path) -> chrono::DateTime<Utc> {
+    async fn seed_record_created_at(data_dir: &Path) -> std::time::SystemTime {
         let (store, key) = open_setup_store(data_dir.parent().expect("setup root")).await;
         let keys_ks = store
             .keyspace(crate::keyspaces::KEYS)
@@ -3522,7 +3479,6 @@ mod tests {
             .expect("read seed record")
             .expect("generation 0 must exist after setup")
             .created_at
-            .into()
     }
 
     /// S6: setup makes a did:webs VTA — a key-role identity in the `vta`
@@ -3756,59 +3712,41 @@ mod tests {
         assert_eq!(strict.authentication.vm_id, auth[0]);
     }
 
-    /// The user's decision of 2026-12-16: the setting left out is level 2 —
-    /// a key-role identity, `keyAssurance` declared, the raise marker set.
+    /// The user's decision of 2026-12-17: the setting left out is level 1
+    /// again (until peers ship vta-sdk 0.112.0 or later and the VTC runs
+    /// against a level-2 VTA) — the single-key document every released SDK
+    /// verifies, no `keyAssurance`, no raise marker. `key_assurance_level =
+    /// 1` stated gives the same.
     #[cfg(feature = "keyring")]
     #[tokio::test]
-    async fn the_default_setup_is_level_two() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let inputs = own_webvh_inputs(dir.path(), "vta-test-level2-default", None);
-        validate_inputs(&inputs).expect("validates");
-        apply_inputs(inputs, &SilentUi).await.expect("setup");
+    async fn the_default_setup_is_level_one() {
+        for (keyring, level) in [
+            ("vta-test-level1-default", None),
+            ("vta-test-level1-stated", Some(1)),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let inputs = own_webvh_inputs(dir.path(), keyring, level);
+            validate_inputs(&inputs).expect("validates");
+            apply_inputs(inputs, &SilentUi).await.expect("setup");
 
-        let config = AppConfig::load(Some(dir.path().join("config.toml"))).expect("config");
-        let vta_did = config.vta_did.clone().expect("vta_did");
-        let (store, key) = open_setup_store(dir.path()).await;
-        let webvh_ks = store
-            .keyspace(crate::keyspaces::WEBVH)
-            .unwrap()
-            .with_encryption(key);
-        let entry = own_log_entry(&webvh_ks, &vta_did).await;
-        let doc = &entry["state"];
-        assert_eq!(doc["keyAssurance"]["level"], 2, "{doc:#}");
-        assert!(!doc.to_string().contains("#key-0"), "{doc:#}");
-        assert!(
-            crate::webvh_store::own_raised(&webvh_ks, &vta_did)
-                .await
+            let config = AppConfig::load(Some(dir.path().join("config.toml"))).expect("config");
+            let vta_did = config.vta_did.clone().expect("vta_did");
+            let (store, key) = open_setup_store(dir.path()).await;
+            let webvh_ks = store
+                .keyspace(crate::keyspaces::WEBVH)
                 .unwrap()
-        );
-    }
-
-    /// `key_assurance_level = 1` is the opt-out: the single-key document
-    /// every released SDK verifies, no `keyAssurance`, no raise marker.
-    #[cfg(feature = "keyring")]
-    #[tokio::test]
-    async fn level_one_is_the_explicit_opt_out() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let inputs = own_webvh_inputs(dir.path(), "vta-test-level1-optout", Some(1));
-        apply_inputs(inputs, &SilentUi).await.expect("setup");
-
-        let config = AppConfig::load(Some(dir.path().join("config.toml"))).expect("config");
-        let vta_did = config.vta_did.clone().expect("vta_did");
-        let (store, key) = open_setup_store(dir.path()).await;
-        let webvh_ks = store
-            .keyspace(crate::keyspaces::WEBVH)
-            .unwrap()
-            .with_encryption(key);
-        let entry = own_log_entry(&webvh_ks, &vta_did).await;
-        let doc = &entry["state"];
-        assert!(doc.get("keyAssurance").is_none(), "{doc:#}");
-        assert!(doc.to_string().contains("#key-0"), "{doc:#}");
-        assert!(
-            !crate::webvh_store::own_raised(&webvh_ks, &vta_did)
-                .await
-                .unwrap()
-        );
+                .with_encryption(key);
+            let entry = own_log_entry(&webvh_ks, &vta_did).await;
+            let doc = &entry["state"];
+            assert!(doc.get("keyAssurance").is_none(), "{level:?}: {doc:#}");
+            assert!(doc.to_string().contains("#key-0"), "{level:?}: {doc:#}");
+            assert!(
+                !crate::webvh_store::own_raised(&webvh_ks, &vta_did)
+                    .await
+                    .unwrap(),
+                "{level:?}"
+            );
+        }
     }
 
     /// A did:key dev VTA stays level 1: the level is a setting of
@@ -3857,8 +3795,8 @@ mod tests {
         let err = parse_setup_inputs(&format!("{base}kind = \"skip\"\nurl = \"x\"\n"))
             .expect_err("a field on skip is refused");
         assert!(err.contains("url"), "{err}");
-        // What level 2 honours, stated or not, passes the raw check (the rest
-        // of the file is the schema's to judge).
+        // What level 2 honours passes the raw check (the rest of the file is
+        // the schema's to judge).
         for level in ["", "key_assurance_level = 2\n"] {
             for ok in ["", "portable = false", "pre_rotation_count = 1"] {
                 raw_check(&format!(
@@ -3868,13 +3806,18 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{level}{ok}: {e}"));
             }
         }
-        // Level 1 keeps its settings, stated or by an advanced mode, and a
-        // bare did:key passes.
+        // Level 1 keeps its settings, stated, by default (the level left
+        // out, 2026-12-17) or by an advanced mode, and a bare did:key passes.
         raw_check(&format!(
             "{base}kind = \"create_webvh\"\nurl = \"https://v.example/\"\nportable = true\n\
              pre_rotation_count = 3\nkey_assurance_level = 1\n"
         ))
         .expect("level 1");
+        raw_check(&format!(
+            "{base}kind = \"create_webvh\"\nurl = \"https://v.example/\"\nportable = true\n\
+             pre_rotation_count = 3\n"
+        ))
+        .expect("an unset level is 1, which takes both settings");
         raw_check(&format!(
             "{base}kind = \"create_webvh\"\nurl = \"https://v.example/\"\nportable = true\n\
              pre_rotation_count = 3\nsigning_key_id = \"k\"\n"
@@ -3884,42 +3827,44 @@ mod tests {
     }
 
     /// #3349 review S1: `portable = true` or a `pre_rotation_count` other
-    /// than 1 has no effect at level 2, so it is refused — whether the level
-    /// is stated or the default — and the refusal names both fixes verbatim:
-    /// `key_assurance_level = 1` to keep the setting, or removing it for
-    /// level 2. A file copied from the old example must choose; it never
-    /// quietly becomes level 1, nor quietly loses the setting.
+    /// than 1 has no effect at level 2, so beside an explicit
+    /// `key_assurance_level = 2` it is refused, naming both fixes verbatim:
+    /// removing the level (level 1 is the default again, 2026-12-17) to keep
+    /// the setting, or removing the setting for level 2. Left out, the level
+    /// is 1 and the settings apply as they always have.
     #[test]
     fn level_one_settings_at_level_two_are_refused_naming_both_fixes() {
-        for level in ["", "key_assurance_level = 2\n"] {
-            for (extra, field) in [
-                ("portable = true", "portable"),
-                ("pre_rotation_count = 3", "pre_rotation_count"),
-                ("pre_rotation_count = 0", "pre_rotation_count"),
-            ] {
-                let err = parse_setup_inputs(&format!(
-                    "[vta_did]\nkind = \"create_webvh\"\nurl = \"https://v.example/\"\n\
-                     {level}{extra}\n"
-                ))
-                .expect_err(extra);
-                assert!(err.contains(extra), "{level}{extra}: {err}");
-                assert!(
-                    err.contains("add `key_assurance_level = 1` to keep"),
-                    "{level}{extra}: {err}"
-                );
-                assert!(
-                    err.contains(&format!("or remove {field} to get level 2")),
-                    "{level}{extra}: {err}"
-                );
-                if level.is_empty() {
-                    assert!(err.contains("the default"), "{extra}: {err}");
-                }
-            }
+        for (extra, field) in [
+            ("portable = true", "portable"),
+            ("pre_rotation_count = 3", "pre_rotation_count"),
+            ("pre_rotation_count = 0", "pre_rotation_count"),
+        ] {
+            let err = parse_setup_inputs(&format!(
+                "[vta_did]\nkind = \"create_webvh\"\nurl = \"https://v.example/\"\n\
+                 key_assurance_level = 2\n{extra}\n"
+            ))
+            .expect_err(extra);
+            assert!(err.contains(extra), "{extra}: {err}");
+            assert!(
+                err.contains("remove key_assurance_level = 2 (level 1 is the default) to keep"),
+                "{extra}: {err}"
+            );
+            assert!(
+                err.contains(&format!("or remove {field} to get level 2")),
+                "{extra}: {err}"
+            );
+            // The level left out: level 1, which takes the setting.
+            let table: toml::Table = toml::from_str(&format!(
+                "[vta_did]\nkind = \"create_webvh\"\nurl = \"https://v.example/\"\n{extra}\n"
+            ))
+            .unwrap();
+            refuse_ignored_vta_did_keys(table["vta_did"].as_table().unwrap())
+                .unwrap_or_else(|e| panic!("{extra} at the default level 1: {e}"));
         }
         // Both at once: one refusal naming both.
         let err = parse_setup_inputs(
             "[vta_did]\nkind = \"create_webvh\"\nurl = \"https://v.example/\"\n\
-             portable = true\npre_rotation_count = 2\n",
+             key_assurance_level = 2\nportable = true\npre_rotation_count = 2\n",
         )
         .expect_err("both");
         assert!(
@@ -3929,11 +3874,64 @@ mod tests {
         );
     }
 
-    /// The level left out of a setup file is 2, unless the file sets an
-    /// advanced mode, which keeps level 1 (those modes cannot be level 2).
-    /// An explicit level always wins.
+    /// The refusal reads as a sentence, with no stray comma before the colon
+    /// (#3349 review nit).
     #[test]
-    fn an_unset_level_is_two_unless_an_advanced_mode_asks_for_level_one() {
+    fn the_level_two_refusal_reads_exactly() {
+        let stated = parse_setup_inputs(
+            "[vta_did]\nkind = \"create_webvh\"\nurl = \"https://v.example/\"\n\
+             key_assurance_level = 2\npre_rotation_count = 3\n",
+        )
+        .expect_err("stated level");
+        assert_eq!(
+            stated,
+            "vta_did: pre_rotation_count = 3 has no effect at key_assurance_level = 2: a \
+             level-2 identity is not portable and commits exactly one successor update key. \
+             Either remove key_assurance_level = 2 (level 1 is the default) to keep a \
+             single-key identity with that many pre-rotated successor keys, or remove \
+             pre_rotation_count to get level 2."
+        );
+    }
+
+    /// Setup's level-1 notice names every advanced-mode field that is set,
+    /// `ka_key_id` included (#3349 review nit). `ka_key_id` alone never gets
+    /// this far — `validate_inputs` refuses it without `signing_key_id` — so
+    /// in practice it is named beside `signing_key_id`.
+    #[test]
+    fn the_level_one_cause_names_every_advanced_mode_field_set() {
+        assert_eq!(
+            level_one_cause([false, false, false, false]),
+            "level 1 is the default for now; key_assurance_level = 2 (in the wizard: Level 2) \
+             opts in to role-separated keys"
+        );
+        assert_eq!(
+            level_one_cause([true, false, false, false]),
+            "did_document_file is set, and an advanced mode is level 1 only"
+        );
+        assert_eq!(
+            level_one_cause([false, true, false, false]),
+            "did_log_file is set, and an advanced mode is level 1 only"
+        );
+        assert_eq!(
+            level_one_cause([false, false, true, false]),
+            "signing_key_id is set, and an advanced mode is level 1 only"
+        );
+        assert_eq!(
+            level_one_cause([false, false, true, true]),
+            "signing_key_id and ka_key_id are set, and an advanced mode is level 1 only"
+        );
+        assert_eq!(
+            level_one_cause([false, false, false, true]),
+            "ka_key_id is set, and an advanced mode is level 1 only"
+        );
+    }
+
+    /// The level left out of a setup file is 1 (the user's decision of
+    /// 2026-12-17), with `portable`, `pre_rotation_count` and every advanced
+    /// mode accepted beside it. Only an explicit `key_assurance_level = 2`
+    /// mints level 2.
+    #[test]
+    fn an_unset_level_is_one_and_takes_the_level_one_settings() {
         let level_of = |extra: &str| -> u8 {
             let raw = format!(
                 "config_path = \"/tmp/vta-l/config.toml\"\n\
@@ -3952,9 +3950,12 @@ mod tests {
             }
         };
         for (extra, level) in [
-            ("", 2),
-            ("portable = false", 2),
-            ("pre_rotation_count = 1", 2),
+            ("", 1),
+            ("portable = false", 1),
+            ("portable = true", 1),
+            ("pre_rotation_count = 1", 1),
+            ("pre_rotation_count = 3", 1),
+            ("portable = true\npre_rotation_count = 0", 1),
             ("did_log_file = \"did.jsonl\"", 1),
             ("did_document_file = \"doc.json\"", 1),
             ("signing_key_id = \"k\"", 1),
@@ -3969,14 +3970,19 @@ mod tests {
                 1,
             ),
             ("key_assurance_level = 2", 2),
+            (
+                "key_assurance_level = 2\nportable = false\npre_rotation_count = 1",
+                2,
+            ),
         ] {
             assert_eq!(level_of(extra), level, "{extra}");
         }
     }
 
-    /// The example file as shipped sets up a level-2 VTA.
+    /// The example file as shipped sets up a level-1 VTA (the default since
+    /// 2026-12-17).
     #[test]
-    fn the_shipped_example_is_level_two() {
+    fn the_shipped_example_is_level_one() {
         let raw = include_str!("../../../docs/02-vta/examples/vta-setup.example.toml");
         let inputs = parse_setup_inputs(raw).expect("the example parses");
         match inputs.vta_did {
@@ -3986,24 +3992,29 @@ mod tests {
                 pre_rotation_count,
                 ..
             } => {
-                assert_eq!(key_assurance_level, 2);
-                assert_eq!(portable, None);
-                assert_eq!(pre_rotation_count, 1);
+                assert_eq!(key_assurance_level, 1);
+                assert_ne!(
+                    portable,
+                    Some(false),
+                    "the example keeps a portable identity"
+                );
+                assert!(pre_rotation_count >= 1);
             }
             other => panic!("the example mints a did:webvh: {other:?}"),
         }
     }
 
     /// Level 2 takes nothing from the advanced modes, and there is no level 3
-    /// or 0 for a VTA's own identity. Asked for by default (inputs built
-    /// without the setup file's raw read) or explicitly, level 2 with an
-    /// advanced mode is refused, naming the opt-out; so are `portable = true`
+    /// or 0 for a VTA's own identity. Asked for explicitly, level 2 with an
+    /// advanced mode is refused, naming the fix; so are `portable = true`
     /// and a `pre_rotation_count` other than 1, never ignored (#3349 review).
+    /// The level left out is 1, which takes all of them.
     #[cfg(feature = "keyring")]
     #[test]
     fn level_two_refuses_the_advanced_modes_and_other_levels() {
         let dir = tempfile::tempdir().expect("tempdir");
-        for level in [None, Some(2)] {
+        {
+            let level = Some(2);
             let mut inputs = own_webvh_inputs(dir.path(), "vta-test-level2-advanced", level);
             if let VtaDidInput::CreateWebvh { did_log_file, .. } = &mut inputs.vta_did {
                 *did_log_file = Some("did.jsonl".into());
@@ -4012,7 +4023,7 @@ mod tests {
             assert!(
                 err.contains("did_log_file")
                     && err.contains("key_assurance_level = 2")
-                    && err.contains("set key_assurance_level = 1"),
+                    && err.contains("remove key_assurance_level = 2 (level 1 is the default)"),
                 "{err}"
             );
 
@@ -4032,9 +4043,29 @@ mod tests {
                     && err.contains("or remove portable to get level 2")
                     && err.contains("pre_rotation_count = 3")
                     && err.contains("or remove pre_rotation_count to get level 2")
-                    && err.contains("add `key_assurance_level = 1`"),
+                    && err.contains("remove key_assurance_level = 2 (level 1 is the default)"),
                 "{err}"
             );
+
+            // The level left out: level 1, which takes the same settings.
+            for keyring in ["vta-test-level1-advanced", "vta-test-level1-portable"] {
+                let mut inputs = own_webvh_inputs(dir.path(), keyring, None);
+                if let VtaDidInput::CreateWebvh {
+                    portable,
+                    pre_rotation_count,
+                    did_log_file,
+                    ..
+                } = &mut inputs.vta_did
+                {
+                    if keyring.ends_with("advanced") {
+                        *did_log_file = Some("did.jsonl".into());
+                    } else {
+                        *portable = Some(true);
+                        *pre_rotation_count = 3;
+                    }
+                }
+                validate_inputs(&inputs).unwrap_or_else(|e| panic!("{keyring}: {e}"));
+            }
         }
         for level in [0u8, 3] {
             let inputs = own_webvh_inputs(dir.path(), "vta-test-level-n", Some(level));

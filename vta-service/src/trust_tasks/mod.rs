@@ -75,6 +75,7 @@ use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 
 use crate::auth::AuthClaims;
+use crate::clock;
 use crate::error::AppError;
 use crate::server::AppState;
 use vti_common::trust_task::envelope::EnvelopeRole;
@@ -98,6 +99,7 @@ mod config;
 mod conformance;
 mod consent;
 mod consent_request;
+mod context_secrets_v2;
 mod contexts;
 mod cred_vault;
 pub(crate) mod credential_exchange;
@@ -125,12 +127,15 @@ mod dids_keys_retire;
 mod dids_keys_revoke;
 #[cfg(feature = "webvh")]
 mod dids_keys_rotate;
+#[cfg(feature = "webvh")]
+mod dids_posture;
 mod dids_step_up;
 #[cfg(feature = "webvh")]
 mod dids_update;
 #[cfg(feature = "webvh")]
 mod dids_upgrade;
 mod discovery;
+mod entry_step_up;
 #[cfg(test)]
 mod error_code_census;
 mod external;
@@ -177,6 +182,7 @@ mod room_label;
 pub(crate) mod room_list_delivery;
 mod room_owner;
 mod room_owner_group;
+mod room_owner_retire;
 mod room_owner_revoke;
 mod room_profile;
 mod room_read;
@@ -225,6 +231,9 @@ pub(crate) use step_up::wake_devices_in_context;
 // The pre-dispatch gate's decision for a request the VTA makes itself on
 // another's authority (`key_roles_auto_retire`, #3275 review M1).
 // Used only by the auto-retire sweep, which is behind `webvh`.
+/// An entry's own step-up requirement, for the REST routes kept as declared
+/// exceptions (VTI-ACL-002, VTI-CTX-036).
+pub(crate) use entry_step_up::require_for_rest as require_entry_step_up_for_rest;
 #[cfg(feature = "webvh")]
 pub(crate) use policy_gate::{ScheduledRefusal, decide_scheduled};
 mod vault;
@@ -239,6 +248,7 @@ mod witness;
 /// Re-exported so both transports (`routes`-mounted REST handler + DIDComm
 /// `messaging::handlers::handle_trust_task`) can name `crate::trust_tasks::
 /// TrustTaskOutcome`.
+pub(crate) use context_secrets_v2::sweep_sealing_keys;
 pub(crate) use helpers::TrustTaskOutcome;
 /// The one `trust-task-error` version this service emits — named by the
 /// transport tests that assert a refusal is one (Keyring VTI-27).
@@ -327,6 +337,8 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5,
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
     // did:webs DIDs — requires `webs`.
     vta_sdk::trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_1,
     vta_sdk::trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_2,
@@ -844,7 +856,27 @@ async fn validate_payload(
             // (`rooms/keys/label/0.1` recipient item 10); the caller, who wrote it, still
             // gets the full reason.
             // Nor may an HCP access token (hcp.md §3, "Retained copies").
-            if carries_personal_state(type_uri) || carries_token(type_uri) {
+            // Nor a PIN proof, which may not even go back to its sender
+            // (decision/0.3 consumer item 7): the reason is withheld too.
+            if carries_pin_proof(type_uri) {
+                tracing::info!(type_uri, "payload failed schema validation");
+                return Some(helpers::reject_with(
+                    doc,
+                    RejectReason::MalformedRequest {
+                        reason: format!(
+                            "payload does not conform to {type_uri} (the validator's detail is \
+                             withheld: this payload can carry a PIN proof, which is never \
+                             logged or returned)"
+                        ),
+                    },
+                ));
+            }
+            // Nor a ballot: the quoted value can be the voter's choice or written answer
+            // (VTI-VOT-100).
+            if carries_personal_state(type_uri)
+                || carries_token(type_uri)
+                || carries_ballot(type_uri)
+            {
                 tracing::info!(type_uri, "payload failed schema validation");
             } else {
                 tracing::info!(type_uri, error = %e, "payload failed schema validation");
@@ -857,6 +889,16 @@ async fn validate_payload(
             ))
         }
     }
+}
+
+/// Whether a task's request can carry a PIN proof: `vault/sign-trust-task/0.4`,
+/// whose `userVerification` may be a `task-consent/decision/0.3` with `pin`
+/// evidence. A PIN can be guessed offline from its proof, so the executor never
+/// returns, logs or audits one (decision/0.3 consumer item 7): a schema error,
+/// which quotes the offending instance, is neither logged nor returned for it.
+fn carries_pin_proof(type_uri: &str) -> bool {
+    let bare = type_uri.split('#').next().unwrap_or(type_uri);
+    bare == vta_sdk::trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_4
 }
 
 /// Whether a task's request or response can carry a member's personal label — text a
@@ -875,6 +917,23 @@ fn carries_personal_state(type_uri: &str) -> bool {
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LIST_0_4
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2
+}
+
+/// Whether a task's request carries a voter's ballot and its response the cast built from it:
+/// `vta/pcs/vote` and `vta/pcs/vote-encrypted`. The engine keeps a cast's hashes and never the
+/// ballot (`vta/pcs/vote` *Retention*), so such a response is never kept for redelivery — it
+/// would hold the ballot, or the tag that finds it on the board, beside the caller — and a
+/// schema error, which quotes the offending value, is not logged. A client whose response was
+/// lost asks again in a new document; the ballot box counts one ballot per tag whatever it is
+/// sent (VTI-VOT-041).
+///
+/// By family rather than by version, so a version served later is covered from its first day.
+fn carries_ballot(type_uri: &str) -> bool {
+    const FAMILIES: [&str; 2] = [
+        "https://trusttasks.org/spec/vta/pcs/vote/",
+        "https://trusttasks.org/spec/vta/pcs/vote-encrypted/",
+    ];
+    FAMILIES.iter().any(|family| type_uri.starts_with(family))
 }
 
 /// Responses that carry a bearer artefact whose task is not classed as
@@ -962,8 +1021,9 @@ pub(crate) fn is_unconditioned(type_uri: &str) -> bool {
 
 /// Whether a successful response to `type_uri` is kept in the
 /// duplicate-execution record for a redelivery: not when its task discloses a
-/// secret (its class), carries a bearer credential ([`BEARER_RESPONSES`]) or
-/// carries personal state ([`carries_personal_state`]). The census in
+/// secret (its class), carries a bearer credential ([`BEARER_RESPONSES`]),
+/// carries personal state ([`carries_personal_state`]) or carries a ballot
+/// ([`carries_ballot`]). The census in
 /// `trust_tasks::response_record_census` holds every dispatched response schema
 /// with a token, secret or code member to this.
 ///
@@ -983,6 +1043,7 @@ fn records_response(type_uri: &str) -> bool {
     !(discloses_secret
         || BEARER_RESPONSES.contains(&bare)
         || carries_personal_state(bare)
+        || carries_ballot(bare)
         || response_carries_token(bare))
 }
 
@@ -1006,7 +1067,7 @@ fn response_carries_token(type_uri: &str) -> bool {
 fn completion_on_replay(
     type_uri: &str,
     prior: &Value,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Option<Value> {
     #[cfg(feature = "hcp")]
     {
@@ -1038,6 +1099,11 @@ fn carries_token(type_uri: &str) -> bool {
 /// ([`hcp::reissued_on_redelivery`]: a re-delivered `hcp/grants/request` is
 /// answered with a newly minted token for the same grant).
 fn reissued_on_redelivery(type_uri: &str) -> bool {
+    // `vta/contexts/secrets/2.0` *Retries*: a duplicate re-checks entitlement
+    // and answers the DID's current keys, never a stored copy.
+    if type_uri == vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0 {
+        return true;
+    }
     #[cfg(feature = "hcp")]
     {
         hcp::reissued_on_redelivery(type_uri)
@@ -1133,39 +1199,25 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
         return outcome;
     }
     let is_success = outcome.status.is_success();
-    let (Some(resolver), Some(vm_id)) = (
-        state.secrets_resolver.as_ref(),
-        state.own_keys.signing_vm_id(),
-    ) else {
-        return outcome;
-    };
     // A retired own key signs no reply, and no refusal of one either (#3284
     // fifth review, L18): the caller is told why, unsigned, as it is when the
-    // key is not resident.
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
-        Ok(Some(secret)) => secret,
-        Ok(None) => {
-            tracing::error!(%vm_id, "no resident secret for the signing key");
+    // key is not resident. So is a hybrid VTA's reply when its ML-DSA key
+    // cannot sign: never a classical-only reply in its place.
+    let keys = match own_reply_keys(state).await {
+        None => return outcome,
+        Some(Ok(keys)) => keys,
+        Some(Err(refusal)) => {
+            tracing::error!(vm_id = %refusal.vm_id, "{}", refusal.why);
             return if is_success {
-                cannot_sign(&vm_id, "its signing key is not resident")
-            } else {
-                outcome
-            };
-        }
-        Err(refused) => {
-            tracing::error!(%vm_id, "{refused}");
-            return if is_success {
-                cannot_sign(
-                    &vm_id,
-                    "its key is retired: a rotation of its DID is published and not yet completed",
-                )
+                cannot_sign(&refusal.vm_id, refusal.why)
             } else {
                 outcome
             };
         }
     };
+    let vm_id = keys[0].id.clone();
 
-    match attach_proof(&secret, &outcome.body).await {
+    match attach_proofs(&keys, &outcome.body).await {
         Some(body) => TrustTaskOutcome {
             status: outcome.status,
             body,
@@ -1175,7 +1227,7 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
             tracing::error!(%vm_id, "the signature would not attach");
             let refusal = cannot_sign(&vm_id, "its signature would not attach");
             // The refusal itself is signed where it can be.
-            match attach_proof(&secret, &refusal.body).await {
+            match attach_proofs(&keys, &refusal.body).await {
                 Some(body) => TrustTaskOutcome {
                     status: refusal.status,
                     body,
@@ -1189,6 +1241,115 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
             outcome
         }
     }
+}
+
+/// Why this VTA cannot sign a reply: the verification method that cannot
+/// sign, and the reason, in the words [`cannot_sign`] puts to the caller.
+pub(crate) struct ReplyKeyRefusal {
+    pub(crate) vm_id: String,
+    pub(crate) why: &'static str,
+}
+
+/// The keys every Trust Task reply this VTA signs is signed with: its
+/// operational key (`signing_vm_id`) alone when its DID is classical, and
+/// with the ML-DSA-65 key its DID lists under `authentication` beside it when
+/// there is one (`OwnKeyIds::reply_pq`, read with the ids, never per reply) — a proof set of both (`vta/contexts/secrets/2.0`
+/// *Conformance* item 10), because a client of a DID publishing an ML-DSA
+/// authentication key refuses a reply without an ML-DSA proof (producer item
+/// 4). The classical key is first.
+///
+/// Both are read through [`own_identity::own_secret`], so a retired or
+/// refused key signs nothing (VTI-KEY-125). `None` when this VTA has no
+/// signing key configured at all (it answers unsigned, as it always has);
+/// `Some(Err)` when it should sign and cannot: its operational key is not
+/// resident or is retired, or its DID lists an ML-DSA authentication key it
+/// holds no usable secret of. A hybrid VTA never answers with the classical
+/// proof alone: that reply would be refused by every client that checks.
+///
+/// [`own_identity::own_secret`]: crate::operations::own_identity::own_secret
+pub(crate) async fn own_reply_keys(
+    state: &AppState,
+) -> Option<Result<Vec<affinidi_secrets_resolver::secrets::Secret>, ReplyKeyRefusal>> {
+    use crate::operations::own_identity::ReplyPqKey;
+    // One snapshot: the operational id and what replies' post-quantum proof is
+    // read from, switched together, never a mix of before and after.
+    let ids = state.own_keys.snapshot();
+    let (Some(resolver), Some(vm_id)) = (state.secrets_resolver.as_ref(), ids.signing.clone())
+    else {
+        return None;
+    };
+    const RETIRED: &str =
+        "its key is retired: a rotation of its DID is published and not yet completed";
+    let classical = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            return Some(Err(ReplyKeyRefusal {
+                vm_id,
+                why: "its signing key is not resident",
+            }));
+        }
+        Err(refused) => {
+            tracing::error!(%vm_id, "{refused}");
+            return Some(Err(ReplyKeyRefusal {
+                vm_id,
+                why: RETIRED,
+            }));
+        }
+    };
+    let pq_id = match &ids.reply_pq {
+        ReplyPqKey::None => return Some(Ok(vec![classical])),
+        ReplyPqKey::MlDsa65(id) => id.clone(),
+        ReplyPqKey::NotSignable => {
+            return Some(Err(ReplyKeyRefusal {
+                vm_id,
+                why: "its DID lists an ML-DSA authentication key of a parameter set it does not \
+                      sign replies with, and a reply without that proof would be refused",
+            }));
+        }
+        // `ReplyPqKey::Unreadable`, and any reading a later build adds.
+        _ => {
+            return Some(Err(ReplyKeyRefusal {
+                vm_id,
+                why: "its own DID document could not be read, so whether a reply needs an \
+                      ML-DSA proof is unknown",
+            }));
+        }
+    };
+    match crate::operations::own_identity::own_secret(&**resolver, &pq_id).await {
+        Ok(Some(secret)) if is_ml_dsa(&secret) => Some(Ok(vec![classical, secret])),
+        Ok(Some(_)) => {
+            tracing::error!(
+                vm_id = %pq_id,
+                "the secret held for an ML-DSA authentication key is not an ML-DSA key"
+            );
+            Some(Err(ReplyKeyRefusal {
+                vm_id: pq_id,
+                why: "its DID lists an ML-DSA authentication key whose secret is not resident, \
+                      and a reply without its proof would be refused",
+            }))
+        }
+        Ok(None) => Some(Err(ReplyKeyRefusal {
+            vm_id: pq_id,
+            why: "its DID lists an ML-DSA authentication key whose secret is not resident, and \
+                  a reply without its proof would be refused",
+        })),
+        Err(refused) => {
+            tracing::error!(vm_id = %pq_id, "{refused}");
+            Some(Err(ReplyKeyRefusal {
+                vm_id: pq_id,
+                why: "its ML-DSA authentication key is retired, and its DID lists it, so a \
+                      reply without its proof would be refused",
+            }))
+        }
+    }
+}
+
+fn is_ml_dsa(secret: &affinidi_secrets_resolver::secrets::Secret) -> bool {
+    use affinidi_secrets_resolver::secrets::KeyType;
+    matches!(
+        secret.get_key_type(),
+        KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87
+    )
 }
 
 /// The answer when this agent is configured to sign and cannot.
@@ -1219,8 +1380,18 @@ fn cannot_sign(vm_id: &str, why: &str) -> TrustTaskOutcome {
 /// Separated from the state plumbing so the cryptographic path is testable
 /// without an `AppState` — the wiring above needs a booted agent, this needs a
 /// key and some bytes.
+#[cfg(test)]
 async fn attach_proof(
     secret: &affinidi_secrets_resolver::secrets::Secret,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    attach_proofs(std::slice::from_ref(secret), body).await
+}
+
+/// [`attach_proof`] with each of `keys`: one proof for one key, the proof set
+/// of all of them for more ([`sign_as_authentication_with`]).
+async fn attach_proofs(
+    keys: &[affinidi_secrets_resolver::secrets::Secret],
     body: &[u8],
 ) -> Option<Vec<u8>> {
     let mut doc: serde_json::Value = match serde_json::from_slice(body) {
@@ -1232,7 +1403,7 @@ async fn attach_proof(
             return None;
         }
     };
-    if !attach_proof_in_place(secret, &mut doc).await {
+    if !sign_as_authentication_with(keys, &mut doc, EnvelopeRole::Response).await {
         return None;
     }
     serde_json::to_vec(&doc)
@@ -1251,6 +1422,7 @@ async fn attach_proof(
 /// `false` when the signature will not attach; the caller decides what an
 /// unsigned answer means, because the two callers disagree — this agent
 /// refuses to send one, a harness has nothing to refuse with.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn attach_proof_in_place(
     secret: &affinidi_secrets_resolver::secrets::Secret,
     doc: &mut serde_json::Value,
@@ -1295,25 +1467,19 @@ pub(crate) async fn sign_outbound_request(state: &AppState, doc: &mut serde_json
 /// would be (the suite's question 78).
 #[cfg(feature = "hcp")]
 pub(crate) async fn sign_outbound_response(state: &AppState, doc: &mut serde_json::Value) -> bool {
-    let (Some(resolver), Some(vm_id)) = (
-        state.secrets_resolver.as_ref(),
-        state.own_keys.signing_vm_id(),
-    ) else {
-        tracing::warn!("no signing key configured; an outbound response cannot be signed");
-        return false;
-    };
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
-        Ok(Some(secret)) => secret,
-        Ok(None) => {
-            tracing::error!(%vm_id, "no resident secret for the signing key");
-            return false;
+    // Signed as every reply is: the proof set of a hybrid VTA, never the
+    // classical proof alone ([`own_reply_keys`]).
+    match own_reply_keys(state).await {
+        None => {
+            tracing::warn!("no signing key configured; an outbound response cannot be signed");
+            false
         }
-        Err(refused) => {
-            tracing::error!(%vm_id, "{refused}");
-            return false;
+        Some(Err(refusal)) => {
+            tracing::error!(vm_id = %refusal.vm_id, "{}", refusal.why);
+            false
         }
-    };
-    sign_as_authentication(&secret, doc, EnvelopeRole::Response).await
+        Some(Ok(keys)) => sign_as_authentication_with(&keys, doc, EnvelopeRole::Response).await,
+    }
 }
 
 /// The VTA's operational signing key — the resident secret named by
@@ -1360,6 +1526,126 @@ pub(crate) async fn sign_as_authentication(
     doc: &mut serde_json::Value,
     role: EnvelopeRole,
 ) -> bool {
+    if !may_sign_as_own(secret, role) {
+        return false;
+    }
+    let signer_did = secret.id.split('#').next().unwrap_or_default();
+    if let Err(e) = vti_common::trust_task::envelope::seal_envelope(doc, signer_did, role) {
+        tracing::error!(error = %e, ?role, "refusing to sign a document with an incomplete envelope");
+        return false;
+    }
+    attach_proof_in_place_with(
+        secret,
+        doc,
+        affinidi_data_integrity::SignOptions::new().with_proof_purpose("authentication"),
+    )
+    .await
+}
+
+/// [`sign_as_authentication`] with each of `keys`, in place: the one proof
+/// for one key, and for more the proof set of an `authentication` proof by
+/// each (W3C Data Integrity *Proof Sets*; `vta/contexts/secrets/2.0`
+/// *Conformance* item 10), every one over the document without `proof` and
+/// with one `created`, built by `vta_signing::di::prepare_proof_set_for` and
+/// finished by `finish_proof_set`, each signature made by the resident key.
+///
+/// Every key must be of one DID, and each passes the refusals
+/// [`sign_as_authentication`] applies (a refused DID, a retired key): if any
+/// fails, nothing is signed — a set is made whole or not at all.
+pub(crate) async fn sign_as_authentication_with(
+    keys: &[affinidi_secrets_resolver::secrets::Secret],
+    doc: &mut serde_json::Value,
+    role: EnvelopeRole,
+) -> bool {
+    use affinidi_data_integrity::signer::Signer as _;
+    match keys {
+        [] => return false,
+        [one] => return sign_as_authentication(one, doc, role).await,
+        _ => {}
+    }
+    let signer_did = keys[0].id.split('#').next().unwrap_or_default();
+    if keys
+        .iter()
+        .any(|k| k.id.split('#').next().unwrap_or_default() != signer_did)
+    {
+        tracing::error!(?role, "refusing a proof set whose keys are of two DIDs");
+        return false;
+    }
+    if !keys.iter().all(|k| may_sign_as_own(k, role)) {
+        return false;
+    }
+    if let Err(e) = vti_common::trust_task::envelope::seal_envelope(doc, signer_did, role) {
+        tracing::error!(error = %e, ?role, "refusing to sign a document with an incomplete envelope");
+        return false;
+    }
+    let Some(obj) = doc.as_object_mut() else {
+        return false;
+    };
+    // A set is made over the document without `proof`, never added to one.
+    obj.remove("proof");
+    let mut members = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(suite) = cryptosuite_of(key) else {
+            tracing::error!(vm_id = %key.id, ?role, "no cryptosuite signs with this key");
+            return false;
+        };
+        members.push(vta_signing::di::ProofSetMember::new(suite, &key.id));
+    }
+    let created =
+        crate::clock::rfc3339_secs(vta_sdk::tt_time::truncate_to_seconds(crate::clock::now()));
+    let input =
+        match vta_signing::di::prepare_proof_set_for(doc, &members, "authentication", &created) {
+            Ok(input) => input,
+            Err(e) => {
+                tracing::error!(error = ?e, ?role, "the proof set cannot be built");
+                return false;
+            }
+        };
+    let mut signatures = Vec::with_capacity(keys.len());
+    for (key, member) in keys.iter().zip(input.members()) {
+        match key.sign(member.bytes()).await {
+            Ok(signature) => signatures.push(signature),
+            Err(e) => {
+                tracing::error!(error = %e, vm_id = %key.id, ?role, "a proof of the set would not sign");
+                return false;
+            }
+        }
+    }
+    match vta_signing::di::finish_proof_set(input, &signatures) {
+        Ok(secured) => {
+            *doc = secured.document;
+            true
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, ?role, "the proof set cannot be finished");
+            false
+        }
+    }
+}
+
+/// The Data Integrity suite `key` signs under: `eddsa-jcs-2022` for Ed25519,
+/// the W3C suite of its parameter set for ML-DSA. `None` for any other key.
+fn cryptosuite_of(
+    key: &affinidi_secrets_resolver::secrets::Secret,
+) -> Option<vta_signing::di::Cryptosuite> {
+    use affinidi_secrets_resolver::secrets::KeyType;
+    let algorithm = match key.get_key_type() {
+        KeyType::Ed25519 => vta_signing::Algorithm::EdDsa,
+        KeyType::MlDsa44 => vta_signing::Algorithm::MlDsa44,
+        KeyType::MlDsa65 => vta_signing::Algorithm::MlDsa65,
+        KeyType::MlDsa87 => vta_signing::Algorithm::MlDsa87,
+        _ => return None,
+    };
+    vta_signing::di::Cryptosuite::for_algorithm(algorithm)
+}
+
+/// Whether `secret` may sign a document as this VTA now: not when the keys of
+/// its DID are refused, and not when it is a retired copy (VTI-KEY-125). Each
+/// refusal logged.
+fn may_sign_as_own(
+    secret: &affinidi_secrets_resolver::secrets::Secret,
+    role: EnvelopeRole,
+) -> bool {
     let signer_did = secret.id.split('#').next().unwrap_or_default();
     // A key of this VTA's own DID that its host has refused is retired: it
     // signs nothing, at any door (#3284 fifth review, L18). Every document
@@ -1386,16 +1672,7 @@ pub(crate) async fn sign_as_authentication(
         );
         return false;
     }
-    if let Err(e) = vti_common::trust_task::envelope::seal_envelope(doc, signer_did, role) {
-        tracing::error!(error = %e, ?role, "refusing to sign a document with an incomplete envelope");
-        return false;
-    }
-    attach_proof_in_place_with(
-        secret,
-        doc,
-        affinidi_data_integrity::SignOptions::new().with_proof_purpose("authentication"),
-    )
-    .await
+    true
 }
 
 /// VTA-originated push requests carry a proof by this VTA, bound to their
@@ -1793,9 +2070,8 @@ pub(crate) async fn over_budget(
             restart: false,
         };
     }
-    let retry_after = chrono::Duration::from_std(refused.retry_after)
-        .ok()
-        .and_then(|d| chrono::Utc::now().checked_add_signed(d))
+    let retry_after = clock::now()
+        .checked_add(refused.retry_after)
         .and_then(|t| vta_sdk::tt_time::to_timestamp(t).ok());
     sign_response(
         state,
@@ -2354,9 +2630,9 @@ pub(super) fn freshness_policy() -> trust_tasks_rs::FreshnessPolicy {
 /// how long this node must remember an `id`.
 fn retain_until(
     doc: &TrustTask<Value>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Option<std::time::SystemTime> {
-    vti_trust_task_server::retain_until(&freshness_policy(), doc, now.into())
+    vti_trust_task_server::retain_until(&freshness_policy(), doc, now)
 }
 
 /// Apply this node's own §7.2 receipt checks to a document **carried** to it rather than sent
@@ -2375,15 +2651,15 @@ fn retain_until(
 pub(crate) async fn admit_carried_document(
     state: &AppState,
     doc: &TrustTask<Value>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Option<vti_trust_task_server::Claim>, RejectReason> {
-    doc.validate_freshness(std::time::SystemTime::from(now), &freshness_policy())?;
+    doc.validate_freshness(now, &freshness_policy())?;
     if let Some(recipient) = doc.recipient.as_deref() {
-        doc.validate_basic(std::time::SystemTime::from(now), recipient)?;
+        doc.validate_basic(now, recipient)?;
     }
     match state
         .accepted_ids()
-        .claim(doc, retain_until(doc, now), now.into())
+        .claim(doc, retain_until(doc, now), now)
         .await
     {
         Ok(Acceptance::Fresh(claim)) => Ok(Some(claim)),
@@ -2417,7 +2693,7 @@ async fn dispatch_trust_task_validated(
     // One instant for every temporal decision in this dispatch: the freshness
     // bound and the replay record's retention are the same bound (SPEC §7.2),
     // so reading the clock twice could place them on opposite sides of it.
-    let now = chrono::Utc::now();
+    let now = clock::now();
     {
         // SPEC §4.2 / §7.2 item 4 + Framework 0.5.0 Consumer Requirements item
         // 13. Checked before `validate_basic` because it is decided from the
@@ -2428,14 +2704,12 @@ async fn dispatch_trust_task_validated(
         // This was a hand-rolled `check_freshness_bounds` between #1117 and
         // this change, because `trust-tasks-rs` 0.12 — which ships the real
         // thing — was blocked on an external crate. It is the library's now.
-        if let Err(reason) =
-            doc.validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
-        {
+        if let Err(reason) = doc.validate_freshness(now, &freshness_policy()) {
             return reject_with(&doc, reason);
         }
         let vta_did = state.config.read().await.vta_did.clone();
         if let Some(my_vid) = vta_did.as_deref()
-            && let Err(reason) = doc.validate_basic(std::time::SystemTime::from(now), my_vid)
+            && let Err(reason) = doc.validate_basic(now, my_vid)
         {
             return reject_with(&doc, reason);
         }
@@ -2479,7 +2753,7 @@ async fn dispatch_trust_task_validated(
     // every binding; all three transports reach it through here.
     let claim = match state
         .accepted_ids()
-        .claim(&doc, retain_until(&doc, now), now.into())
+        .claim(&doc, retain_until(&doc, now), now)
         .await
     {
         Ok(Acceptance::Fresh(claim)) => claim,
@@ -2582,7 +2856,7 @@ async fn dispatch_trust_task_validated(
         // same document again. A duplicate of such a task is absorbed with no
         // body instead. The effect still happened once and the claim still
         // stands, so §7.2 item 11 holds. A member's personal label is not kept
-        // either ([`carries_personal_state`]).
+        // either ([`carries_personal_state`]), nor a ballot ([`carries_ballot`]).
         let recorded = if !records_response(&type_uri) {
             None
         } else {
@@ -3062,6 +3336,10 @@ dispatch_table! {
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3 => auth::handle_revoke_session
         [ Mutating None false ],
+    // 0.4: a `subject` of up to 8,192 characters (trust-tasks-tf #1648), so a
+    // post-quantum `did:peer:2` client's sessions can be revoked.
+    vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_4 => auth::handle_revoke_session
+        [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_AUTH_WHOAMI_0_1 => auth::handle_whoami
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1 => auth::handle_sessions_list
@@ -3073,6 +3351,13 @@ dispatch_table! {
     //
     // A bound approval is acknowledged `recorded` and elevates nothing.
     vta_sdk::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7
+        => step_up::handle_approve_response
+        [ Mutating None false ],
+    // 0.7 with the approver's proof made for `authentication` (VTI-KEY-089):
+    // served beside 0.7 so an approver at key level 2 or 3 can answer
+    // (VTI-KEY-234). Same handler; the verifier picks the relationship by
+    // version.
+    vta_sdk::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8
         => step_up::handle_approve_response
         [ Mutating None false ],
     // ─── Policy slice (runtime PDP management) ────────────────────
@@ -3107,6 +3392,9 @@ dispatch_table! {
     // approving a task can't itself require consent.
     vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2 => task_consent::handle_decision
         [ Mutating None false ],
+    // 0.2 signed for `authentication` (VTI-KEY-089, VTI-KEY-234).
+    vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_3 => task_consent::handle_decision
+        [ Mutating None false ],
     // ─── ACL slice ────────────────────────────────────────────────
     vta_sdk::trust_tasks::TASK_ACL_LIST_0_4 => acl::handle_list
         [ None Metadata false ],
@@ -3120,8 +3408,24 @@ dispatch_table! {
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_ACL_REVOKE_0_3 => acl::handle_delete
         [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_ACL_REVOKE_0_4 => acl::handle_revoke_v0_4
+        [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_ACL_SHOW_0_5 => acl::handle_show_v0_5
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_LIST_0_1 => acl::handle_suspended_list
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1 => acl::handle_suspended_reestablish
+        [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_ACL_SWAP_KEY_0_1 => acl::handle_swap_key
         [ Destructive None false ],
+    vta_sdk::trust_tasks::TASK_ACL_REVOKE_0_5 => acl::handle_revoke_v0_5
+        [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_ACL_SHOW_0_6 => acl::handle_show_v0_6
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_ACL_LIST_0_7 => acl::handle_list_v0_7
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_LIST_0_2 => acl::handle_suspended_list_v0_2
+        [ None Metadata false ],
     // ─── Device slice ─────────────────────────────────────────────
     vta_sdk::trust_tasks::TASK_DEVICE_REGISTER_0_2 => device::handle_register
         [ Mutating None false ],
@@ -3191,6 +3495,10 @@ dispatch_table! {
     // single most disclosing task in the surface. `None` side effects is right: it reads
     // existing keys and mints, rotates and revokes nothing.
     vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_1_0 => contexts::handle_secrets
+        [ None Secret false ],
+    // 2.0: sealed v3 to the request's `sealingKey`, under
+    // `context-secrets-release` (VTI-CTX-030 – 038).
+    vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0 => context_secrets_v2::handle_secrets
         [ None Secret false ],
     // 1.1 lets `did` be `null` (clear it).
     vta_sdk::trust_tasks::TASK_CONTEXTS_UPDATE_DID_1_2 => contexts::handle_update_did
@@ -3383,6 +3691,10 @@ dispatch_table! {
     // -87 key's own `did:key` signs. Same handler, same class.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5 => keys::handle_sign_document
         [ None None true ],
+    // 0.6 extends 0.5: `signerDid` admits 8,192 characters (trust-tasks-tf
+    // #1648). Same handler, same class.
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6 => keys::handle_sign_document
+        [ None None true ],
     vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1 => keys::handle_derive_and_sign
         [ Mutating None true ],
     vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1 => keys::handle_derive_and_sign_document
@@ -3455,6 +3767,8 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_VAULT_PROXY_LOGIN_0_2 => vault::handle_proxy_login
         [ Mutating Secret true ],
     vta_sdk::trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_2 => vault::handle_sign_trust_task
+        [ Mutating None true ],
+    vta_sdk::trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_4 => vault::handle_sign_trust_task_v0_4
         [ Mutating None true ],
     // Vault archival lifecycle (openvtc extension). `delete` above is now soft.
     vta_sdk::trust_tasks::TASK_VAULT_ARCHIVE_0_1 => vault::handle_archive
@@ -4115,6 +4429,10 @@ dispatch_table! {
     // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
     vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2 => room_owner_revoke::handle_revoke
         [ Mutating Metadata true ],
+    // Destructive (VTI-VTA-021, VTI-KEY-064): ends the room for good — its final list, its
+    // identifier deactivated, its keys destroyed. Acts as the room's owner, like revoke.
+    vta_sdk::trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1 => room_owner_retire::handle_retire
+        [ Destructive Metadata true ],
     // And renewal: same host, same authority, no membership change.
     // 0.2: settles an earlier removal as add 0.3 does (trust-tasks-tf #824).
     vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_2 => room_owner_group::handle_renew_v0_2
@@ -4424,6 +4742,10 @@ dispatch_table! {
     // same handler, which reads the request at the version asked.
     vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_2 => dids::handle_get
         [ None Metadata false ],
+    // 0.3 admits an 8,192-character `did` (a post-quantum `did:peer:2`,
+    // trust-tasks-tf #1648); same handler.
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_3 => dids::handle_get
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1 => dids::handle_methods_list
         [ None Metadata false ],
     // Any DID, not one the VTA holds: fetched under the egress policy for a
@@ -4435,6 +4757,10 @@ dispatch_table! {
     // 0.2: a 4,096-character `did` and a 32,768-byte request, so an ML-DSA-87
     // `did:key` resolves and a request it signs fits. Same handler.
     vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2 => did_resolve::handle_resolve
+        [ None Metadata false ],
+    // 0.3: an 8,192-character `did` and a 65,536-byte request (trust-tasks-tf
+    // #1648), so a post-quantum `did:peer:2` resolves. Same handler.
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_3 => did_resolve::handle_resolve
         [ None Metadata false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_CREATE_1_2 => webvh::handle_dids_create
@@ -4451,6 +4777,10 @@ dispatch_table! {
     // 1.3 over `vta/dids/_shared/0.4`: `messaging` may hold `mlkem1024`.
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_4 => dids_create::handle_create
+        [ Mutating None false ],
+    // 1.5 over `vta/dids/_shared/0.5`: `posture` (CONVENTIONS §21).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_5 => dids_create::handle_create
         [ Mutating None false ],
     // A key-role identity's keys, role by role (key-roles plan, step 8): a
     // read of its log and custodian records. The custody projection discloses
@@ -4507,6 +4837,12 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_4 => dids_keys_add::handle_keys_add
         [ Destructive None false ],
+    // An identity moved to a cryptographic posture (CONVENTIONS §21.7): one
+    // did:webvh log entry minting or retiring role keys and rewriting the
+    // DIDComm `accept` lists, held for a step-up bound to its preview.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0 => dids_posture::handle_posture_set
+        [ Destructive None false ],
     // A role of a key-role identity rotated (key-roles plan, step 9): one
     // did:webvh log entry that moves the update key, and for every role but
     // `update` stages a successor switched in at the cache horizon — the
@@ -4550,6 +4886,22 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3 => dids_keys_revoke::handle_keys_revoke
         [ Destructive None false ],
+    // `vta/dids/_shared/0.6` §22 (keys held outside the VTA): each the
+    // version before with `acknowledgeHolderBreak` (none on revoke: a held
+    // last key is revoked offline only) and the declared held-key codes; the
+    // same handlers, class and — through `gated_as` — approval rules.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5 => dids_upgrade::handle_upgrade
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5 => dids_keys_retire::handle_keys_retire
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5 => dids_keys_revoke::handle_keys_revoke
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1 => dids_posture::handle_posture_set
+        [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get
         [ None Metadata false ],
@@ -4589,6 +4941,16 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0 => webvh::handle_dids_rotate_keys
+        [ Destructive None false ],
+    // `vta/dids/_shared/0.6` §22 (keys held outside the VTA): 1.5 and 1.1
+    // are 1.4 and 1.0 with `acknowledgeHolderBreak` and the declared
+    // `vta/webvh:heldElsewhere` / `wouldStrandTransport`; the same handlers,
+    // class and — through `gated_as` — approval rules.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5 => webvh::handle_dids_update
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1 => webvh::handle_dids_rotate_keys
         [ Destructive None false ],
     // ─── did:webs DIDs (feature-gated: webs) ─────────────────────
     // Classes are each specification's own: rotate-keys replaces the DID's sole
@@ -5331,7 +5693,7 @@ mod tests {
             "type": "https://trusttasks.org/spec/auth/revoke-session/0.1",
             "issuer": "did:example:alice",
             "recipient": "did:example:vta",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "session_id": "sess-1" }
         });
         let bytes = serde_json::to_vec(&canonical).unwrap();
@@ -5348,7 +5710,7 @@ mod tests {
             "type": "https://trusttasks.org/vta/auth/revoke-session/1.0",
             "issuer": "did:example:alice",
             "recipient": "did:example:vta",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "session_id": "sess-1" }
         });
         let bytes = serde_json::to_vec(&flat).unwrap();
@@ -5368,9 +5730,11 @@ mod tests {
         let _ = vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4;
+        let _ = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_REFRESH_0_2;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3;
+        let _ = vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_4;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_WHOAMI_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_PASSKEY_LOGIN_START_0_2;
@@ -5677,7 +6041,7 @@ mod payload_validation_tests {
             "type": WEBVH_UPDATE,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": "did:example:vta",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .expect("valid trust task")
@@ -5931,7 +6295,7 @@ mod superseded_task_dispatch_tests {
             "type": type_uri,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .unwrap();
@@ -6029,8 +6393,9 @@ mod superseded_task_dispatch_tests {
 #[cfg(test)]
 mod freshness_bounds {
     use super::*;
-    use chrono::{TimeDelta, Utc};
+    use crate::clock;
     use serde_json::json;
+    use std::time::Duration;
 
     fn doc(issued_at: Option<&str>, expires_at: Option<&str>) -> TrustTask<Value> {
         let mut v = json!({
@@ -6054,11 +6419,11 @@ mod freshness_bounds {
 
     #[test]
     fn a_document_inside_the_skew_window_is_accepted() {
-        let now = Utc::now();
-        let soon = (now + TimeDelta::seconds(30)).to_rfc3339();
+        let now = clock::now();
+        let soon = clock::rfc3339_offset(now + Duration::from_secs(30));
         assert!(
             doc(Some(&soon), None)
-                .validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
+                .validate_freshness(now, &freshness_policy())
                 .is_ok(),
             "a modestly fast producer clock is the ordinary case, not a defect"
         );
@@ -6066,10 +6431,10 @@ mod freshness_bounds {
 
     #[test]
     fn a_future_dated_document_is_malformed_not_expired() {
-        let now = Utc::now();
-        let far = (now + TimeDelta::seconds(600)).to_rfc3339();
+        let now = clock::now();
+        let far = clock::rfc3339_offset(now + Duration::from_secs(600));
         let err = doc(Some(&far), None)
-            .validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
+            .validate_freshness(now, &freshness_policy())
             .expect_err("beyond the skew tolerance must be refused");
         assert!(
             matches!(err, RejectReason::MalformedRequest { .. }),
@@ -6081,11 +6446,11 @@ mod freshness_bounds {
 
     #[test]
     fn an_expiry_at_or_before_issuance_is_malformed() {
-        let now = Utc::now();
-        let issued = now.to_rfc3339();
-        for expiry in [now, now - TimeDelta::seconds(1)] {
-            let err = doc(Some(&issued), Some(&expiry.to_rfc3339()))
-                .validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
+        let now = clock::now();
+        let issued = clock::rfc3339_offset(now);
+        for expiry in [now, now - Duration::from_secs(1)] {
+            let err = doc(Some(&issued), Some(&clock::rfc3339_offset(expiry)))
+                .validate_freshness(now, &freshness_policy())
                 .expect_err("a validity interval containing no instant is malformed");
             assert!(
                 matches!(err, RejectReason::MalformedRequest { .. }),
@@ -6111,7 +6476,7 @@ mod freshness_bounds {
     #[test]
     fn a_document_with_no_timestamps_is_malformed_not_expired() {
         let err = doc(None, None)
-            .validate_freshness(std::time::SystemTime::from(Utc::now()), &freshness_policy())
+            .validate_freshness(affinidi_time::now(), &freshness_policy())
             .expect_err("an unbounded document cannot sit in a bounded window");
         assert!(
             matches!(
@@ -6133,13 +6498,12 @@ mod freshness_bounds {
     /// The difference between the two policies is the whole point of the test.
     #[test]
     fn an_expiry_alone_bounds_the_record_but_not_this_consumers_window() {
-        let expires =
-            (Utc::now() + TimeDelta::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let expires = clock::rfc3339_secs(clock::now() + Duration::from_mins(5));
 
         assert!(
             doc(None, Some(&expires))
                 .validate_freshness(
-                    std::time::SystemTime::from(Utc::now()),
+                    affinidi_time::now(),
                     &trust_tasks_rs::FreshnessPolicy::default()
                 )
                 .is_ok(),
@@ -6148,7 +6512,7 @@ mod freshness_bounds {
         );
 
         let err = doc(None, Some(&expires))
-            .validate_freshness(std::time::SystemTime::from(Utc::now()), &freshness_policy())
+            .validate_freshness(affinidi_time::now(), &freshness_policy())
             .expect_err("this service runs a replay guard, so it needs the window too");
         assert!(
             matches!(err, RejectReason::MalformedRequest { .. }),
@@ -6165,7 +6529,7 @@ mod freshness_bounds {
         let policy = freshness_policy();
         assert_eq!(
             policy.max_age,
-            (Some(TimeDelta::minutes(10))).map(|d| d.to_std().unwrap()),
+            Some(Duration::from_mins(10)),
             "the acceptance window is also the replay record's retention \
              (SPEC §7.2); dropping it makes the guard's horizon load-dependent"
         );
@@ -6181,21 +6545,22 @@ mod freshness_bounds {
 #[cfg(test)]
 mod record_retention {
     use super::*;
-    use chrono::{SubsecRound, TimeDelta, Utc};
+    use crate::clock;
     use serde_json::json;
+    use std::time::{Duration, SystemTime};
 
     /// The document's timestamps round-trip at second precision, so the
     /// instant compared against them has to sit on a second boundary too —
     /// otherwise every assertion here fails by a few hundred microseconds.
-    fn now() -> chrono::DateTime<Utc> {
-        Utc::now().trunc_subsecs(0)
+    fn now() -> SystemTime {
+        vta_sdk::tt_time::truncate_to_seconds(clock::now())
     }
 
-    fn doc(issued_at: chrono::DateTime<Utc>, expires_at: Option<&str>) -> TrustTask<Value> {
+    fn doc(issued_at: SystemTime, expires_at: Option<&str>) -> TrustTask<Value> {
         let mut v = json!({
             "id": "urn:uuid:22222222-2222-2222-2222-222222222222",
             "type": vta_sdk::trust_tasks::TASK_AUTH_WHOAMI_0_1,
-            "issuedAt": issued_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": clock::rfc3339_secs(issued_at),
             "issuer": crate::test_support::test_admin_did().0,
             "payload": {},
         });
@@ -6226,12 +6591,10 @@ mod record_retention {
     #[test]
     fn vti_ops_029_a_far_future_expiry_is_retained_to_the_horizon() {
         let now = now();
-        let far = (now + TimeDelta::days(3650)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let far = clock::rfc3339_secs(now + clock::days(3650));
         let d = doc(now, Some(&far));
         assert_eq!(
-            retain_until(&d, now)
-                .map(chrono::DateTime::<chrono::Utc>::from)
-                .expect("a bounded policy always yields one"),
+            retain_until(&d, now).expect("a bounded policy always yields one"),
             now + vti_common::trust_task::acceptance::EXPIRY_HORIZON + trust_tasks_rs::DEFAULT_SKEW,
         );
     }
@@ -6243,23 +6606,15 @@ mod record_retention {
     #[test]
     fn vti_ops_029_a_stated_expiry_is_retained_past_the_maximum_age() {
         let now = now();
-        let day = now + TimeDelta::days(1);
-        let d = doc(
-            now,
-            Some(&day.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        );
+        let day = now + clock::days(1);
+        let d = doc(now, Some(&clock::rfc3339_secs(day)));
         assert!(
-            d.validate_freshness(
-                std::time::SystemTime::from(now + TimeDelta::hours(1)),
-                &freshness_policy()
-            )
-            .is_ok(),
+            d.validate_freshness(now + Duration::from_hours(1), &freshness_policy())
+                .is_ok(),
             "precondition: an hour on, the document is still acceptable"
         );
         assert_eq!(
-            retain_until(&d, now)
-                .map(chrono::DateTime::<chrono::Utc>::from)
-                .expect("a bounded policy always yields one"),
+            retain_until(&d, now).expect("a bounded policy always yields one"),
             day + trust_tasks_rs::DEFAULT_SKEW,
         );
     }
@@ -6270,15 +6625,10 @@ mod record_retention {
     #[test]
     fn a_near_expiry_ends_the_record() {
         let now = now();
-        let soon = now + TimeDelta::minutes(2);
-        let d = doc(
-            now,
-            Some(&soon.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        );
+        let soon = now + Duration::from_mins(2);
+        let d = doc(now, Some(&clock::rfc3339_secs(soon)));
         assert_eq!(
-            retain_until(&d, now)
-                .map(chrono::DateTime::<chrono::Utc>::from)
-                .expect("a bounded policy always yields one"),
+            retain_until(&d, now).expect("a bounded policy always yields one"),
             soon + trust_tasks_rs::DEFAULT_SKEW,
         );
     }
@@ -6290,10 +6640,8 @@ mod record_retention {
     fn without_an_expiry_the_window_is_the_retention() {
         let now = now();
         assert_eq!(
-            retain_until(&doc(now, None), now)
-                .map(chrono::DateTime::<chrono::Utc>::from)
-                .expect("a bounded policy always yields one"),
-            now + TimeDelta::minutes(10) + trust_tasks_rs::DEFAULT_SKEW,
+            retain_until(&doc(now, None), now).expect("a bounded policy always yields one"),
+            now + Duration::from_mins(10) + trust_tasks_rs::DEFAULT_SKEW,
             "`issuedAt + max_age + skew`, the bound acceptance runs to"
         );
     }
@@ -6315,7 +6663,7 @@ mod replay_guard {
             "type": type_uri,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .expect("envelope");
@@ -6423,7 +6771,7 @@ mod replay_guard {
             serde_json::to_vec(&json!({
                 "id": "urn:uuid:5eaf00d0-0000-4000-8000-0000000c0nf1",
                 "type": vta_sdk::trust_tasks::TASK_CONTEXTS_LIST_1_0,
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "issuer": crate::test_support::test_admin_did().0,
                 "recipient": vta_did,
                 // Differing only here is deliberate and is exactly §8.4's
@@ -6440,7 +6788,7 @@ mod replay_guard {
         let first = super::dispatch_trust_task_core(
             &state,
             &claims,
-            &envelope(&chrono::Utc::now().to_rfc3339()),
+            &envelope(&vta_sdk::tt_time::now_rfc3339_offset()),
             transport::TransportConfidentiality::HopByHop,
         )
         .await;
@@ -6449,7 +6797,9 @@ mod replay_guard {
         let second = super::dispatch_trust_task_core(
             &state,
             &claims,
-            &envelope(&(chrono::Utc::now() - chrono::TimeDelta::seconds(5)).to_rfc3339()),
+            &envelope(&clock::rfc3339_offset(
+                clock::now() - std::time::Duration::from_secs(5),
+            )),
             transport::TransportConfidentiality::HopByHop,
         )
         .await;
@@ -6498,7 +6848,7 @@ mod response_coverage {
             "type": uri,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .expect("envelope deserialises");
@@ -7018,7 +7368,7 @@ mod response_coverage {
             "type": t::TASK_AUTH_WHOAMI_0_1,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         }))
         .expect("envelope");
@@ -7096,8 +7446,7 @@ mod response_coverage {
 
         // Tampered after signing: still refused at the proof.
         let mut tampered = vti_45_javascript_ping(&vta_did);
-        tampered["issuedAt"] =
-            json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        tampered["issuedAt"] = json!(vta_sdk::tt_time::now_rfc3339_secs());
         let outcome = super::dispatch_trust_task_core(
             &state,
             &crate::test_support::super_admin_claims(),
@@ -7623,64 +7972,73 @@ mod response_coverage {
         assert_eq!(answer["previousSubject"], claims.did.as_str(), "{answer}");
     }
 
-    /// `acl/grant` with `ext["org.openvtc"].handoffRollover` — a hand-off
-    /// marked caller writes its own long-term successor (VTI-CLT-017), which
-    /// outlives the caller's expiring entry and replaces it. This is the step
-    /// `pnm bootstrap connect` takes as the TEE claim DID (#2066).
+    /// `acl/grant` with `ext["org.openvtc.claim-by"]` writes a bootstrap entry
+    /// whose claim deadline reads back on the rendered entry (VTI-CLT-014); a
+    /// grant still asking for the withdrawn hand-off marker, or the withdrawn
+    /// rollover, is refused and writes nothing (VTI-ACL-054 – 058).
     #[tokio::test]
-    async fn acl_grant_handoff_rollover_replaces_the_marked_caller() {
+    async fn acl_grant_writes_claim_by_and_refuses_the_withdrawn_hand_off() {
         let (state, _dir) = build_signing_test_app_state().await;
-        let claims = crate::test_support::super_admin_claims();
-        let now = crate::auth::session::now_epoch();
-        let marked = crate::acl::AclEntry::new(&claims.did, crate::acl::Role::Admin, "test")
-            .with_expires_at(Some(now + 3600))
-            .with_handoff(Some(crate::acl::HandOff {
-                granted_by: "did:key:z6MkFirstBootAuthority".into(),
-                granted_at: now,
-                bound: crate::acl::HandOffBound {
-                    role: crate::acl::Role::Admin,
-                    allowed_contexts: Vec::new(),
-                    capabilities: Vec::new(),
-                    approve_scope: crate::acl::ApproveScope::None,
-                    allowed_keys: None,
-                    expires_at: None,
-                },
-            }));
-        crate::acl::store_acl_entry(&state.acl_ks, &marked)
-            .await
-            .unwrap();
-        let (successor, _vm) = crate::test_support::did_for_seed(0xD2);
+        let vta_did = state.config.read().await.vta_did.clone().expect("vta_did");
+        let claim_by = vta_sdk::tt_time::stamp_secs(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+        );
+        let entry = |subject: &str, ext: Value| {
+            json!({
+                "purposes": {"scope": "any"},
+                "subject": subject, "role": "admin",
+                "act": {"scope": "all"}, "keys": {"scope": "all"},
+                "capabilities": {"scope": "ceiling"},
+                "ext": ext,
+            })
+        };
 
-        ok(
+        let (boot, _vm) = crate::test_support::did_for_seed(0xD3);
+        let answer = ok(
             &state,
             t::TASK_ACL_GRANT_0_3,
-            json!({
-                "entry": {
-                    "purposes": {"scope": "any"},
-                    "subject": successor, "role": "admin",
-                    "act": {"scope": "all"}, "keys": {"scope": "all"},
-                    "capabilities": {"scope": "ceiling"},
-                },
-                "ext": { "org.openvtc": { "handoffRollover": true } },
-            }),
+            json!({ "entry": entry(&boot, json!({ "org.openvtc.claim-by": claim_by })) }),
         )
         .await;
-
-        let written = crate::acl::get_acl_entry(&state.acl_ks, &successor)
+        assert_eq!(
+            answer["entry"]["ext"]["org.openvtc.claim-by"], claim_by,
+            "{answer}"
+        );
+        let stored = crate::acl::get_acl_entry(&state.acl_ks, &boot)
             .await
             .unwrap()
-            .expect("successor written");
-        assert_eq!(
-            written.expires_at, None,
-            "bounded by the marker, not the caller"
-        );
-        assert!(
-            crate::acl::get_acl_entry(&state.acl_ks, &claims.did)
-                .await
-                .unwrap()
-                .is_none(),
-            "the marked entry is removed in the same step"
-        );
+            .expect("written");
+        assert!(stored.is_unclaimed());
+
+        let (marked, _vm) = crate::test_support::did_for_seed(0xD4);
+        for payload in [
+            json!({ "entry": entry(&marked, json!({ "org.openvtc.handoff": true })) }),
+            json!({
+                "entry": entry(&marked, json!({})),
+                "ext": { "org.openvtc": { "handoffRollover": true } },
+            }),
+        ] {
+            let body = signed_body(t::TASK_ACL_GRANT_0_3, &vta_did, payload);
+            let outcome = super::dispatch_trust_task_core(
+                &state,
+                &crate::test_support::super_admin_claims(),
+                &body,
+                transport::TransportConfidentiality::HopByHop,
+            )
+            .await;
+            let doc: Value = serde_json::from_slice(&outcome.body).unwrap();
+            assert_ne!(
+                doc["type"],
+                format!("{}#response", t::TASK_ACL_GRANT_0_3),
+                "refused: {doc}"
+            );
+            assert!(
+                crate::acl::get_acl_entry(&state.acl_ks, &marked)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     /// `services/drain/cancel` — call off a drain before its deadline.
@@ -7698,7 +8056,7 @@ mod response_coverage {
                 &state.drains_ks,
                 mediator_did,
                 "wss://drained.example".into(),
-                chrono::Utc::now() + chrono::Duration::minutes(30),
+                clock::now() + std::time::Duration::from_mins(30),
             )
             .await
             .expect("seed an active drain");
@@ -7835,8 +8193,8 @@ mod response_coverage {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: std::time::SystemTime::from(chrono::Utc::now()),
-            updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+            created_at: affinidi_time::now(),
+            updated_at: affinidi_time::now(),
         };
         crate::webvh_store::store_did(&state.webvh_ks, &record)
             .await
@@ -8119,7 +8477,7 @@ mod response_coverage {
             "did:webvh:QmGone:host.example:{}",
             context.replace('/', ":")
         );
-        let now = chrono::Utc::now();
+        let now = clock::now();
         crate::webvh_store::store_did(
             &state.webvh_ks,
             &vta_sdk::webvh::WebvhDidRecord {
@@ -8132,8 +8490,8 @@ mod response_coverage {
                 log_entry_count: 1,
                 pre_rotation_count: 0,
                 next_fragment_id: 2,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             },
         )
         .await
@@ -8251,15 +8609,15 @@ mod response_coverage {
     async fn an_unreachable_registered_host_is_unconfirmed_and_answered_promptly() {
         let (mut state, _dir) = build_signing_test_app_state().await;
         a_context(&state, "unreachable").await;
-        let now = chrono::Utc::now();
+        let now = clock::now();
         crate::webvh_store::store_server(
             &state.webvh_ks,
             &vta_sdk::webvh::WebvhServerRecord {
                 id: "dark".into(),
                 did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
                 label: None,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             },
         )
         .await
@@ -8599,7 +8957,7 @@ mod didcomm_sender_binding {
             "type": vta_sdk::trust_tasks::TASK_CONTEXTS_LIST_1_0,
             "issuer": issuer,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         });
         if let Some(signer) = signer {
@@ -8744,7 +9102,7 @@ mod didcomm_sender_binding {
             "type": vta_sdk::trust_tasks::TASK_ATTESTATION_STATUS_0_1,
             "issuer": issuer,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         }))
         .unwrap()
@@ -8830,7 +9188,7 @@ mod didcomm_sender_binding {
                 "type": vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1,
                 "issuer": victim.did,
                 "recipient": vta_did,
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "payload": { "subject": victim.did },
             }))
             .unwrap()
@@ -8870,7 +9228,7 @@ mod didcomm_sender_binding {
             "type": vta_sdk::trust_tasks::TASK_ATTESTATION_STATUS_0_1,
             "issuer": victim.did,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         }))
         .unwrap();

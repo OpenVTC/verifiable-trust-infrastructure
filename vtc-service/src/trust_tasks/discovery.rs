@@ -190,21 +190,16 @@ mod tests {
             serde_json::from_value(body["payload"]["acceptanceWindow"].clone()).expect("window");
         let w = AcceptanceWindow::from_advertised(&window);
         let policy = super::super::freshness_policy();
-        let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0);
+        let now = vta_sdk::tt_time::truncate_to_seconds(vti_rooms::clock::now());
         let edge = now - w.max_age - w.clock_skew;
         let mut doc = query(serde_json::json!({}));
-        doc.issued_at = Some(vta_sdk::tt_time::stamp(
-            edge + chrono::TimeDelta::seconds(1),
-        ));
-        assert!(
-            doc.validate_freshness(std::time::SystemTime::from(now), &policy)
-                .is_ok()
-        );
+        doc.issued_at = Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+            edge,
+            std::time::Duration::from_secs(1),
+        )));
+        assert!(doc.validate_freshness(now, &policy).is_ok());
         doc.issued_at = Some(vta_sdk::tt_time::stamp(edge));
-        assert!(
-            doc.validate_freshness(std::time::SystemTime::from(now), &policy)
-                .is_err()
-        );
+        assert!(doc.validate_freshness(now, &policy).is_err());
     }
 
     /// The answer is the routing table: it lists discovery itself, a task from

@@ -7,9 +7,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde_json::{Value, json};
 use vtc_service::elections::link::{BallotBoxChannel, BoxAnswer, LinkError};
 use vtc_service::elections::{TrustedBallotBox, VotingConfig};
@@ -64,12 +64,9 @@ impl BallotBoxChannel for InProcessBox {
         let signer = payload["community"].as_str().unwrap_or_default();
         let mut bb = self.bb.lock().unwrap();
         let out = match slug {
-            "voting/election/register" => bb.register_at(
-                ElectionVersion::V0_4,
-                signer,
-                payload,
-                std::time::SystemTime::from(Utc::now()),
-            ),
+            "voting/election/register" => {
+                bb.register_at(ElectionVersion::V0_4, signer, payload, SystemTime::now())
+            }
             other => panic!("the community sent {other}"),
         };
         Ok(match out {
@@ -184,4 +181,54 @@ async fn vti_evt_262_a_motion_is_a_non_binding_election_of_those_present() {
     let shown = &payload(&doc)["motions"][0];
     assert_eq!(shown["electionId"], json!(election_id), "{doc}");
     assert!(shown.get("status").is_none() && shown.get("result").is_none());
+}
+
+/// VTI-EVT-262: a motion is never opened at a meeting whose roster is `hidden` or
+/// `anonymous` — its `listed` roll would show those present to every party it lists — and the
+/// refusal leaves no motion and no election behind.
+#[tokio::test]
+async fn vti_evt_262_no_motion_on_a_roster_that_is_not_visible() {
+    let bx = Arc::new(InProcessBox {
+        bb: Mutex::new(BallotBox::new(BOX)),
+        refuse: AtomicBool::new(false),
+    });
+    let tv = community(bx).await;
+    let host = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = meeting(&tv, &host, "meeting", true).await;
+    let (status, doc) = call(
+        &tv,
+        &host,
+        &uri("meeting/quorum/set"),
+        json!({ "eventId": id, "quorumRule": { "of": "roster", "count": 1 } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let a = going(&tv, &alice, &id).await;
+    check_in(&tv, &host, &id, &a).await;
+    start_ago(&tv, &id, 5).await;
+    for roster in [
+        vtc_service::community_events::Roster::Hidden,
+        vtc_service::community_events::Roster::Anonymous,
+    ] {
+        let ks = &tv.state.events_ks;
+        let mut ev = vtc_service::community_events::get_event(ks, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        ev.roster = roster;
+        vtc_service::community_events::put_event(ks, &ev)
+            .await
+            .unwrap();
+        let body = json!({ "eventId": id, "title": "Adopt the budget", "template": template() });
+        let (_, doc) = call(&tv, &host, &uri("meeting/motions/open"), body).await;
+        assert_eq!(tt_error_code(&doc), MOTION_ERR_ELECTION_REFUSED, "{doc}");
+        assert_eq!(
+            doc.pointer("/payload/details/code").and_then(Value::as_str),
+            Some(vtc_service::community_events::attachments::ROSTER_NOT_LISTABLE),
+            "{doc}"
+        );
+    }
+    let (_, doc) = call(&tv, &host, &uri("meeting/show"), json!({ "eventId": id })).await;
+    assert_eq!(payload(&doc)["motions"], json!([]), "{doc}");
 }

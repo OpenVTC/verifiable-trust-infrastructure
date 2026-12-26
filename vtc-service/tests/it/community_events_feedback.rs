@@ -6,8 +6,9 @@
 //! error-code census names these tests).
 
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
+use vtc_service::clock;
 use vtc_service::community_events::{self as ce, feedback as fb};
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
@@ -182,14 +183,14 @@ async fn vti_evt_290_create_refusals() {
         "{doc}"
     );
     // VTI-EVT-293: at most 30 days after the end.
-    let late = (Utc::now() + Duration::days(40)).to_rfc3339();
+    let late = clock::rfc3339_offset(SystemTime::now() + clock::days(40));
     let doc = create(&tv, &host, &id, json!({ "closesAt": late })).await;
     assert_eq!(
         tt_error_code(&doc),
         FB_CREATE_ERR_CLOSES_AT_INVALID,
         "{doc}"
     );
-    let early = (Utc::now() - Duration::days(1)).to_rfc3339();
+    let early = clock::rfc3339_offset(SystemTime::now() - clock::days(1));
     let doc = create(&tv, &host, &id, json!({ "closesAt": early })).await;
     assert_eq!(
         tt_error_code(&doc),
@@ -407,7 +408,7 @@ async fn vti_evt_297_results_close_and_retention() {
 
     // VTI-EVT-298: past the retention period the answers go, the counts stay.
     let mut stored = fb::get(&tv.state.events_ks, &form).await.unwrap().unwrap();
-    stored.closed_at = Some(Utc::now() - Duration::days(400));
+    stored.closed_at = Some(SystemTime::now() - clock::days(400));
     fb::put(&tv.state.events_ks, &stored).await.unwrap();
     assert_eq!(fb::sweep(&tv.state, 90).await.unwrap(), 1);
     assert!(

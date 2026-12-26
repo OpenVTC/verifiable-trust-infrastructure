@@ -40,7 +40,7 @@ const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE: usize = 200;
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    vta_sdk::tt_time::now_rfc3339_offset()
 }
 
 fn view(row: PolicyModule) -> PolicyModuleView {

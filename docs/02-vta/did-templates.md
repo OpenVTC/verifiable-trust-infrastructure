@@ -589,8 +589,8 @@ Only `vta/did-templates/*/3.2` stores or returns one; 3.1 callers never see it.
 Built-ins: `vtc-key-roles`, `vtn-key-roles`, `vta-key-roles` and
 `persona-key-roles` (`vta_sdk::did_templates::KEY_ROLE_BUILTIN_NAMES`).
 `vta-key-roles` is also the layout of a VTA's own identity: setup mints it
-there at level 2, the default for a new VTA (`key_assurance_level = 1`
-opts out, see [non-interactive setup](non-interactive-setup.md)), adding the ML-KEM-1024
+there at level 2 when asked (`key_assurance_level = 2`; level 1 is the
+default, see [non-interactive setup](non-interactive-setup.md)), adding the ML-KEM-1024
 `messaging` key and the VTA's services, and `vta/dids/upgrade/1.3` raises a
 level-1 VTA to it.
 
@@ -625,14 +625,54 @@ The caller needs `sign-attestation` for the identity (Appendix C.2):
 
 - an `administrator` holds it by its role for the identities its act scope
   reaches — for the VTA's own identity only with unrestricted act scope;
-- an `application` entry holds it only by a grant qualified by one
-  identity's DID, written with `acl/grant/0.3` or `acl/update/0.3`
-  (`pnm acl create ... --role application --capabilities
-  sign,sign-attestation@did:webvh:...`). An unqualified grant is refused, and
+- an `initiator` or `application` entry holds it only by a grant qualified
+  by one identity's DID (VTI-ACL-111), written with `acl/grant/0.3` or
+  `acl/update/0.3`
+  (`pnm acl create ... --role application --attestation-grant
+  did:webvh:...`, repeatable; `pnm acl update <did> --attestation-grant ...`
+  makes the entry's grants exactly those, `--clear-attestation-grants` removes
+  them, and `pnm acl show` lists them). An unqualified grant is refused, and
   a grant does not make the identity reachable: the entry's act scope must
-  still reach it. A grant for the VTA's own identity is written only by an
-  administrator with unrestricted act scope, and counts only while that
-  writer still is one.
+  still reach it. A `reader`, `monitor` or `admin` entry cannot hold one, and
+  a change of role between `initiator` and `application` keeps it.
+
+A grant is bounded by its **writer**, the entry that wrote it (VTI-ACL-112):
+only an administrator holding `sign-attestation` for the identity writes one —
+for the VTA's own identity, an administrator with unrestricted act scope. That
+is stricter than Appendix C.2, which asks only that the writer hold the
+capability: an `initiator` entry may create entries and may hold a grant, and
+this VTA does not let it pass its own seal on to an entry of its making. And
+every use checks again that the writing entry is live and still holds it. The
+writer is followed through its rotation (`acl/swap-key`, including a claim
+rotation). A grant written by the successor of a withdrawn hand-off rollover
+is settled as unbound when the VTA boots (`acl.attestation_grant.unbound`) and
+must be stated anew. Once the
+writing entry expires or is removed, the grant is never honoured again, even
+if the same DID is enrolled anew, until an administrator holding the
+capability states it anew. A write that states a grant the entry already
+carries keeps it unchanged, so restoring one takes two writes: `pnm acl update
+<did> --remove-attestation-grant <identity>`, then `pnm acl update <did>
+--attestation-grant <identity>`; an update stating a grant that is not honoured
+unchanged is refused with those commands. `pnm acl get` marks a grant with no
+writing entry `NOT HONOURED` (`ext["org.openvtc.unbound-attestation-grants"]`);
+a grant whose writer lapsed later shows only when it is used. Another administrator writing the grantee's entry
+(a relabel, a change of role) must itself hold `sign-attestation` for every
+identity its grants name, unless the write only removes grants; removing or
+revoking the entry is never refused. A grant written offline, with no stored
+writer, is never honoured. Grants stored before writers were recorded as
+entries are bound to their writer once at boot, and only when the entry stored
+under the writer's DID is live and predates the grant; any other is logged
+(`security_alert`), audited as `acl.attestation_grant.unbound`, and must be
+stated anew.
+
+A caller that reaches its VTA over a signed Trust Task link of its own
+rather than a `VtaClient` session (a VTC's service process) builds the request
+with `vta_sdk::dids_attest::attest_payload` and holds the answer to
+`vta_sdk::dids_attest::verify_attest_reply` before publishing it: the kind and
+identity echoed, the document unchanged but for `proof`, every proof made by a
+method the identity's DID document lists under `assertionMethod`, and the set
+verified whole (VTI-KEY-222). Only the `VerifiedAttestation` it returns is
+published.
 
 At level 2 or 3, `vta/credentials/issue` and provisioning sign the VTA's
 own credentials through this door too (`provision-integration.md`,

@@ -32,6 +32,7 @@
 //! `204` and opens nothing.
 
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use serde_json::Value;
 use trust_tasks_rs::{ErrorPayload, Payload, RejectReason, TrustTask};
@@ -88,9 +89,7 @@ pub(super) async fn handle_subscribe(
 
     let mut window = super::freshness_policy();
     window.max_age = Some(MAX_SUBSCRIBE_AGE);
-    if let Err(reason) =
-        doc.validate_freshness(std::time::SystemTime::from(chrono::Utc::now()), &window)
-    {
+    if let Err(reason) = doc.validate_freshness(SystemTime::now(), &window) {
         return reject_with(&doc, reason);
     }
 
@@ -149,9 +148,7 @@ pub(super) async fn handle_subscribe(
         &requested,
         resume_token,
         parent_thread,
-        doc.expires_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+        doc.expires_at.as_ref().map(|t| t.system_time()),
     )
     .await
     {

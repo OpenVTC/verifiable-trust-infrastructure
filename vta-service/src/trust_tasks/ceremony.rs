@@ -47,7 +47,9 @@ use crate::auth::AuthClaims;
 pub(crate) fn is_ceremony_task(type_uri: &str) -> bool {
     use vta_sdk::trust_tasks as t;
     type_uri == t::TASK_TASK_CONSENT_DECISION_0_2
+        || type_uri == t::TASK_TASK_CONSENT_DECISION_0_3
         || type_uri == t::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7
+        || type_uri == t::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8
 }
 
 /// Could `sender_did` conceivably be an approver for a ceremony of this type?
@@ -86,7 +88,9 @@ pub(crate) async fn may_attempt_ceremony(
     type_uri: &str,
     sender_did: &str,
 ) -> bool {
-    if type_uri != vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2 {
+    if type_uri != vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2
+        && type_uri != vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_3
+    {
         return true;
     }
     // Row-first, via the one resolver the whole ceremony shares. Reading
@@ -178,6 +182,8 @@ mod tests {
         use vta_sdk::trust_tasks as t;
         assert!(is_ceremony_task(t::TASK_TASK_CONSENT_DECISION_0_2));
         assert!(is_ceremony_task(t::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7));
+        assert!(is_ceremony_task(t::TASK_TASK_CONSENT_DECISION_0_3));
+        assert!(is_ceremony_task(t::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8));
 
         // The operations a ceremony authorizes are emphatically not ceremonies.
         assert!(!is_ceremony_task(t::TASK_ACL_GRANT_0_3));

@@ -12,7 +12,6 @@
 //! permissive so managers and initiators can preview what a create flow
 //! will produce.
 
-use chrono::Utc;
 use serde_json::Value;
 use tracing::info;
 
@@ -236,7 +235,7 @@ fn ambient_vars(config: &crate::config::AppConfig) -> TemplateVars {
     if let Some(vta_url) = config.public_url.as_deref() {
         vars.insert_string("VTA_URL", vta_url);
     }
-    vars.insert_string("NOW", Utc::now().to_rfc3339());
+    vars.insert_string("NOW", vta_sdk::tt_time::now_rfc3339_offset());
     vars
 }
 

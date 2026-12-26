@@ -6,7 +6,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use chrono::{Duration as Span, Utc};
 use serde_json::{Value, json};
 use trust_tasks_rs::{TrustTask, TypeUri};
 use vta_sdk::trust_tasks as uris;
@@ -56,8 +55,8 @@ fn code(out: &TrustTaskOutcome) -> String {
         .to_string()
 }
 
-fn stamp(t: chrono::DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: std::time::SystemTime) -> String {
+    crate::clock::rfc3339_secs(t)
 }
 
 /// The event as the host shows it to the invitee (`VtaEventInviteeView`).
@@ -138,7 +137,7 @@ async fn start_host(behaviour: Behaviour) -> Host {
                         "issuer": host_did,
                         "recipient": got["issuer"],
                         "threadId": got["id"],
-                        "issuedAt": stamp(Utc::now()),
+                        "issuedAt": stamp(crate::clock::now()),
                         "payload": { "code": code, "message": "the host says no" },
                     })
                 };
@@ -148,7 +147,7 @@ async fn start_host(behaviour: Behaviour) -> Host {
                     }
                     json!({ "event": view(event_id, &host_did) })
                 } else if ty == uris::TASK_VTA_EVENTS_INVITEE_REGISTER_0_1 {
-                    let now = stamp(Utc::now());
+                    let now = stamp(crate::clock::now());
                     json!({
                         "registration": {
                             "registrationId": "reg_SupperClubGuest01",
@@ -182,7 +181,7 @@ async fn start_host(behaviour: Behaviour) -> Host {
                     "issuer": host_did,
                     "recipient": got["issuer"],
                     "threadId": got["id"],
-                    "issuedAt": stamp(Utc::now()),
+                    "issuedAt": stamp(crate::clock::now()),
                     "payload": answer,
                 }))
                 .unwrap();
@@ -255,7 +254,7 @@ async fn hold(
     revision: u64,
     withdrawn: bool,
 ) {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let notification = json!({
         "notificationId": format!("ntf_{event_id}"),
         "revision": revision,
@@ -268,7 +267,7 @@ async fn hold(
         "audience": invitee,
         "status": if withdrawn { "withdrawn" } else { "available" },
         "relayable": false,
-        "validUntil": stamp(now + Span::days(30)),
+        "validUntil": stamp(now + crate::clock::days(30)),
     });
     let rec = HeldRecord {
         record_id: format!("rec_{event_id}_{revision}"),
@@ -282,9 +281,9 @@ async fn hold(
         kind: "event".into(),
         held_by: host.into(),
         withdrawn,
-        valid_until: Some(now + Span::days(30)),
+        valid_until: Some(now + crate::clock::days(30)),
         state: HeldState::Active,
-        received_at: now - Span::minutes(i64::try_from(revision).unwrap()),
+        received_at: (now - std::time::Duration::from_mins(revision)),
         dismissed_at: None,
         lapsed_at: None,
         document: json!({}),
@@ -298,7 +297,7 @@ async fn hold(
 
 /// A community's `event` notification, which is not a person's invitation.
 async fn hold_community_event(state: &AppState, invitee: &str) {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let rec = HeldRecord {
         record_id: "rec_community".into(),
         context_id: CTX.into(),

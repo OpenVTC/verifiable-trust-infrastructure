@@ -26,9 +26,10 @@
 //! resource grants under it (`acl::ops::commit_grant`), so a grant written here is
 //! never lost to a racing role change.
 
+use crate::clock;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Duration, Utc};
 use tracing::info;
 use vti_common::error::AppError;
 
@@ -55,6 +56,21 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every kind of appointment.
+    pub const ALL: [Kind; 5] = [
+        Kind::GroupManager,
+        Kind::BoardFacilitator,
+        Kind::EventHost,
+        Kind::MeetingChair,
+        Kind::MeetingSecretary,
+    ];
+
+    /// The kind of appointment `g` is, if it is one.
+    #[must_use]
+    pub fn kind_of(g: &ResourceGrant) -> Option<Kind> {
+        Self::ALL.into_iter().find(|k| k.of(g).is_some())
+    }
+
     /// The capability the grant carries.
     #[must_use]
     pub fn capability(self) -> Capability {
@@ -132,7 +148,7 @@ pub struct Held {
 /// unqualified: that is no appointment).
 #[must_use]
 pub fn appointed(entry: &VtcAclEntry, kind: Kind, id: &str) -> bool {
-    let now = Utc::now();
+    let now = SystemTime::now();
     entry
         .resource_grants
         .iter()
@@ -163,7 +179,9 @@ pub async fn appoint(
         "capability": kind.capability().as_str(),
         "resource": kind.qualifier(id).to_string(),
         "delegatedBy": granter,
-        "grantedAt": Utc::now(),
+        // The appointer by entry, so its departure finds this (VTI-ACL-074).
+        "delegatorEntry": crate::acl::departure::entry_id_of(&state.acl_ks, granter).await?,
+        "grantedAt": crate::clock::rfc3339(SystemTime::now()),
         "reason": reason,
         "subjectWasMember": true,
         "granterWasMember": crate::member_portal::active::active_member(state, granter)
@@ -245,9 +263,9 @@ pub struct Appointment {
     pub subject: String,
     /// The granter's DID.
     pub granter: String,
-    pub granted_at: DateTime<Utc>,
+    pub granted_at: SystemTime,
     /// When it is withdrawn unless re-affirmed, while it is under review.
-    pub review_deadline: Option<DateTime<Utc>>,
+    pub review_deadline: Option<SystemTime>,
 }
 
 /// Every live appointment of `kind` to `id`, oldest first.
@@ -255,7 +273,7 @@ pub struct Appointment {
 /// # Errors
 /// A store failure.
 pub async fn holders(state: &AppState, kind: Kind, id: &str) -> Result<Vec<Appointment>, AppError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut out = Vec::new();
     for entry in crate::acl::list_acl_entries(&state.acl_ks).await? {
         for g in &entry.resource_grants {
@@ -318,12 +336,21 @@ async fn stands_behind(
         .is_some_and(|e| e.can(kind.covered_by(), Some(&q))))
 }
 
+/// Whether `granter`'s entry has departed — gone, or past its expiry — so
+/// that what it appointed is the departure's to transfer or suspend
+/// (VTI-VTC-055), not a review's.
+async fn appointer_departed(state: &AppState, granter: &str) -> Result<bool, AppError> {
+    Ok(get_acl_entry(&state.acl_ks, granter)
+        .await?
+        .is_none_or(|e| e.is_expired(crate::auth::session::now_epoch())))
+}
+
 /// What one [`sweep`] pass found: the appointments withdrawn, and those newly put to
 /// review, by granter, with the review's deadline.
 pub struct Swept {
     pub withdrawn: Vec<Held>,
     pub raised: BTreeMap<String, Vec<Held>>,
-    pub deadline: DateTime<Utc>,
+    pub deadline: SystemTime,
 }
 
 /// One pass over every appointment of `kind`: a granter who departed or no longer covers
@@ -337,8 +364,8 @@ pub async fn sweep(state: &AppState, kind: Kind) -> Result<Swept, AppError> {
     let lifetime = crate::admin_actions::setting(state, crate::config_store::ACTION_LIFETIME)
         .await
         .unwrap_or(7 * 24 * 3600);
-    let now = Utc::now();
-    let deadline = now + Duration::seconds(lifetime.min(i64::MAX as u64) as i64);
+    let now = SystemTime::now();
+    let deadline = now + clock::seconds(lifetime.min(i64::MAX as u64) as i64);
     let mut raised: BTreeMap<String, Vec<Held>> = BTreeMap::new();
     let mut withdrawn = Vec::new();
     let _guard = crate::git_ns::store::write_lock().await;
@@ -350,6 +377,16 @@ pub async fn sweep(state: &AppState, kind: Kind) -> Result<Swept, AppError> {
         for g in &listed.resource_grants {
             let Some(id) = kind.of(g) else { continue };
             if g.delegated_by == listed.did {
+                continue;
+            }
+            // A suspended appointment is its departed appointer's dependant,
+            // withdrawn at its own deadline unless re-established
+            // (VTI-VTC-055, VTI-ACL-078); and one whose recorded appointer has
+            // departed is the departure's to suspend, not a review's.
+            if g.suspension.is_some()
+                || (g.delegator_entry.is_some()
+                    && appointer_departed(state, &g.delegated_by).await?)
+            {
                 continue;
             }
             let k = (g.delegated_by.clone(), id.to_string());
@@ -375,6 +412,10 @@ pub async fn sweep(state: &AppState, kind: Kind) -> Result<Swept, AppError> {
                     };
                     // A grant the granter made to themselves has no granter to
                     // depart; one made since the read is the next pass's.
+                    if g.suspension.is_some() {
+                        kept.push(g);
+                        continue;
+                    }
                     let Some(&behind) = (g.delegated_by != entry.did)
                         .then(|| behind_by.get(&(g.delegated_by.clone(), id.clone())))
                         .flatten()
@@ -467,7 +508,8 @@ pub async fn reaffirm(
             Ok(Some(match decider {
                 Some(d) => {
                     g.delegated_by = d.did.clone();
-                    g.granted_at = Utc::now();
+                    g.delegator_entry = d.lineage.entry_id.clone();
+                    g.granted_at = SystemTime::now();
                     g.review = None;
                     true
                 }

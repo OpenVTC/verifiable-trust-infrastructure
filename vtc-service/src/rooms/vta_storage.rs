@@ -335,14 +335,13 @@ impl AccountPresigner {
                     self.account, self.bucket
                 )));
             }
-            let expires_at = chrono::DateTime::parse_from_rfc3339(&r.expires_at)
-                .map(|t| t.with_timezone(&chrono::Utc))
+            let expires_at = affinidi_time::parse_rfc3339(&r.expires_at)
                 .map_err(|_| unavailable("a presigned request has no readable expiry".into()))?;
             out.push(PresignedRequest {
                 method: r.method.clone(),
                 url: r.url.clone(),
                 headers: r.headers.clone(),
-                expires_at: std::time::SystemTime::from(expires_at),
+                expires_at,
             });
         }
         Ok(out)

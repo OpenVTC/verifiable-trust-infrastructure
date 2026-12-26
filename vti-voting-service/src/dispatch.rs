@@ -713,11 +713,13 @@ async fn run(
         Task::Cast | Task::CastEncrypted => {
             match check_cast(state, task, &doc.payload, now).await {
                 Ok(v) => v,
-                Err(f) => return refuse_failure(&doc, type_uri, f),
+                Err(f) => return refuse_failure(&doc, type_uri, task, None, f),
             }
         }
         _ => None,
     };
+    // Kept for the refusal log; the signer itself moves into the ballot box's thread.
+    let logged_signer = signer.clone();
 
     // The ballot box is synchronous, and journals what it accepts before it answers: hold the
     // election's lock for the call, on a blocking thread so a journal write never stalls the
@@ -740,7 +742,7 @@ async fn run(
                 |bb| bb.register_at(version, signer_did, p, now),
             );
         }
-        let shard: Shard = boxes.for_task(&community, &election_id);
+        let shard: Shard = boxes.for_task(&community, &election_id)?;
         let Ok(mut bb) = shard.lock() else {
             return Err(box_unavailable());
         };
@@ -793,15 +795,22 @@ async fn run(
                 ),
             }
         }
-        Err(f) => refuse_failure(&doc, type_uri, f),
+        Err(f) => refuse_failure(&doc, type_uri, task, logged_signer.as_deref(), f),
     }
 }
 
 /// Answer a refusal the ballot box reported, under the task's own code where it is not
 /// standard — the extended code's slug read off the request's Type URI.
+///
+/// Logged with the community and election the request named, so an operator can tell which
+/// election a refusal is about, and with the proven signer — except for a cast, whose signer is
+/// the voter's one-time key: logging it beside the time would help link a ballot to whoever sent
+/// it (VTI-VOT-004). The named values come from the request, so they are logged escaped.
 fn refuse_failure(
     doc: &TrustTask<Value>,
     type_uri: &str,
+    task: Task,
+    signer: Option<&str>,
     Failure {
         local,
         standard: is_standard,
@@ -818,7 +827,20 @@ fn refuse_failure(
         TrustTaskCode::new_extended(slug, local)
             .unwrap_or(TrustTaskCode::Standard(StandardCode::TaskFailed))
     };
-    tracing::info!(task = slug, code = %code, %reason, "refused");
+    let (community, election_id) = named_election(task, &doc.payload);
+    let caller = match task {
+        Task::Cast | Task::CastEncrypted => None,
+        _ => signer,
+    };
+    tracing::info!(
+        task = slug,
+        code = %code,
+        %reason,
+        community = ?community,
+        election = ?election_id,
+        caller = ?caller,
+        "refused"
+    );
     reject_with_code(doc, code, reason, None)
 }
 
@@ -839,7 +861,7 @@ async fn check_cast(
     now: std::time::SystemTime,
 ) -> Result<Option<VerifiedCast>, Failure> {
     let (community, election_id) = named_election(task, payload);
-    let shard = state.ballot_boxes.for_task(community, election_id);
+    let shard = state.ballot_boxes.for_task(community, election_id)?;
     let payload = payload.clone();
     // On a blocking thread: running the election's clock may journal an entry.
     let check = tokio::task::spawn_blocking(move || {
@@ -897,9 +919,25 @@ fn registration_refused(
 mod tests {
     use super::*;
 
+    /// The `voting/*` versions pinned for `vti_voting` to be built against and not served yet.
+    /// Remove an entry when its version is routed.
+    const PINNED_NOT_SERVED: [&str; 11] = [
+        uri!(ballot::cast::v0_2),
+        uri!(board::consistency::v0_2),
+        uri!(board::head::v0_2),
+        uri!(board::read::v0_3),
+        uri!(election::close::v0_2),
+        uri!(election::register::v0_5),
+        uri!(election::show::v0_5),
+        uri!(election::ticket_count::v0_1),
+        uri!(result::show::v0_2),
+        uri!(trustees::decrypt::v0_2),
+        uri!(trustees::status::v0_2),
+    ];
+
     /// Every served Type URI is a version VTI pins (so its policy comes from its own
     /// specification, never "nothing to check"), and every pinned `voting/*` version is served
-    /// here — the routing table and the pin cannot drift apart.
+    /// here or named in [`PINNED_NOT_SERVED`] — the routing table and the pin cannot drift apart.
     #[test]
     fn the_served_versions_are_exactly_the_pinned_voting_versions() {
         for uri in served_uris() {
@@ -913,7 +951,9 @@ mod tests {
             .filter(|u| !u.ends_with("#response"))
             .collect();
         let routed: std::collections::BTreeSet<&str> = served_uris().collect();
-        assert_eq!(pinned, routed);
+        assert!(PINNED_NOT_SERVED.iter().all(|uri| !routed.contains(uri)));
+        let known = routed.into_iter().chain(PINNED_NOT_SERVED).collect();
+        assert_eq!(pinned, known);
     }
 
     #[test]

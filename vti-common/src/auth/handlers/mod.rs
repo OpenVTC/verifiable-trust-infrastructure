@@ -14,6 +14,7 @@ pub mod authenticate;
 pub mod challenge;
 pub mod mint;
 pub mod refresh;
+pub(crate) mod stateless;
 pub mod store;
 
 pub use authenticate::{handle_authenticate, handle_authenticate_with_aal};

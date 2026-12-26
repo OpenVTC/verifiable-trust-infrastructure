@@ -151,6 +151,8 @@ pub const RELAYS_ONWARD: &[&str] = &[
     trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
     trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
     trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+    trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5,
+    trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
     trust_tasks::TASK_WEBVH_DIDS_REGISTER_WITH_SERVER_1_0,
     // Agent names live on the hosting server, so every verb is a round trip —
     // including the two reads.
@@ -182,6 +184,9 @@ pub const RELAYS_ONWARD: &[&str] = &[
     // for a later one).
     trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_1,
     trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2,
+    // Retirement signs a final list, delivers it to up to eight hosts, and signs and
+    // publishes the identifier's deactivation.
+    trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1,
     // And renewal.
     trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
     trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_3,

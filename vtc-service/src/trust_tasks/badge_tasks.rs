@@ -13,10 +13,11 @@
 //! (`BadgeChanged`), never a note or a picture (VTI-BDG-091).
 
 use super::routing::{Routes, on};
+use crate::clock;
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use base64::Engine as _;
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use trust_tasks_rs::{Payload, RejectReason, TrustTask};
 use vtc_audit::BadgeChangedData;
@@ -380,7 +381,7 @@ fn holder_refusal(
     group_did: Option<String>,
 ) -> TrustTaskOutcome {
     match e {
-        HolderError::Unavailable(why) => match group_did {
+        HolderError::Unavailable(why) | HolderError::NoAnswer(why) => match group_did {
             Some(d) => declared_with(doc, unavailable, why, json!({ "groupDid": d })),
             None => declared(doc, unavailable, why),
         },
@@ -663,8 +664,8 @@ async fn my_badge(
     let mut out = json!({
         "badge": view.badge_wire(state, badge).await?,
         "count": h.count,
-        "since": h.since,
-        "latestAt": h.latest_at,
+        "since": crate::clock::rfc3339(h.since),
+        "latestAt": crate::clock::rfc3339(h.latest_at),
         "pinned": prefs.is_pinned(&badge.badge_id),
         "hidden": prefs.is_hidden(&badge.badge_id),
         "position": position,
@@ -676,7 +677,7 @@ async fn my_badge(
         && let Some(m) = groups::membership(state.directory.ks(), g, e).await?
         && let Some(until) = m.credential_valid_until
     {
-        out["credentialValidUntil"] = json!(until);
+        out["credentialValidUntil"] = json!(crate::clock::rfc3339(until));
     }
     Ok(out)
 }
@@ -826,7 +827,7 @@ async fn handle_settings_update(
     if before.credential_valid_days != next.credential_valid_days {
         fields.push("credentialValidDays".to_string());
     }
-    next.updated_at = Some(Utc::now());
+    next.updated_at = Some(SystemTime::now());
     let mut data = changed("-", "settingsChanged");
     data.fields = fields;
     if let Err(e) = audit(state, &who.did, data).await {
@@ -875,8 +876,8 @@ async fn kudos_maker(
         ));
     }
     if let Some(m) = crate::member_portal::active::active_member(state, &who.did).await?
-        && m.member.joined_at + Duration::days(i64::from(settings.limits.min_tenure_days()))
-            > Utc::now()
+        && m.member.joined_at + clock::days(i64::from(settings.limits.min_tenure_days()))
+            > SystemTime::now()
     {
         return Ok(Err(
             "you have not been a member long enough to make a kudos badge",
@@ -897,7 +898,7 @@ async fn uploaded_image(
     let Some(sha) = payload.get("image").and_then(images::sha_of) else {
         return Ok(None);
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let ks = &state.badge_images_ks;
     let mut owners = Vec::new();
     if let Some(e) = &who.entry_id {
@@ -959,7 +960,7 @@ async fn create_group(
             return Err(Box::new(move |doc| failure_refusal(doc, f, &u, &r)));
         }
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let (authority, authority_credential) = match minted.authority {
         Some((a, c)) => (Some(a), Some(c)),
         None => (None, None),
@@ -1071,7 +1072,7 @@ async fn handle_create(
                 Ok(Err(why)) => return declared(&doc, CREATE_ERR_KIND_NOT_PERMITTED, why),
                 Err(e) => return app_error_to_reject(&doc, &e),
             }
-            let month_ago = Utc::now() - Duration::days(30);
+            let month_ago = SystemTime::now() - clock::days(30);
             let made = match badges::all_badges(&state.badges_ks).await {
                 Ok(b) => b
                     .iter()
@@ -1191,7 +1192,7 @@ async fn handle_create(
             Err(e) => return app_error_to_reject(&doc, &e),
         }
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let entry_id = match own_entry(state, &who).await {
         Ok(e) => e,
         Err(e) => return app_error_to_reject(&doc, &e),
@@ -1251,12 +1252,17 @@ async fn handle_create(
     let mut data = changed(&badge.badge_id, "created");
     data.group_id = badge.group_id.clone();
     if let Err(e) = audit(state, &who.did, data).await {
+        identity::abandon_authority(state, group.as_ref().and_then(|g| g.authority.as_ref())).await;
         return app_error_to_reject(&doc, &e);
     }
     if let Some(g) = &group
         && let Err(e) = groups::put(state.directory.ks(), g).await
     {
+        identity::abandon_authority(state, g.authority.as_ref()).await;
         return app_error_to_reject(&doc, &e);
+    }
+    if let Some(g) = &group {
+        identity::confirm_authority(state, g.authority.as_ref()).await;
     }
     if let Err(e) = badges::put_badge(&state.badges_ks, &badge).await {
         return app_error_to_reject(&doc, &e);
@@ -1422,7 +1428,7 @@ async fn handle_update(
         }
         fields.push("holdersVisibleTo".to_string());
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     badge.updated_at = now;
     let mut data = changed(&badge.badge_id, "updated");
     data.fields = fields;
@@ -1516,7 +1522,7 @@ async fn handle_retire(
     {
         return r;
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut data = changed(&badge.badge_id, "retired");
     data.group_id = badge.group_id.clone();
     if let Err(e) = audit(state, &view.who.did, data).await {
@@ -1662,15 +1668,18 @@ async fn handle_promote(
         Ok(g) => g,
         Err(refuse) => return refuse(&doc),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut data = changed(&badge.badge_id, "promoted");
     data.group_id = Some(group.group_id.clone());
     if let Err(e) = audit(state, &view.who.did, data).await {
+        identity::abandon_authority(state, group.authority.as_ref()).await;
         return app_error_to_reject(&doc, &e);
     }
     if let Err(e) = groups::put(state.directory.ks(), &group).await {
+        identity::abandon_authority(state, group.authority.as_ref()).await;
         return app_error_to_reject(&doc, &e);
     }
+    identity::confirm_authority(state, group.authority.as_ref()).await;
     badge.kind = BadgeKind::Community;
     badge.group_id = Some(group.group_id.clone());
     badge.requestable = requestable;
@@ -1705,7 +1714,7 @@ async fn handle_promote(
             expires_at: settings
                 .limits
                 .offer_expires_after_days
-                .map(|d| now + Duration::days(i64::from(d))),
+                .map(|d| now + clock::days(i64::from(d))),
             credential_id: None,
             revoke_reason: None,
             shared: None,
@@ -1983,7 +1992,7 @@ async fn handle_images_upload(
             Err(e) => return app_error_to_reject(&doc, &e),
         }
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let (image, expires_at) =
         match images::store(&state.badge_images_ks, &owner, &encoded, now).await {
             Ok(x) => x,
@@ -2004,7 +2013,10 @@ async fn handle_images_upload(
     if let Err(e) = audit(state, &who.did, data).await {
         return app_error_to_reject(&doc, &e);
     }
-    success_response(&doc, json!({ "image": image, "expiresAt": expires_at }))
+    success_response(
+        &doc,
+        json!({ "image": image, "expiresAt": crate::clock::rfc3339(expires_at) }),
+    )
 }
 
 /// `images/get/0.1`.
@@ -2192,7 +2204,7 @@ async fn handle_offer(
         Ok(v) => v,
         Err(e) => return app_error_to_reject(&doc, &e),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let _guard = badges::WRITE_LOCK.lock().await;
     let existing = match badges::awards_of_badge(&state.badges_ks, &badge.badge_id).await {
         Ok(a) => a,
@@ -2246,7 +2258,7 @@ async fn handle_offer(
             expires_at: settings
                 .limits
                 .offer_expires_after_days
-                .map(|d| now + Duration::days(i64::from(d))),
+                .map(|d| now + clock::days(i64::from(d))),
             credential_id: None,
             revoke_reason: None,
             shared: None,
@@ -2352,7 +2364,7 @@ async fn handle_withdraw(
         );
     }
     award.state = AwardState::Withdrawn;
-    award.decided_at = Some(Utc::now());
+    award.decided_at = Some(SystemTime::now());
     if let Err(e) = audit(state, &view.who.did, award_changed(&award, "withdrawn")).await {
         return app_error_to_reject(&doc, &e);
     }
@@ -2484,7 +2496,7 @@ async fn handle_revoke(
         }
         let mut award = award;
         award.state = AwardState::Revoked;
-        award.decided_at = Some(Utc::now());
+        award.decided_at = Some(SystemTime::now());
         award.revoke_reason = reason_of(&doc);
         // A taken-back award is shown outside no longer (`share` item 9).
         if let Err(e) = badges::share::forget(&state.badges_ks, &mut award).await {
@@ -2778,12 +2790,10 @@ async fn handle_claims_create(
             json!({ "reason": "retired" }),
         );
     }
-    let now = Utc::now();
-    let valid_until = str_of(&p, "validUntil")
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.with_timezone(&Utc));
+    let now = SystemTime::now();
+    let valid_until = str_of(&p, "validUntil").and_then(|t| affinidi_time::parse_rfc3339(t).ok());
     let Some(valid_until) =
-        valid_until.filter(|t| *t > now && *t <= now + Duration::days(badges::claims::MAX_DAYS))
+        valid_until.filter(|t| *t > now && *t <= now + clock::days(badges::claims::MAX_DAYS))
     else {
         return declared(
             &doc,
@@ -2974,7 +2984,7 @@ async fn handle_claims_redeem(
         );
     }
     // Item 5: the claim is counted before anything is issued.
-    let now = Utc::now();
+    let now = SystemTime::now();
     let rec = match badges::claims::reserve(&state.badges_ks, &code, &entry_id, now).await {
         Ok(Ok(r)) => r,
         Ok(Err(badges::claims::Refusal::CodeInvalid)) => return invalid(),
@@ -3174,10 +3184,25 @@ async fn handle_holders_list(
         }
         Err(e) => return app_error_to_reject(&doc, &e),
     }
-    let holders = match badges::shown_holders(&state.badges_ks, &badge.badge_id).await {
+    let shown = match badges::shown_holders(&state.badges_ks, &badge.badge_id).await {
         Ok(h) => h,
         Err(e) => return app_error_to_reject(&doc, &e),
     };
+    let viewer = match crate::directory::read::viewer(state, &view.who.did).await {
+        Ok(v) => v,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    // VTI-BDG-033, 031: only holders whose own badge visibility admits this viewer, and whose
+    // card the directory shows them (VTI-DIR-020, 021) — the caller always sees their own — and
+    // the total is stated over those alone, so it says nothing of the holders left out.
+    let mut holders = Vec::with_capacity(shown.len());
+    for (entry_id, h) in shown {
+        match holder_visible_to(state, &view, &viewer, &entry_id).await {
+            Ok(true) => holders.push((entry_id, h)),
+            Ok(false) => {}
+            Err(e) => return app_error_to_reject(&doc, &e),
+        }
+    }
     let binding = format!("badges/holders/list|{}|{}", view.who.did, badge.badge_id);
     let key = match super::offset_cursor::key(state).await {
         Ok(k) => k,
@@ -3195,17 +3220,13 @@ async fn handle_holders_list(
     };
     let total = holders.len();
     let (items, next) = page(&holders, offset, limit_of(&p), &key, &binding);
-    let viewer = match crate::directory::read::viewer(state, &view.who.did).await {
-        Ok(v) => v,
-        Err(e) => return app_error_to_reject(&doc, &e),
-    };
     let mut out = Vec::with_capacity(items.len());
     for (entry_id, h) in &items {
         let mut item = json!({
             "entryId": entry_id,
             "count": h.count,
-            "since": h.since,
-            "latestAt": h.latest_at,
+            "since": crate::clock::rfc3339(h.since),
+            "latestAt": crate::clock::rfc3339(h.latest_at),
         });
         if let Some(f) = projected_fields(state, &viewer, entry_id).await {
             item["fields"] = f;
@@ -3217,6 +3238,30 @@ async fn handle_holders_list(
         body["nextCursor"] = json!(n);
     }
     success_response(&doc, body)
+}
+
+/// Whether `viewer` may see that the member of directory entry `entry_id` holds a badge
+/// (VTI-BDG-031): their own entry always; anyone else only where the directory shows them the
+/// member's card (VTI-DIR-020, 021) and the member's badge visibility admits active members —
+/// the same test `wall/show` applies to the member's whole wall.
+async fn holder_visible_to(
+    state: &AppState,
+    view: &View,
+    viewer: &crate::directory::project::Viewer,
+    entry_id: &str,
+) -> Result<bool, AppError> {
+    if view.entry_id.as_deref() == Some(entry_id) {
+        return Ok(true);
+    }
+    if badges::prefs(&state.badges_ks, entry_id).await?.visibility != "members" {
+        return Ok(false);
+    }
+    use crate::directory::read::{ShowBy, ShowError, show};
+    match show(state, viewer, &ShowBy::Entry(entry_id.to_string())).await {
+        Ok(_) => Ok(true),
+        Err(ShowError::Internal(e)) => Err(e),
+        Err(ShowError::NotFound | ShowError::PermissionDenied) => Ok(false),
+    }
 }
 
 /// `wall/show/0.1` (VTI-BDG-031).
@@ -3298,8 +3343,8 @@ async fn handle_wall_show(
         entries.push(json!({
             "badge": wire,
             "count": h.count,
-            "since": h.since,
-            "latestAt": h.latest_at,
+            "since": crate::clock::rfc3339(h.since),
+            "latestAt": crate::clock::rfc3339(h.latest_at),
             "pinned": prefs.is_pinned(&id),
         }));
     }
@@ -3458,7 +3503,7 @@ async fn handle_accept(
         if !badge.is_active() || (badge.is_community() && group.is_none()) {
             let mut a = award;
             a.state = AwardState::Withdrawn;
-            a.decided_at = Some(Utc::now());
+            a.decided_at = Some(SystemTime::now());
             let _ = badges::put_award(&state.badges_ks, &a).await;
             return declared(
                 &doc,
@@ -3468,7 +3513,7 @@ async fn handle_accept(
         }
         (award, badge, group)
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut accepted = award.clone();
     accepted.state = AwardState::Accepted;
     accepted.decided_at = Some(now);
@@ -3616,7 +3661,7 @@ async fn handle_decline(
         );
     }
     award.state = AwardState::Declined;
-    award.decided_at = Some(Utc::now());
+    award.decided_at = Some(SystemTime::now());
     if let Err(e) = audit(state, &view.who.did, award_changed(&award, "declined")).await {
         return app_error_to_reject(&doc, &e);
     }
@@ -3835,20 +3880,20 @@ async fn handle_kudos_give(
     match crate::member_portal::active::active_member(state, &view.who.did).await {
         Ok(Some(m)) => {
             let from =
-                m.member.joined_at + Duration::days(i64::from(settings.limits.min_tenure_days()));
-            if from > Utc::now() {
+                m.member.joined_at + clock::days(i64::from(settings.limits.min_tenure_days()));
+            if from > SystemTime::now() {
                 return declared_with(
                     &doc,
                     KUDOS_ERR_NOT_ELIGIBLE,
                     "You have not been a member long enough to give kudos.",
-                    json!({ "eligibleFrom": from }),
+                    json!({ "eligibleFrom": clock::rfc3339(from) }),
                 );
             }
         }
         Ok(None) => return denied(&doc, "only an active member gives kudos"),
         Err(e) => return app_error_to_reject(&doc, &e),
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let _guard = badges::WRITE_LOCK.lock().await;
     // Limits: every giving counts, whatever its later state.
     let given = match badges::awards_given_by(&state.badges_ks, &entry_id).await {
@@ -3865,31 +3910,31 @@ async fn handle_kudos_give(
     };
     let today = given
         .iter()
-        .filter(|a| kudos_ids.contains(&a.badge_id) && a.offered_at > now - Duration::days(1))
+        .filter(|a| kudos_ids.contains(&a.badge_id) && a.offered_at > (now - clock::days(1)))
         .count();
     if today >= settings.limits.kudos_per_giver_per_day() as usize {
         let until = given
             .iter()
             .map(|a| a.offered_at)
             .min()
-            .map(|t| t + Duration::days(1));
+            .map(|t| t + clock::days(1));
         return declared_with(
             &doc,
             KUDOS_ERR_LIMIT_REACHED,
             "You have given as many kudos today as this community allows.",
-            json!({ "limit": "kudosPerGiverPerDay", "until": until }),
+            json!({ "limit": "kudosPerGiverPerDay", "until": until.map(clock::rfc3339) }),
         );
     }
     let window = match settings.limits.same_giver_same_member() {
-        "day" => Some(Duration::days(1)),
-        "week" => Some(Duration::days(7)),
+        "day" => Some(clock::days(1)),
+        "week" => Some(clock::days(7)),
         _ => None,
     };
     if let Some(w) = window
         && let Some(last) = given
             .iter()
             .filter(|a| {
-                a.entry_id == to && kudos_ids.contains(&a.badge_id) && a.offered_at > now - w
+                a.entry_id == to && kudos_ids.contains(&a.badge_id) && a.offered_at > (now - w)
             })
             .map(|a| a.offered_at)
             .max()
@@ -3898,7 +3943,7 @@ async fn handle_kudos_give(
             &doc,
             KUDOS_ERR_LIMIT_REACHED,
             "You gave this member kudos recently.",
-            json!({ "limit": "sameGiverSameMember", "until": last + w }),
+            json!({ "limit": "sameGiverSameMember", "until": clock::rfc3339(last + w) }),
         );
     }
     let a = Award {
@@ -3913,7 +3958,7 @@ async fn handle_kudos_give(
         expires_at: settings
             .limits
             .offer_expires_after_days
-            .map(|d| now + Duration::days(i64::from(d))),
+            .map(|d| now + clock::days(i64::from(d))),
         credential_id: None,
         revoke_reason: None,
         shared: None,

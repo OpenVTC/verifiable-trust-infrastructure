@@ -2,6 +2,243 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.86.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.85.0...cnm-cli-v0.86.0) — 2026-12-26
+
+
+### Added
+
+- **acl**: Transfer or suspend what a departing writer wrote (VTI-ACL-074 – 079) ([#3515](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3515))
+
+* build(vti-specs-core): pin acl/revoke 0.4, acl/show 0.5 and acl/suspended/* 0.1
+
+  The When-a-writer-departs tasks (trustoverip/dtgwg-trust-tasks-tf#1663),
+  fetched from the published registry with `trust-tasks update` for these
+  slugs only. The registry also marks the older acl/list, acl/revoke and
+  acl/show bundles superseded; those bundles are refreshed in place.
+
+  acl/list 0.6, acl/grant 0.5, acl/update 0.6 and acl/swap-key 0.3 are not
+  pinned: they need AclEntry 0.5 delegations and expectedVersion, which this
+  VTA does not yet serve.
+
+- **acl**: Replace the withdrawn hand-off with claimBy bootstrap entries (VTI-ACL-004/053/059, CLT-014/029) ([#3503](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3503))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+
+
+## [0.85.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.84.0...cnm-cli-v0.85.0) — 2026-12-23
+
+
+### Added
+
+- **vtc-service**: Show administrators whether an election's ballot box is answering (vtc/elections/show/0.7, list/0.6, VTI-VOT-051) ([#3445](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3445))
+
+The community already watched each election's ballot box ([#3441](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3441)), but said so
+  only in its logs and the action list: the election itself read `registered` or
+  `voting` throughout. trust-tasks-tf #1649 adds the members that carry it, and
+  this serves them.
+
+  - Pins vtc/elections/show/0.7 and list/0.6; show/0.6 and list/0.5 stay served,
+    answered without them.
+  - show/0.7 carries `ballotBox` to a holder of vtc.elections.manage only
+    (`store::ballot_box_view`): when the box last answered, the outage it is in
+    (the registration's delivery while that is pending), when it said it holds
+    no such election, the last probe, and under `attention` the trouble
+    `store::box_trouble` finds — the same function the action list raises
+    `elections.ballotBox.review` from, so the two cannot disagree. Text members
+    are bounded to the schema.
+  - list/0.6 carries `ballotBoxAttention` per election, for the same callers.
+  - vtc-client moves to show/0.7 and list/0.6; cnm `elections show` prints the
+    ballot box and what to do, `elections list` flags the election; vtc-mcp's
+    workflow reads show/0.7.
+  - The console shows a Ballot box card on the election (with the remedy per
+    reason) and a warning in the list.
+
+
+
+### Fixed
+
+- **cnm**: --valid-until reads the time formats the other CLIs read ([#3481](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3481))
+
+
+## [0.84.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.83.0...cnm-cli-v0.84.0) — 2026-12-20
+
+
+### Added
+
+- **vta-sdk**: 8,192-character DID task versions (trust-tasks-tf #1648) ([#3439](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3439))
+
+* feat(vti-specs): pin the 8,192-character DID versions (trust-tasks-tf #1648)
+
+  Pins auth/authenticate 0.5, auth/revoke-session 0.4 and keys/sign-document
+  0.6 in vti-specs-core, and vta/dids/get 0.3 and vta/dids/resolve 0.3 in
+  vti-specs-vta. Each raises its DID members to 8,192 characters;
+  authenticate 0.5 keeps sessionKey at 4,096. The older bundles gain only
+  their 'superseded by' deprecation notes.
+
+- **vta-cli-common**: Pnm vta tasks and cnm community tasks list and check served Trust Tasks ([#3421](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3421))
+
+Operators had no way to confirm what a node supports before relying on a task such as `rooms/owner/retire/0.1` or `vta/dids/attest/0.1`. This adds a discovery command to both CLIs, implemented once in `vta-cli-common`.
+
+  ## What it does
+
+  - `pnm vta tasks` lists every Trust Task the VTA serves, grouped by family (the slug's parent, e.g. `rooms/owner`), with the versions served for each slug.
+  - `pnm vta tasks --check <type>` can be repeated. A versioned query (`rooms/owner/retire/0.1`) reports served or missing. A bare slug (`rooms/owner/retire`) lists the versions served, and counts as missing only when no version is served. Any missing check exits `3` (`NOT_FOUND`); a malformed check exits `4` (`CONFIG`). Both CLIs validate checks before connecting, so the session state does not matter. A host without its scheme, or a bare version, counts as malformed.
+  - Queries can be the short form or the full Type URI. A `#response` fragment and a leading `spec/` are ignored.
+  - `--json`, or a stdout that is not a terminal (the existing global convention), prints `{"node","frameworkVersion","tasks":[{slug,family,versions}],"other":[]}` or `{"node","frameworkVersion","checks":[{query,typeUri,version,served,servedVersions}]}`. `other` is always present.
+  - `cnm community tasks [--check …]` does the same for the community's VTC. Like `cnm audit` and `cnm access`, it signs as the profile's identity, addresses the VTC (`--vtc-did`, else the profile's), and uses the transport `--transport` picks.
+
+  ## Discovery and authorization
+
+  - **VTA:** the command reuses `VtaClient::supported_trust_tasks` (`trust-task-discovery/0.3`). The VTA answers any authenticated caller from its dispatch table, so `pnm vta tasks` uses the normal authenticated connection (`requires_auth` now includes it). With the HCP provider on, the VTA tells an identity its ACL does not know only the tasks that identity may invoke.
+  - **VTC:** the command reuses `VtcClient::discover` (`trust-task-discovery/0.4`) and `vtc_client::supported_type_uris`. The VTC answers callers it can identify.
+  - No wire types were written by hand.
+
+  ## Operator-error pointers
+
+  - When `pnm` gets a `VtaError::UnsupportedTaskType` (the VTA's `unsupportedType`/`unsupportedVersion`), it now prints `See which versions this VTA serves: pnm vta tasks --check <slug>`. `cnm` is unchanged, because it has no VTA-side command.
+  - The refusal in `cnm rooms` for a task the VTC does not serve now points at `cnm community tasks`.
+
+  ## Compatibility
+
+  Additive only. The new module in `vta-cli-common` is public. The new enum variants are in the binaries' private CLI enums, so no published public enum changed.
+
+  ## Tests
+
+  - `vta-cli-common` `commands::tasks` (10 tests): query normalisation and refusal, catalog ordering (`0.10` after `0.9`), family grouping, list rendering, served/missing/bare-slug checks, JSON shapes, and exit codes. Plus `render` (hint wording) and `exit` (the new typed errors).
+  - `vta-test-support/tests/cli_tasks.rs`: `cmd_vta_tasks` against a real `MockVta`. It lists, checks served queries in both URI forms and as a bare slug, and checks that missing queries fail with exit `3`.
+  - Parse and auth tests for `pnm vta tasks` and `cnm community tasks`.
+
+  ## Docs
+
+  - `pnm-cli/README.md` (VTA Management)
+  - `cnm-cli/README.md` (Communities)
+
+
+
+### Fixed
+
+- **vta-cli-common**: Stable frameworkVersion in tasks --json; refuse a bare spec check ([#3429](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3429))
+
+Follow-up to the LOW review items on #3421 (`pnm vta tasks` / `cnm community tasks`, `vta-cli-common/src/commands/tasks.rs`).
+
+  - **`frameworkVersion` always present in `--json`.** It is optional in trust-task-discovery, so a node may omit it; `list_json` / `checks_json` dropped the key in that case, while the READMEs showed it as always there. It is now emitted as `null` when the node states none, so the shape is stable. `pnm-cli/README.md` and `cnm-cli/README.md` say what `null` means. Test: `the_json_forms_carry_a_null_framework_version_when_none_is_stated`.
+  - **`--check spec` / `spec/` / `/spec/`** normalised to a slug `spec` and exited 3 (missing). They name the namespace with no task, so they are now malformed and exit 4 before connecting. Tests: extended `a_query_outside_the_spec_namespace_is_refused`, new `a_bare_spec_check_is_a_configuration_error_not_missing`.
+  - **Misplaced `use`** in `pnm-cli/src/commands/vta.rs` `mod tests` moved to the top of the module.
+
+  No public API change (signatures unchanged; the JSON gains a key only where it was missing).
+
+  Checked locally: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run -p vta-cli-common -p pnm-cli -p cnm-cli -p vta-test-support` (668 passed), `cargo test -p vta-cli-common --doc`, `python3 scripts/check-docs.py`.
+
+
+
+## [0.83.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.82.0...cnm-cli-v0.83.0) — 2026-12-19
+
+
+### Added
+
+- **vtc-service**: Retire removed community rooms through rooms/owner/retire, with purge guardrails (remove/0.2, VTI-APV-025) ([#3410](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3410))
+
+Purging a removed community room now has the community's VTA retire it as
+  its owner through rooms/owner/retire/0.1 (VTI-VTA-021, VTI-KEY-064) instead of
+  deleting its DID. The community verifies the deactivating did:webvh entry
+  (did_log_install::check) before appending it to the log it keeps serving,
+  idempotently. There is no fallback to DID delete for a VTA that lacks retire.
+  Authority over the room is renewed until the retirement is recorded.
+
+  Removal guardrails (vtc/rooms/community/remove/0.2, removal/cancel/0.2,
+  removal/settings/{show,update}/0.1, get/0.7, list/0.5; VTI-APV-025):
+  - A stored, backed-up removal minimum (default 7 days, 0 allowed for instant
+    removal) and default grace (30 days). The minimum is stamped at a removal's
+    first request; rescheduling later is free, earlier only down to it.
+  - Sooner than the minimum takes another vtc.rooms.manage holder's agreement
+    (a parked approval, tied to the removal by expediteActionId), or in
+    single-administrator mode the requester's operation-bound step-up, audited
+    Critical. With nobody else it is refused graceBelowMinimum. remove/0.1 is
+    held to the minimum.
+  - Lowering the minimum takes agreement, step-up in single-administrator mode,
+    or waits out the old minimum (pendingMinimum). A change judged on a stale
+    minimum is refused.
+  - Every other holder is told of a removal scheduled, moved, cancelled or
+    expedited, and any holder may cancel. An expedite is credited to its own
+    requester.
+  - Consent is spent only with the write it authorises, after the re-check under
+    the room lock; the purge worker re-checks the removal before beginning a
+    purge.
+
+  Console and cnm (cancel-removal, removal-settings show|update) follow.
+
+
+
+## [0.82.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.81.0...cnm-cli-v0.82.0) — 2026-12-18
+
+
+### Added
+
+- **vta-sdk**: Post-quantum client did:peer, hybrid holder proofs and pq sessions ([#3399](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3399))
+
+* feat(vta-sdk): post-quantum client did:peer and hybrid holder proofs
+
+  A pq VTA requires a request that changes a posture or creates an
+  identity to carry a verifying ML-DSA proof from the issuer's own DID
+  (vta/dids/_shared/0.5 §21.5, pqRequired). A did:key holds one key, so a
+  client on one cannot sign that request.
+
+  - HolderKey::with_ml_dsa_65: the holder also signs with an ML-DSA-65
+    key of the same DID (VTI-KEY-103), and every proof it makes becomes a
+    proof set of its classical proof and an mldsa65-jcs-2024 one
+    (framework SPEC §4.7.4). signs_post_quantum says which.
+  - did_peer::mint_pq_client_peer: a did:peer:2 with an Ed25519
+    verification key (#key-1), an X25519 key-agreement key (#key-2) and an
+    ML-DSA-65 verification key (#key-3), no service; about 2,700
+    characters, inside auth/authenticate/0.4's 4,096.
+    pq_client_holder_key builds its hybrid holder key.
+
+  The set verifies all or nothing through the resolver that resolves
+  did:peer with no I/O. Sessions and pnm move onto it in follow-ups.
+
+
+
+### Build & CI
+
+- **deps**: Trust-tasks-rs 0.48, trust-tasks-build 0.5, messaging-sdk 0.58 and tdk 0.60 ([#3403](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3403))
+
+* build(deps)!: trust-tasks-rs 0.48, trust-tasks-build 0.5, messaging-sdk 0.58 and tdk 0.60
+
+  Move the workspace to the trust-tasks-rs 0.48 generation:
+
+  - affinidi-tdk 0.60 and affinidi-messaging-sdk 0.58
+  - trust-tasks-rs 0.48, with its siblings on the same generation:
+    trust-tasks-capability-client 0.48, trust-tasks-https 0.49,
+    trust-tasks-didcomm 0.50, trust-tasks-tsp 0.50 (trust-tasks-proof 0.50
+    follows through them)
+  - trust-tasks-build 0.5
+
+
+
+## [0.81.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.80.0...cnm-cli-v0.81.0) — 2026-12-17
+
+
+## [0.80.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.79.0...cnm-cli-v0.80.0) — 2026-12-17
+
+
 ## [0.79.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.78.0...cnm-cli-v0.79.0) — 2026-12-16
 
 

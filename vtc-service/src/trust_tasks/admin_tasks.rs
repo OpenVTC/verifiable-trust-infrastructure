@@ -605,7 +605,9 @@ async fn handle_revoke_session(
         Err(reject) => return reject,
     };
     // Read under the schema of the version received (0.3 extends 0.2, so a
-    // 0.2 payload is then read as a 0.3 one).
+    // 0.2 payload is then read as a 0.3 one). The VTC serves 0.3; 0.4 is a
+    // follow-up.
+    #[allow(deprecated)]
     let payload: revoke_session::Payload = if doc.type_uri.to_string()
         == <revoke_session::Payload as trust_tasks_rs::Payload>::TYPE_URI
     {
@@ -639,6 +641,7 @@ async fn handle_revoke_session(
             },
         )
     };
+    #[allow(deprecated)]
     let target = match (&payload.session_id, payload.all, &payload.subject) {
         (Some(id), None, None) => RevokeTarget::Session(id.to_string()),
         (None, Some(true), None) => RevokeTarget::Subject(actor.did.clone()),
@@ -646,6 +649,7 @@ async fn handle_revoke_session(
         (None, Some(false), None) => return malformed("`all: false` targets nothing"),
         _ => return malformed("name exactly one of `sessionId`, `all: true` or `subject`"),
     };
+    #[allow(deprecated)]
     let reason = payload.reason.map(|r| r.to_string());
     match crate::routes::auth::revoke_sessions_task(state, &actor.did, target, reason).await {
         Ok(response) => success_response(&doc, response),

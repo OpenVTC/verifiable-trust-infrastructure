@@ -63,7 +63,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -1004,7 +1003,7 @@ pub(crate) async fn put_measured(
     validate_address(context_id, namespace, key)?;
 
     let _guard = locks.acquire(context_id, namespace).await;
-    let now = Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let version = reserve_versions(ks, context_id, namespace, 1).await?;
     put_locked(
         ks,
@@ -1086,7 +1085,7 @@ pub async fn put_many(
     }
 
     let _guard = locks.acquire(context_id, namespace).await;
-    let now = Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
 
     if mode == PutManyMode::Atomic {
         // Dry run: find the first write that would fail, and report every
@@ -1508,7 +1507,7 @@ pub(crate) async fn stage_delete(
         });
     }
 
-    let now = Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     // Reserved only once a tombstone is actually going to be written — the
     // no-op paths above return before this, so a repeated delete consumes
     // nothing and presents no change to a watching consumer.
@@ -1564,7 +1563,7 @@ pub(crate) async fn stage_put_one(
     writer: Option<&str>,
 ) -> Result<PutOutcome, AppStateError> {
     validate_address(context_id, namespace, key)?;
-    let now = Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let version = reserve_versions(ks, context_id, namespace, 1).await?;
     stage_put(
         ks,
@@ -1718,7 +1717,10 @@ pub async fn sweep_expired_tombstones(
     audit: &vta_audit::SharedAuditSink,
     retention_seconds: u64,
 ) -> Result<usize, AppStateError> {
-    let cutoff = Utc::now() - chrono::Duration::seconds(retention_seconds as i64);
+    let cutoff = crate::clock::sub(
+        crate::clock::now(),
+        std::time::Duration::from_secs(retention_seconds),
+    );
 
     // Collect (contextId, namespace) -> tombstones, reading the address from
     // the record rather than parsing the storage key: a context id may contain
@@ -1769,8 +1771,8 @@ pub async fn sweep_expired_tombstones(
         for (version, deleted_at) in &tombstones {
             let expired = deleted_at
                 .as_deref()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .is_some_and(|t| t.with_timezone(&Utc) < cutoff);
+                .and_then(crate::clock::parse)
+                .is_some_and(|t| t < cutoff);
             if !expired {
                 break;
             }
@@ -1894,7 +1896,7 @@ pub async fn list(
         ),
     };
     let limit = page_size.unwrap_or(50).clamp(1, MAX_LIMIT);
-    let snapshot = Utc::now().timestamp().max(0) as u64;
+    let snapshot = crate::clock::now_secs().max(0) as u64;
 
     // **Read the watermark BEFORE scanning**, and do not reorder these. No lock
     // is held across a read, so a write can land in between, and the two orders
@@ -2745,7 +2747,9 @@ mod tests {
             .await
             .unwrap()
             .expect("tombstone");
-        rec.deleted_at = Some((Utc::now() - chrono::Duration::days(90)).to_rfc3339());
+        rec.deleted_at = Some(crate::clock::rfc3339_offset(
+            crate::clock::now() - std::time::Duration::from_secs(90 * 86_400),
+        ));
         ks.insert(record_key("ctx", "openvtc", "old"), &rec)
             .await
             .unwrap();

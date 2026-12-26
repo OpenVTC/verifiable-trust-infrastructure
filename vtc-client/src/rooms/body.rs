@@ -173,11 +173,11 @@ impl SealedRecordBody {
     /// A reader leaves an expired record out of a default listing, search, browse or
     /// recall, and shows it only when asked for expired records, marked as expired
     /// (`SealedRecordBody`, *Expiry*).
-    pub fn is_expired(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn is_expired(&self, now: std::time::SystemTime) -> bool {
         self.valid_until
             .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|until| until.with_timezone(&chrono::Utc) <= now)
+            .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
+            .is_some_and(|until| until <= now)
     }
 
     /// The location the body names.
@@ -421,7 +421,7 @@ mod tests {
             .await
             .expect("verifies");
         assert_eq!(v.body(), &body, "every member round-trips as written");
-        assert!(v.body().is_expired(chrono::Utc::now()), "past validUntil");
+        assert!(v.body().is_expired(affinidi_time::now()), "past validUntil");
 
         // Any provenance member changed after signing fails rule (2).
         for (member, value) in [

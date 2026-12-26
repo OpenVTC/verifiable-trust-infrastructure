@@ -17,8 +17,9 @@
 //! which is what attendance is counted from, and all that survives the check-in records'
 //! deletion (VTI-EVT-185).
 
-use chrono::{DateTime, Datelike, Duration, Utc};
+use crate::clock;
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -45,16 +46,16 @@ fn chal_key(event_id: &str, value: &str) -> String {
 pub async fn issue_challenge(
     ks: &KeyspaceHandle,
     event_id: &str,
-    now: DateTime<Utc>,
-) -> Result<(String, DateTime<Utc>), AppError> {
+    now: SystemTime,
+) -> Result<(String, SystemTime), AppError> {
     let mut bytes = [0u8; 16];
     rand::fill(&mut bytes);
     use base64::Engine as _;
     let value = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    let expires = now + Duration::seconds(CHALLENGE_TTL_SECS);
+    let expires = now + clock::seconds(CHALLENGE_TTL_SECS);
     ks.insert_raw(
         chal_key(event_id, &value),
-        expires.timestamp().to_string().into_bytes(),
+        clock::unix_secs(expires).to_string().into_bytes(),
     )
     .await?;
     Ok((value, expires))
@@ -69,7 +70,7 @@ pub async fn challenge_accepted(
     ks: &KeyspaceHandle,
     event_id: &str,
     value: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     let Some(raw) = ks.get_raw(chal_key(event_id, value)).await? else {
         return Ok(false);
@@ -78,21 +79,21 @@ pub async fn challenge_accepted(
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
-    Ok(now.timestamp() < expires)
+    Ok(clock::unix_secs(now) < expires)
 }
 
 /// Remove challenges past their time.
 ///
 /// # Errors
 /// A store failure.
-pub async fn sweep_challenges(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn sweep_challenges(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     let mut removed = 0;
     for (key, raw) in ks.prefix_iter_raw(b"chal:".to_vec()).await? {
         let expires = String::from_utf8(raw)
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
-        if now.timestamp() >= expires {
+        if clock::unix_secs(now) >= expires {
             ks.remove(key).await?;
             removed += 1;
         }
@@ -145,8 +146,10 @@ fn tally_key(entry_id: &str, calendar_id: &str, month: &str) -> String {
 
 /// `YYYY-MM` of an instant.
 #[must_use]
-pub fn month_of(t: DateTime<Utc>) -> String {
-    format!("{:04}-{:02}", t.year(), t.month())
+pub fn month_of(t: SystemTime) -> String {
+    let mut month = clock::date(t);
+    month.truncate(7);
+    month
 }
 
 /// Record `method`'s check-in on `reg`, and — where it counts — add it to the member's tally
@@ -163,7 +166,7 @@ pub async fn record(
     reg: &mut Registration,
     method: CheckInMethod,
     by: Option<String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
     occurrence: Option<&super::series::Occurrence>,
 ) -> Result<(), AppError> {
     // VTI-EVT-196: a cancelled occurrence counts no attendance.
@@ -250,9 +253,9 @@ pub fn attended(
     tallies: &[Tally],
     calendar_id: Option<&str>,
     within_days: Option<u32>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> u64 {
-    let cutoff = within_days.map(|d| month_of(now - Duration::days(i64::from(d))));
+    let cutoff = within_days.map(|d| month_of(now - clock::days(i64::from(d))));
     tallies
         .iter()
         .filter(|t| calendar_id.is_none_or(|c| t.calendar_id == c))
@@ -272,7 +275,7 @@ pub async fn offer_attendance_badge(
     state: &AppState,
     ev: &EventRecord,
     reg: &Registration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<String>, AppError> {
     use crate::badges::{self, AwardState, BadgeKind, BadgeState};
     let Some(badge_id) = &ev.attendance_badge else {
@@ -312,7 +315,7 @@ pub async fn offer_attendance_badge(
         expires_at: settings
             .limits
             .offer_expires_after_days
-            .map(|d| now + Duration::days(i64::from(d))),
+            .map(|d| now + clock::days(i64::from(d))),
         credential_id: None,
         revoke_reason: None,
         shared: None,
@@ -355,9 +358,7 @@ mod tests {
     /// VTI-EVT-184, 185: counted from the monthly tally, by calendar and by window.
     #[test]
     fn vti_evt_184_attended_reads_the_monthly_tally() {
-        let now = DateTime::parse_from_rfc3339("2026-12-15T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = affinidi_time::parse_rfc3339("2026-12-15T00:00:00Z").unwrap();
         let tallies = vec![
             t("2026-01", 2, "cal_a"),
             t("2026-11", 3, "cal_a"),

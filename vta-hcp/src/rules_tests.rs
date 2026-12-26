@@ -6,8 +6,8 @@
 
 #![allow(deprecated)] // the superseded versions are still served and still tested.
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 use crate::check::{Demand, verify_grant};
 use crate::ctx::{ManagementAuthority, RequestOrigin, Transport, Vid};
@@ -53,7 +53,7 @@ fn admin() -> (RequestOrigin, ManagementAuthority) {
 /// `https://operator.example`.
 const STUB_OPERATOR_DOMAIN: &str = "operator.example";
 
-async fn set(h: &Harness, body: Value, now: DateTime<Utc>) -> Result<Value, HcpError> {
+async fn set(h: &Harness, body: Value, now: SystemTime) -> Result<Value, HcpError> {
     let (origin, by) = admin();
     let payload: rules_set::Payload = serde_json::from_value(body).unwrap();
     let out = VtaHcp.set_rule(&h.ctx(&origin, now), &by, &payload).await?;
@@ -63,7 +63,7 @@ async fn set(h: &Harness, body: Value, now: DateTime<Utc>) -> Result<Value, HcpE
     Ok(v)
 }
 
-async fn list(h: &Harness, now: DateTime<Utc>) -> Value {
+async fn list(h: &Harness, now: SystemTime) -> Value {
     let (origin, by) = admin();
     let payload: rules_list::Payload = serde_json::from_value(json!({})).unwrap();
     let r = VtaHcp
@@ -74,7 +74,7 @@ async fn list(h: &Harness, now: DateTime<Utc>) -> Value {
     serde_json::to_value(r).unwrap()
 }
 
-async fn remove(h: &Harness, rule_id: &str, now: DateTime<Utc>) -> Result<(), HcpError> {
+async fn remove(h: &Harness, rule_id: &str, now: SystemTime) -> Result<(), HcpError> {
     let (origin, by) = admin();
     let payload: rules_remove::Payload =
         serde_json::from_value(json!({ "ruleId": rule_id })).unwrap();
@@ -94,7 +94,7 @@ async fn rows(h: &Harness, kind: HcpEventKind) -> Vec<events::IndexRow> {
         .collect()
 }
 
-async fn create(h: &Harness, value: &str, categories: &[&str], now: DateTime<Utc>) {
+async fn create(h: &Harness, value: &str, categories: &[&str], now: SystemTime) {
     let (origin, by) = admin();
     let write: entries_create::Payload = serde_json::from_value(json!({
         "schema": "https://hcp.example/spec/entry/2.0",
@@ -113,12 +113,7 @@ async fn create(h: &Harness, value: &str, categories: &[&str], now: DateTime<Utc
 
 /// A stub grant on `thread` reaching `categories` (read and write), issued to
 /// the stub's operator.
-async fn grant_for(
-    h: &Harness,
-    thread: &str,
-    categories: &[&str],
-    now: DateTime<Utc>,
-) -> IssuedGrant {
+async fn grant_for(h: &Harness, thread: &str, categories: &[&str], now: SystemTime) -> IssuedGrant {
     let payload: grants_request::Payload = serde_json::from_value(json!({
         "access": [{
             "type": "https://hcp.example/spec/authorization/context-access",
@@ -149,7 +144,7 @@ async fn query(
     h: &Harness,
     token: &AccessToken,
     thread: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, HcpError> {
     let origin = agent_origin(thread);
     let ctx = h.ctx(&origin, now);
@@ -177,7 +172,7 @@ fn values(r: &Value) -> Vec<String> {
 #[tokio::test]
 async fn hcp_6_3_set_answers_the_rule_as_held_with_the_providers_members() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let r = set(
         &h,
         json!({ "operators": ["ads.example"], "categories": ["health_context"] }),
@@ -213,7 +208,7 @@ async fn hcp_6_3_set_answers_the_rule_as_held_with_the_providers_members() {
 #[tokio::test]
 async fn hcp_6_1_9_a_context_clients_token_never_sets_lists_or_removes_a_rule() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let err = set(
         &h,
         json!({ "operators": ["ads.example"], "accessToken": "hcp_at_not_management" }),
@@ -257,7 +252,7 @@ async fn hcp_6_1_9_a_context_clients_token_never_sets_lists_or_removes_a_rule() 
 #[tokio::test]
 async fn hcp_6_3_list_and_remove_and_a_removed_rule_is_unknown() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     assert_eq!(list(&h, now).await["rules"], json!([]));
     let a = set(&h, json!({ "operators": ["ads.example"] }), now)
         .await
@@ -265,7 +260,7 @@ async fn hcp_6_3_list_and_remove_and_a_removed_rule_is_unknown() {
     let b = set(
         &h,
         json!({ "requires": ["https://hcp.example/spec/clients/directives/2.0"], "categories": ["education_learner_profile"] }),
-        now + Duration::seconds(1),
+        now + Duration::from_secs(1),
     )
     .await
     .unwrap();
@@ -315,7 +310,7 @@ async fn hcp_6_3_list_and_remove_and_a_removed_rule_is_unknown() {
 #[tokio::test]
 async fn hcp_6_3_a_rule_withholds_its_categories_and_any_entry_carrying_one() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     create(&h, "window seat", &["preferences"], now).await;
     create(&h, "low sodium", &["health"], now).await;
     create(&h, "both kinds", &["preferences", "health"], now).await;
@@ -380,7 +375,7 @@ async fn hcp_6_3_a_rule_withholds_its_categories_and_any_entry_carrying_one() {
 #[allow(deprecated)] // `get` 0.1 is the agent's token path; 0.3 superseded it for the Management Client.
 async fn hcp_6_3_a_rule_withholds_an_entry_already_disclosed_from_get() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     create(&h, "both kinds", &["preferences", "health"], now).await;
     let issued = grant_for(&h, "t-rules-get", &["preferences", "health"], now).await;
     let disclosed = query(&h, &issued.token, "t-rules-get", now).await.unwrap();
@@ -414,7 +409,7 @@ async fn hcp_6_3_a_rule_withholds_an_entry_already_disclosed_from_get() {
 #[tokio::test]
 async fn hcp_6_3_a_rule_covering_every_category_of_a_grant_revokes_it_with_its_notice() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     create(&h, "window seat", &["preferences"], now).await;
     let issued = grant_for(&h, "t-rules-b", &["preferences"], now).await;
     // Something was disclosed, so the revocation owes a notice (HCP 6.2.3).
@@ -445,7 +440,7 @@ async fn hcp_6_3_a_rule_covering_every_category_of_a_grant_revokes_it_with_its_n
 #[tokio::test]
 async fn hcp_6_3_a_rule_for_another_operator_changes_nothing() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     create(&h, "window seat", &["preferences"], now).await;
     let issued = grant_for(&h, "t-rules-c", &["preferences"], now).await;
     let r = set(&h, json!({ "operators": ["ads.example"] }), now)
@@ -487,7 +482,7 @@ fn agent_key(thread: &str) -> HoldKey {
     }
 }
 
-fn evidence(at: DateTime<Utc>) -> ConsentEvidence {
+fn evidence(at: SystemTime) -> ConsentEvidence {
     ConsentEvidence {
         modality: TASK_CONSENT_MODALITY.to_owned(),
         acr: None,
@@ -500,7 +495,7 @@ async fn submit(
     thread: &str,
     payload: &grants_request::Payload,
     consent: ConsentStatus,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<GrantRequestOutcome, HcpError> {
     VtaHcp
         .request_grant(
@@ -514,7 +509,7 @@ async fn submit(
         .await
 }
 
-async fn approve(h: &Harness, thread: &str, at: DateTime<Utc>) {
+async fn approve(h: &Harness, thread: &str, at: SystemTime) {
     VtaHcp
         .record_decision(
             &h.ctx(&agent_origin(thread), at),
@@ -543,7 +538,7 @@ fn two_categories() -> grants_request::Payload {
 #[tokio::test]
 async fn hcp_6_3_new_grants_tell_the_person_what_a_rule_excludes_and_never_reach_it() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     // With no Client Operator configured, the operator is the client's own
     // VID, a did:webvh at agent.example.
     set(
@@ -580,13 +575,13 @@ async fn hcp_6_3_new_grants_tell_the_person_what_a_rule_excludes_and_never_reach
         .unwrap();
     assert!(prefs["detail"].get("excludedByStandingRule").is_none());
 
-    approve(&h, "t-rules-new", now + Duration::seconds(20)).await;
+    approve(&h, "t-rules-new", now + Duration::from_secs(20)).await;
     let issued = match submit(
         &h,
         "t-rules-new",
         &payload,
-        ConsentStatus::Approved(evidence(now + Duration::seconds(20))),
-        now + Duration::seconds(25),
+        ConsentStatus::Approved(evidence(now + Duration::from_secs(20))),
+        now + Duration::from_secs(25),
     )
     .await
     .unwrap()
@@ -606,7 +601,7 @@ async fn hcp_6_3_new_grants_tell_the_person_what_a_rule_excludes_and_never_reach
 #[tokio::test]
 async fn hcp_6_3_a_request_every_category_of_which_a_rule_denies_is_never_issued() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     set(&h, json!({ "operators": ["agent.example"] }), now)
         .await
         .unwrap();
@@ -614,13 +609,13 @@ async fn hcp_6_3_a_request_every_category_of_which_a_rule_denies_is_never_issued
     submit(&h, "t-rules-none", &payload, ConsentStatus::NotRaised, now)
         .await
         .unwrap();
-    approve(&h, "t-rules-none", now + Duration::seconds(20)).await;
+    approve(&h, "t-rules-none", now + Duration::from_secs(20)).await;
     let err = submit(
         &h,
         "t-rules-none",
         &payload,
-        ConsentStatus::Approved(evidence(now + Duration::seconds(20))),
-        now + Duration::seconds(25),
+        ConsentStatus::Approved(evidence(now + Duration::from_secs(20))),
+        now + Duration::from_secs(25),
     )
     .await
     .unwrap_err();
@@ -635,7 +630,7 @@ async fn hcp_6_3_a_request_every_category_of_which_a_rule_denies_is_never_issued
 #[tokio::test]
 async fn hcp_6_3_the_export_carries_the_standing_rules() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let r = set(
         &h,
         json!({ "operators": ["ads.example"], "categories": ["health_context"] }),

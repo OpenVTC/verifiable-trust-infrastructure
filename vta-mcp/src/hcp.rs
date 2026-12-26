@@ -69,6 +69,13 @@ impl HcpClient {
         self.inner.ready_now(handle).await;
     }
 
+    /// The library client itself, for an end-to-end test of an operation the
+    /// bridge offers no tool for (`hcp/entries/create`).
+    #[cfg(all(test, feature = "hcp-e2e"))]
+    pub(crate) fn library(&self) -> &Arc<vta_hcp_client::HcpClient> {
+        &self.inner
+    }
+
     /// Close the connection and stop listening for notices.
     pub async fn shutdown(&self) {
         self.inner.shutdown().await;

@@ -13,7 +13,7 @@ fn doc_with(payload: Value) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": ATTEST,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": crate::test_support::super_admin_claims().did,
         "recipient": "did:web:vta.example",
         "payload": payload,

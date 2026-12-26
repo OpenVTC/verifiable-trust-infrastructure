@@ -110,7 +110,7 @@ pub fn validate_drain_ttl(
         DisableTransport::Didcomm => MIN_DRAIN_TTL_OVER_DIDCOMM.as_secs(),
         DisableTransport::Rest => 0,
     };
-    let max: u64 = MAX_DRAIN_TTL.num_seconds() as u64;
+    let max: u64 = MAX_DRAIN_TTL.as_secs();
     let requested = ttl.as_secs();
 
     if requested < min || requested > max {

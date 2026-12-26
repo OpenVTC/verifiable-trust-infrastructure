@@ -471,7 +471,7 @@ async fn watching(f: &Fixture, caller: &str, member: &str, room: &str) {
         room,
         HOST,
         MEDIATOR,
-        chrono::Utc::now().timestamp() + 3600,
+        affinidi_time::unix_seconds(crate::clock::now()) + 3600,
     )
     .unwrap();
     f.state.room_key_watches.put(&record).await.unwrap();

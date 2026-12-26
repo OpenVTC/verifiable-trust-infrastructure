@@ -82,7 +82,13 @@ jobs with no `id-token`, no environment and no secret:
   lifecycle script runs where an OIDC token can be requested;
 - `release-plz-verify`: `cargo package` of every crate about to publish
   (`scripts/release-verify.py`), the verify build that compiles every
-  dependency's build script and proc macro.
+  dependency's build script and proc macro. Skipped only when
+  `release-plz-verified` (`scripts/release-verified-on-pr.py`, read-only API
+  calls) finds the pushed tree identical to the merged Release PR's head and a
+  successful `release verify (no credentials)` job of ci.yml's `pull_request`
+  run on that head — the same steps (`.github/actions/release-verify`), equally
+  credential-free. Then the verified set is what is still pending, a subset of
+  what the PR's verify built.
 
 The job runs only when a published crate's version is not on crates.io yet
 (in practice, the merged Release PR) or on a recovery dispatch, so an
@@ -116,7 +122,8 @@ help, because the build runs after it. So the publishing job does not build:
   compiler fails instead of building. `cargo metadata --no-deps` and
   `cargo publish --no-verify` do not run rustc.
 - Before the token exchange, `release-verify.py covered` checks that every
-  crate about to publish is one `release-plz-verify` verified, and the job
+  crate about to publish is one `release-plz-verify` (or the Release PR's
+  verify) verified, and the job
   refuses to run if `publish_no_verify` is missing from release-plz.toml.
 
 `release-plz-verify` packages every pending crate in one `cargo package`

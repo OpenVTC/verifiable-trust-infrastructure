@@ -311,7 +311,7 @@ async fn a_document_proof_is_the_eddsa_jcs_2022_signature_over_its_hash_data() {
         "issuer": signer,
         "credentialSubject": { "id": "did:example:subject" }
     });
-    let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let created = crate::clock::rfc3339_secs(crate::clock::now());
 
     let signed = sign_document(
         &s.keys_ks,

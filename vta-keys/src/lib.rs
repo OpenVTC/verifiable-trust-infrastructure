@@ -27,7 +27,11 @@ pub fn encode_private_multibase(key_type: &KeyType, raw_bytes: &[u8]) -> String 
     let mut buf = Vec::with_capacity(codec.len() + raw_bytes.len());
     buf.extend_from_slice(codec);
     buf.extend_from_slice(raw_bytes);
-    multibase::encode(Base::Base58Btc, &buf)
+    // Base58BTC over the prefixed bytes, except for a key type with no private
+    // multicodec (`mlkem768x25519`, keys/_shared/0.5 §10.4): its unprefixed
+    // seed goes under base64url, so no prefix-sniffing reader can take it for
+    // another algorithm's key.
+    multibase::encode(key_type.private_multibase_base(), &buf)
 }
 
 /// Encode raw public key bytes as multibase (Base58BTC) with multicodec prefix.

@@ -10,7 +10,8 @@
 //! - [`establish_levels`] is method-neutral. It reads a [`History`]: one
 //!   [`VersionFacts`] per version, each holding the document and the facts the
 //!   identifier method shows about that version (its next-key commitments,
-//!   whether it was witnessed, which committed keys authorized it).
+//!   whether it was witnessed and by whom, which committed keys authorized it,
+//!   the witness set it configures).
 //! - A method adapter builds the history from a verified log. The did:webvh one
 //!   is [`webvh::history`] (feature `key-assurance-webvh`).
 //!
@@ -30,6 +31,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+pub mod approver;
 pub mod persona;
 mod policy;
 #[cfg(feature = "key-assurance-webvh")]
@@ -235,6 +237,53 @@ pub fn read_declaration(document: &Value) -> Result<Declaration, DeclarationErro
     })
 }
 
+/// The registered key roles (VTI-KEY-072) whose binding makes a document a
+/// key-role identity: every one but `authenticator`, which a persona DID binds
+/// alone (VTI-KEY-191).
+const SEPARATING_ROLES: &[&str] = &["attestation", "operational", "messaging", "update"];
+
+/// Why [`separates_keys_by_role`] could not judge a document.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RoleSeparationError {
+    /// The document's `keyRoles` is present but is not an object.
+    #[error("keyRoles is not an object")]
+    MalformedKeyRoles,
+    /// The document's `keyAssurance` cannot be read.
+    #[error(transparent)]
+    MalformedDeclaration(#[from] DeclarationError),
+}
+
+/// Whether `document` separates its keys by role: it binds a registered role
+/// other than `authenticator` in `keyRoles` (a role this verifier does not
+/// know is ignored, VTI-KEY-074), or declares level 2 or 3 (VTI-KEY-101).
+///
+/// Such a document is judged by role, never as level 1 because a member is
+/// missing: the declaration is not taken on trust as a raise, but neither is
+/// a missing `keyRoles` taken as a waiver. A persona DID binds `authenticator`
+/// alone (VTI-KEY-191), which separates nothing else, so its other methods
+/// are judged by their relationships (VTI-KEY-022).
+///
+/// This is the one predicate both a verifier of an approver's decision
+/// ([`approver::require_approver_method`]) and a node reading its own keys
+/// ([`crate::node_keys::NodeKeyIds::from_document`]) apply.
+///
+/// # Errors
+/// [`RoleSeparationError`] when `keyRoles` or `keyAssurance` is malformed:
+/// never read as absent.
+pub fn separates_keys_by_role(document: &Value) -> Result<bool, RoleSeparationError> {
+    let declared = read_declaration(document)?.level;
+    let binds_a_role = match document.get("keyRoles") {
+        None => false,
+        // Only a registered role other than `authenticator` separates keys;
+        // a role identifier this verifier does not know is ignored
+        // (VTI-KEY-074).
+        Some(Value::Object(roles)) => roles.keys().any(|k| SEPARATING_ROLES.contains(&k.as_str())),
+        Some(_) => return Err(RoleSeparationError::MalformedKeyRoles),
+    };
+    Ok(binds_a_role || declared > KeyAssuranceLevel::SingleKey)
+}
+
 /// Whether a version was witnessed, as its method shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WitnessFact {
@@ -244,6 +293,32 @@ pub enum WitnessFact {
     NotWitnessed,
     /// The method has no witnesses, so VTI-KEY-199 item 3 asks for none.
     MethodHasNone,
+}
+
+/// A witness set and threshold a version configures (VTI-KEY-129 item 4,
+/// VTI-KEY-199 item 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitnessSet {
+    /// How many of `witnesses` must approve a version.
+    pub threshold: u64,
+    /// Each witness's identifier, in the form the method writes it.
+    pub witnesses: Vec<String>,
+}
+
+impl WitnessSet {
+    fn members(&self) -> BTreeSet<&str> {
+        self.witnesses.iter().map(String::as_str).collect()
+    }
+}
+
+/// The witnesses whose approval of a version **verified**, and the threshold
+/// the version had to meet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitnessApprovals {
+    /// The threshold the witnesses governing the version set.
+    pub threshold: u64,
+    /// Each approving witness, in the form [`WitnessSet::witnesses`] uses.
+    pub witnesses: Vec<String>,
 }
 
 /// What one version of an identifier shows, as its method adapter read it
@@ -264,6 +339,21 @@ pub struct VersionFacts {
     /// version **verified**. An adapter lists a key only after checking its
     /// proof; one it merely names in the version's update keys does not count.
     pub authorizing_commitments: Vec<String>,
+    /// The witness set and threshold the version configures — in force from
+    /// it — or `None` where it configures none or the method has no
+    /// witnesses. Compared with the previous version's for the last condition
+    /// of VTI-KEY-199 item 3.
+    pub witness_set: Option<WitnessSet>,
+    /// Which witnesses' approvals of this version verified, or `None` where
+    /// the method cannot attribute them. Read only while VTI-KEY-199 item 5
+    /// disregards the witnesses an unauthorized change admitted; `None` then
+    /// counts as not witnessed.
+    pub witness_approvals: Option<WitnessApprovals>,
+    /// Whether the version is accompanied by verifiable evidence of the quorum
+    /// approvals VTI-KEY-181 requires for a change of the witness set or
+    /// threshold (VTI-KEY-129 item 4). An adapter sets it only after verifying
+    /// that evidence.
+    pub quorum_evidence: bool,
 }
 
 /// An identifier's verified history, oldest version first.
@@ -310,6 +400,15 @@ pub enum Cap {
     /// An earlier version declared a higher level (item 4): this version and
     /// every later one are at level 1.
     LevelLowered,
+    /// The witness set was altered or the witness threshold lowered from the
+    /// previous version's, in a version neither authorized by the previous
+    /// recovery key (by t members, for a threshold) nor accompanied by
+    /// verifiable evidence of the VTI-KEY-181 quorum (item 3, last condition).
+    WitnessChangeUnauthorized,
+    /// An earlier version was capped by [`Cap::WitnessChangeUnauthorized`] and
+    /// no version since has restored a witness set and threshold the recovery
+    /// key authorizes (item 5): at most level 2.
+    WitnessChangeUnrestored,
 }
 
 /// A version's level as a verifier established it (VTI-KEY-199). Only
@@ -354,6 +453,10 @@ pub fn establish_levels(history: &History) -> Vec<EstablishedLevel> {
     let mut highest_declared = KeyAssuranceLevel::SingleKey;
     let mut lowered = false;
     let mut previous: Option<&Declaration> = None;
+    let mut previous_witness_set: Option<&WitnessSet> = None;
+    // Item 5: an unauthorized change of the witness set or threshold, until a
+    // version the recovery key authorizes restores one.
+    let mut witness_taint: Option<WitnessTaint> = None;
     let declarations: Vec<Result<Declaration, DeclarationError>> = history
         .versions
         .iter()
@@ -392,14 +495,59 @@ pub fn establish_levels(history: &History) -> Vec<EstablishedLevel> {
             }
         }
 
+        // Item 5: whether this version lifts an earlier unauthorized witness
+        // change — it is authorized by the recovery key in force before that
+        // change. While one stands, a witness it admitted does not witness.
+        let restores = witness_taint
+            .as_ref()
+            .is_some_and(|t| authorized_by(version, t.recovery.as_ref()));
+        let witnessed = match &witness_taint {
+            None => version.witness == WitnessFact::Witnessed,
+            Some(t) => version.witness == WitnessFact::Witnessed && t.witnessed(version),
+        };
+
         if level == KeyAssuranceLevel::Recoverable
             && let Some(d) = decl
         {
-            let level3 = level3_caps(version, d, previous, history);
+            let level3 = level3_caps(version, d, previous, history, witnessed);
             if !level3.is_empty() {
                 caps.extend(level3);
                 level = KeyAssuranceLevel::RoleSeparated;
             }
+        }
+
+        // Item 3, last condition: judged for a version declaring level 3
+        // against a previous version that declared it too, whatever other cap
+        // applies, because item 5 carries it forward.
+        let unauthorized_witness_change = declared == KeyAssuranceLevel::Recoverable
+            && previous.is_some_and(|p| p.level == KeyAssuranceLevel::Recoverable)
+            && witness_set_weakened(previous_witness_set, version.witness_set.as_ref())
+            && !version.quorum_evidence
+            && !authorized_by(
+                version,
+                previous.and_then(|p| p.recovery_commitment.as_ref()),
+            );
+        if unauthorized_witness_change {
+            caps.push(Cap::WitnessChangeUnauthorized);
+            level = level.min(KeyAssuranceLevel::RoleSeparated);
+        } else if witness_taint.is_some() && !restores {
+            caps.push(Cap::WitnessChangeUnrestored);
+            level = level.min(KeyAssuranceLevel::RoleSeparated);
+        }
+
+        if unauthorized_witness_change {
+            let admitted = admitted_by(previous_witness_set, version.witness_set.as_ref());
+            match &mut witness_taint {
+                Some(t) => t.admitted.extend(admitted),
+                None => {
+                    witness_taint = Some(WitnessTaint {
+                        recovery: previous.and_then(|p| p.recovery_commitment.clone()),
+                        admitted,
+                    })
+                }
+            }
+        } else if restores {
+            witness_taint = None;
         }
 
         out.push(EstablishedLevel {
@@ -409,8 +557,78 @@ pub fn establish_levels(history: &History) -> Vec<EstablishedLevel> {
             caps,
         });
         previous = decl;
+        previous_witness_set = version.witness_set.as_ref();
     }
     out
+}
+
+/// An unauthorized change of the witness set or threshold not yet restored
+/// (VTI-KEY-199 item 5).
+struct WitnessTaint {
+    /// The recovery commitment in force before the change: what must authorize
+    /// the version that restores the witness set. Never one declared after the
+    /// change, which the change's own witnesses may have let through.
+    recovery: Option<RecoveryCommitment>,
+    /// Every witness the unauthorized change (or changes) admitted.
+    admitted: BTreeSet<String>,
+}
+
+impl WitnessTaint {
+    /// Whether `version` was witnessed by witnesses the change did not admit:
+    /// enough of them to meet its threshold. A method that cannot attribute
+    /// approvals cannot show this.
+    fn witnessed(&self, version: &VersionFacts) -> bool {
+        version.witness_approvals.as_ref().is_some_and(|a| {
+            let counted: BTreeSet<&str> = a
+                .witnesses
+                .iter()
+                .map(String::as_str)
+                .filter(|w| !self.admitted.contains(*w))
+                .collect();
+            a.threshold >= 1 && counted.len() as u64 >= a.threshold
+        })
+    }
+}
+
+/// Whether `version` is authorized by `recovery`: by t of its members, for a
+/// threshold custodian (VTI-KEY-215). No recovery commitment authorizes
+/// nothing.
+fn authorized_by(version: &VersionFacts, recovery: Option<&RecoveryCommitment>) -> bool {
+    recovery.is_some_and(|rc| {
+        let named: BTreeSet<&str> = rc.commitments().into_iter().collect();
+        let by: BTreeSet<&str> = version
+            .authorizing_commitments
+            .iter()
+            .map(String::as_str)
+            .filter(|c| named.contains(c))
+            .collect();
+        by.len() as u64 >= rc.required()
+    })
+}
+
+/// Whether `current` alters the witness set of `previous` or lowers its
+/// threshold (VTI-KEY-199 item 3, VTI-KEY-129 item 4). Removing every witness
+/// alters the set; adding witnesses where there were none does too.
+fn witness_set_weakened(previous: Option<&WitnessSet>, current: Option<&WitnessSet>) -> bool {
+    match (previous, current) {
+        (None, None) => false,
+        (Some(p), Some(c)) => p.members() != c.members() || c.threshold < p.threshold,
+        _ => true,
+    }
+}
+
+/// The witnesses `current` has that `previous` did not.
+fn admitted_by(previous: Option<&WitnessSet>, current: Option<&WitnessSet>) -> BTreeSet<String> {
+    let before = previous.map(WitnessSet::members).unwrap_or_default();
+    current
+        .map(|c| {
+            c.witnesses
+                .iter()
+                .filter(|w| !before.contains(w.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Item 2: `keyRoles` present, and no method in two relationships.
@@ -436,11 +654,15 @@ fn structural_caps(document: &Value) -> Vec<Cap> {
 }
 
 /// Item 3, for a version that declares level 3 and survived items 2 and 4.
+///
+/// `witnessed` is whether the version counts as witnessed: its method's word,
+/// less the witnesses item 5 disregards.
 fn level3_caps(
     version: &VersionFacts,
     declaration: &Declaration,
     previous: Option<&Declaration>,
     history: &History,
+    witnessed: bool,
 ) -> Vec<Cap> {
     let mut caps = Vec::new();
     let Some(rc) = &declaration.recovery_commitment else {
@@ -467,8 +689,10 @@ fn level3_caps(
     {
         caps.push(Cap::BadThreshold);
     }
-    let witnessed = version.witness == WitnessFact::Witnessed;
-    if version.witness == WitnessFact::NotWitnessed && !history.threshold_stands_in_for_witness {
+    if version.witness != WitnessFact::MethodHasNone
+        && !witnessed
+        && !history.threshold_stands_in_for_witness
+    {
         caps.push(Cap::NotWitnessed);
     }
     if let Some(prev) = previous {
@@ -476,20 +700,8 @@ fn level3_caps(
             Some(prev_rc) => !prev_rc.same_as(rc),
             None => true,
         };
-        if changed && !witnessed {
-            let authorized = prev.recovery_commitment.as_ref().is_some_and(|prev_rc| {
-                let prev_named: BTreeSet<&str> = prev_rc.commitments().into_iter().collect();
-                let by: BTreeSet<&str> = version
-                    .authorizing_commitments
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|c| prev_named.contains(c))
-                    .collect();
-                by.len() as u64 >= prev_rc.required()
-            });
-            if !authorized {
-                caps.push(Cap::CommitmentChangedUnauthorized);
-            }
+        if changed && !witnessed && !authorized_by(version, prev.recovery_commitment.as_ref()) {
+            caps.push(Cap::CommitmentChangedUnauthorized);
         }
     }
     caps

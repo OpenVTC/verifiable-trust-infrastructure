@@ -65,9 +65,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tracing::{debug, info, warn};
 use vti_specs::git_ns::bridge::event::v0_6 as event_wire;
 
@@ -564,7 +564,7 @@ async fn account_facts(
     acct: &ForgeAccount,
     settings: &PrGateSettings,
     members: &[crate::members::Member],
-    t: DateTime<Utc>,
+    t: SystemTime,
 ) -> OpResult<AccountFacts> {
     let mut facts = AccountFacts {
         exempt: settings.is_exempt(&acct.login),
@@ -791,7 +791,8 @@ pub async fn record_close_result(state: &AppState, issuer: &str, job: &BridgeJob
 #[serde(rename_all = "camelCase")]
 struct UnenforcedNotice {
     bridge_did: String,
-    noticed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    noticed_at: SystemTime,
 }
 
 fn notice_key(namespace_id: &str) -> String {
@@ -1152,5 +1153,23 @@ mod tests {
         let long = "x".repeat(MAX_MESSAGE_CHARS + 50);
         let m = render_message(&long, &ctx("eve", ""));
         assert_eq!(m.chars().count(), MAX_MESSAGE_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn an_unenforced_notice_written_by_chrono_round_trips() {
+        round_trips::<UnenforcedNotice>(
+            r#"{"bridgeDid":"did:web:bridge.example","noticedAt":"2026-03-04T05:06:07.250Z"}"#,
+        );
     }
 }

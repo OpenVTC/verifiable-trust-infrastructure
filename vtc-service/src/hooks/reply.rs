@@ -59,6 +59,31 @@ impl PendingReplies {
         self.lock().remove(request_id);
     }
 
+    /// [`Self::register`], with a guard that abandons the waiter when it is
+    /// dropped: on every return, and also when the caller's future is
+    /// cancelled mid-wait (a `select!`, an outer timeout, a dropped task), so
+    /// a waiter never outlives the request that registered it.
+    pub(crate) fn register_guarded(
+        &self,
+        request_id: &str,
+        peer: &str,
+    ) -> (oneshot::Receiver<TrustTask<Value>>, AbandonOnDrop) {
+        let rx = self.register(request_id, peer);
+        (
+            rx,
+            AbandonOnDrop {
+                replies: self.clone(),
+                request_id: request_id.to_string(),
+            },
+        )
+    }
+
+    /// How many waiters are outstanding.
+    #[cfg(test)]
+    pub(crate) fn outstanding(&self) -> usize {
+        self.lock().len()
+    }
+
     /// Complete the waiter registered under `document`'s `threadId` — only when
     /// `verified_signer` (the DID the document's own proof verifies as, bound to
     /// its `issuer`) is the peer the request went to. Returns `true` if a waiter
@@ -109,5 +134,18 @@ impl PendingReplies {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Waiter>> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Abandons one waiter when dropped ([`PendingReplies::register_guarded`]).
+/// Abandoning a waiter already completed or abandoned does nothing.
+pub(crate) struct AbandonOnDrop {
+    replies: PendingReplies,
+    request_id: String,
+}
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.replies.abandon(&self.request_id);
     }
 }

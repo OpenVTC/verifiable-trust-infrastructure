@@ -643,6 +643,27 @@ enum CommunityCommands {
     },
     /// Show current community info
     Status,
+    /// List the Trust Tasks the community's VTC serves, grouped by family,
+    /// with the versions served for each — or check for specific ones.
+    ///
+    /// Asks the VTC (`trust-task-discovery`), signed as this community
+    /// profile's identity and addressed to the VTC (`--vtc-did`, else the
+    /// profile's), over the transport `--transport` picks. The VTC answers
+    /// any caller its ACL knows.
+    ///
+    ///   cnm community tasks
+    ///   cnm community tasks --check rooms/owner/retire/0.1
+    ///   cnm community tasks --check vtc/groups/create
+    ///
+    /// Exits 3 if any check is not served.
+    Tasks {
+        /// A Trust Task to check for; repeatable. With a version
+        /// (`rooms/owner/retire/0.1`) it is served or missing; a bare slug
+        /// (`rooms/owner/retire`) reports every version served. The full
+        /// Type URI (`https://trusttasks.org/spec/…`) is accepted too.
+        #[arg(long = "check", value_name = "TYPE")]
+        check: Vec<String>,
+    },
     /// Send a DIDComm trust-ping to the community VTA
     Ping,
     /// Record the community's VTC DID in the active community profile
@@ -771,14 +792,23 @@ enum ContextCommands {
         /// Requires `--admin-did`.
         #[arg(long, requires = "admin_did")]
         admin_expires: Option<String>,
-        /// Mark the admin entry as a **one-time hand-off** (VTI-ACL-054): the
-        /// admin DID may roll over once, while the entry is live, to a long-term
-        /// admin DID the VTA mints for it (provision-integration with an admin
-        /// template). The long-term admin is bounded by your own authority, and
-        /// takes your expiry rather than this entry's. Without it, the rollover
-        /// is refused because the long-term admin would outlive this entry.
-        /// Requires `--admin-expires`.
-        #[arg(long, requires = "admin_expires")]
+        /// Make the admin entry a **bootstrap entry** with this claim deadline
+        /// (`claimBy`, VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). The
+        /// admin DID must rotate the entry onto a long-term key (`acl/swap-key`)
+        /// before then, or the entry lapses; until it does, it writes no entry
+        /// for anyone else (VTI-ACL-053). The rotation keeps everything else,
+        /// `--admin-expires` included. Requires `--admin-did`.
+        #[arg(long, requires = "admin_did")]
+        admin_claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--admin-claim-by <the --admin-expires value>` with no
+        /// expiry. Use `--admin-claim-by`.
+        #[arg(
+            long,
+            hide = true,
+            requires = "admin_expires",
+            conflicts_with = "admin_claim_by"
+        )]
         admin_handoff: bool,
     },
     /// Update an existing context
@@ -1616,6 +1646,7 @@ async fn main() {
                 cli.community.as_deref(),
                 cli.vtc_did.as_deref(),
                 url_override.as_deref(),
+                cli.transport.into(),
             )
             .await
         }
@@ -1683,28 +1714,39 @@ async fn main() {
                 admin_did,
                 admin_label,
                 admin_expires,
+                admin_claim_by,
                 admin_handoff,
             } => {
-                let expires_at = match admin_expires.as_deref() {
-                    Some(s) => match vta_cli_common::duration::duration_to_expires_at(s) {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            eprintln!("Error: --admin-expires: {e}");
-                            std::process::exit(exit::USAGE);
-                        }
-                    },
-                    None => None,
+                let (expires_at, claim_by) = match vta_cli_common::duration::claim_window(
+                    admin_expires.as_deref(),
+                    admin_claim_by.as_deref(),
+                    admin_handoff,
+                    ("--admin-expires", "--admin-claim-by", "--admin-handoff"),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(exit::USAGE);
+                    }
+                };
+                // The deprecated `--admin-handoff` moves `--admin-expires`
+                // onto the claim deadline.
+                let (expires_duration, claim_by_duration) = if admin_handoff {
+                    (None, admin_expires.clone())
+                } else {
+                    (admin_expires.clone(), admin_claim_by.clone())
                 };
                 let admin = contexts::AdminAclOptions {
                     did: admin_did,
                     label: admin_label,
                     expires_at,
-                    expires_duration: admin_expires.clone(),
+                    expires_duration,
                     // A community admin is not the holder of the agent's own
                     // identity; `pnm contexts create --admin-holder` is where
                     // that grant is made, deliberately.
                     holder: false,
-                    handoff: admin_handoff,
+                    claim_by,
+                    claim_by_duration,
                 };
                 contexts::cmd_context_create(&client, &id, &name, description, admin).await
             }
@@ -1804,9 +1846,12 @@ async fn main() {
                         // `None` (no `--capabilities`) leaves the entry holding
                         // everything its role implies.
                         capabilities,
-                        false,
+                        None,
                         // Nor purpose flags: `None` grants `any`.
                         None,
+                        // Nor attestation grants (`pnm acl create
+                        // --attestation-grant`).
+                        Vec::new(),
                     )
                     .await
                 }
@@ -1842,12 +1887,14 @@ async fn main() {
                     capabilities,
                     // Purposes are left unchanged.
                     None,
+                    // Attestation grants are left unchanged.
+                    None,
                     reason.as_deref(),
                 )
                 .await
             }
             AclCommands::Delete { did, reason, yes } => {
-                acl::cmd_acl_delete(&client, &did, reason.as_deref(), yes).await
+                acl::cmd_acl_delete(&client, &did, reason.as_deref(), None, yes).await
             }
         },
         Commands::AuthCredential { command } => match command {
@@ -2169,6 +2216,7 @@ async fn cmd_community(
     community_override: Option<&str>,
     vtc_did: Option<&str>,
     url: Option<&str>,
+    transport: vta_sdk::session::TransportChoice,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         CommunityCommands::List => {
@@ -2334,11 +2382,42 @@ async fn cmd_community(
             };
             setup::rotate_community(&slug, vtc_did, url).await
         }
+        CommunityCommands::Tasks { check } => {
+            cmd_community_tasks(
+                cnm_config,
+                community_override,
+                vtc_did,
+                url,
+                transport,
+                &check,
+            )
+            .await
+        }
         CommunityCommands::Ping => cmd_community_ping(cnm_config).await,
         CommunityCommands::SetVtc { did } => {
             cmd_community_set_vtc(cnm_config, community_override, did.trim()).await
         }
     }
+}
+
+/// `cnm community tasks` — what the community's VTC serves.
+async fn cmd_community_tasks(
+    cnm_config: &config::CnmConfig,
+    community_override: Option<&str>,
+    vtc_did: Option<&str>,
+    url: Option<&str>,
+    transport: vta_sdk::session::TransportChoice,
+    check: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    // A malformed check fails before anything is resolved or reached.
+    vta_cli_common::commands::tasks::validate_checks(check)?;
+    let (slug, profile) = resolve_community(community_override, cnm_config)?;
+    let did = vtc_did.or(profile.vtc_did.as_deref());
+    let target = vtc::resolve_target(did, url).await?;
+    let vtc = vtc::connect_for_tasks(&community_keyring_key(&slug), &target, transport).await?;
+    let outcome = vta_cli_common::commands::tasks::cmd_vtc_tasks(&vtc.client, check).await;
+    vtc.client.shutdown().await;
+    outcome
 }
 
 /// Whether `url` has no path beyond `/`.
@@ -3059,6 +3138,39 @@ mod tests {
                 yes: false,
             }
         }));
+    }
+
+    /// `cnm community tasks` asks the VTC, not the VTA, so it needs no VTA
+    /// session; `--check` repeats.
+    #[test]
+    fn community_tasks_parses_repeated_checks_and_needs_no_vta_session() {
+        let cli = super::Cli::try_parse_from([
+            "cnm",
+            "community",
+            "tasks",
+            "--check",
+            "rooms/owner/retire/0.1",
+            "--check",
+            "vtc/groups/create",
+        ])
+        .unwrap();
+        assert!(!requires_auth(&cli.command));
+        let Commands::Community {
+            command: CommunityCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `community tasks`");
+        };
+        assert_eq!(check, ["rooms/owner/retire/0.1", "vtc/groups/create"]);
+
+        let cli = super::Cli::try_parse_from(["cnm", "community", "tasks"]).unwrap();
+        let Commands::Community {
+            command: CommunityCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `community tasks`");
+        };
+        assert!(check.is_empty());
     }
 
     /// `cnm access` administers the VTC, so it authenticates to the VTC and

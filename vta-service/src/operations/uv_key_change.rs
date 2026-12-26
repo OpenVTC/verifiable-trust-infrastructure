@@ -261,6 +261,7 @@ pub(crate) async fn authorize_remote(
         subject_context: None,
         requester_authorized: true,
         bound_approver: Some(approver.clone()),
+        approval_reach: None,
         created_at: now_s,
         expires_at,
     };
@@ -335,7 +336,7 @@ async fn check_stored(
         ));
     }
     let expected = super::device::uv_key_change_digest_bytes(device_did, sent)?;
-    let at = chrono::DateTime::from_timestamp(now, 0).unwrap_or_else(chrono::Utc::now);
+    let at = crate::clock::from_unix_secs(now).unwrap_or_else(crate::clock::now);
     super::vault::oob_sign_in::verify_uv_key_change_decision(
         device_did,
         current,

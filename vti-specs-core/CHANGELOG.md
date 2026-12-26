@@ -2,6 +2,156 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.19.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.18.0...vti-specs-core-v0.19.0) — 2026-12-26
+
+
+### Added
+
+- **voting**: Shared privacy rules for elections registered under register/0.5 ([#3519](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3519))
+
+* build(specs): pin the crowd-floor voting task versions, not yet served
+
+  voting/election/register/0.5, show/0.5, close/0.2, ticket-count/0.1;
+  ballot/cast/0.2; board/{read/0.3,head/0.2,consistency/0.2}; result/show/0.2;
+  trustees/{decrypt,status}/0.2 (VTI-VOT-054, VTI-VOT-061, VTI-VOT-065 – 067).
+  Every older version stays pinned at the bytes it had: the registry changed
+  those only to mark them superseded, which would deprecate types every voting
+  service still serves.
+
+  The ballot box's routing test names the versions pinned and not served, each
+  to be removed as it is routed.
+
+- **acl**: Transfer or suspend what a departing writer wrote (VTI-ACL-074 – 079) ([#3515](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3515))
+
+* build(vti-specs-core): pin acl/revoke 0.4, acl/show 0.5 and acl/suspended/* 0.1
+
+  The When-a-writer-departs tasks (trustoverip/dtgwg-trust-tasks-tf#1663),
+  fetched from the published registry with `trust-tasks update` for these
+  slugs only. The registry also marks the older acl/list, acl/revoke and
+  acl/show bundles superseded; those bundles are refreshed in place.
+
+  acl/list 0.6, acl/grant 0.5, acl/update 0.6 and acl/swap-key 0.3 are not
+  pinned: they need AclEntry 0.5 delegations and expectedVersion, which this
+  VTA does not yet serve.
+
+- **vtc**: Serve auth/step-up/requests/show 0.2 (VTI-LNK-129) ([#3501](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3501))
+
+* fix(vtc): answer a step-up hand-off only to its subject, without spending it on anyone else (VTI-LNK-126, VTI-LNK-129)
+
+  `auth/step-up/requests/show/0.1` answered a handle to whoever signed the
+  reading first, typically a fresh `did:key`, and spent it doing so: anyone who
+  saw the `step-up` link could read the operation and deny the person their
+  read.
+
+  A handle is now answered only to a reading issued and signed by the step-up's
+  subject, with a proof made for `authentication`, and never by a key this
+  community records as acting for someone (`acts_for_approver`, VTI-KEY-235).
+  Every other reading gets the same `notFound` as an unknown handle and leaves
+  the handle live: `take_handoff` looks the row up, compares its subject with
+  the verified signer, and only then takes it, so the take stays the one atomic
+  spend the subject's own reads race for. A reading refused before the lookup
+  is logged as a security event, without the handle.
+
+  Nothing here depends on a new task version: the wire is 0.1's, and a wallet
+  that reads as the subject (VTI-LNK-129) is answered as before.
+
+- **vti-oob-server**: Serve auth/oob/redeem 0.7 ([#3482](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3482))
+
+The VTC serves `auth/oob/redeem` 0.7 beside 0.2, and the member portal and
+  admin console starter speaks 0.7.
+
+  Under 0.7 a request not yet decided is a 202 next step (`resubmit`, naming
+  `redeem/0.7`, with a `PendingHint`); a declined or cancelled request is the
+  `{state}` response; `reason` is sent only beside `declined`, only as the one
+  value 0.7 declares (`notAdministrator`), and only for a decline decided after
+  the approver approved. A failed membership re-check at redeem is `declined`
+  with no reason; an expired, consumed or lapsed request is `requestExpired`.
+  A long poll whose hold ends re-dispatches on what the request became, so a
+  deadline passing or an approval landing during the hold is answered by its
+  state, never as an internal error.
+
+  0.2's wire is unchanged. `vtc-client` (and so `vtc-mcp` sign-in) still sends
+  0.2 for communities that serve only 0.2; moving it needs a version fallback.
+  The F.2 register row for redeem stays open until 0.2 is retired.
+
+
+
+## [0.18.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.17.0...vti-specs-core-v0.18.0) — 2026-12-23
+
+
+### Added
+
+- Accept level-2 approvals signed for authentication (grant 0.5, approve-response 0.8, decision 0.3) ([#3464](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3464))
+
+At key assurance level 2 or 3 an identity's `assertionMethod` lists only
+  attestation keys, which may not sign Trust Task documents (VTI-KEY-081,
+  VTI-VTA-009), so a level-2 identity could not sign an approval. The new task
+  versions sign approvals with the operational key for `authentication`
+  (VTI-KEY-089); this change is the receiving side (VTI-KEY-234, VTI-KEY-235).
+
+  - Pins `auth/oob/grant/0.5`, `auth/oob/respond/0.5`,
+    `auth/step-up/approve-response/0.8`, `task-consent/decision/0.3` and
+    `vault/sign-trust-task/0.4` (pinned, not yet served).
+  - `vta_sdk::trust_task_proof::required_proof_purpose` chooses the purpose by
+    version: `assertionMethod` for the earlier versions, `authentication` for the
+    new ones; any other version of an approval task is refused by the verifier
+    and the signer.
+  - The approval verifier refuses a key the signer lists under
+    `keyRoles.authenticator`, and, for a signer that separates its keys by role,
+    any key not under `keyRoles.operational` (VTI-KEY-234).
+  - vti-oob-server serves respond 0.5 carrying grant 0.5 with the same recipient,
+    freshness, context and replay checks, and refuses a key acting for someone
+    else on every grant version (VTI-KEY-235).
+  - The VTC serves respond 0.5, approve-response 0.8 and decision 0.3 and refuses
+    a console or portal key on every approval; the VTA dispatches approve-response
+    0.8 and decision 0.3, and a step-up hold names both 0.7 and 0.8.
+  - `pin` decision evidence is refused for now: no executor outside the vault
+    holds a PIN verifier.
+  - The vault's `sign-trust-task` 0.1/0.2 path refuses an approval signed for
+    `authentication` for every principal until 0.4 with its per-document user
+    verification is served (VTI-KEY-089).
+
+
+
+## [0.17.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.16.0...vti-specs-core-v0.17.0) — 2026-12-20
+
+
+### Added
+
+- **vta-sdk**: 8,192-character DID task versions (trust-tasks-tf #1648) ([#3439](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3439))
+
+* feat(vti-specs): pin the 8,192-character DID versions (trust-tasks-tf #1648)
+
+  Pins auth/authenticate 0.5, auth/revoke-session 0.4 and keys/sign-document
+  0.6 in vti-specs-core, and vta/dids/get 0.3 and vta/dids/resolve 0.3 in
+  vti-specs-vta. Each raises its DID members to 8,192 characters;
+  authenticate 0.5 keeps sessionKey at 4,096. The older bundles gain only
+  their 'superseded by' deprecation notes.
+
+
+
+## [0.16.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.15.0...vti-specs-core-v0.16.0) — 2026-12-18
+
+
+### Build & CI
+
+- **specs**: Pin auth/oob/claim 0.4 and auth/oob/prove 0.6 ([#3394](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3394))
+
+Pins auth/oob/claim 0.4 and auth/oob/prove 0.6 in vti-specs-core
+  (trustoverip/dtgwg-trust-tasks-tf#1595: replies signed for authentication
+  with the operational key at key assurance level 2/3), beside the versions
+  already pinned. Nothing sends or serves them yet; the VTC's level-2 slice
+  adopts them.
+
+  trust-tasks update also re-fetched 62 already-pinned bundles whose digests
+  changed upstream at unchanged versions; those were restored from HEAD and
+  only the two new lock entries added.
+
+
+
+## [0.15.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.14.0...vti-specs-core-v0.15.0) — 2026-12-17
+
+
 ## [0.14.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.13.0...vti-specs-core-v0.14.0) — 2026-12-16
 
 

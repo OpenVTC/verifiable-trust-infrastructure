@@ -221,7 +221,10 @@ pub enum AuditEvent {
     /// started by the console's login page with the `admin` session audience
     /// (`ext["org.openvtc.session"]`). It ends in a console session only for
     /// a DID the ACL holds as an administrator; any other identity is
-    /// declined (`reason: notAnAdmin`). Its own variant so console access
+    /// declined. Refused at `respond` after approving, the step is
+    /// `proofFailed` with the operator's reason ("not an administrator");
+    /// refused at `redeem`'s re-check, it is `declined` with `reason:
+    /// notAdministrator`. Its own variant so console access
     /// reads beside the other console sign-ins rather than the portal's.
     AdminWalletSignIn(MemberWalletSignInData),
 
@@ -942,6 +945,14 @@ pub enum AuditEvent {
     /// cannot write it does not move the entry (VTI-CLT-032).
     AclKeyRotated(AclKeyRotatedData),
 
+    /// What became of one **dependant** of a departed ACL entry — an entry it
+    /// wrote, an appointment or grant it delegated, a group binding it made —
+    /// when the entry was revoked, removed, lapsed or withdrawn: transferred to
+    /// an adopting administrator, suspended, re-established, or withdrawn
+    /// (**VTI-ACL-074 – 079**, **VTI-VTC-055**). Written in the same store
+    /// batch as the change and moved here after it.
+    AclDependant(AclDependantData),
+
     /// A community turned a **capability module** on or off
     /// (`governance/capability/enable/0.1`, `governance/capability/disable/0.1`),
     /// or its Trust Registry projection of that decision settled
@@ -1073,8 +1084,14 @@ pub struct CommunityRoomChangedData {
     /// `created`, `detailsUpdated`, `memberOffered`, `memberAdmitted`,
     /// `memberRemoved`, `offerWithdrawn`, `authorityRenewed`,
     /// `authorityRenewalFailed`, or — a room's owner lifecycle — `archived`,
-    /// `unarchived`, `removalScheduled`, `removedNow`, `removalCancelled`,
-    /// `purgeStarted`, `removed` or `memberRestored`.
+    /// `unarchived`, `removalScheduled`, `removedNow`, `removalExpedited` (a
+    /// removal brought forward before the community's minimum, VTI-APV-025),
+    /// `removalCancelled`, `purgeStarted`, `removed`, `memberRestored`, or — the
+    /// community's room-removal settings, under the room `*` —
+    /// `removalSettingsChanged` / `removalSettingsRequested`, or `roomRetired` (the room retired
+    /// at the VTA through `rooms/owner/retire`, its note naming the deactivating
+    /// entry's `versionId`) or — written before room retirement, still read —
+    /// `didRetired` (the room's DID deleted at the VTA by a retry after the purge).
     pub event: String,
     /// The room: its DID.
     pub room_id: String,
@@ -1202,6 +1219,60 @@ pub struct AdminRoleChangeData {
     /// The administrators whose approval the change executed under.
     #[serde(default)]
     pub approvers: Vec<String>,
+}
+
+/// Payload for [`AuditEvent::AclDependant`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct AclDependantData {
+    /// `transfer`, `suspend`, `reestablish` or `withdraw`.
+    pub event: String,
+    /// The subject the departed entry had when it departed.
+    pub departed: String,
+    /// The departed entry's id, where it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub departed_entry: Option<String>,
+    /// `entry`, `grant`, `appointment` or `groupBinding`.
+    pub kind: String,
+    /// The subject the dependant confers authority on, where it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// The grant, appointment or binding, where `subject` alone does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// The adopting entry's subject, for a transfer or re-establishment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopter: Option<String>,
+    /// Why it was suspended, for a suspension or withdrawal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+}
+
+impl AclDependantData {
+    /// One record (field docs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        event: impl Into<String>,
+        departed: impl Into<String>,
+        departed_entry: Option<String>,
+        kind: impl Into<String>,
+        subject: Option<String>,
+        resource: Option<String>,
+        adopter: Option<String>,
+        cause: Option<String>,
+    ) -> Self {
+        Self {
+            event: event.into(),
+            departed: departed.into(),
+            departed_entry,
+            kind: kind.into(),
+            subject,
+            resource,
+            adopter,
+            cause,
+        }
+    }
 }
 
 /// Payload for [`AuditEvent::AclKeyRotated`].
@@ -1376,6 +1447,7 @@ impl AuditEvent {
             Self::AdminRoleDefined(..) => "AdminRoleDefined",
             Self::AdminRoleDeleted(..) => "AdminRoleDeleted",
             Self::AclKeyRotated(..) => "AclKeyRotated",
+            Self::AclDependant(..) => "AclDependant",
             Self::CapabilityModuleChanged(..) => "CapabilityModuleChanged",
             Self::NetworkMembershipChanged(..) => "NetworkMembershipChanged",
             Self::NotificationRelayDecided(..) => "NotificationRelayDecided",
@@ -2849,7 +2921,10 @@ pub struct ElectionChangedData {
     /// The election, by the identifier its manifest gives it.
     pub election_id: String,
     /// What happened: `created`, `parked`, `registered`, `registrationRefused`,
-    /// `closed`, `cancelled` or `certified`.
+    /// `closed`, `closedEarly`, `cancelled`, `certified` or `tombstoneRemoved`; and, when the
+    /// ballot box no longer holds a registered election, `registeringAgain` (the community sends
+    /// the registration again, before anything could be cast or kept) or
+    /// `ballotBoxLostElection` (it cannot, and an administrator is asked).
     pub change: String,
     /// The manifest's digest, multibase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4415,7 +4490,7 @@ mod tests {
             stage: "declined".into(),
             request_id: "r".into(),
             member: Some("did:webvh:x".into()),
-            reason: Some("notAnAdmin".into()),
+            reason: Some("notAdministrator".into()),
             location: Some("unknown".into()),
             grant: None,
         });

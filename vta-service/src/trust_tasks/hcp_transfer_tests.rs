@@ -583,8 +583,7 @@ async fn hcp_chunked_an_expired_transfer_is_terminal_and_swept() {
     let mut record = bundle_store::get_bundle(ks, &id).await.unwrap().unwrap();
     let staged = record.blob_path.clone().unwrap();
     assert!(staged.exists());
-    record.expires_at =
-        std::time::SystemTime::from(chrono::Utc::now() - chrono::Duration::seconds(1));
+    record.expires_at = crate::clock::now() - std::time::Duration::from_secs(1);
     bundle_store::store_bundle(ks, &record).await.unwrap();
 
     let reply = ask(

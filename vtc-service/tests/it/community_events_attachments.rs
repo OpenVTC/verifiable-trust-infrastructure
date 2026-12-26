@@ -6,10 +6,11 @@
 //! end in `community_rooms.rs`, beside the group bindings it shares a reconciler with.
 
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::VtcRole;
 use vtc_service::boards::{Board, BoardAudience};
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 
@@ -54,7 +55,7 @@ fn tt_error_code(doc: &Value) -> &str {
 }
 
 fn when_in(days: i64) -> Value {
-    let start = (Utc::now() + Duration::days(days)).format("%Y-%m-%dT%H:%M:%S");
+    let start = clock::local_secs(clock::shift_days(SystemTime::now(), days));
     json!({ "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT1H" })
 }
 
@@ -120,7 +121,7 @@ async fn attach(tv: &TestVtc, host: &Party, body: Value) -> Value {
 
 /// A board stored directly, whose audience is `event_id`, open for proposals now.
 async fn event_board(tv: &TestVtc, event_id: &str) -> String {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let board = Board {
         board_id: vtc_service::boards::new_board_id(),
         title: "Questions for the speaker".into(),
@@ -130,12 +131,12 @@ async fn event_board(tv: &TestVtc, event_id: &str) -> String {
             event_id: event_id.into(),
         },
         proposals: vtc_service::boards::Window {
-            opens_at: now - Duration::hours(1),
-            closes_at: now + Duration::days(3),
+            opens_at: now - clock::hours(1),
+            closes_at: now + clock::days(3),
         },
         voting: vtc_service::boards::Window {
-            opens_at: now + Duration::days(2),
-            closes_at: now + Duration::days(4),
+            opens_at: now + clock::days(2),
+            closes_at: now + clock::days(4),
         },
         topics: Vec::new(),
         formats: Vec::new(),
@@ -520,5 +521,88 @@ async fn vti_evt_251_a_hidden_rosters_board_names_no_author() {
     assert!(
         shown(host).await.get("entryId").is_some(),
         "the event's hosts see the author"
+    );
+}
+
+/// VTI-EVT-250, VTI-BRD-030: an idea on a board whose event's roster is `hidden` or
+/// `anonymous` is never put to a vote — its roll would be `listed` and show the registrants —
+/// and on a `visible` roster the roll names the registrants going *and* the hosts.
+#[cfg(feature = "voting")]
+#[tokio::test]
+async fn vti_evt_250_a_hidden_rosters_board_accepts_no_idea() {
+    use vtc_service::boards::ops::{OpenError, manifest_for, open_election};
+    let tv = community().await;
+    let host = admin(&tv).await;
+    let alice = member(&tv).await;
+    let now = SystemTime::now();
+    let idea = |board_id: &str| vtc_service::boards::Idea {
+        idea_id: "ida_AAAAAAAAAAAAAAAAAAAAAA".into(),
+        board_id: board_id.into(),
+        state: vtc_service::boards::StoredIdeaState::Proposed,
+        title: Some("Talk about solder".into()),
+        description: None,
+        format: None,
+        topic: None,
+        proposer: alice.did.clone(),
+        proposed_at: now,
+        election_id: None,
+        accepted_at: None,
+        refusal: None,
+        decision: None,
+    };
+    use vtc_service::community_events::{self as ce, Roster};
+    for roster in [Roster::Hidden, Roster::Anonymous] {
+        // Stored directly: publishing an `anonymous` event needs the class-credential floor,
+        // which `community_events_anonymous.rs` covers.
+        let id = event(&tv, &host, "hidden", true).await;
+        let mut ev = ce::get_event(&tv.state.events_ks, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        ev.roster = roster;
+        ce::put_event(&tv.state.events_ks, &ev).await.unwrap();
+        let board_id = event_board(&tv, &id).await;
+        let board = vtc_service::boards::get_board(&tv.state.boards_ks, &board_id)
+            .await
+            .unwrap()
+            .unwrap();
+        match open_election(&tv.state, &board, &idea(&board_id), &host.did, now).await {
+            Err(OpenError::Refused { code, .. }) => assert_eq!(
+                code,
+                vtc_service::community_events::attachments::ROSTER_NOT_LISTABLE,
+                "{roster:?}"
+            ),
+            other => panic!("{roster:?}: an idea was put to a vote: {other:?}"),
+        }
+    }
+
+    let id = event(&tv, &host, "visible", true).await;
+    let (status, doc) = call(
+        &tv,
+        &alice,
+        &uri("registrations/register"),
+        json!({ "eventId": id, "status": "going" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let board_id = event_board(&tv, &id).await;
+    let board = vtc_service::boards::get_board(&tv.state.boards_ks, &board_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let m = manifest_for(&tv.state, &board, &idea(&board_id), now)
+        .await
+        .unwrap();
+    assert_eq!(m["roll"]["rule"], "listed");
+    let listed: Vec<&str> = m["roll"]["listed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(listed.contains(&alice.did.as_str()), "{m}");
+    assert!(
+        listed.contains(&host.did.as_str()),
+        "the event's hosts are on the roll: {m}"
     );
 }

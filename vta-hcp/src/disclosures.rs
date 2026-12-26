@@ -41,12 +41,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-/// A document instant as this crate's chrono clock reads it.
-fn to_chrono(t: &affinidi_time::Rfc3339Timestamp) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::<chrono::Utc>::from(t.system_time())
-}
+use std::time::SystemTime;
 
 use crate::audit::{PAGE_BYTES, latest, page_size};
 use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
@@ -65,14 +61,14 @@ struct Tally {
     purposes: BTreeSet<String>,
     entries: BTreeSet<String>,
     retrievals: u64,
-    first_at: Option<DateTime<Utc>>,
-    last_at: Option<DateTime<Utc>>,
+    first_at: Option<SystemTime>,
+    last_at: Option<SystemTime>,
     /// The latest `useUntil` of the copies disclosed under each grant.
-    usable_by_grant: BTreeMap<GrantId, DateTime<Utc>>,
+    usable_by_grant: BTreeMap<GrantId, SystemTime>,
 }
 
 /// Raise `grant`'s latest `useUntil` in `map` to `until`.
-fn copy_until(map: &mut BTreeMap<GrantId, DateTime<Utc>>, grant: &GrantId, until: DateTime<Utc>) {
+fn copy_until(map: &mut BTreeMap<GrantId, SystemTime>, grant: &GrantId, until: SystemTime) {
     let slot = map.entry(grant.clone()).or_insert(until);
     *slot = (*slot).max(until);
 }
@@ -81,14 +77,14 @@ fn filters(payload: &disclosures_summary::Payload) -> String {
     json!({
         "client": payload.client.as_ref().map(|c| c.as_str()),
         "category": payload.category.as_ref().map(|c| c.as_str()),
-        "from": payload.from.as_ref().map(|t| to_chrono(&t.0).timestamp_micros()),
-        "to": payload.to.as_ref().map(|t| to_chrono(&t.0).timestamp_micros()),
+        "from": payload.from.as_ref().map(|t| crate::clock::unix_micros(t.0.system_time())),
+        "to": payload.to.as_ref().map(|t| crate::clock::unix_micros(t.0.system_time())),
     })
     .to_string()
 }
 
 /// The `notification` of a client's most recent notice (question 59).
-fn notification(notice: Option<&NoticeRecord>) -> (&'static str, Option<DateTime<Utc>>) {
+fn notification(notice: Option<&NoticeRecord>) -> (&'static str, Option<SystemTime>) {
     match notice.map(|n| &n.state) {
         Some(NoticeState::Delivered { at }) => ("delivered", Some(*at)),
         Some(NoticeState::Abandoned { .. }) => ("abandoned", None),
@@ -135,7 +131,7 @@ async fn tallies(
     let mut by_client: BTreeMap<Vid, Tally> = BTreeMap::new();
     // The copies a client's own creates and revisions were answered with,
     // per client and grant, folded in once the reads are tallied.
-    let mut written: BTreeMap<Vid, BTreeMap<GrantId, DateTime<Utc>>> = BTreeMap::new();
+    let mut written: BTreeMap<Vid, BTreeMap<GrantId, SystemTime>> = BTreeMap::new();
     for row in events::index_rows(ctx.stores()).await? {
         let e = &row.event;
         if e.outcome != EventOutcome::Success {
@@ -148,8 +144,11 @@ async fn tallies(
             .client
             .as_ref()
             .is_some_and(|c| c.as_str() != client.as_str())
-            || payload.from.as_ref().is_some_and(|f| at < to_chrono(&f.0))
-            || payload.to.as_ref().is_some_and(|t| at > to_chrono(&t.0))
+            || payload
+                .from
+                .as_ref()
+                .is_some_and(|f| at < f.0.system_time())
+            || payload.to.as_ref().is_some_and(|t| at > t.0.system_time())
         {
             continue;
         }

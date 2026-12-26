@@ -296,7 +296,7 @@ fn signed_doc(
         "type": type_uri,
         "issuer": did,
         "recipient": ctx.inner.vta_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .expect("envelope deserialises");
@@ -416,13 +416,14 @@ async fn vti_trn_047_discovery_0_3_advertises_the_window_the_vta_enforces() {
     // Signed with an `issuedAt` of the caller's choosing.
     let issued_ago = |secs: i64, id: &str| {
         let (did, _vm) = vta_service::test_support::test_admin_did();
-        let issued = chrono::Utc::now() - chrono::TimeDelta::seconds(secs);
+        let issued =
+            affinidi_time::now() - std::time::Duration::from_secs(u64::try_from(secs).unwrap());
         let mut doc: trust_tasks_rs::TrustTask<serde_json::Value> = serde_json::from_value(json!({
             "id": id,
             "type": "https://trusttasks.org/spec/trust-task-discovery/0.3",
             "issuer": did,
             "recipient": ctx.inner.vta_did,
-            "issuedAt": issued.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::stamp_secs(issued),
             "payload": {},
         }))
         .expect("envelope deserialises");
@@ -545,7 +546,7 @@ async fn post_anonymous(app: &TestApp, type_uri: &str, xff: &str) -> (StatusCode
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
         "recipient": app.vta_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {},
     });
     let req = Request::builder()
@@ -893,14 +894,14 @@ async fn sign_pascalcase_bootstrap_request() -> Value {
     let mut signer = Secret::generate_ed25519(Some(&vm_id), Some(&seed_box));
     signer.id = vm_id;
 
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let mut doc = json!({
         "@context": [VC_V2_CONTEXT_URL, BOOTSTRAP_CONTEXT_URL],
         "type": ["VerifiablePresentation", "BootstrapRequest"],
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "holder": client_did,
         "nonce": B64URL.encode([0xA1u8; 16]),
-        "validUntil": (now + chrono::Duration::hours(1)).to_rfc3339(),
+        "validUntil": vta_sdk::tt_time::rfc3339_offset(now + std::time::Duration::from_hours(1)).unwrap(),
         "label": "v0.1-pascalcase-rest-test",
         "ask": {
             "type": "TemplateBootstrap",
@@ -917,7 +918,7 @@ async fn sign_pascalcase_bootstrap_request() -> Value {
         &signer,
         SignOptions::new()
             .with_proof_purpose("authentication")
-            .with_created(now.into()),
+            .with_created(now),
     )
     .await
     .expect("sign PascalCase VP");
@@ -1445,6 +1446,7 @@ async fn update_1_4_offers_no_xwing_key_and_no_sealing_key() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let p = &body["payload"];
+    #[allow(deprecated)] // 1.4, superseded by 1.5, still served
     serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_4::Response>(p.clone())
         .unwrap_or_else(|e| panic!("a valid update/1.4 response: {e}: {p}"));
     assert_eq!(p["xwingKeyAgreement"], false, "{p}");
@@ -1513,6 +1515,7 @@ async fn update_1_4_lists_the_ml_kem_1024_key_over_the_spine() {
     .await;
     assert_eq!(status, StatusCode::OK, "mint: {body}");
     let p = &body["payload"];
+    #[allow(deprecated)] // 1.4, superseded by 1.5, still served
     serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_4::Response>(p.clone())
         .unwrap_or_else(|e| panic!("a valid update/1.4 response: {e}: {p}"));
     assert_eq!(p["did"], did.as_str(), "the same DID: {p}");

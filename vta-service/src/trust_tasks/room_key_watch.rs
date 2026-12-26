@@ -63,7 +63,6 @@
 //! are gone. The host forgets it at its own lease, and a signal it sends meanwhile reaches
 //! an address nobody receives at.
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vti_common::acl::Capability;
@@ -174,9 +173,7 @@ fn host_refused(room_id: &str, code: &str) -> Value {
 }
 
 fn rfc3339(unix: i64) -> String {
-    chrono::DateTime::<Utc>::from_timestamp(unix, 0)
-        .unwrap_or_else(Utc::now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::clock::rfc3339_secs(crate::clock::from_unix_secs(unix).unwrap_or_else(crate::clock::now))
 }
 
 /// `rooms/keys/watch/0.1` and `0.2`. See the module docs.
@@ -474,7 +471,7 @@ async fn arm_one(
         Err(outcome) => return Ok(outcome),
     };
     let watches = &state.room_key_watches;
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let lease = lease_seconds.unwrap_or(MAX_LEASE_SECS).min(MAX_LEASE_SECS);
 
     // The record first, so a signal sent at once finds its watch.
@@ -596,8 +593,8 @@ async fn arm_one(
     let host_until = reply
         .get("expiresAt")
         .and_then(Value::as_str)
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.timestamp());
+        .and_then(crate::clock::parse)
+        .map(affinidi_time::unix_seconds);
     let until = host_until
         .unwrap_or(now + lease)
         .min(now + lease)
@@ -749,7 +746,7 @@ pub(crate) async fn receive_document(state: &AppState, address: &str, sender: &s
             && doc["issuer"]
                 .as_str()
                 .is_none_or(|i| party(i) == party(&watch.host));
-        if !from_host || room_id != watch.room_id || watch.lapsed(Utc::now().timestamp()) {
+        if !from_host || room_id != watch.room_id || watch.lapsed(crate::clock::now_secs()) {
             tracing::debug!("a signal not from the watch's host, room, or lease — dropped");
             return;
         }
@@ -814,7 +811,7 @@ pub(crate) fn changed_document(
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": changed_type(watch),
         "recipient": watch.caller,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {
             "roomId": watch.room_id,
             "member": watch.member,
@@ -856,7 +853,7 @@ async fn pass_on(state: &AppState, watch: &WatchRecord, latest_version: u64) {
 #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn sweep(state: &AppState) -> Result<usize, AppError> {
     let watches = &state.room_key_watches;
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let mut gone = Vec::new();
     for w in watches.all().await? {
         if w.lapsed(now) || !still_stands(state, &w).await? {

@@ -96,15 +96,15 @@ fn check_scalar(field: &FieldDef, s: &str) -> Result<(), Unfit> {
             Ok(())
         }
         FieldType::Date => {
-            let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                .map_err(|_| "not a date (YYYY-MM-DD)".to_string())?;
+            let d =
+                crate::clock::parse_date(s).ok_or_else(|| "not a date (YYYY-MM-DD)".to_string())?;
             let bound = |name: &str| {
                 field
                     .constraints
                     .as_ref()
                     .and_then(|c| c.get(name))
                     .and_then(Value::as_str)
-                    .and_then(|b| chrono::NaiveDate::parse_from_str(b, "%Y-%m-%d").ok())
+                    .and_then(crate::clock::parse_date)
             };
             if bound("minDate").is_some_and(|m| d < m) || bound("maxDate").is_some_and(|m| d > m) {
                 return Err("outside the field's dates".into());

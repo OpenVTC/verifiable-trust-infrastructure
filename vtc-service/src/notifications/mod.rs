@@ -18,7 +18,9 @@
 pub mod election;
 pub mod inbox;
 
+use crate::clock;
 use serde_json::Value;
+use std::time::SystemTime;
 
 use crate::error::AppError;
 use crate::server::AppState;
@@ -43,11 +45,7 @@ pub(crate) async fn push_signed(
     let doc = vti_common::capability_client::build_document(&vtc_did, recipient, type_uri, payload);
     let mut value = serde_json::to_value(&doc)
         .map_err(|e| AppError::Internal(format!("serialise a notification document: {e}")))?;
-    vti_common::trust_task_push::state_delivery_expiry(
-        &mut value,
-        deliver_by,
-        std::time::SystemTime::from(chrono::Utc::now()),
-    )?;
+    vti_common::trust_task_push::state_delivery_expiry(&mut value, deliver_by, SystemTime::now())?;
     signer.sign_operational_doc(&mut value).await?;
     crate::member_push::push_trust_task(state, recipient, value, deliver_by).await
 }
@@ -65,15 +63,12 @@ pub(crate) async fn own_did(state: &AppState) -> Option<String> {
 
 /// How long a push may take: until `until`, and at least a minute.
 pub(crate) fn deliver_by(
-    until: Option<chrono::DateTime<chrono::Utc>>,
-    now: chrono::DateTime<chrono::Utc>,
+    until: Option<SystemTime>,
+    now: SystemTime,
     otherwise: std::time::Duration,
 ) -> std::time::Duration {
     match until {
-        Some(u) => (u - now)
-            .to_std()
-            .unwrap_or_default()
-            .max(std::time::Duration::from_secs(60)),
+        Some(u) => clock::since(u, now).max(std::time::Duration::from_secs(60)),
         None => otherwise,
     }
 }

@@ -106,7 +106,7 @@ async fn require_remote_approver(
 }
 
 fn now_unix() -> u64 {
-    u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0)
+    crate::clock::now_secs_u64()
 }
 
 /// `device/heartbeat/0.3` — periodic check-in; refreshes `lastSeenAt` (and
@@ -156,7 +156,7 @@ pub(super) async fn handle_heartbeat(
         payload.ext.as_ref(),
         vta_did.as_deref(),
         Some(&remote),
-        chrono::Utc::now().timestamp(),
+        crate::clock::now_secs(),
     )
     .await
     {
@@ -427,7 +427,7 @@ pub(crate) fn push_provision_document(
     serde_json::json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/push/provision/0.2",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": vta_did,
         "recipient": gateway,
         "payload": { "handle": handle, "policy": { "allowedTriggers": allowed_triggers } },

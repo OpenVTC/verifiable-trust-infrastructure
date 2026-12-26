@@ -30,9 +30,10 @@ pub mod facilitators;
 #[cfg(feature = "voting")]
 pub mod ops;
 
+use crate::clock;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
@@ -93,9 +94,9 @@ impl TombstoneRetention {
 
     /// When a tombstone kept at `deleted_at` is removed; `None` for ever.
     #[must_use]
-    pub fn remove_at(self, deleted_at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn remove_at(self, deleted_at: SystemTime) -> Option<SystemTime> {
         match self {
-            Self::Days(d) => Some(deleted_at + chrono::Duration::days(i64::from(d))),
+            Self::Days(d) => Some(deleted_at + clock::days(i64::from(d))),
             Self::Forever(_) => None,
         }
     }
@@ -203,13 +204,15 @@ impl BoardAudience {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Window {
-    pub opens_at: DateTime<Utc>,
-    pub closes_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub opens_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub closes_at: SystemTime,
 }
 
 impl Window {
     #[must_use]
-    pub fn contains(&self, t: DateTime<Utc>) -> bool {
+    pub fn contains(&self, t: SystemTime) -> bool {
         self.opens_at <= t && t < self.closes_at
     }
 }
@@ -220,8 +223,10 @@ impl Window {
 pub struct Slot {
     pub slot_id: String,
     pub label: String,
-    pub starts_at: DateTime<Utc>,
-    pub ends_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub starts_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub ends_at: SystemTime,
 }
 
 /// One board (VTI-BRD-001).
@@ -248,7 +253,8 @@ pub struct Board {
     pub timetable: Vec<Slot>,
     /// The `ElectionTemplate`, as received and checked.
     pub template: Value,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     pub created_by: String,
 }
 
@@ -270,7 +276,8 @@ pub enum StoredIdeaState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Decision {
-    pub decided_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub decided_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,7 +302,8 @@ pub struct Decision {
 #[serde(rename_all = "camelCase")]
 pub struct Refusal {
     pub code: String,
-    pub refused_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub refused_at: SystemTime,
 }
 
 /// One idea (VTI-BRD-010).
@@ -316,12 +324,14 @@ pub struct Idea {
     pub topic: Option<String>,
     /// The proposer's directory entry, never their DID.
     pub proposer: String,
-    pub proposed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub proposed_at: SystemTime,
     /// The election accepting it opened, and when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub election_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub accepted_at: Option<SystemTime>,
     /// The last acceptance's refusal, where the ballot box refused it at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
@@ -351,7 +361,8 @@ pub struct Note {
     /// `None` once erased (VTI-BRD-060).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     pub state: NoteState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_reason: Option<String>,
@@ -682,13 +693,13 @@ pub struct IdeaView {
     pub opening: Option<Value>,
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// The latest board head's tree size, where the manifest's board is public and voting is open
 /// (VTI-BRD-033), with when the head was issued.
-fn ballots_on_board(rec: &ElectionRecord, now: DateTime<Utc>) -> Option<(u64, Value)> {
+fn ballots_on_board(rec: &ElectionRecord, now: SystemTime) -> Option<(u64, Value)> {
     if rec.state(now) != "voting" || rec.manifest["board"]["visibility"] != "public" {
         return None;
     }
@@ -697,7 +708,7 @@ fn ballots_on_board(rec: &ElectionRecord, now: DateTime<Utc>) -> Option<(u64, Va
 }
 
 /// The election as a board shows it (`IdeaElection`): never who took a ticket or cast a ballot.
-fn election_wire(rec: &ElectionRecord, now: DateTime<Utc>) -> Value {
+fn election_wire(rec: &ElectionRecord, now: SystemTime) -> Value {
     let result = rec
         .certified
         .as_ref()
@@ -733,7 +744,7 @@ pub async fn view(
     state: &AppState,
     idea: &Idea,
     facilitator: bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<IdeaView, AppError> {
     let rec = match &idea.election_id {
         Some(id) => crate::elections::store::get(state.elections.ks(), id).await?,
@@ -923,7 +934,7 @@ impl Authors {
 /// A store failure.
 pub async fn board_wire(state: &AppState, board: &Board, who: &Who) -> Result<Value, AppError> {
     let facilitator = who.facilitates(&board.board_id);
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut counts = serde_json::Map::new();
     for idea in ideas_of(&state.boards_ks, &board.board_id).await? {
         if idea.state == StoredIdeaState::Withdrawn && !facilitator && !who.is(&idea.proposer) {
@@ -977,9 +988,9 @@ pub async fn board_wire(state: &AppState, board: &Board, who: &Who) -> Result<Va
         for e in ["opensAt", "closesAt"] {
             if let Some(t) = out[w][e]
                 .as_str()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
             {
-                out[w][e] = json!(stamp(t.with_timezone(&Utc)));
+                out[w][e] = json!(stamp(t));
             }
         }
     }
@@ -989,9 +1000,9 @@ pub async fn board_wire(state: &AppState, board: &Board, who: &Who) -> Result<Va
             for e in ["startsAt", "endsAt"] {
                 if let Some(t) = s[e]
                     .as_str()
-                    .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+                    .and_then(|v| affinidi_time::parse_rfc3339(v).ok())
                 {
-                    s[e] = json!(stamp(t.with_timezone(&Utc)));
+                    s[e] = json!(stamp(t));
                 }
             }
         }
@@ -1010,7 +1021,7 @@ pub async fn idea_wire(
     authors: &Authors,
     note_count: usize,
 ) -> Result<Value, AppError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let v = view(state, idea, facilitator, now).await?;
     let mut out = json!({
         "ideaId": idea.idea_id,

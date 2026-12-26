@@ -4,7 +4,7 @@
 //! mount. The read is in `community::theme::shown_stylesheet`.
 
 use axum::http::StatusCode;
-use chrono::Utc;
+use std::time::SystemTime;
 use tracing::info;
 use vtc_audit::{AuditEvent, CommunityThemeUpdatedData};
 use vti_common::error::AppError;
@@ -20,7 +20,7 @@ use crate::server::AppState;
 pub(crate) struct ThemeUpdate {
     pub stylesheet: String,
     pub stored: bool,
-    pub updated_at: Option<chrono::DateTime<Utc>>,
+    pub updated_at: Option<SystemTime>,
 }
 
 pub(crate) enum ThemeUpdateError {
@@ -98,7 +98,7 @@ pub(crate) async fn update_theme(
             }),
         )
         .await?;
-    let row = store_theme(&state.community_ks, &normalised, Utc::now()).await?;
+    let row = store_theme(&state.community_ks, &normalised, SystemTime::now()).await?;
     info!(removed, digest = ?digest, "community theme updated");
     Ok(ThemeUpdate {
         stylesheet: normalised,

@@ -48,7 +48,7 @@ pub fn build_room_task(task: &str, host: &str, issuer: &str, payload: Value) -> 
         // peer is entitled to refuse.
         "recipient": host,
         "issuer": issuer,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     })
 }

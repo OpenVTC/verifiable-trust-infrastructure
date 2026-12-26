@@ -6,8 +6,8 @@
 //! query can never test a value the caller may not see (VTI-DIR-113).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::SystemTime;
 
-use chrono::Utc;
 use serde_json::{Map, Value, json};
 use vti_common::error::AppError;
 use vti_common::pagination::Cursor;
@@ -41,7 +41,7 @@ pub async fn viewer(state: &AppState, did: &str) -> Result<Viewer, AppError> {
             &state.relationships_ks,
             &state.relationships_by_did_ks,
             did,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await?
     } else {
@@ -220,11 +220,11 @@ pub async fn read_context(state: &AppState) -> Result<ReadContext, AppError> {
 
 impl ReadContext {
     fn projection(&self) -> ProjectionContext<'_> {
-        self.projection_at(Utc::now())
+        self.projection_at(SystemTime::now())
     }
 
     /// The projection context this read gives, at `now`.
-    pub fn projection_at(&self, now: chrono::DateTime<Utc>) -> ProjectionContext<'_> {
+    pub fn projection_at(&self, now: SystemTime) -> ProjectionContext<'_> {
         ProjectionContext {
             schema: &self.schema,
             policy: &self.policy,

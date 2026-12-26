@@ -84,8 +84,10 @@
 //! a `Relationship` — so a VPC, a VDC or a VMC can be brought under the same
 //! rule without a second precedence implementation appearing.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
+use vta_sdk::tt_time::display_utc;
 use vti_common::error::AppError;
 
 /// The validity window an artifact asserts about itself.
@@ -100,8 +102,8 @@ use vti_common::error::AppError;
 /// absent bound states no bound — it is not treated as "now".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ValidityWindow {
-    pub valid_from: Option<DateTime<Utc>>,
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_from: Option<SystemTime>,
+    pub valid_until: Option<SystemTime>,
 }
 
 impl ValidityWindow {
@@ -120,7 +122,7 @@ impl ValidityWindow {
     /// credential whose `validUntil` is exactly `now` is expired. Disagreeing
     /// with those three by a single instant would make an artifact publishable
     /// and simultaneously out of force, which no caller could act on.
-    pub fn state_at(&self, now: DateTime<Utc>) -> InForce {
+    pub fn state_at(&self, now: SystemTime) -> InForce {
         if let Some(from) = self.valid_from
             && now < from
         {
@@ -209,22 +211,19 @@ impl LifecycleEventKind {
 pub enum LifecycleError {
     /// The event's record time is earlier than the last event's.
     #[error(
-        "lifecycle event recorded at {at} predates the last recorded event at {last} — \
-         the log is append-only and ordered by record time"
+        "lifecycle event recorded at {} predates the last recorded event at {} — \
+         the log is append-only and ordered by record time",
+        display_utc(*.at),
+        display_utc(*.last)
     )]
-    OutOfOrder {
-        at: DateTime<Utc>,
-        last: DateTime<Utc>,
-    },
+    OutOfOrder { at: SystemTime, last: SystemTime },
     /// The last event was terminal (superseded or withdrawn); nothing follows it.
     #[error(
-        "artifact was {verb} at {at} and that is terminal — give effect back by issuing a \
-         fresh artifact, not by reversing the record"
+        "artifact was {verb} at {} and that is terminal — give effect back by issuing a \
+         fresh artifact, not by reversing the record",
+        display_utc(*.at)
     )]
-    Terminal {
-        verb: &'static str,
-        at: DateTime<Utc>,
-    },
+    Terminal { verb: &'static str, at: SystemTime },
     /// A suspension of an artifact already suspended.
     #[error(
         "artifact is already suspended; a second suspension records nothing a reader could \
@@ -256,7 +255,9 @@ pub struct LifecycleEvent {
     /// the underlying decision was taken. [`resolve`] ignores events recorded
     /// after the instant being asked about, which is what makes "was this in
     /// force at T" answerable at all.
-    pub recorded_at: DateTime<Utc>,
+    #[schema(value_type = String, format = DateTime)]
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub recorded_at: SystemTime,
 }
 
 /// The append-only lifecycle log of one artifact, oldest first.
@@ -289,7 +290,7 @@ impl LifecycleLog {
     /// what has been learned since — otherwise a suspension recorded today
     /// would retroactively make yesterday's decision look wrong, and the audit
     /// trail could no longer be reconciled against the decisions it records.
-    pub fn standing_at(&self, now: DateTime<Utc>) -> Option<&LifecycleEvent> {
+    pub fn standing_at(&self, now: SystemTime) -> Option<&LifecycleEvent> {
         self.0.iter().rev().find(|e| e.recorded_at <= now)
     }
 
@@ -324,7 +325,7 @@ impl LifecycleLog {
     pub fn record(
         &mut self,
         kind: LifecycleEventKind,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<&LifecycleEvent, LifecycleError> {
         if let Some(last) = self.latest() {
             // Monotonic, because the vector order is the precedence order. A
@@ -382,26 +383,42 @@ pub enum InForce {
     Yes,
     /// Its `validFrom` has not arrived.
     #[serde(rename_all = "camelCase")]
-    NotYetValid { valid_from: DateTime<Utc> },
+    NotYetValid {
+        #[schema(value_type = String, format = DateTime)]
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        valid_from: SystemTime,
+    },
     /// Its `validUntil` has passed. Reported even when a `Restored` event
     /// stands, because restoration returns an artifact to its window rather
     /// than extending it.
     #[serde(rename_all = "camelCase")]
-    Expired { valid_until: DateTime<Utc> },
+    Expired {
+        #[schema(value_type = String, format = DateTime)]
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        valid_until: SystemTime,
+    },
     /// Temporarily ineffective. Reversible, and the only non-`Yes` state that
     /// is.
-    Suspended { since: DateTime<Utc> },
+    Suspended {
+        #[schema(value_type = String, format = DateTime)]
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        since: SystemTime,
+    },
     /// Displaced by a later artifact, named by digest. `endedAt` on the wire
     /// (`vtc/_shared/0.4/relationship-lifecycle`): when it stopped being in force.
     Superseded {
         #[serde(rename = "endedAt")]
-        at: DateTime<Utc>,
+        #[schema(value_type = String, format = DateTime)]
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        at: SystemTime,
         by: String,
     },
     /// Withdrawn. Terminal. `endedAt` on the wire, as for `Superseded`.
     Withdrawn {
         #[serde(rename = "endedAt")]
-        at: DateTime<Utc>,
+        #[schema(value_type = String, format = DateTime)]
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        at: SystemTime,
     },
     /// The artifact's own window could not be read, so no honest answer is
     /// available.
@@ -435,7 +452,7 @@ impl InForce {
 /// #1079 the VRC publish path, the VIC path and the recognition path each had
 /// their own temporal check and the graph read had none at all, so the same
 /// credential could be in force on one surface and not on another.
-pub fn resolve(window: &ValidityWindow, log: &LifecycleLog, now: DateTime<Utc>) -> InForce {
+pub fn resolve(window: &ValidityWindow, log: &LifecycleLog, now: SystemTime) -> InForce {
     if let Some(event) = log.standing_at(now) {
         match &event.kind {
             LifecycleEventKind::Suspended { .. } => {
@@ -465,13 +482,20 @@ pub fn resolve(window: &ValidityWindow, log: &LifecycleLog, now: DateTime<Utc>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
 
     fn window(from_days_ago: i64, until_days_ahead: Option<i64>) -> ValidityWindow {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
+        let days = |n: i64| std::time::Duration::from_secs(n.unsigned_abs() * 86_400);
+        let shift = |n: i64| {
+            if n >= 0 {
+                vti_rooms::clock::add(now, days(n))
+            } else {
+                vti_rooms::clock::sub(now, days(n))
+            }
+        };
         ValidityWindow {
-            valid_from: Some(now - Duration::days(from_days_ago)),
-            valid_until: until_days_ahead.map(|d| now + Duration::days(d)),
+            valid_from: Some(shift(-from_days_ago)),
+            valid_until: until_days_ahead.map(shift),
         }
     }
 
@@ -490,7 +514,7 @@ mod tests {
     /// intact and its window is open, and it is still not in force.
     #[test]
     fn a_later_event_beats_an_artifact_that_is_still_inside_its_window() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let w = window(30, Some(365));
         assert_eq!(
             w.state_at(now),
@@ -508,14 +532,24 @@ mod tests {
     /// restoration returns it to a window that has already ended.
     #[test]
     fn no_event_can_put_an_artifact_back_inside_a_window_that_has_closed() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         // Suspended while valid, then expires, then restored.
         let w = ValidityWindow {
-            valid_from: Some(now - Duration::days(30)),
-            valid_until: Some(now - Duration::days(1)),
+            valid_from: Some(vti_rooms::clock::sub(
+                now,
+                std::time::Duration::from_secs(2592000),
+            )),
+            valid_until: Some(vti_rooms::clock::sub(
+                now,
+                std::time::Duration::from_secs(86400),
+            )),
         };
         let mut log = LifecycleLog::default();
-        log.record(suspended(), now - Duration::days(10)).unwrap();
+        log.record(
+            suspended(),
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(864000)),
+        )
+        .unwrap();
         log.record(restored(), now).unwrap();
 
         match resolve(&w, &log, now) {
@@ -528,12 +562,20 @@ mod tests {
     /// restoration inside an open window genuinely restores.
     #[test]
     fn restoration_inside_an_open_window_returns_the_artifact_to_force() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let w = window(30, Some(365));
         let mut log = LifecycleLog::default();
-        log.record(suspended(), now - Duration::days(2)).unwrap();
+        log.record(
+            suspended(),
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(172800)),
+        )
+        .unwrap();
         assert!(!resolve(&w, &log, now).is_in_force());
-        log.record(restored(), now - Duration::days(1)).unwrap();
+        log.record(
+            restored(),
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(86400)),
+        )
+        .unwrap();
         assert_eq!(resolve(&w, &log, now), InForce::Yes);
     }
 
@@ -542,7 +584,7 @@ mod tests {
     /// have never had an event.
     #[test]
     fn an_empty_log_defers_entirely_to_the_window() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let empty = LifecycleLog::default();
         assert_eq!(resolve(&window(30, Some(1)), &empty, now), InForce::Yes);
         assert!(matches!(
@@ -561,7 +603,7 @@ mod tests {
     /// there is.
     #[test]
     fn an_unbounded_artifact_is_governed_only_by_its_log() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let mut log = LifecycleLog::default();
         assert_eq!(resolve(&ValidityWindow::UNBOUNDED, &log, now), InForce::Yes);
         log.record(LifecycleEventKind::Withdrawn { reason: None }, now)
@@ -578,15 +620,21 @@ mod tests {
     /// force.
     #[test]
     fn window_boundaries_are_valid_from_inclusive_and_valid_until_exclusive() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let w = ValidityWindow {
             valid_from: Some(now),
-            valid_until: Some(now + Duration::days(1)),
+            valid_until: Some(vti_rooms::clock::add(
+                now,
+                std::time::Duration::from_secs(86400),
+            )),
         };
         assert_eq!(w.state_at(now), InForce::Yes, "validFrom == now is inside");
 
         let ends_now = ValidityWindow {
-            valid_from: Some(now - Duration::days(1)),
+            valid_from: Some(vti_rooms::clock::sub(
+                now,
+                std::time::Duration::from_secs(86400),
+            )),
             valid_until: Some(now),
         };
         assert!(
@@ -603,13 +651,17 @@ mod tests {
     /// facts that did not exist when it was taken.
     #[test]
     fn an_event_does_not_apply_before_it_was_recorded() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let w = window(30, Some(365));
         let mut log = LifecycleLog::default();
         log.record(suspended(), now).unwrap();
 
         assert_eq!(
-            resolve(&w, &log, now - Duration::hours(1)),
+            resolve(
+                &w,
+                &log,
+                vti_rooms::clock::sub(now, std::time::Duration::from_secs(3600))
+            ),
             InForce::Yes,
             "an hour before the suspension was recorded, the edge was in force"
         );
@@ -620,14 +672,26 @@ mod tests {
     /// before it — not the latest one in the log.
     #[test]
     fn the_standing_event_is_the_latest_one_recorded_by_that_instant() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let w = window(30, Some(365));
         let mut log = LifecycleLog::default();
-        log.record(suspended(), now - Duration::days(3)).unwrap();
-        log.record(restored(), now - Duration::days(1)).unwrap();
+        log.record(
+            suspended(),
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(259200)),
+        )
+        .unwrap();
+        log.record(
+            restored(),
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(86400)),
+        )
+        .unwrap();
 
         assert!(matches!(
-            resolve(&w, &log, now - Duration::days(2)),
+            resolve(
+                &w,
+                &log,
+                vti_rooms::clock::sub(now, std::time::Duration::from_secs(172800))
+            ),
             InForce::Suspended { .. }
         ));
         assert_eq!(resolve(&w, &log, now), InForce::Yes);
@@ -635,11 +699,14 @@ mod tests {
 
     #[test]
     fn a_backwards_timestamp_is_refused() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let mut log = LifecycleLog::default();
         log.record(suspended(), now).unwrap();
         let err = log
-            .record(restored(), now - Duration::days(1))
+            .record(
+                restored(),
+                vti_rooms::clock::sub(now, std::time::Duration::from_secs(86400)),
+            )
             .expect_err("the log is ordered by record time");
         assert!(err.to_string().contains("append-only"), "{err:?}");
     }
@@ -651,7 +718,7 @@ mod tests {
     /// changed the answer to "when did this stop being in force".
     #[test]
     fn a_withdrawal_is_terminal() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let mut log = LifecycleLog::default();
         log.record(LifecycleEventKind::Withdrawn { reason: None }, now)
             .unwrap();
@@ -672,7 +739,7 @@ mod tests {
 
     #[test]
     fn a_supersession_is_terminal() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let mut log = LifecycleLog::default();
         log.record(LifecycleEventKind::Superseded { by: "zNew".into() }, now)
             .unwrap();
@@ -689,7 +756,7 @@ mod tests {
     /// manufacturing validity the issuer never signed for.
     #[test]
     fn restoration_requires_a_standing_suspension() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let mut fresh = LifecycleLog::default();
         let err = fresh
             .record(restored(), now)
@@ -707,7 +774,7 @@ mod tests {
 
     #[test]
     fn a_second_suspension_is_refused() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let mut log = LifecycleLog::default();
         log.record(suspended(), now).unwrap();
         let err = log.record(suspended(), now).expect_err("already suspended");
@@ -718,7 +785,7 @@ mod tests {
     /// is not a dead end, it is the one reversible state.
     #[test]
     fn a_suspended_artifact_can_still_be_withdrawn_or_superseded() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         for terminal in [
             LifecycleEventKind::Withdrawn { reason: None },
             LifecycleEventKind::Superseded { by: "zNew".into() },
@@ -752,7 +819,7 @@ mod tests {
     /// rather than a positional shape only this code can interpret.
     #[test]
     fn events_serialise_camel_case_with_the_verb_as_discriminator() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let mut log = LifecycleLog::default();
         log.record(
             LifecycleEventKind::Suspended {
@@ -772,7 +839,7 @@ mod tests {
 
     #[test]
     fn resolved_state_serialises_with_a_readable_discriminator() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let v = serde_json::to_value(InForce::Superseded {
             at: now,
             by: "zNew".into(),
@@ -788,7 +855,7 @@ mod tests {
     /// precisely for rows nobody has looked at.
     #[test]
     fn only_yes_is_in_force() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         assert!(InForce::Yes.is_in_force());
         for state in [
             InForce::NotYetValid { valid_from: now },
@@ -805,5 +872,30 @@ mod tests {
         ] {
             assert!(!state.is_in_force(), "{state:?} must not be in force");
         }
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn lifecycle_records_written_by_chrono_round_trip() {
+        round_trips::<LifecycleEvent>(
+            r#"{"event":"suspended","recordedAt":"2026-03-04T05:06:07.123456Z"}"#,
+        );
+        round_trips::<InForce>(r#"{"state":"notYetValid","validFrom":"2026-03-04T05:06:07Z"}"#);
+        round_trips::<InForce>(r#"{"state":"expired","validUntil":"2026-03-04T05:06:07.500Z"}"#);
+        round_trips::<InForce>(r#"{"state":"suspended","since":"2026-03-04T05:06:07Z"}"#);
+        round_trips::<InForce>(
+            r#"{"state":"superseded","endedAt":"2026-03-04T05:06:07.000000001Z","by":"urn:uuid:next"}"#,
+        );
+        round_trips::<InForce>(r#"{"state":"withdrawn","endedAt":"2026-03-04T05:06:07Z"}"#);
     }
 }

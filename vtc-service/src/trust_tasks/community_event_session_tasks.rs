@@ -15,8 +15,8 @@
 //! anonymous ones; the hosts of an anonymous event see a count of seats, never which
 //! registration holds one (VTI-EVT-310).
 
-use chrono::Utc;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_audit::EventChangedData;
 use vti_common::error::AppError;
 use vti_specs::vtc::events::sessions::{
@@ -218,8 +218,8 @@ fn revealed(ev: &ce::EventRecord) -> bool {
         .as_ref()
         .and_then(|a| a.get("revealAt"))
         .and_then(Value::as_str)
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .is_some_and(|at| at.with_timezone(&Utc) > Utc::now())
+        .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
+        .is_some_and(|at| at > SystemTime::now())
 }
 
 /// The session as `who` may see it (VTI-EVT-302, 305, 307, 310). `identifier`: the identifier
@@ -417,7 +417,7 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             format!("An event holds at most {} sessions.", ses::MAX_SESSIONS),
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut s = Session {
         session_id: ses::new_session_id(),
         event_id: seen.ev.event_id.clone(),
@@ -475,7 +475,7 @@ async fn raise_sequence(state: &AppState, event: &str) -> Result<(), AppError> {
     let ks = &state.events_ks;
     if let Some(mut ev) = ce::get_event(ks, event).await? {
         ev.sequence += 1;
-        ev.updated_at = Utc::now();
+        ev.updated_at = SystemTime::now();
         ce::put_event(ks, &ev).await?;
         ce::kick();
     }
@@ -622,7 +622,7 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         || s.place_summary != before.place_summary
         || s.access != before.access;
     if changed {
-        s.updated_at = Utc::now();
+        s.updated_at = SystemTime::now();
         tri!(&doc, ses::put_session(ks, &s).await);
         if significant && seen.ev.status == Lifecycle::Published {
             tri!(&doc, raise_sequence(state, &seen.ev.event_id).await);
@@ -694,7 +694,7 @@ async fn handle_remove(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         // Item 3: kept as cancelled, its seats released.
         tri!(&doc, ses::release_all_seats(ks, &s.session_id).await);
         s.status = Status::Cancelled;
-        s.updated_at = Utc::now();
+        s.updated_at = SystemTime::now();
         tri!(&doc, ses::put_session(ks, &s).await);
         tri!(&doc, raise_sequence(state, &seen.ev.event_id).await);
     }
@@ -876,7 +876,7 @@ async fn handle_appoint(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
         identifier: identifier.to_string(),
         state: SpeakerState::Invited,
         display_name: None,
-        invited_at: Utc::now(),
+        invited_at: SystemTime::now(),
         accepted_at: None,
     };
     tri!(&doc, ses::put_speaker(ks, &sp).await);
@@ -958,7 +958,7 @@ async fn handle_accept(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     let before = sp.clone();
     if sp.state != SpeakerState::Accepted {
         sp.state = SpeakerState::Accepted;
-        sp.accepted_at = Some(Utc::now());
+        sp.accepted_at = Some(SystemTime::now());
     }
     sp.display_name = name;
     let changed = sp != before;
@@ -1326,7 +1326,7 @@ async fn hold_seat(
     if seats.len() >= capacity as usize {
         return Err(declared(doc, codes.session_full, "Every seat is held."));
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if s.interval(&seen.ev).is_some_and(|(_, end)| end <= now) {
         return Err(declared(doc, codes.session_ended, "The session has ended."));
     }

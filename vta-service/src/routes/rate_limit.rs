@@ -453,10 +453,15 @@ struct TrustTaskLimiters {
 impl TrustTaskLimiters {
     fn for_type(&self, type_uri: Option<&str>) -> &LimiterState {
         use vta_sdk::trust_tasks::{
-            TASK_AUTH_AUTHENTICATE_0_3, TASK_AUTH_AUTHENTICATE_0_4, TASK_AUTH_REFRESH_0_2,
+            TASK_AUTH_AUTHENTICATE_0_3, TASK_AUTH_AUTHENTICATE_0_4, TASK_AUTH_AUTHENTICATE_0_5,
+            TASK_AUTH_REFRESH_0_2,
         };
         match type_uri {
-            Some(t) if t == TASK_AUTH_AUTHENTICATE_0_3 || t == TASK_AUTH_AUTHENTICATE_0_4 => {
+            Some(t)
+                if t == TASK_AUTH_AUTHENTICATE_0_3
+                    || t == TASK_AUTH_AUTHENTICATE_0_4
+                    || t == TASK_AUTH_AUTHENTICATE_0_5 =>
+            {
                 &self.authenticate
             }
             Some(t) if t == TASK_AUTH_REFRESH_0_2 => &self.refresh,

@@ -8,19 +8,26 @@ use super::*;
 
 /// Register every task this family serves (#2579).
 pub(super) fn register(routes: Routes) -> Routes {
-    on!(routes, vti_specs::auth::step_up::approve_response::v0_7::Payload => handle_step_up_approve_response)
+    let routes = on!(routes, vti_specs::auth::step_up::approve_response::v0_7::Payload => handle_step_up_approve_response);
+    on!(routes, vti_specs::auth::step_up::approve_response::v0_8::Payload => handle_step_up_approve_response)
 }
 
-/// `auth/step-up/approve-response/0.7` — the answer to an operation-bound
-/// step-up ([`STEP_UP_APPROVE_RESPONSE_TYPE`]).
+/// `auth/step-up/approve-response/0.7` and `0.8` — the answer to an
+/// operation-bound step-up ([`STEP_UP_APPROVE_RESPONSE_TYPE`],
+/// [`STEP_UP_APPROVE_RESPONSE_V0_8_TYPE`]). 0.8's payload schema is 0.7's: the
+/// approver's proof is made for `authentication` rather than
+/// `assertionMethod` (VTI-KEY-089), which the spine's approval verifier reads
+/// from the document's type, and from an approver at key level 2 or 3 only its
+/// `operational` key is accepted (VTI-KEY-234). A 0.8 payload is held to 0.8's
+/// schema, then read through 0.7's generated type.
 ///
 /// Before the pending step-up is looked up (consumer item 1a), so a refused
 /// answer leaves the challenge for the right one:
 ///
 /// - **A proof, when present, is the approver's own.** The spine has verified
-///   it — made for `assertionMethod`, by a key the signer lists under
-///   `assertionMethod` — and refused a delegated signing key's (a console
-///   key's) as `subjectMismatch` before dispatch. Here the signer must be
+///   it — made for the relationship the version names, by a key the signer
+///   lists there — and refused a delegated key's (a console key's, a portal
+///   sign-in key's: VTI-KEY-235) as `subjectMismatch` before dispatch. Here the signer must be
 ///   `payload.subject` itself (`subjectMismatch`): this service asks only
 ///   self step-ups.
 /// - **No proof** is heard only for an approval carrying `webauthn` evidence
@@ -48,6 +55,12 @@ pub(super) async fn handle_step_up_approve_response(
     use crate::acl::bound_step_up::{self, ApproveError, Approved};
     use step_up_approve_response::error_codes as codes;
 
+    if doc.type_uri.for_routing().to_string() == STEP_UP_APPROVE_RESPONSE_V0_8_TYPE
+        && let Err(reject) =
+            parse_spec_payload::<vti_specs::auth::step_up::approve_response::v0_8::Payload>(&doc)
+    {
+        return reject;
+    }
     let payload: step_up_approve_response::Payload = match parse_spec_payload(&doc) {
         Ok(p) => p,
         Err(reject) => return reject,

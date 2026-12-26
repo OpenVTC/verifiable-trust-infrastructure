@@ -115,19 +115,41 @@ impl ElectionRecord {
             .ok_or_else(|| Failure::task(not_now, "an open election has no trustees"))
     }
 
-    /// Append a trustee's step: its signed request as received (CONVENTIONS §9.6), kept for
-    /// `status` too.
-    fn append_step(&mut self, request: &Value) -> Result<(), Failure> {
-        self.append(&steps::entry(request))?;
+    /// Take a trustee's step: `take` runs it through the ceremony, and its signed request goes on
+    /// the board as received (CONVENTIONS §9.6), with the election key when the step forms it.
+    /// The ceremony moves only once both are journalled: a step it held that the board does not
+    /// would be answered as a repeat ever after, and never appended.
+    fn trustee_step(
+        &mut self,
+        not_now: &'static str,
+        request: &Value,
+        take: impl FnOnce(&mut Ceremony) -> Result<Step, CeremonyError>,
+    ) -> Result<(), Failure> {
+        let mut next = self.ceremony_or(not_now)?.clone();
+        if take(&mut next)? != Step::Accepted {
+            return Ok(());
+        }
+        let mut entries = vec![steps::entry(request)];
+        entries.extend(next.key().map(key_entry));
+        self.append_all(&entries)?;
+        self.key_entered = next.key().is_some();
+        self.ceremony = Some(next);
         self.steps.push(request.clone());
         Ok(())
     }
 
-    /// A close or a last partial whose result never reached the board — cut short by a crash —
-    /// finished now, as that step would have. Nothing when the election is not closed or already
-    /// has its result.
+    /// Finish what a crash cut short, as the step itself would have: a replacing cast without
+    /// its `replaced` entry, a key formed but not entered, a close or a last partial without the
+    /// result. Nothing when the board ends whole.
     pub(super) fn resume(&mut self) -> Result<(), Failure> {
-        if self.state != State::Closed || self.result.is_some() {
+        if let Some((_, entry)) = self.owed.take() {
+            self.append(&entry)?;
+        }
+        // Once voting has opened the key has no place on the board any more (CONVENTIONS §3.9).
+        if self.state < State::Voting {
+            self.enter_key()?;
+        }
+        if self.state != State::Closed || self.result.is_some() || !self.rules.is_earlier() {
             return Ok(());
         }
         let at = self
@@ -145,17 +167,14 @@ impl ElectionRecord {
         Ok(())
     }
 
-    /// Append the election key once a step has formed it.
-    fn key_entry_if_formed(&mut self, was: Phase) -> Result<(), Failure> {
-        let Some(c) = &self.ceremony else {
-            return Ok(());
-        };
-        if was != Phase::Keyed
-            && let Some(k) = c.key()
+    /// Append the election key, once it has formed and unless the board has it.
+    fn enter_key(&mut self) -> Result<(), Failure> {
+        let formed = self.ceremony.as_ref().and_then(|c| c.key()).map(key_entry);
+        if let Some(entry) = formed
+            && !self.key_entered
         {
-            let entry =
-                json!({ "kind": "electionKey", "electionKey": wire::election_key_value(k) });
             self.append(&entry)?;
+            self.key_entered = true;
         }
         Ok(())
     }
@@ -165,14 +184,16 @@ impl ElectionRecord {
         let Some(c) = &mut self.ceremony else {
             return Ok(());
         };
-        let was = c.phase();
         c.deadline();
-        self.key_entry_if_formed(was)
+        self.enter_key()
     }
 
     /// Set up the decryption round on close, if the key formed. No board entry: the targets are
-    /// a function of the board.
+    /// a function of the board. None under 0.5, whose ticket count comes first and is not taken yet.
     pub(super) fn start_decryption(&mut self) {
+        if !self.rules.is_earlier() {
+            return;
+        }
         let Some(key) = self.ceremony.as_ref().and_then(|c| c.key()).cloned() else {
             return;
         };
@@ -369,6 +390,7 @@ impl ElectionRecord {
                         "not the key the board's ceremony forms".into(),
                     ));
                 }
+                self.key_entered = true;
             }
             Some("encryptedCast") => {
                 let cast_value = &entry["cast"];
@@ -383,7 +405,9 @@ impl ElectionRecord {
                 };
                 let cast_digest: [u8; 32] = Sha256::digest(jcs(cast_value)?).into();
                 self.exact.insert(cast_digest, admitted.clone());
-                self.encrypted.insert(tag, (admitted, form));
+                if let Some((earlier, _)) = self.encrypted.insert(tag.clone(), (admitted, form)) {
+                    self.owe_replacement(&tag, earlier.leaf, leaf);
+                }
             }
             Some("partials") => {
                 let trustee = index(&entry["trustee"])?;
@@ -491,6 +515,7 @@ impl ElectionRecord {
                 "voting is not open, or the election key is not formed",
             ));
         }
+        self.require_cast_rules()?;
         let cast_digest: [u8; 32] = Sha256::digest(jcs(cast_value)?).into();
         if let Some(a) = self.exact.get(&cast_digest) {
             return Ok(EncryptedCast::Resend(a.clone()));
@@ -671,9 +696,7 @@ impl BallotBox {
         let tk = wire::transport_key(&payload["transportKey"]).map_err(|_| {
             Failure::task("transportKeyInvalid", "the transport key does not decode")
         })?;
-        if e.ceremony_or("notEnrolling")?.enrol(tk)? == Step::Accepted {
-            e.append_step(request)?;
-        }
+        e.trustee_step("notEnrolling", request, |c| c.enrol(tk))?;
         respond::<enrol::Response>(Self::trustee_answer(e, now))
     }
 
@@ -692,9 +715,7 @@ impl BallotBox {
         let (e, _) = self.trustee_election(signer, payload, "/dealing/dealer", now)?;
         let d = wire::dealing(&payload["dealing"])
             .map_err(|err| Failure::task("dealingInvalid", err.to_string()))?;
-        if e.ceremony_or("notDealing")?.deal(d)? == Step::Accepted {
-            e.append_step(request)?;
-        }
+        e.trustee_step("notDealing", request, |c| c.deal(d))?;
         respond::<deal::Response>(Self::trustee_answer(e, now))
     }
 
@@ -714,12 +735,7 @@ impl BallotBox {
         let complaints: BTreeSet<u32> = payload["complaints"]
             .as_array()
             .map_or(Ok(BTreeSet::new()), |a| a.iter().map(index).collect())?;
-        let c = e.ceremony_or("notConfirming")?;
-        let was = c.phase();
-        if c.confirm(trustee, complaints)? == Step::Accepted {
-            e.append_step(request)?;
-            e.key_entry_if_formed(was)?;
-        }
+        e.trustee_step("notConfirming", request, |c| c.confirm(trustee, complaints))?;
         respond::<confirm::Response>(Self::trustee_answer(e, now))
     }
 
@@ -740,12 +756,9 @@ impl BallotBox {
         let share =
             crate::trustees::scalar_from_text(payload["share"].as_str().unwrap_or_default())
                 .map_err(|_| Failure::task("shareInvalid", "the share does not decode"))?;
-        let c = e.ceremony_or("notConfirming")?;
-        let was = c.phase();
-        if c.justify(dealer, recipient, share)? == Step::Accepted {
-            e.append_step(request)?;
-            e.key_entry_if_formed(was)?;
-        }
+        e.trustee_step("notConfirming", request, |c| {
+            c.justify(dealer, recipient, share)
+        })?;
         respond::<justify::Response>(Self::trustee_answer(e, now))
     }
 
@@ -775,15 +788,23 @@ impl BallotBox {
                 "voting has not closed, or the result is out",
             ));
         }
+        if !e.rules.is_earlier() {
+            return Err(Failure::task(
+                "notDecrypting",
+                "the board holds no ticket count, without which nothing is decrypted \
+                 (VTI-VOT-066)",
+            ));
+        }
         if e.authorization.is_none() {
             return Err(Failure::task(
                 "notDecrypting",
                 "the community has not authorized the decryption",
             ));
         }
-        let round = e
+        // Taken by a copy, kept once journalled, as a ceremony's step is (`trustee_step`).
+        let mut round = e
             .decryption
-            .as_mut()
+            .clone()
             .ok_or_else(|| Failure::task("notDecrypting", "the election key never formed"))?;
         let entry = json!({
             "kind": "partials",
@@ -792,6 +813,7 @@ impl BallotBox {
         });
         if round.accept(trustee, parts)? == Step::Accepted {
             e.append(&entry)?;
+            e.decryption = Some(round);
             e.finish_if_decrypted(now)?;
         }
         respond::<decrypt::Response>(Self::trustee_answer(e, now))
@@ -865,7 +887,8 @@ impl BallotBox {
     /// the board through its closing entry; appended as the request received.
     ///
     /// # Errors
-    /// `permissionDenied`, `electionUnknown`, `notClosed`, `targetsMismatch`, `alreadyAuthorized`.
+    /// `permissionDenied`, `electionUnknown`, `notClosed`, `belowCrowdFloor`, `targetsMismatch`,
+    /// `alreadyAuthorized`.
     pub fn trustees_authorize(
         &mut self,
         signer: &str,
@@ -881,6 +904,13 @@ impl BallotBox {
         let Some((closing_leaf, closed_at)) = e.closing.clone() else {
             return Err(Failure::task("notClosed", "voting has not closed"));
         };
+        if !e.rules.is_earlier() && e.ceremony.as_ref().is_some_and(|c| c.key().is_some()) {
+            return Err(Failure::task(
+                "belowCrowdFloor",
+                "the board holds no ticket count, without which nothing is decrypted \
+                 (VTI-VOT-066)",
+            ));
+        }
         let Some(d) = &e.decryption else {
             return Err(Failure::task(
                 "notClosed",
@@ -996,32 +1026,13 @@ impl BallotBox {
         if let Some(a) = held.as_ref().filter(|a| a.ballot_digest == ballot_digest) {
             return encrypted_receipt(e, a, "alreadyCounted", now);
         }
-        let mut token = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut token);
-        let receipt_token = multibase::encode(multibase::Base::Base58Btc, token);
-        e.journal
-            .receipt(
-                &e.community,
-                e.manifest.election_id.as_str(),
-                e.board.len() as u64,
-                &receipt_token,
-            )
-            .map_err(journal_failure)?;
-        let leaf = e.append(&json!({ "kind": "encryptedCast", "cast": cast_value }))?;
-        let admitted = Admitted {
-            leaf,
+        let (admitted, outcome) = e.admit(
+            "encryptedCast",
+            cast_value,
+            &tag,
             ballot_digest,
-            receipt_token,
-        };
-        let outcome = match held {
-            Some(prev) => {
-                e.append(
-                    &json!({ "kind": "replaced", "tag": tag, "replaces": prev.leaf, "by": leaf }),
-                )?;
-                "replaced"
-            }
-            None => "counted",
-        };
+            held.as_ref(),
+        )?;
         e.exact.insert(cast_digest, admitted.clone());
         for a in ciphertext_keys(&form) {
             e.seen.insert(a, tag.clone());
@@ -1029,6 +1040,11 @@ impl BallotBox {
         e.encrypted.insert(tag, (admitted.clone(), form));
         encrypted_receipt(e, &admitted, outcome, now)
     }
+}
+
+/// The board entry for the key a ceremony formed.
+fn key_entry(key: &crate::trustees::ElectionKey) -> Value {
+    json!({ "kind": "electionKey", "electionKey": wire::election_key_value(key) })
 }
 
 /// The compressed `a` of every ciphertext in a form: a sealed form's `kem`, a tallied form's

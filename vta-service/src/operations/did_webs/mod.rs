@@ -508,6 +508,18 @@ pub async fn create_did_webs<H: WebsHost>(
 ) -> Result<CreateDidWebsResult, WebsError> {
     crate::operations::did_webvh::ensure_may_mint(deps.acl_ks, auth).await?;
     auth.require_context(&params.context_id)?;
+    // Setting the context's primary DID is an administrator's act
+    // (VTI-CTX-028), not something `key-mint` confers.
+    if params.set_primary {
+        crate::operations::dids::primary::require_primary_authority(
+            auth,
+            deps.audit,
+            &params.context_id,
+            "did:webs",
+            channel,
+        )
+        .await?;
+    }
     mint(deps, Minter::Caller(auth), params, host, channel).await
 }
 
@@ -864,7 +876,7 @@ async fn mint<H: WebsHost>(
         }
     }
 
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let sn = state.sn;
     let record = WebsDidRecord {
         did: did.clone(),
@@ -906,7 +918,7 @@ async fn mint<H: WebsHost>(
 
     if params.set_primary {
         ctx.did = Some(did.clone());
-        ctx.updated_at = std::time::SystemTime::from(chrono::Utc::now());
+        ctx.updated_at = crate::clock::now();
         crate::contexts::store_context(deps.contexts_ks, &ctx)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1091,7 +1103,7 @@ pub async fn publish_own_identity<H: WebsHost>(
         .map_err(WebsError::from_host)?;
     check_published(&published, vta_did, &record.mnemonic)?;
     record.published = true;
-    record.updated_at = chrono::Utc::now().to_rfc3339();
+    record.updated_at = vta_sdk::tt_time::now_rfc3339_offset();
     webs_store::put(webs_ks, &record).await?;
     Ok(true)
 }

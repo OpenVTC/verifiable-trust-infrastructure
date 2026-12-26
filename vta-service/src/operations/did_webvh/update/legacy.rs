@@ -9,7 +9,6 @@
 //! [`WebvhKeyHandle`] from the record.
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use vta_sdk::keys::KeyRecord;
 
 use super::errors::UpdateDidWebvhError;
@@ -57,7 +56,7 @@ pub(in crate::operations::did_webvh) async fn legacy_lookup_pre_rotation_by_hash
             label: record
                 .label
                 .unwrap_or_else(|| format!("legacy pre-rotation key for {scid}")),
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
         }));
     }
     Ok(None)
@@ -100,7 +99,7 @@ pub(in crate::operations::did_webvh) async fn legacy_lookup_by_public_key(
             label: record
                 .label
                 .unwrap_or_else(|| format!("legacy update key for {scid}")),
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
         }));
     }
     Ok(None)

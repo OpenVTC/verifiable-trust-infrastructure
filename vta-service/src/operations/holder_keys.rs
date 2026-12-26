@@ -290,7 +290,6 @@ mod tests {
     use super::*;
     use crate::acl::Role;
     use affinidi_sd_jwt::signer::JwtSigner;
-    use chrono::Utc;
     use std::sync::Arc;
     use vti_common::config::StoreConfig;
     use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
@@ -345,8 +344,8 @@ mod tests {
                     parent: None,
                     base_path: context_base.into(),
                     index: 0,
-                    created_at: std::time::SystemTime::from(Utc::now()),
-                    updated_at: std::time::SystemTime::from(Utc::now()),
+                    created_at: crate::clock::now(),
+                    updated_at: crate::clock::now(),
                     context_policy: None,
                 },
             )
@@ -396,8 +395,8 @@ mod tests {
             seed_id: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            updated_at: std::time::SystemTime::from(Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         };
         keys_ks
             .insert(crate::keys::store_key(&key_id), &record)
@@ -515,9 +514,7 @@ mod tests {
                     verifier_did: "did:web:verifier.example",
                     purpose: "age check",
                     claims: vec!["age_over_18".into()],
-                    valid_until: std::time::SystemTime::from(
-                        Utc::now() + chrono::Duration::minutes(5),
-                    ),
+                    valid_until: crate::clock::now() + std::time::Duration::from_secs(5 * 60),
                 },
                 &keys.signer,
             )

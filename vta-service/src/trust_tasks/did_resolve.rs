@@ -60,7 +60,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use trust_tasks_rs::{DeclaredErrorCode, TrustTask, TrustTaskCode};
-use vti_specs::vta::dids::resolve::v0_2 as t;
+use vti_specs::vta::dids::resolve::v0_3 as t;
 
 use crate::auth::AuthClaims;
 use crate::server::AppState;
@@ -76,9 +76,14 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 pub(crate) const RESOLVES_PER_WINDOW: u32 = 60;
 
 /// The schema's own bound on `did` (`maxLength`) at the newest version served,
-/// 0.2, held again here so a transport that skipped the schema still cannot
-/// hand the resolver more. 4,096 admits every `did:key`, ML-DSA-87's included.
-const MAX_DID_LEN: usize = 4096;
+/// 0.3, held again here so a transport that skipped the schema still cannot
+/// hand the resolver more. 8,192 is the bound the registry sets for every DID
+/// member (trust-tasks-tf #1648): a post-quantum `did:peer:2` fits.
+const MAX_DID_LEN: usize = vta_sdk::identifier::MAX_DID_LEN;
+
+/// 0.2's bound on `did`: every `did:key` fits, ML-DSA-87's included, but a
+/// post-quantum `did:peer:2` may not, and is refused at 0.2.
+const MAX_DID_LEN_0_2: usize = 4096;
 
 /// 0.1's bound on `did`: an ML-DSA-65 or -87 `did:key` exceeds it, and is
 /// refused at 0.1 whatever the transport ([`max_did_len`]).
@@ -89,10 +94,17 @@ fn asks_0_1(doc: &TrustTask<Value>) -> bool {
     doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1
 }
 
+/// Whether `doc` asks for 0.2, superseded by 0.3.
+fn asks_0_2(doc: &TrustTask<Value>) -> bool {
+    doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2
+}
+
 /// The `did` bound of the version `doc` asks for.
 fn max_did_len(doc: &TrustTask<Value>) -> usize {
     if asks_0_1(doc) {
         MAX_DID_LEN_0_1
+    } else if asks_0_2(doc) {
+        MAX_DID_LEN_0_2
     } else {
         MAX_DID_LEN
     }
@@ -160,7 +172,7 @@ impl ResolveRateLimiter {
 #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 enum Selector {
     Current,
-    Time(chrono::DateTime<chrono::Utc>),
+    Time(std::time::SystemTime),
     Id(String),
 }
 
@@ -213,17 +225,23 @@ impl Egress {
     }
 }
 
-/// `vta/dids/resolve/0.2` and `0.1`.
+/// `vta/dids/resolve/0.3`, `0.2` and `0.1`.
 pub(super) async fn handle_resolve(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    // Read with the version asked for, so 0.1 refuses what only 0.2 admits;
-    // then as 0.2, which admits everything 0.1 does.
+    // Read with the version asked for, so an earlier version refuses what only
+    // a later one admits; then as 0.3, which admits everything they do.
     if asks_0_1(&doc) {
-        #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+        #[allow(deprecated)] // 0.1, superseded by 0.3, still served
         if let Err(r) = parse_payload::<vti_specs::vta::dids::resolve::v0_1::Payload>(&doc) {
+            return r;
+        }
+    }
+    if asks_0_2(&doc) {
+        #[allow(deprecated)] // 0.2, superseded by 0.3, still served
+        if let Err(r) = parse_payload::<vti_specs::vta::dids::resolve::v0_2::Payload>(&doc) {
             return r;
         }
     }
@@ -257,9 +275,7 @@ fn selector_of(payload: &t::Payload) -> Result<Selector, Failure> {
     match (&payload.version_time, &payload.version_id) {
         // Rule 4: the schema cannot say "at most one".
         (Some(_), Some(_)) => Err(Failure::InvalidDid),
-        (Some(at), None) => Ok(Selector::Time(chrono::DateTime::<chrono::Utc>::from(
-            at.system_time(),
-        ))),
+        (Some(at), None) => Ok(Selector::Time(at.system_time())),
         (None, Some(id)) => Ok(Selector::Id(id.as_str().to_string())),
         (None, None) => Ok(Selector::Current),
     }
@@ -373,10 +389,7 @@ async fn resolve_webvh(
     }
     let target = match selector {
         Selector::Current => did.to_string(),
-        Selector::Time(at) => format!(
-            "{did}?versionTime={}",
-            at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
-        ),
+        Selector::Time(at) => format!("{did}?versionTime={}", crate::clock::rfc3339(*at)),
         Selector::Id(id) => {
             // A did:webvh versionId is `<number>-<entry hash>`. Anything else
             // names no entry of any valid log, and would otherwise be spliced
@@ -495,10 +508,15 @@ fn answer(doc: &TrustTask<Value>, result: Result<Resolved, Failure>) -> TrustTas
             return reject(doc, Failure::ResolutionFailed);
         }
     }
-    // Each version answers its own response type; the two are the same shape.
+    // Each version answers its own response type; the three are the same shape.
     let conformed = if asks_0_1(doc) {
-        #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+        #[allow(deprecated)] // 0.1, superseded by 0.3, still served
         let r = serde_json::from_value::<vti_specs::vta::dids::resolve::v0_1::Response>(body)
+            .and_then(serde_json::to_value);
+        r
+    } else if asks_0_2(doc) {
+        #[allow(deprecated)] // 0.2, superseded by 0.3, still served
+        let r = serde_json::from_value::<vti_specs::vta::dids::resolve::v0_2::Response>(body)
             .and_then(serde_json::to_value);
         r
     } else {
@@ -554,7 +572,7 @@ fn reject_rate_limited(doc: &TrustTask<Value>, wait: Duration) -> TrustTaskOutco
     // Whole seconds, rounded up, never zero: a retry at `retryAfter` lands in
     // the next window.
     let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-    let when = chrono::Utc::now() + chrono::Duration::seconds(secs.max(1) as i64);
+    let when = crate::clock::add(crate::clock::now(), Duration::from_secs(secs.max(1)));
     let payload = error_payload(
         t::error_codes::RATE_LIMITED,
         "Too many resolution requests; try again after retryAfter.",

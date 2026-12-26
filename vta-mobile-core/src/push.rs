@@ -32,7 +32,6 @@
 //! `push/provision` and `push/wake` are *not* device operations (they are
 //! VTA→gateway and trigger→gateway respectively), so they are not built here.
 
-use chrono::DateTime;
 use trust_tasks_rs::{Payload, TrustTask};
 use vti_specs::device::set_wake::v0_2 as set_wake;
 use vti_specs::push::register::v0_2 as register;
@@ -281,11 +280,10 @@ fn to_wire_registration(reg: PushRegistration) -> Result<register::PushRegistrat
 
 /// Build the request envelope (issuer/recipient/issuedAt) for a push payload.
 fn envelope_doc<P: Payload>(env: &PushEnvelope, payload: P) -> Result<TrustTask<P>, FfiError> {
-    let issued_at = DateTime::parse_from_rfc3339(&env.issued_at)
-        .map_err(|e| FfiError::InvalidInput {
+    let issued_at =
+        affinidi_time::parse_rfc3339(&env.issued_at).map_err(|e| FfiError::InvalidInput {
             reason: format!("issued_at is not an RFC 3339 timestamp: {e}"),
-        })?
-        .with_timezone(&chrono::Utc);
+        })?;
     let mut doc = TrustTask::for_payload(env.id.clone(), payload);
     doc.issuer = env.issuer.clone();
     doc.recipient = env.recipient.clone();

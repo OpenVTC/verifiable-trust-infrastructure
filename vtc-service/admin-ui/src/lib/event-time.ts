@@ -38,8 +38,9 @@ function offsetAt(zone: string, utcMs: number): number {
   return asUtc - utcMs;
 }
 
-/** The instant a local date-time in `zone` names. A time the zone skips moves forward by
- *  the gap; a repeated one takes the first, as the community resolves it. */
+/** The instant a local date-time in `zone` names. A time the zone skips is read with the
+ *  offset in force before the gap, moving it forward by the gap's length; a repeated one takes
+ *  the first — RFC 5545 §3.3.5, as the community resolves it (VTI-EVT-005). */
 export function instantOf(local: string, zone: string): Date {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})$/.exec(local);
   if (!m) return new Date(NaN);
@@ -47,16 +48,11 @@ export function instantOf(local: string, zone: string): Date {
   try {
     // The offsets either side of any change give a candidate instant each, valid when the zone
     // reads it back as the local time. Two valid ones are a repeated hour: take the first. None
-    // is a skipped hour: step forward a quarter hour at a time to the first local time that
-    // exists, as the community does (`community_events::resolve_local`).
-    for (let step = 0; step <= 16; step++) {
-      const local = naive + step * 15 * 60_000;
-      const before = local - offsetAt(zone, local - 12 * 3600_000);
-      const after = local - offsetAt(zone, local + 12 * 3600_000);
-      const valid = [before, after].filter((c) => c + offsetAt(zone, c) === local);
-      if (valid.length) return new Date(Math.min(...valid));
-    }
-    return new Date(NaN);
+    // is a skipped hour: take the one read with the offset before it (`clock::resolve_local`).
+    const before = naive - offsetAt(zone, naive - 12 * 3600_000);
+    const after = naive - offsetAt(zone, naive + 12 * 3600_000);
+    const valid = [before, after].filter((c) => c + offsetAt(zone, c) === naive);
+    return new Date(valid.length ? Math.min(...valid) : before);
   } catch {
     return new Date(NaN);
   }

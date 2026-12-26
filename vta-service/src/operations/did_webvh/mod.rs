@@ -8,6 +8,7 @@
 
 mod concurrency;
 pub(crate) mod document;
+pub mod holder_guard;
 pub(crate) mod host;
 pub mod key_role_append;
 pub mod key_role_reconcile;
@@ -15,6 +16,7 @@ pub mod key_roles;
 pub mod key_roles_add;
 pub mod key_roles_auto_retire;
 pub mod key_roles_list;
+pub mod key_roles_posture;
 pub mod key_roles_retire;
 pub mod key_roles_revoke;
 pub mod key_roles_rotate;
@@ -67,11 +69,17 @@ pub use update::{
     update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub(crate) use update::{ml_kem_1024_report, publishes_xwing_key_agreement};
+/// Deactivating a single-key identity (VTI-KEY-064), for `rooms/owner/retire`.
+pub mod deactivation {
+    pub(crate) use super::update::{DeactivateFailure, deactivate_classified};
+    pub use super::update::{
+        Deactivated, NotDeactivatable, check_deactivatable, deactivate, publish_deactivation,
+    };
+}
 
 use std::sync::Arc;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use chrono::Utc;
 use didwebvh_rs::create::{CreateDIDConfig, create_did};
 use didwebvh_rs::log_entry::{LogEntry, LogEntryMethods};
 use didwebvh_rs::parameters::Parameters as WebVHParameters;
@@ -782,8 +790,11 @@ impl From<CreateDidWebvhBody> for CreateDidWebvhParams {
 
 /// Load an existing key record and return it as a `Secret` for use in DID creation.
 ///
-/// Validates key type, status, and context access. Returns the Secret,
-/// public key multibase, and the original KeyRecord.
+/// Validates key type, status, and context access, and that the key is
+/// `target_context`'s own (`key_custody::require_key_of_context`): the DID's
+/// records are written in `target_context` carrying this key's derivation
+/// path. Returns the Secret, public key multibase, and the original KeyRecord.
+#[allow(clippy::too_many_arguments)]
 async fn load_key_as_secret(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
@@ -793,11 +804,42 @@ async fn load_key_as_secret(
     key_id: &str,
     expected_type: KeyType,
     auth: &AuthClaims,
+    acl_ks: Option<&KeyspaceHandle>,
+    target_context: &str,
 ) -> Result<(Secret, String, KeyRecord), AppError> {
-    let record: KeyRecord = keys_ks
-        .get(keys::store_key(key_id))
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
+    // Scope first, through the keys surface's own door: it resolves a name the
+    // caller gave a key in its own namespace (VTI-B084), so a key `keys/create`
+    // returned is reachable here by that name; it answers a key out of the
+    // caller's reach as it answers a missing one; and it holds the key to the
+    // caller's own `allowed_keys` filter, live from the ACL row, as signing
+    // does — naming a key as a DID's verification method is controlling it.
+    // Only the on-host offline CLI principal runs without an ACL keyspace (it
+    // has no row to narrow it). Anyone else arriving without one is a wiring
+    // mistake that would silently drop the `allowed_keys` filter, so it is
+    // refused rather than trusted — checked here, in release builds too.
+    let record = match acl_ks {
+        Some(acl_ks) => {
+            crate::operations::keys::require_key_nameable(keys_ks, acl_ks, auth, key_id).await?
+        }
+        None if auth.is_local_cli_principal() => {
+            crate::operations::keys::load_record_in_caller_scope(keys_ks, auth, key_id).await?
+        }
+        None => {
+            tracing::error!(
+                security_alert = true,
+                actor = %auth.did,
+                key_id,
+                "a caller-named key reached did:webvh create without an ACL keyspace; \
+                 refusing, since the caller's allowed_keys filter could not be read"
+            );
+            return Err(AppError::Internal(
+                "a named key cannot be checked against the caller's allowed keys here; \
+                 refusing"
+                    .into(),
+            ));
+        }
+    };
+    let key_id = record.key_id.as_str();
 
     // Validate key type
     if record.key_type != expected_type {
@@ -815,14 +857,29 @@ async fn load_key_as_secret(
         )));
     }
 
-    // Validate context access
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can use keys without a context".into(),
-        ));
-    }
+    // The new DID's records live in `target_context` and carry this key's
+    // derivation path, so the key must be that context's own: a key from
+    // another context the caller also reaches would otherwise be planted under
+    // `target_context`'s holders, and every later release or export there would
+    // hand out the other context's key (VTI-KEY-030, VTI-KEY-032; custody
+    // rule 9). After the scope check, so a refusal says nothing about a key the
+    // caller could not reach.
+    let custody_contexts = crate::operations::key_custody::list_custody_contexts(
+        contexts_ks,
+        audit,
+        &auth.did,
+        "did-webvh",
+    )
+    .await?;
+    crate::operations::key_custody::require_key_of_context(
+        &custody_contexts,
+        &record,
+        target_context,
+        audit,
+        &auth.did,
+        "did-webvh",
+    )
+    .await?;
 
     // A key bound to a role of an identity serves that identity alone
     // (CONVENTIONS §2.1 item 3; VTI-KEY-113): it never becomes the update
@@ -1116,6 +1173,21 @@ pub async fn create_did_webvh(
     ensure_may_mint(acl_ks, auth).await?;
     auth.require_context(&params.context_id)?;
 
+    // Minting is not naming: setting (or replacing) the context's primary DID
+    // is an administrator's act (VTI-CTX-028), and `setPrimary` is true unless
+    // sent false, so without this every `key-mint` holder repointed the primary
+    // DID of each context it reaches. Checked before anything is minted.
+    if params.set_primary {
+        crate::operations::dids::primary::require_primary_authority(
+            auth,
+            audit,
+            &params.context_id,
+            "did:webvh",
+            channel,
+        )
+        .await?;
+    }
+
     // No create repoints the context that holds this VTA's own identity: that
     // is a re-identification (new keys installed, peers told), which setup
     // does. A did:webs create has always refused it; a did:webvh one silently
@@ -1182,7 +1254,7 @@ pub async fn create_did_webvh(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("context not found: {}", params.context_id)))?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
 
     // ── Final mode: client-provided pre-signed log entry ────────────
     if let Some(ref did_log) = params.did_log {
@@ -1232,7 +1304,7 @@ pub async fn create_did_webvh(
         // Optionally set as primary DID
         if params.set_primary {
             ctx.did = Some(identity.context_did());
-            ctx.updated_at = std::time::SystemTime::from(now);
+            ctx.updated_at = now;
             crate::contexts::store_context(contexts_ks, &ctx)
                 .await
                 .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1258,8 +1330,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, did_log).await?;
@@ -1288,7 +1360,7 @@ pub async fn create_did_webvh(
             // keys it already holds — nothing was minted here to report.
             additional_key_ids: std::collections::BTreeMap::new(),
             pre_rotation_key_count: 0,
-            created_at: std::time::SystemTime::from(now),
+            created_at: now,
             did_document: Some(final_did_document),
             log_entry: Some(did_log.clone()),
             did_method: Some(applied.method),
@@ -1442,6 +1514,8 @@ pub async fn create_did_webvh(
             signing_key_id,
             KeyType::Ed25519,
             auth,
+            acl_ks,
+            &params.context_id,
         )
         .await?;
 
@@ -1462,6 +1536,8 @@ pub async fn create_did_webvh(
                     ka_key_id,
                     KeyType::X25519,
                     auth,
+                    acl_ks,
+                    &params.context_id,
                 )
                 .await?;
                 named_ka_seed_id = Some(ka_record.seed_id);
@@ -1712,7 +1788,7 @@ pub async fn create_did_webvh(
         if let Some(ref did) = ctx.did {
             vars.insert_string("CONTEXT_DID", did.clone());
         }
-        vars.insert_string("NOW", Utc::now().to_rfc3339());
+        vars.insert_string("NOW", vta_sdk::tt_time::now_rfc3339_offset());
         // The ML-KEM-1024 key-agreement key this VTA minted.
         if let Some(key) = &ml_kem_key {
             vars.insert_string(
@@ -2030,7 +2106,7 @@ pub async fn create_did_webvh(
 
     let signing_hash = Secret::base58_hash_string(&derived.signing_pub)
         .map_err(|e| AppError::Internal(format!("hash genesis signing pubkey: {e}")))?;
-    let now_ts = Utc::now();
+    let now_ts = crate::clock::now();
     let signing_handle = webvh_keys::WebvhKeyHandle {
         scid: scid.clone(),
         version_id: genesis_version_id.clone(),
@@ -2075,7 +2151,7 @@ pub async fn create_did_webvh(
     // Optionally set as primary DID
     if params.set_primary {
         ctx.did = Some(identity.context_did());
-        ctx.updated_at = std::time::SystemTime::from(now);
+        ctx.updated_at = now;
         crate::contexts::store_context(contexts_ks, &ctx)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -2107,8 +2183,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: pre_rotation_keys.len() as u32,
             next_fragment_id: vm_ids.next_fragment_id,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, &log_content).await?;
@@ -2135,7 +2211,7 @@ pub async fn create_did_webvh(
             ka_key_id: ka_vm_id.clone(),
             additional_key_ids: vm_ids.additional_signing.clone(),
             pre_rotation_key_count: pre_rotation_keys.len() as u32,
-            created_at: std::time::SystemTime::from(now),
+            created_at: now,
             did_document: Some(final_did_document),
             log_entry: Some(log_content),
             did_method: Some(applied.method),
@@ -2181,8 +2257,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: pre_rotation_keys.len() as u32,
             next_fragment_id: vm_ids.next_fragment_id,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, &log_content).await?;
@@ -2220,7 +2296,7 @@ pub async fn create_did_webvh(
             ka_key_id: ka_vm_id.clone(),
             additional_key_ids: vm_ids.additional_signing.clone(),
             pre_rotation_key_count: pre_rotation_keys.len() as u32,
-            created_at: std::time::SystemTime::from(now),
+            created_at: now,
             did_document: Some(final_did_document),
             log_entry: Some(log_content),
             did_method: Some(applied.method),
@@ -2655,7 +2731,27 @@ pub async fn delete_did_webvh_with(
     // issued and go the same way.
     let mut sessions_revoked = 0;
     for name in &names {
-        vti_common::acl::delete_acl_entry(cascade.acl_ks, name).await?;
+        // A removal, and so a departure (VTI-ACL-074): what the entry wrote is
+        // suspended with it, never left standing on it (VTI-ACL-075).
+        let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
+        while let Some((_, bytes)) =
+            vti_common::acl::get_acl_entry_with_bytes(cascade.acl_ks, name).await?
+        {
+            if crate::operations::acl::remove_entry_departing(
+                cascade.acl_ks,
+                name,
+                bytes,
+                None,
+                "system:did-delete",
+            )
+            .await?
+            {
+                break;
+            }
+            if !retry.another() {
+                return Err(retry.exhausted(name));
+            }
+        }
         sessions_revoked += revoke_sessions_for_did(cascade.sessions_ks, name).await?;
     }
 
@@ -2878,7 +2974,7 @@ async fn delete_blockers(
 }
 
 /// The `server_id` a DID record stores when no hosting server publishes it.
-const SERVERLESS_SERVER_ID: &str = "serverless";
+pub(crate) const SERVERLESS_SERVER_ID: &str = "serverless";
 
 /// The refusal for a DID whose hosting server is no longer registered, naming
 /// the commands that get the operator unstuck.
@@ -2969,7 +3065,7 @@ async fn revoke_credentials_for_did(
         if record.holder != did || record.revoked_at.is_some() {
             continue;
         }
-        record.revoked_at = Some(chrono::Utc::now().to_rfc3339());
+        record.revoked_at = Some(vta_sdk::tt_time::now_rfc3339_offset());
         record.revocation_reason = Some("holder DID deleted".to_string());
         let bytes = serde_json::to_vec(&record)
             .map_err(|e| AppError::Internal(format!("re-encode credential record: {e}")))?;
@@ -3083,7 +3179,7 @@ mod tests {
         .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).expect("keyspace");
 
-        let now = Utc::now();
+        let now = crate::clock::now();
         let did = "did:webvh:QmTest:example.com:abc";
         webvh_store::store_did(
             &webvh_ks,
@@ -3097,8 +3193,8 @@ mod tests {
                 log_entry_count: 1,
                 pre_rotation_count: 0,
                 next_fragment_id: 1,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             },
         )
         .await
@@ -3743,7 +3839,7 @@ mod reserved_template_vars_tests {
                     id: 0,
                     seed_hex: None,
                     seed_enc: None,
-                    created_at: Utc::now().into(),
+                    created_at: crate::clock::now(),
                     retired_at: None,
                 },
             )

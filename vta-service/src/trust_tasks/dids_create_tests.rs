@@ -58,7 +58,7 @@ fn doc_with(caller: &str, type_uri: &str, payload: Value) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller,
         "recipient": "did:web:vta.example",
         "payload": payload,
@@ -83,7 +83,11 @@ fn answer_doc(sk: &SigningKey, payload: Value) -> TrustTask<Value> {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
     doc
 }
 
@@ -193,6 +197,7 @@ impl H {
 
 /// The response is the specification's: every member it declares, none it
 /// does not (the generated type denies unknown members).
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn conforms(r: &Value) {
     serde_json::from_value::<vta_sdk::specs::vta::dids::create::v1_4::Response>(r.clone())
         .unwrap_or_else(|e| panic!("not a vta/dids/create/1.4 response: {e}\n{r:#}"));
@@ -388,7 +393,7 @@ async fn r2_1_an_apply_interrupted_after_publishing_resumes() {
         request_digest: &digest,
         current_version_id: None,
     };
-    let past = chrono::Utc::now().timestamp() - APPLY_LEASE_SECS - 1;
+    let past = affinidi_time::unix_seconds(crate::clock::now()) - APPLY_LEASE_SECS - 1;
     let _claimed = plans.claim(&id, &request, past).await.unwrap();
 
     let (status, b) = h.apply(&id).await;
@@ -412,7 +417,11 @@ async fn r2_1_a_live_apply_is_not_resumed() {
         current_version_id: None,
     };
     let _claimed = plans
-        .claim(&id, &request, chrono::Utc::now().timestamp())
+        .claim(
+            &id,
+            &request,
+            affinidi_time::unix_seconds(crate::clock::now()),
+        )
         .await
         .unwrap();
     let (_, b) = h.apply(&id).await;

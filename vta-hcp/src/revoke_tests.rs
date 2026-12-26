@@ -7,8 +7,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::StandardCode;
 
 use crate::check::verify_grant;
@@ -31,11 +31,7 @@ fn by(origin: &RequestOrigin) -> ManagementAuthority {
     ManagementAuthority::from_enrolled_admin(origin, &Vid::new(ADMIN)).unwrap()
 }
 
-async fn revoke(
-    h: &Harness,
-    grant_id: &str,
-    now: DateTime<Utc>,
-) -> Result<RevokeOutcome, HcpError> {
+async fn revoke(h: &Harness, grant_id: &str, now: SystemTime) -> Result<RevokeOutcome, HcpError> {
     let admin = admin_origin();
     let p: grants_revoke::Payload = serde_json::from_value(json!({ "grantId": grant_id })).unwrap();
     VtaHcp
@@ -44,7 +40,7 @@ async fn revoke(
 }
 
 /// The agent queries under `issued`, so it holds a disclosed entry.
-async fn disclose(h: &Harness, thread: &str, issued: &IssuedGrant, now: DateTime<Utc>) {
+async fn disclose(h: &Harness, thread: &str, issued: &IssuedGrant, now: SystemTime) {
     let origin = agent_origin(thread);
     let ctx = h.ctx(&origin, now);
     let grant = verify_grant(&ctx, &issued.token, &read_preferences())
@@ -85,7 +81,7 @@ fn client_origin(vid: &str) -> RequestOrigin {
 async fn revoked_with_notice(
     h: &Harness,
     thread: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> (IssuedGrant, NoticeId) {
     let issued = issue(h, thread, now).await;
     disclose(h, thread, &issued, now).await;
@@ -105,7 +101,7 @@ async fn revoked_with_notice(
 #[tokio::test]
 async fn hcp_6_2_2_a_revoke_takes_effect_at_once_and_plans_one_notice() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-revoke", now).await;
     disclose(&h, "t-revoke", &issued, now).await;
     let out = revoke(&h, &grant_id(&issued), now).await.unwrap();
@@ -132,7 +128,7 @@ async fn hcp_6_2_2_a_revoke_takes_effect_at_once_and_plans_one_notice() {
 #[tokio::test]
 async fn hcp_question_15_a_repeat_or_expired_revoke_succeeds_with_no_event_or_notice() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (issued, _) = revoked_with_notice(&h, "t-repeat", now).await;
     let again = revoke(&h, &grant_id(&issued), now).await.unwrap();
     assert!(!again.revoked_now);
@@ -142,7 +138,7 @@ async fn hcp_question_15_a_repeat_or_expired_revoke_succeeds_with_no_event_or_no
 
     let expired = issue(&h, "t-expired", now).await;
     disclose(&h, "t-expired", &expired, now).await;
-    let out = revoke(&h, &grant_id(&expired), now + Duration::hours(5))
+    let out = revoke(&h, &grant_id(&expired), now + Duration::from_hours(5))
         .await
         .unwrap();
     assert!(!out.revoked_now && out.notice.is_none());
@@ -154,7 +150,7 @@ async fn hcp_question_15_a_repeat_or_expired_revoke_succeeds_with_no_event_or_no
 #[tokio::test]
 async fn hcp_question_15_an_unknown_grant_is_permission_denied() {
     let h = Harness::new();
-    let err = revoke(&h, GrantId::mint().as_str(), Utc::now())
+    let err = revoke(&h, GrantId::mint().as_str(), crate::clock::now())
         .await
         .unwrap_err();
     assert!(matches!(
@@ -179,7 +175,7 @@ async fn hcp_question_15_an_unknown_grant_is_permission_denied() {
 #[tokio::test]
 async fn hcp_6_2_1_a_revoke_succeeds_with_the_audit_trail_down() {
     let mut h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-dead", now).await;
     disclose(&h, "t-dead", &issued, now).await;
     h.audit = Arc::new(DeadSink);
@@ -200,7 +196,7 @@ async fn hcp_6_2_1_a_revoke_succeeds_with_the_audit_trail_down() {
 #[tokio::test]
 async fn hcp_6_2_3_a_client_holding_no_disclosed_entry_is_not_notified() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-quiet", now).await;
     let out = revoke(&h, &grant_id(&issued), now).await.unwrap();
     assert!(out.revoked_now);
@@ -216,7 +212,7 @@ async fn hcp_6_2_3_a_client_holding_no_disclosed_entry_is_not_notified() {
 #[tokio::test]
 async fn hcp_6_2_3_the_clients_acknowledgement_records_revocation_notified_once() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (_, notice) = revoked_with_notice(&h, "t-ack", now).await;
     let p = VtaHcp;
     let stranger = client_origin(OTHER);
@@ -259,7 +255,7 @@ async fn hcp_6_2_3_the_clients_acknowledgement_records_revocation_notified_once(
 #[tokio::test]
 async fn hcp_6_2_4_a_non_retryable_error_abandons_the_notice() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (_, notice) = revoked_with_notice(&h, "t-refused", now).await;
     VtaHcp
         .notice_answered(
@@ -289,11 +285,11 @@ async fn hcp_6_2_4_a_non_retryable_error_abandons_the_notice() {
 #[tokio::test]
 async fn hcp_6_2_4_a_notice_unanswered_for_24_hours_is_abandoned() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (_, notice) = revoked_with_notice(&h, "t-silent", now).await;
-    let later = now + Duration::hours(24);
+    let later = now + Duration::from_hours(24);
     assert!(
-        crate::notify::still_owed(&h.stores, &notice, later - Duration::seconds(1))
+        crate::notify::still_owed(&h.stores, &notice, later - Duration::from_secs(1))
             .await
             .unwrap()
     );
@@ -345,7 +341,7 @@ fn hcp_6_2_4_an_abandoned_notice_alerts_the_operator_once() {
             .expect("runtime")
             .block_on(async {
                 let h = Harness::new();
-                let now = Utc::now();
+                let now = crate::clock::now();
                 let agent = client_origin(AGENT);
 
                 let (_, told) = revoked_with_notice(&h, "t-alert-told", now).await;
@@ -363,7 +359,7 @@ fn hcp_6_2_4_an_abandoned_notice_alerts_the_operator_once() {
                 }
 
                 revoked_with_notice(&h, "t-alert-silent", now).await;
-                let later = now + Duration::hours(24);
+                let later = now + Duration::from_hours(24);
                 let vta = client_origin("did:example:vta");
                 for _ in 0..2 {
                     crate::notify::expire_due(&h.ctx(&vta, later))
@@ -405,14 +401,14 @@ fn hcp_6_2_4_an_abandoned_notice_alerts_the_operator_once() {
 #[tokio::test]
 async fn hcp_10_a_restore_ends_every_restored_live_grant() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let live = GrantId::new(grant_id(&issue(&h, "t-restore-live", now).await));
     let revoked = grant_id(&issue(&h, "t-restore-revoked", now).await);
     revoke(&h, &revoked, now).await.unwrap();
     let revoked = GrantId::new(revoked);
     let before = h.stores.tombstone(&revoked).await.unwrap().unwrap();
 
-    let later = now + Duration::minutes(5);
+    let later = now + Duration::from_mins(5);
     assert_eq!(
         crate::revoke::end_restored_grants(&h.stores, later)
             .await
@@ -467,11 +463,11 @@ async fn hcp_10_a_restore_ends_every_restored_live_grant() {
 #[tokio::test]
 async fn hcp_10_a_restore_s_ended_grants_are_recorded_once() {
     let mut h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let live = grant_id(&issue(&h, "t-rr-live", now).await);
     let revoked = grant_id(&issue(&h, "t-rr-revoked", now).await);
     revoke(&h, &revoked, now).await.unwrap();
-    let restored_at = now + Duration::minutes(5);
+    let restored_at = now + Duration::from_mins(5);
     assert_eq!(
         crate::revoke::end_restored_grants(&h.stores, restored_at)
             .await
@@ -529,9 +525,9 @@ async fn hcp_10_a_restore_s_ended_grants_are_recorded_once() {
 #[tokio::test]
 async fn hcp_8_each_attempt_is_counted_on_the_pending_notice() {
     let h = Harness::new();
-    let (_, notice) = revoked_with_notice(&h, "t-count", Utc::now()).await;
+    let (_, notice) = revoked_with_notice(&h, "t-count", crate::clock::now()).await;
     for _ in 0..3 {
-        crate::notify::attempted(&h.stores, &notice, chrono::Utc::now())
+        crate::notify::attempted(&h.stores, &notice, crate::clock::now())
             .await
             .unwrap();
     }
@@ -548,12 +544,12 @@ async fn hcp_8_each_attempt_is_counted_on_the_pending_notice() {
 async fn question_76_each_attempt_and_its_outcome_are_recorded_on_the_notice() {
     use crate::model::DeliveryEvidence;
     let h = Harness::new();
-    let (_, notice) = revoked_with_notice(&h, "t-delivery", Utc::now()).await;
+    let (_, notice) = revoked_with_notice(&h, "t-delivery", crate::clock::now()).await;
     let fresh = h.stores.notice(&notice).await.unwrap().unwrap();
     assert_eq!(fresh.delivery.attempts, 0);
     assert!(fresh.delivery.last_attempt_at.is_none() && fresh.delivery.last_outcome.is_none());
 
-    let at = Utc::now();
+    let at = crate::clock::now();
     crate::notify::attempted(&h.stores, &notice, at)
         .await
         .unwrap();
@@ -568,7 +564,7 @@ async fn question_76_each_attempt_and_its_outcome_are_recorded_on_the_notice() {
         Some(DeliveryEvidence::Collected)
     );
 
-    crate::notify::attempted(&h.stores, &notice, Utc::now())
+    crate::notify::attempted(&h.stores, &notice, crate::clock::now())
         .await
         .unwrap();
     let record = h.stores.notice(&notice).await.unwrap().unwrap();
@@ -583,7 +579,7 @@ async fn question_76_each_attempt_and_its_outcome_are_recorded_on_the_notice() {
 #[tokio::test]
 async fn hcp_8_a_notice_no_push_carries_is_queued_again_until_its_24_hours() {
     let h = Harness::new();
-    let at = Utc::now();
+    let at = crate::clock::now();
     let (_, notice) = revoked_with_notice(&h, "t-unsent", at).await;
     let first_attempt_at = h
         .stores
@@ -599,7 +595,7 @@ async fn hcp_8_a_notice_no_push_carries_is_queued_again_until_its_24_hours() {
         unsent(at).await.unwrap().is_empty(),
         "the first attempt's own grace"
     );
-    let later = at + Duration::minutes(5);
+    let later = at + Duration::from_mins(5);
     let plans = unsent(later).await.unwrap();
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0].notice_id, notice);
@@ -641,7 +637,7 @@ async fn hcp_8_a_notice_no_push_carries_is_queued_again_until_its_24_hours() {
 #[tokio::test]
 async fn hcp_6_2_2_an_ended_grants_token_hash_is_pruned_and_still_invalid() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let revoked = issue(&h, "t-prune-revoked", now).await;
     revoke(&h, &grant_id(&revoked), now).await.unwrap();
     let expiring = issue(&h, "t-prune-expired", now).await;
@@ -714,10 +710,10 @@ async fn hcp_6_2_2_an_ended_grants_token_hash_is_pruned_and_still_invalid() {
 #[tokio::test]
 async fn hcp_8_2_revocation_notified_carries_attempts_and_last_use_until() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (issued, notice) = revoked_with_notice(&h, "t-data", now).await;
     for _ in 0..2 {
-        crate::notify::attempted(&h.stores, &notice, chrono::Utc::now())
+        crate::notify::attempted(&h.stores, &notice, crate::clock::now())
             .await
             .unwrap();
     }

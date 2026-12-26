@@ -141,7 +141,7 @@ async fn try_send(
     vti_common::trust_task_push::state_delivery_expiry(
         &mut doc_value,
         crate::server::REMOVAL_NOTICE_DELIVER_BY,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        vti_rooms::clock::now(),
     )?;
     signer.sign_operational_doc(&mut doc_value).await?;
 

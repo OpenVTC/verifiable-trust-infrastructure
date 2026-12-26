@@ -4,6 +4,7 @@
 //! than DID-keyed) is plan §D8: a join request has an ID before
 //! the applicant DID is admitted to the community.
 
+use std::time::SystemTime;
 use uuid::Uuid;
 use vtc_audit::AuditKey;
 use vti_common::error::AppError;
@@ -114,7 +115,8 @@ pub struct StoredCriterion {
     /// The criterion as the decision read it.
     pub criterion: crate::join::criteria::CriterionFact,
     /// When the decision was taken.
-    pub decided_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub decided_at: SystemTime,
 }
 
 /// Record the criterion a join request was decided under.
@@ -122,7 +124,7 @@ pub async fn store_criterion(
     ks: &KeyspaceHandle,
     request_id: Uuid,
     criterion: &crate::join::criteria::CriterionFact,
-    decided_at: chrono::DateTime<chrono::Utc>,
+    decided_at: SystemTime,
 ) -> Result<(), AppError> {
     let row = StoredCriterion {
         request_id,
@@ -176,7 +178,8 @@ pub struct WalletEvidenceItem {
     pub holder: String,
     /// What was presented, claims included.
     pub credentials: Vec<crate::oid4vp::session::EvidenceCredential>,
-    pub presented_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub presented_at: SystemTime,
 }
 
 /// The wallet evidence a join request carries. Kept beside the request rather
@@ -255,7 +258,8 @@ pub struct CredentialResends {
     /// Re-deliveries honoured so far.
     pub count: u32,
     /// When the last one was honoured.
-    pub last_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub last_at: SystemTime,
 }
 
 /// The re-delivery record for `request_id`, if any re-delivery was honoured.
@@ -305,7 +309,8 @@ pub struct StoredVettingFacts {
     /// The facts, as the policy read them.
     pub facts: crate::vetting::VettingFacts,
     /// When they were recorded.
-    pub recorded_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub recorded_at: SystemTime,
 }
 
 /// Record the vetting facts a join request was decided on.
@@ -313,7 +318,7 @@ pub async fn store_vetting_facts(
     ks: &KeyspaceHandle,
     request_id: Uuid,
     facts: &crate::vetting::VettingFacts,
-    recorded_at: chrono::DateTime<chrono::Utc>,
+    recorded_at: SystemTime,
 ) -> Result<(), AppError> {
     let row = StoredVettingFacts {
         request_id,
@@ -465,5 +470,23 @@ mod tests {
         };
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["status"], "pending");
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn stored_join_records_written_by_chrono_round_trip() {
+        round_trips::<CredentialResends>(
+            r#"{"count":2,"lastAt":"2026-03-04T05:06:07.123456789Z"}"#,
+        );
     }
 }

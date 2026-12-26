@@ -519,6 +519,12 @@ type_uri = "https://trusttasks.org/spec/rooms/owner/register/0.3"
 digest = "sha256:def471954c4847b44b9339b3ed93ff5fec1246695f59996b27798e195925ecc8"
 
 [[task]]
+slug = "rooms/owner/retire"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/rooms/owner/retire/0.1"
+digest = "sha256:173f4e15c53f9dd93fcc59c47a73d91b0a00a15028a9b36032467d6c81ebfcc0"
+
+[[task]]
 slug = "rooms/owner/revoke"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/owner/revoke/0.1"

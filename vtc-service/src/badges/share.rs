@@ -13,9 +13,9 @@
 //! (`share` item 9); the public routes also re-check the award on every request, so a
 //! location whose award no longer stands answers as one that never existed.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -31,7 +31,8 @@ pub struct Shared {
     pub token: String,
     pub verification_url: String,
     pub baked_image_url: String,
-    pub since: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub since: SystemTime,
 }
 
 impl std::fmt::Debug for Shared {
@@ -49,7 +50,7 @@ impl Shared {
         json!({
             "verificationUrl": self.verification_url,
             "bakedImageUrl": self.baked_image_url,
-            "since": self.since,
+            "since": crate::clock::rfc3339(self.since),
         })
     }
 }
@@ -128,7 +129,7 @@ pub async fn start(
         token,
         verification_url,
         baked_image_url,
-        since: Utc::now(),
+        since: SystemTime::now(),
     });
     super::put_award(ks, award).await?;
     Ok(true)

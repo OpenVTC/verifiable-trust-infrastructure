@@ -5,8 +5,8 @@
 
 #![allow(deprecated)] // the superseded versions are still served and still tested.
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 use crate::VtaHcp;
 use crate::check::{Demand, verify_grant};
@@ -45,7 +45,7 @@ fn set_payload(v: Value) -> directives_set::Payload {
     serde_json::from_value(v).unwrap()
 }
 
-async fn set(h: &Harness, body: Value, now: DateTime<Utc>) -> Result<Value, HcpError> {
+async fn set(h: &Harness, body: Value, now: SystemTime) -> Result<Value, HcpError> {
     let (origin, by) = admin();
     let r = VtaHcp
         .set_directive(&h.ctx(&origin, now), &by, &set_payload(body))
@@ -54,7 +54,7 @@ async fn set(h: &Harness, body: Value, now: DateTime<Utc>) -> Result<Value, HcpE
     Ok(serde_json::to_value(r).unwrap())
 }
 
-async fn create(h: &Harness, value: &str, categories: &[&str], now: DateTime<Utc>) {
+async fn create(h: &Harness, value: &str, categories: &[&str], now: SystemTime) {
     let (origin, by) = admin();
     let write: entries_create::Payload = serde_json::from_value(json!({
         "schema": "https://hcp.example/spec/entry/2.0",
@@ -71,7 +71,7 @@ async fn create(h: &Harness, value: &str, categories: &[&str], now: DateTime<Utc
         .unwrap();
 }
 
-async fn query(h: &Harness, issued: &IssuedGrant, text: &str, now: DateTime<Utc>) -> Value {
+async fn query(h: &Harness, issued: &IssuedGrant, text: &str, now: SystemTime) -> Value {
     let origin = agent_origin("urn:uuid:thread-a7");
     let ctx = h.ctx(&origin, now);
     let grant = verify_grant(&ctx, &issued.token, &Demand::read(None, PURPOSE))
@@ -98,7 +98,7 @@ fn texts(r: &Value) -> Vec<String> {
 #[tokio::test]
 async fn hcp_6_4_set_answers_the_directive_as_held_with_the_providers_members() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let r = set(
         &h,
         json!({
@@ -127,7 +127,7 @@ async fn hcp_6_4_set_answers_the_directive_as_held_with_the_providers_members() 
 #[tokio::test]
 async fn hcp_8_1_directive_set_is_recorded_without_its_text() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let r = set(
         &h,
         json!({
@@ -162,7 +162,7 @@ async fn hcp_8_1_directive_set_is_recorded_without_its_text() {
 #[tokio::test]
 async fn hcp_6_1_9_a_context_clients_token_never_sets_a_directive() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let err = set(
         &h,
         json!({
@@ -192,7 +192,7 @@ async fn hcp_6_1_9_a_context_clients_token_never_sets_a_directive() {
 #[tokio::test]
 async fn hcp_6_4_a_second_identical_document_sets_a_second_directive() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let body = json!({ "action": "transact", "effect": "deny", "text": "No purchases." });
     let a = set(&h, body.clone(), now).await.unwrap();
     let b = set(&h, body, now).await.unwrap();
@@ -203,7 +203,7 @@ async fn hcp_6_4_a_second_identical_document_sets_a_second_directive() {
 #[tokio::test]
 async fn hcp_6_4_a_query_carries_every_directive_that_applies_and_no_other() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "urn:uuid:thread-a7", now).await;
     create(&h, "Prefers a window seat", &["preferences"], now).await;
 
@@ -254,7 +254,7 @@ async fn hcp_6_4_a_query_carries_every_directive_that_applies_and_no_other() {
 #[tokio::test]
 async fn hcp_6_4_a_result_disclosing_nothing_carries_only_uncategorised_directives() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "urn:uuid:thread-a7", now).await;
     set(
         &h,
@@ -275,7 +275,7 @@ async fn hcp_6_4_a_result_disclosing_nothing_carries_only_uncategorised_directiv
     assert_eq!(texts(&r), vec!["everywhere"]);
 }
 
-async fn list_directives(h: &Harness, now: DateTime<Utc>) -> Value {
+async fn list_directives(h: &Harness, now: SystemTime) -> Value {
     let (origin, by) = admin();
     let p: directives_list::Payload = serde_json::from_value(json!({})).unwrap();
     let r = VtaHcp
@@ -286,7 +286,7 @@ async fn list_directives(h: &Harness, now: DateTime<Utc>) -> Value {
     serde_json::to_value(r).unwrap()
 }
 
-async fn remove(h: &Harness, body: Value, now: DateTime<Utc>) -> Result<(), HcpError> {
+async fn remove(h: &Harness, body: Value, now: SystemTime) -> Result<(), HcpError> {
     let (origin, by) = admin();
     let p: directives_remove::Payload = serde_json::from_value(body).unwrap();
     let r = VtaHcp
@@ -299,7 +299,7 @@ async fn remove(h: &Harness, body: Value, now: DateTime<Utc>) -> Result<(), HcpE
 #[tokio::test]
 async fn hcp_9_4_15_the_list_carries_every_directive_held_oldest_first() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     assert!(texts(&list_directives(&h, now).await).is_empty());
     set(
         &h,
@@ -311,7 +311,7 @@ async fn hcp_9_4_15_the_list_carries_every_directive_held_oldest_first() {
     set(
         &h,
         json!({ "action": "sign", "effect": "ask-first", "text": "second" }),
-        now + chrono::Duration::seconds(1),
+        now + Duration::from_secs(1),
     )
     .await
     .unwrap();
@@ -329,7 +329,7 @@ async fn hcp_9_4_15_the_list_carries_every_directive_held_oldest_first() {
 #[tokio::test]
 async fn hcp_6_4_a_removed_directive_is_recorded_then_no_longer_held_or_delivered() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let set_r = set(
         &h,
         json!({
@@ -370,7 +370,7 @@ async fn hcp_6_4_a_removed_directive_is_recorded_then_no_longer_held_or_delivere
 #[tokio::test]
 async fn hcp_question_27_an_unknown_or_removed_directive_is_permission_denied() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let set_r = set(
         &h,
         json!({ "action": "share", "effect": "deny", "text": "x" }),
@@ -409,7 +409,7 @@ async fn hcp_question_27_an_unknown_or_removed_directive_is_permission_denied() 
 #[tokio::test]
 async fn hcp_6_1_9_a_context_clients_token_never_removes_a_directive() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let set_r = set(
         &h,
         json!({ "action": "share", "effect": "deny", "text": "x" }),

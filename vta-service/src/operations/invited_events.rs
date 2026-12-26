@@ -25,9 +25,9 @@
 //! | `invited:open:<ctx>\0<host>\0<eventId>` | when it was first opened (VTI-PEV-033) |
 //! | `invited:out:<ctx>\0<requestId>` | [`Outgoing`]: the signed document a request sent |
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_sdk::notifications::{KIND_EVENT, identity};
 use vti_common::error::AppError;
 
@@ -46,8 +46,8 @@ pub const INVITEE_WITHDRAW_TYPE: &str = vta_sdk::trust_tasks::TASK_VTA_EVENTS_IN
 /// The framework's refusal document, at any version.
 const TRUST_TASK_ERROR_PREFIX: &str = "https://trusttasks.org/spec/trust-task-error/";
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    crate::clock::rfc3339_secs(t)
 }
 
 fn open_key(ctx: &str, host: &str, event_id: &str) -> String {
@@ -96,7 +96,7 @@ pub struct Invited {
     pub invitee: String,
     pub revision: u64,
     pub state: InvitedState,
-    pub received_at: DateTime<Utc>,
+    pub received_at: SystemTime,
     pub opened: bool,
     /// The status the latest receipt for the event states (VTI-PEV-035).
     pub registration: Option<String>,
@@ -160,7 +160,7 @@ fn receipt_status(r: &Receipt) -> Option<String> {
 pub async fn invitations(
     state: &AppState,
     ctx: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<Invited>, AppError> {
     use std::collections::BTreeMap;
     let mut latest: BTreeMap<(String, String), HeldRecord> = BTreeMap::new();
@@ -279,7 +279,7 @@ async fn actionable(
     ctx: &str,
     host: &str,
     event_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, InvitedError> {
     let held = invitations(state, ctx, now)
         .await?
@@ -361,7 +361,7 @@ async fn mark_opened(
     if state.calendar_ks.get_raw(key.clone()).await?.is_none() {
         state
             .calendar_ks
-            .insert_raw(key, stamp(Utc::now()).into_bytes())
+            .insert_raw(key, stamp(crate::clock::now()).into_bytes())
             .await?;
     }
     Ok(())
@@ -385,7 +385,7 @@ pub async fn show(
     host: &str,
     event_id: &str,
 ) -> Result<Shown, InvitedError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let invitee = actionable(state, ctx, host, event_id, now).await?;
     let shown = show_as(state, auth, ctx, host, &invitee, event_id).await?;
     mark_opened(state, ctx, host, event_id).await?;
@@ -449,7 +449,8 @@ pub struct Outgoing {
     pub host: String,
     pub event_id: String,
     pub document: Value,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// The host's verified reply, once one came: a retry after it is answered from here and
     /// sends nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -489,7 +490,7 @@ pub async fn respond(
     passthrough: &Value,
     request_id: &str,
 ) -> Result<Responded, InvitedError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let ty = match answer {
         Answer::Withdraw => INVITEE_WITHDRAW_TYPE,
         Answer::Going | Answer::Maybe => INVITEE_REGISTER_TYPE,
@@ -594,7 +595,7 @@ async fn finish(
     ctx: &str,
     reply: &Value,
     view: Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Responded, InvitedError> {
     let (receipt, _) = super::calendar::deposit_host_receipt(state, ctx, reply, now)
         .await
@@ -619,4 +620,16 @@ async fn finish(
         event,
         receipt: receipt.document,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<Outgoing>(
+            r#"{"host":"did:example:h","eventId":"pev_1","document":{"id":"d"},"createdAt":"{T}"}"#,
+        );
+    }
 }

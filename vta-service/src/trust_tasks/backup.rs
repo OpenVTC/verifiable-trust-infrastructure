@@ -222,7 +222,7 @@ async fn initiate_export_stream(
                 format!(
                     "includeAudit={include_audit} bytes={} expires={}",
                     body.descriptor.expected_size_bytes,
-                    chrono::DateTime::<chrono::Utc>::from(body.descriptor.expires_at)
+                    crate::clock::display(body.descriptor.expires_at)
                 ),
             )
             .await
@@ -302,7 +302,7 @@ async fn initiate_import_stream(
                     "sha256={} bytes={} expires={}",
                     body.descriptor.expected_sha256,
                     body.descriptor.expected_size_bytes,
-                    chrono::DateTime::<chrono::Utc>::from(body.descriptor.expires_at)
+                    crate::clock::display(body.descriptor.expires_at)
                 ),
             )
             .await;
@@ -447,9 +447,10 @@ fn chunked_reject(doc: &TrustTask<Value>, err: chunked::ChunkedError) -> TrustTa
             return reject_with(
                 doc,
                 RejectReason::Unavailable {
-                    retry_after: Some(vta_sdk::tt_time::stamp(
-                        chrono::Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-                    )),
+                    retry_after: Some(vta_sdk::tt_time::stamp(crate::clock::add(
+                        crate::clock::now(),
+                        std::time::Duration::from_secs(retry_after_secs),
+                    ))),
                 },
             );
         }
@@ -560,7 +561,7 @@ pub(super) async fn handle_initiate_export_1_1(
         &bundle.bundle_id.to_string(),
         format!(
             "algorithm={ALGORITHM_CHUNKED} includeAudit={include_audit} bytes={} chunks={} expires={}",
-            bundle.expected_size_bytes, bundle.chunk_count, chrono::DateTime::<chrono::Utc>::from(bundle.expires_at)
+            bundle.expected_size_bytes, bundle.chunk_count, crate::clock::display(bundle.expires_at)
         ),
     )
     .await
@@ -647,7 +648,7 @@ pub(super) async fn handle_initiate_import_1_1(
             slot.expected_sha256,
             slot.expected_size_bytes,
             slot.chunk_count,
-            chrono::DateTime::<chrono::Utc>::from(slot.expires_at)
+            crate::clock::display(slot.expires_at)
         ),
     )
     .await;

@@ -108,7 +108,8 @@ the document does not list (every key held, for a document that cannot be
 read) is taken out of use, the session is ended, and the switch is owed. What
 is taken out is retired for good only where a successful read proves the
 document no longer lists its material; a key the document lists under a new id
-(a raise carries its ML-KEM-1024 key so) is installed by the retry. `/readyz`
+(a raise carries its ML-KEM-1024 key so, except under `previousKeys: revoke`,
+which mints a new one) is installed by the retry. `/readyz`
 answers `503` while the switch is owed, and the VTA retries it from the
 document as it then reads (5 s doubling to 5 minutes, twelve retries; a retry
 never reinstalls a retired key). Meanwhile the connect refuses to start without a
@@ -292,8 +293,8 @@ document cannot be read refuses to start rather than fall back to `#key-0` and
 `#key-1`, which the raise retired. Send the raise over REST: one sent over
 DIDComm or TSP is answered on the session it ends.
 
-A VTA set up at level 2 (the default for a new VTA;
-`key_assurance_level = 1` opts out) starts that way: it
+A VTA set up at level 2 (`key_assurance_level = 2`, opt-in; level 1 is the
+default for a new VTA) starts that way: it
 connects with its `operational` key and receives on its `messaging` key from
 its first boot, and, like a raised VTA, refuses to start if its own document
 cannot be read. Its mediator must run vta-sdk 0.112.0 or later (#3328) to

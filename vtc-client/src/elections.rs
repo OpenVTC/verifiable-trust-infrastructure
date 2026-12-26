@@ -1,4 +1,4 @@
-//! Community elections: `vtc/elections/create/0.5`, `list/0.5`, `show/0.6`,
+//! Community elections: `vtc/elections/create/0.5`, `list/0.6`, `show/0.7`,
 //! `{close,cancel,certify}/0.1`, `vtc/elections/tickets/issue/0.3` and
 //! `vtc/elections/ballot-boxes/list/0.1` (VTI-VOT-001 – 100).
 //!
@@ -25,8 +25,8 @@ use crate::{HolderKey, VtcClient, VtcError};
 /// on `trust-tasks-rs` itself.
 pub use vti_specs::vtc::elections::{
     ballot_boxes::list::v0_1 as ballot_boxes_list, cancel::v0_1 as cancel,
-    certify::v0_1 as certify, close::v0_1 as close, create::v0_5 as create, list::v0_5 as list,
-    show::v0_6 as show, tickets::issue::v0_3 as tickets_issue,
+    certify::v0_1 as certify, close::v0_1 as close, create::v0_5 as create, list::v0_6 as list,
+    show::v0_7 as show, tickets::issue::v0_3 as tickets_issue,
     tombstones::show::v0_1 as tombstone_show,
 };
 
@@ -63,8 +63,9 @@ impl VtcClient {
             .await
     }
 
-    /// `vtc/elections/list/0.5` — the elections the caller may see, optionally only those in
-    /// `state`.
+    /// `vtc/elections/list/0.6` — the elections the caller may see, optionally only those in
+    /// `state`. To a caller holding `vtc.elections.manage`, each names why its ballot box needs
+    /// an administrator, while it does (`ballotBoxAttention`).
     ///
     /// # Errors
     /// [`VtcError::InvalidPayload`] for an unknown state; the VTC's refusal otherwise.
@@ -89,8 +90,9 @@ impl VtcClient {
         self.acl_task(task::LIST, payload, key, &[]).await
     }
 
-    /// `vtc/elections/show/0.6` — one election, with its parameters and disclosure, read without
-    /// a presentation.
+    /// `vtc/elections/show/0.7` — one election, with its parameters and disclosure, read without
+    /// a presentation. To a caller holding `vtc.elections.manage`, also whether its ballot box is
+    /// answering for it (`ballotBox`, VTI-VOT-051).
     ///
     /// # Errors
     /// `electionUnknown` for an election the caller may not see; `indeterminate` (retryable)

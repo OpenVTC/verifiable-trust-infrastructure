@@ -12,6 +12,7 @@
 
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -433,7 +434,7 @@ pub async fn submit_inner(
     // embedded credentials are verified once here — the raw presentation
     // carries them unverified — and every criterion reads the same result.
     // Peer vetting is counted under each criterion that asks for it.
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     // Evidence a wallet presented into a session the applicant opened without a
     // request is held for this submission (`wallet-session/start/0.1` consumer
     // rule 11); each credential counts only toward its session's criterion.
@@ -504,7 +505,7 @@ pub async fn submit_inner(
             &state.join_requests_ks,
             outcome.request.id,
             &facts,
-            chrono::Utc::now(),
+            vti_rooms::clock::now(),
         )
         .await
     {
@@ -535,7 +536,7 @@ async fn record_wallet_evidence(
     state: &AppState,
     request_id: Uuid,
     session_ids: &[String],
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) {
     let bound = match crate::oid4vp::session::bind_to_request(
         &state.oid4vp_sessions_ks,
@@ -634,7 +635,7 @@ pub(crate) async fn record_criterion(state: &AppState, request_id: Uuid, governi
         &state.join_requests_ks,
         request_id,
         &governing.fact,
-        chrono::Utc::now(),
+        vti_rooms::clock::now(),
     )
     .await
     {
@@ -706,7 +707,7 @@ async fn apply_verdict_to_request(
                 Some(vic_id) => {
                     let record = ConsumedInvitation {
                         applicant: applicant_did.to_string(),
-                        consumed_at: chrono::Utc::now(),
+                        consumed_at: vti_rooms::clock::now(),
                         via_join_request_id: request.id.to_string(),
                     };
                     if !mark_consumed(&state.consumed_invitations_ks, vic_id, &record).await? {
@@ -821,7 +822,7 @@ async fn apply_verdict_to_request(
             request.decision = Some(JoinDecision {
                 code: d.code.clone(),
                 reason: d.reason.clone(),
-                decided_at: chrono::Utc::now(),
+                decided_at: vti_rooms::clock::now(),
             });
         }
     }
@@ -1409,7 +1410,7 @@ async fn redecide(
 
     // Re-decided under the criterion the request was first decided under: a
     // supplement answers what that criterion still lacked.
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let recorded = super::storage::get_criterion(ks, id).await?;
     // Wallet evidence recorded on the request stays with it: it is not part of
     // the presentation a supplement replaces.
@@ -1520,7 +1521,7 @@ async fn redecide(
     record_criterion(state, id, &governing).await;
     if let Some(facts) = vetting_record
         && let Err(e) =
-            super::storage::store_vetting_facts(ks, id, &facts, chrono::Utc::now()).await
+            super::storage::store_vetting_facts(ks, id, &facts, vti_rooms::clock::now()).await
     {
         warn!(
             request = %id,

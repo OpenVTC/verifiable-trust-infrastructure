@@ -30,6 +30,7 @@ fn is(doc: &TrustTask<Value>, type_uri: &str) -> bool {
 }
 
 /// Read `doc`'s payload against its version's generated type.
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
     use vta_sdk::trust_tasks::{
         TASK_VTA_DIDS_KEYS_ADD_1_2, TASK_VTA_DIDS_KEYS_ADD_1_3, TASK_VTA_DIDS_KEYS_ADD_1_4,
@@ -54,6 +55,7 @@ fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
 
 /// `response` through `doc`'s version's generated response type, which checks
 /// it against the schema on the way out.
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
     use vta_sdk::trust_tasks::{
         TASK_VTA_DIDS_KEYS_ADD_1_2, TASK_VTA_DIDS_KEYS_ADD_1_3, TASK_VTA_DIDS_KEYS_ADD_1_4,

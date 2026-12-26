@@ -1,7 +1,9 @@
+use crate::clock;
 use crate::store::keyspaces;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use std::time::SystemTime;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_tdk::common::TDKSharedState;
@@ -304,6 +306,14 @@ pub struct AppState {
     /// `secrets_resolver` holds. `None` until the secret store
     /// yields key material — credential routes 503 in that case.
     pub credential_signer: Option<Arc<crate::credentials::LocalSigner>>,
+    /// Each issuing identity's key assurance level, read from its DID document,
+    /// and how the VTA's attestations are verified ([`crate::credentials::Issuer`]).
+    pub issuance: crate::credentials::IssuanceContext,
+    /// Where publication of the signed status lists stands (decision D7).
+    pub status_list_publication: crate::status_list::publish::Publication,
+    /// Whether the community's VTA is answering (`crate::vta_link::health`):
+    /// fed by every exchange over the VTA link and by its prober.
+    pub vta_link_health: Arc<crate::vta_link::health::VtaLinkHealth>,
     /// Wraps `install_ks` with the claim-window state machine. Cheap
     /// to clone; always present once `install_ks` is open.
     pub install_store: InstallTokenStore,
@@ -745,6 +755,35 @@ pub async fn run(
              VMC issuance + GET /v1/status-lists/* return 503 until set"
         );
     }
+    // Settle what a stopped process left reserved on any stored list, before
+    // anything is served (L-B): an issued slot is left, any other kept with
+    // its bit set, since the VTA may have signed a credential naming it. Run
+    // whether or not `public_url` is set (a list stored earlier still issues),
+    // and a boot that cannot settle them does not start.
+    let swept = crate::status_list::pending::sweep(
+        &status_lists_ks,
+        crate::status_list::pending::SlotOwners {
+            members: &members_ks,
+            invitations: &invitations_ks,
+            endorsements: &endorsements_ks,
+            directory: &at_rest.keyspace(keyspaces::DIRECTORY)?,
+            events: &events_ks,
+        },
+    )
+    .await
+    .map_err(|e| {
+        AppError::Internal(format!(
+            "status-list reservations left by a stopped process could not be \
+                     settled; refusing to start: {e}"
+        ))
+    })?;
+    if swept != Default::default() {
+        info!(
+            settled = swept.settled,
+            kept = swept.kept,
+            "status-list reservations left by a stopped process settled"
+        );
+    }
 
     let registry_health = crate::registry::RegistryHealth::new();
     let registry_drift = crate::registry::DriftState::new();
@@ -894,22 +933,39 @@ pub async fn run(
     // verifier identities whose key it keeps sign through it, and `vta-account`
     // room storage asks it for presigned requests. Built when this VTC names
     // its VTA and can sign and resolve.
+    let vta_link_health = Arc::new(crate::vta_link::health::VtaLinkHealth::new(
+        config.vta_did.clone(),
+    ));
+    let status_list_publication = crate::status_list::publish::Publication::default();
     let vta_link = match (
         config.vta_did.clone(),
         credential_signer.clone(),
         did_resolver.clone(),
     ) {
-        (Some(vta_did), Some(signer), Some(resolver)) => {
-            Some(Arc::new(crate::vta_link::VtaLink::new(
+        (Some(vta_did), Some(signer), Some(resolver)) => Some(Arc::new(
+            crate::vta_link::VtaLink::new(
                 vta_did,
                 didcomm_cell.clone(),
                 signer,
                 pending_replies.clone(),
                 resolver,
-            )))
-        }
+            )
+            .with_health(vta_link_health.clone()),
+        )),
         _ => None,
     };
+    // The link's prober, started once the shutdown channel exists below.
+    let vta_link_probe = vta_link.clone();
+    // When the link recovers, the work that waited on it is woken — never
+    // retried from here: each owner tries on its own schedule (D2).
+    {
+        let publication = status_list_publication.clone();
+        vta_link_health.on_recovery(move || {
+            publication.wake();
+            crate::community_events::kick();
+            crate::groups::bindings::kick();
+        });
+    }
 
     // One that cannot be built stops the boot when a verifier identity needs
     // it: those identities would answer every wallet with nothing, and the
@@ -1009,14 +1065,27 @@ pub async fn run(
         let local_ids = credential_signer
             .as_ref()
             .and_then(|s| s.key_role_ids().cloned());
-        let (_, ka_id) =
+        let ids =
             crate::messaging::vtc_key_ids(did_resolver.as_ref(), &vtc_did, local_ids.as_ref())
-                .await;
-        let mut storage = crate::rooms::vta_storage::VtaStorage::new(link, vtc_did, secrets);
-        if let Some(ka_id) = ka_id {
-            storage = storage.with_key_agreement_id(ka_id);
+                .await
+                .map_err(|e| AppError::Config(e.to_string()))?;
+        // Presigned requests are sealed to the receive key: without it there
+        // is nothing to open them with, and no other key stands in.
+        match ids.key_agreement {
+            Ok(ka_id) => {
+                let mut storage =
+                    crate::rooms::vta_storage::VtaStorage::new(link, vtc_did, secrets);
+                if let Some(ka_id) = ka_id {
+                    storage = storage.with_key_agreement_id(ka_id);
+                }
+                room_storage.set_vta_storage(Arc::new(storage)).await?;
+            }
+            Err(e) => error!(
+                %vtc_did,
+                error = %e,
+                "room files through the community's VTA are off: no receive key"
+            ),
         }
-        room_storage.set_vta_storage(Arc::new(storage)).await?;
     }
 
     // Bind TCP listener on the main thread for early port validation
@@ -1188,6 +1257,9 @@ pub async fn run(
         public_url,
         install_signer,
         credential_signer: credential_signer.clone(),
+        issuance: crate::credentials::IssuanceContext::detect(),
+        status_list_publication,
+        vta_link_health: vta_link_health.clone(),
         install_store,
         audit_writer,
         shutdown_tx: shutdown_tx.clone(),
@@ -1214,6 +1286,9 @@ pub async fn run(
     // (#2603).
     let indexed = crate::acl::rebuild_authority_index(&state.acl_ks).await?;
     tracing::debug!(indexed, "ACL authority index rebuilt");
+    // Every row has an entry id, and every recorded writer is named by its
+    // entry, before anything is authorized (VTI-ACL-074).
+    crate::acl::departure::assign_entry_ids(&state.acl_ks).await?;
     let indexed =
         crate::relationships::storage::rebuild_hash_index(&state.relationships_ks).await?;
     tracing::debug!(indexed, "relationship digest index rebuilt");
@@ -1866,8 +1941,7 @@ pub async fn run(
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) =
-                    crate::step_up_approver::sweep_expired(&ks, chrono::Utc::now()).await
+                if let Err(e) = crate::step_up_approver::sweep_expired(&ks, SystemTime::now()).await
                 {
                     warn!(error = %e, "step-up approver sweep failed");
                 }
@@ -1906,7 +1980,7 @@ pub async fn run(
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) = crate::oid4vp::session::sweep(&ks, chrono::Utc::now()).await {
+                if let Err(e) = crate::oid4vp::session::sweep(&ks, SystemTime::now()).await {
                     warn!(error = %e, "wallet session sweep failed");
                 }
                 tokio::select! {
@@ -1935,28 +2009,79 @@ pub async fn run(
     // *community* Ed25519 key, deliberately not the audit HMAC key (which
     // lives in the same store the adversary is assumed to have reached, and
     // whose symmetric verification would make every verifier a forger).
-    match state.credential_signer.as_ref().and_then(|s| {
-        s.ed25519_signing_key()
-            .map(|k| (k, s.assertion_method_id().to_string()))
-    }) {
-        Some((signing_key, verification_method)) => {
-            crate::audit_checkpoint::CheckpointEmitter::spawn(
-                state.audit_ks.clone(),
-                state.audit_checkpoint_ks.clone(),
-                signing_key,
-                verification_method,
-                boot_cfg.audit_checkpoints.clone(),
-                shutdown_rx.clone(),
-            );
-        }
-        None => {
-            // Not fatal — a VTC with no key material yet still runs — but it
-            // must not look like checkpointing is on when it isn't.
-            tracing::warn!(
-                "no community signing key available; audit checkpoints will NOT be \
-                 emitted and the audit log has only unkeyed-chain tamper-evidence"
-            );
-        }
+    //
+    // Which key: checkpoints are operational material (VTI-KEY-081) — the one
+    // key at key assurance level 1, as before, and the `operational` key at
+    // level 2 or 3 — so the level is read from the community's DID document
+    // first. A serverless VTC answers its own resolution only once it listens,
+    // and its local log is read meanwhile; if neither answers yet the emitter
+    // starts as soon as one does, rather than signing with a guessed key.
+    if state.credential_signer.is_some() {
+        let state = state.clone();
+        let config = boot_cfg.audit_checkpoints.clone();
+        let shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut delay = std::time::Duration::from_secs(5);
+            loop {
+                match crate::credentials::issuer::community_checkpoint_key(&state).await {
+                    Ok(Some((signing_key, verification_method))) => {
+                        crate::audit_checkpoint::CheckpointEmitter::spawn(
+                            state.audit_ks.clone(),
+                            state.audit_checkpoint_ks.clone(),
+                            signing_key,
+                            verification_method,
+                            config,
+                            shutdown_rx,
+                        );
+                        return;
+                    }
+                    Ok(None) => {
+                        tracing::warn!(
+                            "the community's checkpoint key is not Ed25519; audit checkpoints \
+                             will NOT be emitted and the audit log has only unkeyed-chain \
+                             tamper-evidence"
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            retry_in_secs = delay.as_secs(),
+                            "audit checkpoints wait for the community's key assurance level"
+                        );
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(300));
+                    }
+                }
+            }
+        });
+    } else {
+        // Not fatal — a VTC with no key material yet still runs — but it
+        // must not look like checkpointing is on when it isn't.
+        tracing::warn!(
+            "no community signing key available; audit checkpoints will NOT be \
+             emitted and the audit log has only unkeyed-chain tamper-evidence"
+        );
+    }
+
+    // Decision D7: the status lists are signed when they change and served as
+    // stored; the publisher signs a stale one and retries a failed signature
+    // with capped backoff, alerting while the last copy is served.
+    if state.credential_signer.is_some() {
+        crate::status_list::publish::spawn_publisher(state.clone(), shutdown_rx.clone());
+    }
+
+    // Decision D2: whether the community's VTA answers, kept fresh while
+    // nothing else asks it (`vta_link::health`). Reports only; retries no work.
+    if let Some(link) = vta_link_probe {
+        crate::vta_link::health::spawn_prober(
+            link as Arc<dyn crate::rooms::vta_storage::VtaChannel>,
+            state.vta_link_health.clone(),
+            shutdown_rx.clone(),
+        );
     }
 
     // M0.10, VTI-APV-014 / VTI-APV-016 / VTI-VTC-023: audit every write an
@@ -2144,7 +2269,6 @@ async fn report_invalid_claim_schemas(state: &AppState) {
 /// written (pre-fix `vtc admin invite` + claim flow, or a partial
 /// bootstrap that crashed between PasskeyUser and AdminEntry).
 async fn heal_missing_admin_entries(state: &AppState) -> Result<(), AppError> {
-    use chrono::Utc;
     use vti_passkey::store::get_passkey_user_by_did;
 
     use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
@@ -2173,7 +2297,7 @@ async fn heal_missing_admin_entries(state: &AppState) -> Result<(), AppError> {
             // anyway. Leave alone; nothing to heal from.
             continue;
         };
-        let now = Utc::now();
+        let now = SystemTime::now();
         let passkeys: Vec<RegisteredPasskey> = pk_user
             .credentials
             .iter()
@@ -2749,8 +2873,12 @@ async fn init_auth(
 
     // Under the ids the VTC's own document gives its keys, by role
     // (VTI-KEY-150; `#key-0` / `#key-1` on the VTC's own did:webvh).
-    let (signing_id, ka_id) =
-        crate::messaging::vtc_key_ids(Some(&did_resolver), &vtc_did, key_role_ids.as_ref()).await;
+    let crate::messaging::VtcKeyIds {
+        authentication: signing_id,
+        key_agreement: ka_id,
+    } = crate::messaging::vtc_key_ids(Some(&did_resolver), &vtc_did, key_role_ids.as_ref())
+        .await
+        .map_err(|e| AppError::Config(e.to_string()))?;
     match authentication_secret {
         // A key-role identity authenticates (DIDComm, mediator login) with its
         // operational key; its attestation key is held too, under its own id.
@@ -2770,12 +2898,21 @@ async fn init_auth(
         }
     }
 
-    match Secret::generate_x25519(None, Some(&*x25519_bytes)) {
-        Ok(mut ka_secret) => {
+    match (ka_id, Secret::generate_x25519(None, Some(&*x25519_bytes))) {
+        (Ok(ka_id), Ok(mut ka_secret)) => {
             ka_secret.id = ka_id.unwrap_or_else(|| format!("{vtc_did}#key-1"));
             secrets_resolver.insert(ka_secret).await;
         }
-        Err(e) => warn!("failed to create VTC key-agreement secret: {e}"),
+        // A key-role identity without a `messaging` key: it signs, and
+        // receives nothing, rather than hold its X25519 key under an id the
+        // document does not give it.
+        (Err(e), _) => error!(
+            %vtc_did,
+            error = %e,
+            "no VTC key-agreement secret: this VTC receives nothing until its document binds a \
+             `messaging` key"
+        ),
+        (_, Err(e)) => warn!("failed to create VTC key-agreement secret: {e}"),
     }
 
     // 3. JWT signing key from config (random key, not derived from VTC keys)
@@ -2893,7 +3030,19 @@ pub(crate) async fn storage_key_from(
         .await
         .map_err(|e| AppError::Config(format!("the secret store failed to load: {e}")))?
         .ok_or_else(|| AppError::Config("the secret store holds no key bundle".into()))?;
-    let own = crate::setup::bundle::own_key_material(vtc_did, &stored).map_err(AppError::Config)?;
+    storage_key_for_bundle(vtc_did, &stored)
+}
+
+/// The at-rest storage key for `vtc_did` from its key bundle's bytes, exactly
+/// as the daemon derives it: HKDF over the bundle's derivation root. The one
+/// derivation offline commands ([`storage_key_from`]) and setup (which holds
+/// the bundle before the secret store does) share, so the two cannot drift.
+pub(crate) fn storage_key_for_bundle(
+    vtc_did: &str,
+    bundle_bytes: &[u8],
+) -> Result<[u8; 32], AppError> {
+    let own =
+        crate::setup::bundle::own_key_material(vtc_did, bundle_bytes).map_err(AppError::Config)?;
     derive_storage_key(&*own.derivation_root)
         .ok_or_else(|| AppError::Internal("storage-key derivation failed".into()))
 }
@@ -3065,7 +3214,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                 marker: format!(
                     "emergency:{}:{}",
                     pending.operator_hostname,
-                    pending.invoked_at.to_rfc3339()
+                    clock::rfc3339_offset(pending.invoked_at)
                 ),
                 command: "vtc admin emergency-bootstrap".into(),
                 action: "emergencyBootstrap".into(),
@@ -3081,7 +3230,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                 Ok(false) => {
                     warn!(
                         operator_hostname = %pending.operator_hostname,
-                        invoked_at = %pending.invoked_at,
+                        invoked_at = %clock::display(pending.invoked_at),
                         "EMERGENCY BOOTSTRAP was invoked since the daemon last ran — auditing now",
                     );
                     if let Some(writer) = state.audit_writer.as_ref()
@@ -3092,7 +3241,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                                 vtc_audit::AuditEvent::EmergencyBootstrapInvoked(
                                     vtc_audit::EmergencyBootstrapData {
                                         operator_hostname: pending.operator_hostname.clone(),
-                                        invoked_at: pending.invoked_at.into(),
+                                        invoked_at: pending.invoked_at,
                                     },
                                 ),
                             )
@@ -3143,7 +3292,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                     action = %w.action,
                     did = %w.did,
                     operator_hostname = %w.operator_hostname,
-                    invoked_at = %w.invoked_at,
+                    invoked_at = %clock::display(w.invoked_at),
                     "an offline change (break-glass) was made since the daemon last ran \
                      — auditing now and raising it for every administrator to acknowledge",
                 );
@@ -3160,7 +3309,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                                     role: w.role.clone(),
                                     contexts: w.contexts.clone(),
                                     operator_hostname: w.operator_hostname.clone(),
-                                    invoked_at: w.invoked_at.into(),
+                                    invoked_at: w.invoked_at,
                                 },
                             ),
                         )

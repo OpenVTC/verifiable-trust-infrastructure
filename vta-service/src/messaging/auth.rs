@@ -472,7 +472,7 @@ mod tests {
             "type": type_uri,
             "issuer": APPROVER,
             "recipient": "did:example:vta",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "challenge": "n", "payloadDigest": "d", "decision": "approve" },
         }))
         .unwrap()

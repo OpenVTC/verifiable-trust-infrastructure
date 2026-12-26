@@ -80,6 +80,7 @@ mod discovery;
 
 // The canonical `acl/{show,list,update,revoke}` tasks, and the operation-bound
 // gate `acl/grant` shares with `acl/update`.
+mod acl_departure_tasks;
 mod acl_tasks;
 // The administrator action list: `vtc/admin/actions/*` and the
 // `task-consent/decision` that completes a parked operation (VTI-APV-017).
@@ -222,6 +223,7 @@ pub(crate) mod test_fixtures;
 mod vetting_tasks;
 use config_tasks::refuse_hop_by_hop_backup;
 use join_tasks::{caller_is_identified, discovery_refusal};
+use std::time::{Duration, SystemTime};
 
 // The integration tests' soft WebAuthn authenticator, for the spine tests that
 // drive a real passkey ceremony.
@@ -377,8 +379,10 @@ async fn rate_limited_outcome(
     state: &AppState,
     limited: &crate::routing::rate_limit::RateLimited,
 ) -> TrustTaskOutcome {
-    let retry_after = chrono::Utc::now()
-        + chrono::Duration::seconds(i64::try_from(limited.retry_after_secs()).unwrap_or(i64::MAX));
+    let retry_after = vti_rooms::clock::add(
+        vti_rooms::clock::now(),
+        Duration::from_secs(limited.retry_after_secs()),
+    );
     let payload: trust_tasks_rs::ErrorPayload = RejectReason::Unavailable {
         retry_after: Some(vta_sdk::tt_time::stamp(retry_after)),
     }
@@ -541,17 +545,25 @@ impl vti_trust_task_server::SpineHooks for VtcSpine<'_> {
     ) -> Option<TrustTaskOutcome> {
         let state = self.state;
         // A delegated signing key is an operational credential, never an
-        // approver's attestation (auth/signing-key/enroll item 7): no approval
-        // is accepted under its proof, whatever its state.
+        // approver's own (auth/signing-key/enroll item 7): no approval is
+        // accepted under its proof, whatever its state. VTI-KEY-235: that holds
+        // for every key this community records as acting for someone — a
+        // console signing key or a portal sign-in key — in every version,
+        // whatever relationship the proof names; from approve-response 0.8 and
+        // decision 0.3 the approver signs for `authentication` as such a key
+        // does, so only this record tells them apart.
         if helpers::is_approval_type(type_uri) {
-            match crate::acl::console_key::get_delegation(&state.console_keys_ks, signer).await {
-                Ok(None) => {}
-                // approve-response 0.7 names this case (consumer item 1a): a
-                // delegated key's proof never establishes an approver —
+            match helpers::acts_for_approver(state, signer).await {
+                Ok(false) => {}
+                // approve-response 0.7 and 0.8 name this case (consumer item
+                // 1a): a delegated key's proof never establishes an approver —
                 // `subjectMismatch`, whatever the evidence, before the pending
                 // step-up is looked up. Same refusal, at the same point; only
                 // the code is the task's own.
-                Ok(Some(_)) if type_uri == STEP_UP_APPROVE_RESPONSE_TYPE => {
+                Ok(true)
+                    if type_uri == STEP_UP_APPROVE_RESPONSE_TYPE
+                        || type_uri == STEP_UP_APPROVE_RESPONSE_V0_8_TYPE =>
+                {
                     return Some(reject_with_code(
                         doc,
                         helpers::extended_code(
@@ -563,7 +575,7 @@ impl vti_trust_task_server::SpineHooks for VtcSpine<'_> {
                         None,
                     ));
                 }
-                Ok(Some(_)) => {
+                Ok(true) => {
                     return Some(reject_with(
                         doc,
                         RejectReason::PermissionDenied {
@@ -732,12 +744,8 @@ pub(super) fn freshness_policy() -> trust_tasks_rs::FreshnessPolicy {
 /// (VTI-OPS-028), so this is up to thirty days and never the ten-minute window
 /// alone: a record dropped while its document is still acceptable lets a
 /// replay execute twice.
-fn retain_until(
-    doc: &TrustTask<Value>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    vti_trust_task_server::retain_until(&freshness_policy(), doc, std::time::SystemTime::from(now))
-        .map(chrono::DateTime::<chrono::Utc>::from)
+fn retain_until(doc: &TrustTask<Value>, now: SystemTime) -> Option<SystemTime> {
+    vti_trust_task_server::retain_until(&freshness_policy(), doc, now)
 }
 
 /// Attach this community's Data-Integrity proof to a success response.
@@ -969,6 +977,17 @@ pub(crate) const DID_HOSTING_ERR_KEY_HOLDER_REFUSED: &str =
 pub(crate) const ACL_REVOKE_TYPE: &str =
     <vti_specs::acl::revoke::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `acl/revoke/0.4` — remove an entry stating what becomes of its dependants
+/// (VTI-ACL-076).
+#[allow(deprecated)] // superseded by 0.5, still served
+pub(crate) const ACL_REVOKE_V0_4_TYPE: &str =
+    <vti_specs::acl::revoke::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `acl/revoke/0.5` — 0.4 on AclEntry 0.6, whose suspension may be `removed`
+/// (VTI-ACL-078).
+pub(crate) const ACL_REVOKE_V0_5_TYPE: &str =
+    <vti_specs::acl::revoke::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `auth/step-up/approve-response/0.7` — the answer to an operation-bound
 /// step-up: a passkey assertion (`webauthn`) — unsigned from the admin
 /// console, whose only key is a delegation, or beside the subject's own proof
@@ -976,6 +995,14 @@ pub(crate) const ACL_REVOKE_TYPE: &str =
 /// the subject's own DID signs. 0.4 and 0.6 are no longer served.
 pub(crate) const STEP_UP_APPROVE_RESPONSE_TYPE: &str =
     <step_up_approve_response::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `auth/step-up/approve-response/0.8` — 0.7 with the approver's proof made
+/// for `authentication`: the version an approver at key level 2 or 3 signs
+/// with its `operational` key (VTI-KEY-089). Served beside 0.7 by the same
+/// handler (VTI-KEY-234); the spine's approval verifier picks the relationship
+/// by version.
+pub(crate) const STEP_UP_APPROVE_RESPONSE_V0_8_TYPE: &str =
+    <vti_specs::auth::step_up::approve_response::v0_8::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vtc/join-requests/submit:presentationInvalid` — the presentation is not
 /// the applicant's own.
@@ -1538,6 +1565,7 @@ mod tests {
                     resource_grants: Vec::new(),
                     group_grants: Vec::new(),
                     label_set_by_subject: false,
+                    lineage: Default::default(),
                     suspension: None,
                 },
             )

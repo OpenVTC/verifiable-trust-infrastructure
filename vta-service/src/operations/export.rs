@@ -39,6 +39,9 @@ pub struct ExportDeps<'a> {
     pub imported_ks: &'a KeyspaceHandle,
     pub audit: &'a vta_audit::SharedAuditSink,
     pub acl_ks: &'a KeyspaceHandle,
+    /// The key-role plans: whose plan a pending retirement is, so a
+    /// revocation's is never read as a routine removal (VTI-KEY-236).
+    pub plans_ks: &'a KeyspaceHandle,
     #[cfg(feature = "webvh")]
     pub webvh_ks: &'a KeyspaceHandle,
     /// The `did:webs` records, whose key event logs give such a DID's current
@@ -82,6 +85,15 @@ pub struct ExportDeps<'a> {
 /// The capability gate runs before either, and its answer does not depend on whether the
 /// context exists, so a refused caller learns nothing about ids it may not reach.
 ///
+/// # Without `key-export`: `context-secrets-release`
+///
+/// The additive capability `context-secrets-release` (VTI-CTX-030 – VTI-CTX-038)
+/// releases a context DID's keys only through `vta/contexts/secrets` 2.0, which
+/// seals them ([`super::context_secrets_release`]). This is 1.x, which carries
+/// keys in the clear, so a caller `key-export` does not entitle is always refused
+/// here ([`super::context_secrets_release::refuse_v1`]), with the `key-export`
+/// refusal its entry gets. `keys/export-secret` stays `key-export` alone.
+///
 /// # Why it delegates
 ///
 /// [`build_did_secrets_bundle`] is the whole of the traversal, and the only thing that
@@ -96,7 +108,21 @@ pub async fn get_context_secrets(
     context_id: &str,
     channel: ExportChannel<'_>,
 ) -> Result<DidSecretsBundle, AppError> {
-    super::keys::ensure_may_export(deps.acl_ks, auth, "vta/contexts/secrets").await?;
+    // `key-export` first: where it entitles the caller, the request is an
+    // export under VTI-VTA-003 and nothing else applies (VTI-CTX-030 item 3).
+    match super::keys::ensure_may_export(deps.acl_ks, auth, "vta/contexts/secrets").await {
+        Ok(()) => {}
+        Err(AppError::Forbidden(answer)) => {
+            // 1.x carries keys in the clear, so it is never answered under
+            // `context-secrets-release` (VTI-CTX-030 item 2): refused, and
+            // audited as a refusal under that authority when the entry holds it.
+            return Err(super::context_secrets_release::refuse_v1(
+                deps, auth, context_id, channel, answer,
+            )
+            .await);
+        }
+        Err(e) => return Err(e),
+    }
     let bundle = build_did_secrets_bundle(deps, auth, context_id, channel).await?;
     tracing::info!(
         channel = channel.audit_channel(),
@@ -117,7 +143,9 @@ pub async fn get_context_secrets(
 /// that aren't verification methods of the context DID (admin `did:key`
 /// rolled into the same context, free-text-labelled records) are
 /// excluded; including them would corrupt the operating-secret set the
-/// mediator matches inbound JWE recipients against.
+/// mediator matches inbound JWE recipients against. So are the DID's update
+/// keys (`#pre-rotation-<n>`): the VTA signs the DID's log, and the service
+/// that operates the DID's keys has no use for them.
 pub async fn build_did_secrets_bundle(
     deps: &ExportDeps<'_>,
     auth: &AuthClaims,
@@ -133,6 +161,9 @@ pub async fn build_did_secrets_bundle(
     let did = ctx.did.clone().ok_or_else(|| {
         AppError::Validation(format!("context '{context_id}' has no DID assigned"))
     })?;
+    // The custody context set for every derived key's owner test below (rule
+    // 9): read at most once per bundle, and only if a derived key is released.
+    let mut custody_contexts: Option<crate::operations::key_custody::CustodyContexts> = None;
 
     // Page through active keys in the context. `list_keys` already
     // applies context-access gating based on `auth`; we only traverse
@@ -158,7 +189,49 @@ pub async fn build_did_secrets_bundle(
             break;
         }
         for key in &page.keys {
-            let secret = super::keys::get_key_secret(
+            // Update authority is never an operating key (VTI-KEY-021): with
+            // a `did:webvh`'s pre-rotated key a service could write the next
+            // entry of the identifier's log. Left out before its secret is
+            // loaded, so none is derived or audited as exported.
+            if key.effective_purpose() == Some(vta_sdk::keys::KeyPurpose::DidUpdate) {
+                debug!(
+                    channel,
+                    %context_id,
+                    key_id = %key.key_id,
+                    "excluding a DID update key from the did-secrets bundle"
+                );
+                continue;
+            }
+            // A key-role identity's `attestation` and `update` keys are never
+            // exported (CONVENTIONS §5.5 item 2; VTI-KEY-110): they are not
+            // operating secrets, so the bundle leaves them out rather than
+            // failing for the whole context. The export door below refuses
+            // them anyway; this only keeps them from sinking the bundle of a
+            // level-2 identity's operating keys (operational, messaging).
+            if crate::operations::dids::role_keys::binding(deps.keys_ks, &key.key_id)
+                .await?
+                .is_some_and(|b| b.export.never_exportable)
+            {
+                debug!(
+                    channel,
+                    %context_id,
+                    key_id = %key.key_id,
+                    "excluding a never-exportable role key from the did-secrets bundle"
+                );
+                continue;
+            }
+            if key.origin == vta_sdk::keys::KeyOrigin::Derived && custody_contexts.is_none() {
+                custody_contexts = Some(
+                    crate::operations::key_custody::list_custody_contexts(
+                        deps.contexts_ks,
+                        deps.audit,
+                        &auth.did,
+                        channel,
+                    )
+                    .await?,
+                );
+            }
+            let secret = super::keys::get_key_secret_in(
                 deps.keys_ks,
                 deps.imported_ks,
                 deps.contexts_ks,
@@ -168,6 +241,7 @@ pub async fn build_did_secrets_bundle(
                 auth,
                 &key.key_id,
                 export_channel,
+                custody_contexts.as_ref(),
             )
             .await?;
             // The kid a mediator matches inbound JWE recipients against MUST be
@@ -204,6 +278,15 @@ pub async fn build_did_secrets_bundle(
         }
     }
 
+    // The DID's operating keys now have a holder outside this VTA: recorded
+    // before they leave, so a later change that would remove or replace one
+    // of them is refused unless acknowledged (VTI-KEY-227, VTI-KEY-233;
+    // `did_webvh::holder_guard`). Refusing on a failed write, as the export's
+    // audit row does: the guard is only as good as its evidence.
+    #[cfg(feature = "webvh")]
+    if !secrets.is_empty() {
+        crate::webvh_store::mark_secrets_exported(deps.webvh_ks, &did, channel).await?;
+    }
     let mut bundle = DidSecretsBundle { did, secrets };
     restrict_to_webs_document(deps, &mut bundle).await;
     debug!(channel, %context_id, did = %bundle.did, secret_count = bundle.secrets.len(), "built did-secrets bundle from local store");
@@ -223,25 +306,9 @@ pub async fn build_did_secrets_bundle(
 /// node key (VTI-KEY-150); a `did:webs` the VTA does not hold is left as it
 /// was.
 async fn restrict_to_webs_document(deps: &ExportDeps<'_>, bundle: &mut DidSecretsBundle) {
-    if !bundle.did.starts_with("did:webs:") {
-        return;
-    }
-    let Some(document) =
-        crate::self_keys::own_document(&bundle.did, None, Some(deps.webs_ks)).await
-    else {
+    let Some((document, listed)) = webs_document_methods(deps, &bundle.did).await else {
         return;
     };
-    let listed: std::collections::BTreeSet<String> = document
-        .get("verificationMethod")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|vm| vm.get("id").and_then(serde_json::Value::as_str))
-        .map(|id| match id.strip_prefix('#') {
-            Some(fragment) => format!("{}#{fragment}", bundle.did),
-            None => id.to_string(),
-        })
-        .collect();
     bundle.secrets.retain(|entry| {
         let kept = listed.contains(&entry.key_id);
         if !kept {
@@ -250,6 +317,41 @@ async fn restrict_to_webs_document(deps: &ExportDeps<'_>, bundle: &mut DidSecret
         kept
     });
     bundle.lead_with_trust_task_signing_key(&document);
+}
+
+/// The current document of a `did:webs` this VTA holds, and the absolute ids
+/// of the verification methods it lists; `None` for any other DID.
+async fn webs_document_methods(
+    deps: &ExportDeps<'_>,
+    did: &str,
+) -> Option<(serde_json::Value, std::collections::BTreeSet<String>)> {
+    if !did.starts_with("did:webs:") {
+        return None;
+    }
+    let document = crate::self_keys::own_document(did, None, Some(deps.webs_ks)).await?;
+    let listed = document
+        .get("verificationMethod")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|vm| vm.get("id").and_then(serde_json::Value::as_str))
+        .map(|id| match id.strip_prefix('#') {
+            Some(fragment) => format!("{did}#{fragment}"),
+            None => id.to_string(),
+        })
+        .collect();
+    Some((document, listed))
+}
+
+/// The verification methods a `did:webs` this VTA holds lists, by absolute
+/// id: what a bundle for it is restricted to (see
+/// [`restrict_to_webs_document`]). `None` for any other DID.
+#[cfg(feature = "webvh")]
+pub(crate) async fn webs_listed_methods(
+    deps: &ExportDeps<'_>,
+    did: &str,
+) -> Option<std::collections::BTreeSet<String>> {
+    webs_document_methods(deps, did).await.map(|(_, l)| l)
 }
 
 /// Derive an admin [`CredentialBundle`] from an existing key in the
@@ -453,6 +555,7 @@ mod tests {
         imported_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
         acl_ks: KeyspaceHandle,
+        plans_ks: KeyspaceHandle,
         #[cfg(feature = "webvh")]
         webvh_ks: KeyspaceHandle,
         webs_ks: KeyspaceHandle,
@@ -477,6 +580,7 @@ mod tests {
                 store.keyspace(crate::keyspaces::AUDIT).unwrap(),
             ),
             acl_ks: store.keyspace(crate::keyspaces::ACL).unwrap(),
+            plans_ks: store.keyspace(crate::keyspaces::DIDS_PLANS).unwrap(),
             #[cfg(feature = "webvh")]
             webvh_ks: store.keyspace(crate::keyspaces::WEBVH).unwrap(),
             webs_ks: store.keyspace(crate::keyspaces::WEBS).unwrap(),
@@ -497,6 +601,7 @@ mod tests {
             imported_ks: &env.imported_ks,
             audit: &env.audit,
             acl_ks: &env.acl_ks,
+            plans_ks: &env.plans_ks,
             #[cfg(feature = "webvh")]
             webvh_ks: &env.webvh_ks,
             webs_ks: &env.webs_ks,
@@ -612,7 +717,6 @@ mod tests {
     async fn seed_context_with_keys(env: &TestEnv, context_id: &str) -> String {
         use crate::keys::paths::allocate_path;
         use crate::keys::{KeyRecord, store_key};
-        use chrono::Utc;
         use vta_sdk::keys::{KeyOrigin, KeyStatus, KeyType};
 
         // Seed the external store so derived keys can be minted + read back.
@@ -650,7 +754,7 @@ mod tests {
             let path = allocate_path(&env.keys_ks, base_path)
                 .await
                 .expect("allocate path");
-            let now = Utc::now();
+            let now = crate::clock::now();
             let record = KeyRecord {
                 owner: None,
                 owner_handle: None,
@@ -665,8 +769,8 @@ mod tests {
                 seed_id: None,
                 origin: KeyOrigin::Derived,
                 purpose: None,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             };
             env.keys_ks
                 .insert(store_key(kid), &record)
@@ -745,6 +849,65 @@ mod tests {
                 .any(|s| s.key_id.contains(ADMIN_DID_KEY)),
             "admin did:key must not appear in the operating-secret bundle"
         );
+    }
+
+    /// A `did:webvh`'s pre-rotated key authorizes the next entry of its log,
+    /// so it never reaches the service: neither a record that states its
+    /// purpose, nor one written before purposes existed, nor one renamed.
+    #[tokio::test]
+    async fn vti_key_021_a_did_webvh_bundle_carries_no_update_key() {
+        use crate::keys::{KeyRecord, store_key};
+        use vta_sdk::keys::{KeyOrigin, KeyPurpose, KeyStatus, KeyType};
+
+        let env = open_env().await;
+        let did = seed_context_with_keys(&env, "med-ctx").await;
+        let rec = crate::contexts::get_context(&env.contexts_ks, "med-ctx")
+            .await
+            .unwrap()
+            .unwrap();
+        for (key_id, purpose) in [
+            (format!("{did}#pre-rotation-0"), Some(KeyPurpose::DidUpdate)),
+            (format!("{did}#pre-rotation-1"), None),
+            (format!("{did}#renamed"), Some(KeyPurpose::DidUpdate)),
+        ] {
+            let path = crate::keys::paths::allocate_path(&env.keys_ks, &rec.base_path)
+                .await
+                .unwrap();
+            let now = crate::clock::now();
+            let record = KeyRecord {
+                owner: None,
+                owner_handle: None,
+                exportable: None,
+                key_id: key_id.clone(),
+                derivation_path: path,
+                key_type: KeyType::Ed25519,
+                status: KeyStatus::Active,
+                public_key: "zPlaceholderNotUnderTest".into(),
+                label: None,
+                context_id: Some("med-ctx".into()),
+                seed_id: None,
+                origin: KeyOrigin::Derived,
+                purpose,
+                created_at: now,
+                updated_at: now,
+            };
+            env.keys_ks
+                .insert(store_key(&key_id), &record)
+                .await
+                .unwrap();
+        }
+
+        let bundle = build_did_secrets_bundle(
+            &deps_of(&env),
+            &super_admin(),
+            "med-ctx",
+            ExportChannel::Local("test"),
+        )
+        .await
+        .expect("bundle builds");
+        let mut kids: Vec<&str> = bundle.secrets.iter().map(|s| s.key_id.as_str()).collect();
+        kids.sort_unstable();
+        assert_eq!(kids, [format!("{did}#key-0"), format!("{did}#key-1")]);
     }
 
     /// A mediator whose DID this VTA manages receives the hybrid post-quantum

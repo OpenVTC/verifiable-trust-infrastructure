@@ -25,9 +25,9 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -55,7 +55,8 @@ pub struct PollChoice {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_count: Vec<String>,
     pub updated_by: String,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 impl PollChoice {
@@ -65,7 +66,7 @@ impl PollChoice {
             "contextId": self.context_id,
             "community": self.community,
             "enabled": self.enabled,
-            "updatedAt": self.updated_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "updatedAt": crate::clock::rfc3339_secs(self.updated_at),
         });
         if !self.also_count.is_empty() {
             v["alsoCount"] = json!(self.also_count);
@@ -88,8 +89,12 @@ pub struct PollRun {
     /// The answers last taken by the community.
     #[serde(default)]
     pub sent: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answered_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub answered_at: Option<SystemTime>,
 }
 
 fn choice_prefix(ctx: &str) -> String {
@@ -195,8 +200,8 @@ fn busy_of(e: &Entry) -> Option<Busy> {
 #[must_use]
 fn busy_periods(
     entries: &[Entry],
-    hosting: &[(DateTime<Utc>, DateTime<Utc>)],
-) -> Vec<(DateTime<Utc>, DateTime<Utc>, Busy)> {
+    hosting: &[(SystemTime, SystemTime)],
+) -> Vec<(SystemTime, SystemTime, Busy)> {
     let mut out: Vec<_> = entries
         .iter()
         .filter_map(|e| {
@@ -216,7 +221,7 @@ fn busy_periods(
 pub fn answers_for(
     slots: &[Value],
     entries: &[Entry],
-    hosting: &[(DateTime<Utc>, DateTime<Utc>)],
+    hosting: &[(SystemTime, SystemTime)],
 ) -> BTreeMap<String, String> {
     let busy = busy_periods(entries, hosting);
     let mut out = BTreeMap::new();
@@ -333,7 +338,7 @@ async fn notified_polls(
 pub(crate) async fn hosting(
     state: &AppState,
     ctx: &str,
-) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, AppError> {
+) -> Result<Vec<(SystemTime, SystemTime)>, AppError> {
     let mut out: Vec<_> = crate::operations::hosted_events::in_context(&state.calendar_ks, ctx)
         .await?
         .into_iter()
@@ -349,7 +354,7 @@ pub(crate) async fn hosting(
 ///
 /// # Errors
 /// A store failure.
-pub async fn settle(state: &AppState, ctx: &str, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn settle(state: &AppState, ctx: &str, now: SystemTime) -> Result<usize, AppError> {
     let ks = &state.calendar_ks;
     let enabled: BTreeMap<String, PollChoice> = choices(ks, ctx)
         .await?
@@ -487,17 +492,34 @@ pub async fn settle(state: &AppState, ctx: &str, now: DateTime<Utc>) -> Result<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
 
-    fn when(start: DateTime<Utc>, hours: i64) -> Value {
+    #[test]
+    fn poll_choice_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<PollChoice>(
+            r#"{"contextId":"ctx","community":"did:example:c","enabled":true,"updatedBy":"did:example:me","updatedAt":"{T}"}"#,
+        );
+    }
+
+    #[test]
+    fn poll_run_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<PollRun>(
+            r#"{"contextId":"ctx","community":"did:example:c","pollId":"p1","sent":{"s1":"no"},"answeredAt":"{T}"}"#,
+        );
+    }
+    use crate::clock::add_secs;
+    use crate::operations::calendar_tz;
+
+    const DAY: i64 = 86_400;
+
+    fn when(start: SystemTime, hours: i64) -> Value {
         json!({
-            "start": start.format("%Y-%m-%dT%H:%M:%S").to_string(),
+            "start": calendar_tz::local_text(calendar_tz::utc_local(start)),
             "timeZone": "Etc/UTC",
             "duration": format!("PT{hours}H"),
         })
     }
 
-    fn entry(id: &str, start: DateTime<Utc>, status: &str, cancelled: bool) -> Entry {
+    fn entry(id: &str, start: SystemTime, status: &str, cancelled: bool) -> Entry {
         Entry {
             context_id: "ctx".into(),
             community: "did:example:c".into(),
@@ -509,17 +531,15 @@ mod tests {
                 "status": if cancelled { "cancelled" } else { "published" },
             }),
             registration: json!({ "status": status }),
-            read_at: Utc::now(),
+            read_at: crate::clock::now(),
             host_held: false,
             fired_sequence: 0,
             fired: Vec::new(),
         }
     }
 
-    fn base() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-12-05T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn base() -> SystemTime {
+        crate::clock::parse("2026-12-05T10:00:00Z").unwrap()
     }
 
     /// VTI-CAL-064: going, hosting or booked → `no`; maybe, pending or waitlisted → `ifNeedBe`;
@@ -529,25 +549,22 @@ mod tests {
         let t = base();
         let slots = vec![
             json!({ "slotId": "a", "when": when(t, 1) }),
-            json!({ "slotId": "b", "when": when(t + Duration::days(1), 1) }),
-            json!({ "slotId": "c", "when": when(t + Duration::days(2), 1) }),
-            json!({ "slotId": "d", "when": when(t + Duration::days(3), 1) }),
-            json!({ "slotId": "e", "when": when(t + Duration::days(4), 1) }),
-            json!({ "slotId": "f", "when": when(t + Duration::days(5), 1) }),
+            json!({ "slotId": "b", "when": when(add_secs(t, DAY), 1) }),
+            json!({ "slotId": "c", "when": when(add_secs(t, 2 * DAY), 1) }),
+            json!({ "slotId": "d", "when": when(add_secs(t, 3 * DAY), 1) }),
+            json!({ "slotId": "e", "when": when(add_secs(t, 4 * DAY), 1) }),
+            json!({ "slotId": "f", "when": when(add_secs(t, 5 * DAY), 1) }),
         ];
         let held = vec![
             entry("evt_going", t, "going", false),
-            entry("evt_maybe", t + Duration::days(1), "maybe", false),
-            entry("evt_wait", t + Duration::days(2), "waitlisted", false),
-            entry("evt_cancelled", t + Duration::days(3), "going", true),
-            entry("evt_declined", t + Duration::days(4), "declined", false),
+            entry("evt_maybe", add_secs(t, DAY), "maybe", false),
+            entry("evt_wait", add_secs(t, 2 * DAY), "waitlisted", false),
+            entry("evt_cancelled", add_secs(t, 3 * DAY), "going", true),
+            entry("evt_declined", add_secs(t, 4 * DAY), "declined", false),
             // A tentative and a taken entry over one time: taken wins.
             entry("evt_pending", t, "pending", false),
         ];
-        let hosting = vec![(
-            t + Duration::days(5),
-            t + Duration::days(5) + Duration::hours(1),
-        )];
+        let hosting = vec![(add_secs(t, 5 * DAY), add_secs(t, 5 * DAY + 3600))];
         let a = answers_for(&slots, &held, &hosting);
         assert_eq!(a["a"], "no");
         assert_eq!(a["b"], "ifNeedBe");

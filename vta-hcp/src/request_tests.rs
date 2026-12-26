@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::StandardCode;
 
 use crate::ctx::{RequestOrigin, Transport, Vid};
@@ -49,7 +49,7 @@ async fn submit_with(
     payload: &grants_request::Payload,
     digest: &str,
     consent: ConsentStatus,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<GrantRequestOutcome, HcpError> {
     VtaHcp
         .request_grant(
@@ -67,7 +67,7 @@ async fn submit(
     h: &Harness,
     thread: &str,
     consent: ConsentStatus,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<GrantRequestOutcome, HcpError> {
     submit_with(
         h,
@@ -87,7 +87,7 @@ fn key(thread: &str) -> HoldKey {
     }
 }
 
-fn evidence(at: DateTime<Utc>) -> ConsentEvidence {
+fn evidence(at: SystemTime) -> ConsentEvidence {
     ConsentEvidence {
         modality: TASK_CONSENT_MODALITY.to_owned(),
         acr: None,
@@ -112,7 +112,7 @@ fn issued(out: GrantRequestOutcome) -> IssuedGrant {
 }
 
 /// The person approves `thread` at `at`: the decision registers the client.
-async fn approve(h: &Harness, thread: &str, at: DateTime<Utc>) {
+async fn approve(h: &Harness, thread: &str, at: SystemTime) {
     let origin = agent_origin(thread);
     VtaHcp
         .record_decision(
@@ -128,19 +128,19 @@ async fn approve(h: &Harness, thread: &str, at: DateTime<Utc>) {
 }
 
 /// Hold, approve and collect a grant on `thread`, starting at `now`.
-async fn granted(h: &Harness, thread: &str, now: DateTime<Utc>) -> IssuedGrant {
+async fn granted(h: &Harness, thread: &str, now: SystemTime) -> IssuedGrant {
     held(
         submit(h, thread, ConsentStatus::NotRaised, now)
             .await
             .unwrap(),
     );
-    approve(h, thread, now + Duration::seconds(20)).await;
+    approve(h, thread, now + Duration::from_secs(20)).await;
     issued(
         submit(
             h,
             thread,
-            ConsentStatus::Approved(evidence(now + Duration::seconds(20))),
-            now + Duration::seconds(25),
+            ConsentStatus::Approved(evidence(now + Duration::from_secs(20))),
+            now + Duration::from_secs(25),
         )
         .await
         .unwrap(),
@@ -201,7 +201,7 @@ fn kind(e: &Value) -> &str {
 #[tokio::test]
 async fn hcp_grants_request_rule_1_a_first_submission_is_held_and_put_to_the_person() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (retry_after, ask) = held(
         submit(&h, "t-hold", ConsentStatus::NotRaised, now)
             .await
@@ -211,7 +211,7 @@ async fn hcp_grants_request_rule_1_a_first_submission_is_held_and_put_to_the_per
     let ask = ask.expect("a newly held request is put to the person");
     assert_eq!(ask.parent_thread_id, "t-hold");
     assert_eq!(ask.hold, key("t-hold"));
-    let lifetime = (ask.expires_at - now).num_seconds();
+    let lifetime = ask.expires_at.duration_since(now).unwrap().as_secs();
     assert!((299..=300).contains(&lifetime), "{lifetime}");
     let hold = h.stores.hold(&key("t-hold")).await.unwrap().unwrap();
     assert_eq!(hold.state, HoldState::Pending);
@@ -232,9 +232,14 @@ async fn hcp_5_1_the_ask_carries_the_six_effect_kinds_each_with_a_summary() {
         description: "Carry out a task you asked for".into(),
     }];
     let (_, ask) = held(
-        submit(&h, "t-effects", ConsentStatus::NotRaised, Utc::now())
-            .await
-            .unwrap(),
+        submit(
+            &h,
+            "t-effects",
+            ConsentStatus::NotRaised,
+            crate::clock::now(),
+        )
+        .await
+        .unwrap(),
     );
     let effects = ask.unwrap().effects;
     let kinds: Vec<&str> = effects.iter().map(kind).collect();
@@ -293,7 +298,7 @@ async fn hcp_3_2_8_unconfigured_operator_shows_the_stated_requesting_party_unver
             &payload,
             DIGEST,
             ConsentStatus::NotRaised,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .unwrap(),
@@ -316,9 +321,14 @@ async fn hcp_3_2_8_unconfigured_operator_shows_the_stated_requesting_party_unver
 
     // Without a requesting party, the placeholder text stays.
     let (_, ask) = held(
-        submit(&h, "t-no-party", ConsentStatus::NotRaised, Utc::now())
-            .await
-            .unwrap(),
+        submit(
+            &h,
+            "t-no-party",
+            ConsentStatus::NotRaised,
+            crate::clock::now(),
+        )
+        .await
+        .unwrap(),
     );
     let client = &ask.unwrap().effects[0];
     let text = client["summary"].as_str().unwrap();
@@ -347,7 +357,7 @@ async fn hcp_6_1_5_2_a_detail_naming_no_purpose_is_a_choice_and_gets_the_default
         code: PURPOSE.into(),
         description: "Do the task".into(),
     }];
-    let now = Utc::now();
+    let now = crate::clock::now();
     let origin = agent_origin("t-choose");
     let (_, ask) = held(
         submit_with(
@@ -391,7 +401,7 @@ async fn hcp_6_1_5_2_a_detail_naming_no_purpose_is_a_choice_and_gets_the_default
 #[tokio::test]
 async fn hcp_grants_request_rule_2_a_pending_resubmission_is_held_without_a_second_ask() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     held(
         submit(&h, "t-again", ConsentStatus::NotRaised, now)
             .await
@@ -402,7 +412,7 @@ async fn hcp_grants_request_rule_2_a_pending_resubmission_is_held_without_a_seco
             &h,
             "t-again",
             ConsentStatus::Pending,
-            now + Duration::seconds(5),
+            now + Duration::from_secs(5),
         )
         .await
         .unwrap(),
@@ -417,7 +427,7 @@ async fn hcp_grants_request_rule_2_a_pending_resubmission_is_held_without_a_seco
             &h,
             "t-again",
             ConsentStatus::NotRaised,
-            now + Duration::seconds(10),
+            now + Duration::from_secs(10),
         )
         .await
         .unwrap(),
@@ -431,7 +441,7 @@ async fn hcp_grants_request_rule_2_a_pending_resubmission_is_held_without_a_seco
 #[tokio::test]
 async fn hcp_grants_request_rule_3_another_issuer_on_the_thread_is_permission_denied() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     held(
         submit(&h, "t-foreign", ConsentStatus::NotRaised, now)
             .await
@@ -463,7 +473,7 @@ async fn hcp_grants_request_rule_3_another_issuer_on_the_thread_is_permission_de
 #[tokio::test]
 async fn hcp_grants_request_rule_4_a_changed_payload_is_malformed_request() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     held(
         submit(&h, "t-changed", ConsentStatus::NotRaised, now)
             .await
@@ -532,7 +542,7 @@ async fn hcp_6_1_5_narrowing_and_onward_sharing_are_refused_before_the_person_is
             &payload,
             thread,
             ConsentStatus::NotRaised,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .unwrap_err();
@@ -563,17 +573,16 @@ async fn hcp_6_1_5_narrowing_and_onward_sharing_are_refused_before_the_person_is
 #[tokio::test]
 async fn hcp_question_52_approval_registers_the_client_and_gives_a_four_hour_grant() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let g = granted(&h, "t-approve", now).await;
     let reg = h.stores.client(&Vid::new(AGENT)).await.unwrap().unwrap();
     assert_eq!(reg.notice_vid, Vid::new(AGENT));
     assert_eq!(reg.name, shown_client_name(&key("t-approve")));
     assert_eq!(g.grant.client.name.as_str(), reg.name);
-    let expires =
-        chrono::DateTime::<chrono::Utc>::from((g.grant.expires_at.unwrap()).system_time());
+    let expires = g.grant.expires_at.unwrap().system_time();
     assert_eq!(g.token_expires_at, expires, "decision 21");
-    let collected = now + Duration::seconds(25);
-    let span = (expires - collected).num_seconds();
+    let collected = now + Duration::from_secs(25);
+    let span = expires.duration_since(collected).unwrap().as_secs();
     assert!((4 * 3600 - 1..=4 * 3600).contains(&span), "{span}");
     assert_eq!(issued_rows(&h).await, 1);
     let row = h
@@ -600,14 +609,14 @@ async fn hcp_question_52_approval_registers_the_client_and_gives_a_four_hour_gra
 #[tokio::test]
 async fn hcp_question_39_a_resubmission_within_the_hour_gets_the_same_grant_and_a_new_token() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let first = granted(&h, "t-hour", now).await;
     let again = issued(
         submit(
             &h,
             "t-hour",
             ConsentStatus::Expired,
-            now + Duration::minutes(30),
+            now + Duration::from_mins(30),
         )
         .await
         .unwrap(),
@@ -624,13 +633,13 @@ async fn hcp_question_39_a_resubmission_within_the_hour_gets_the_same_grant_and_
 #[tokio::test]
 async fn hcp_question_39_after_the_hour_or_a_revoke_a_resubmission_is_permission_denied() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     granted(&h, "t-late", now).await;
     let err = submit(
         &h,
         "t-late",
         ConsentStatus::Expired,
-        now + Duration::minutes(61),
+        now + Duration::from_mins(61),
     )
     .await
     .unwrap_err();
@@ -649,7 +658,7 @@ async fn hcp_question_39_after_the_hour_or_a_revoke_a_resubmission_is_permission
         &h,
         "t-revoked",
         ConsentStatus::Expired,
-        now + Duration::minutes(1),
+        now + Duration::from_mins(1),
     )
     .await
     .unwrap_err();
@@ -668,7 +677,7 @@ async fn hcp_question_39_after_the_hour_or_a_revoke_a_resubmission_is_permission
 #[tokio::test]
 async fn vti_aud_003_an_approved_hold_issues_nothing_when_its_audit_row_cannot_be_written() {
     let mut h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     held(
         submit(&h, "t-dead", ConsentStatus::NotRaised, now)
             .await
@@ -713,7 +722,7 @@ async fn vti_aud_003_an_approved_hold_issues_nothing_when_its_audit_row_cannot_b
 #[tokio::test]
 async fn hcp_decision_18_a_decline_is_permission_denied_and_never_reopened() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     held(
         submit(&h, "t-decline", ConsentStatus::NotRaised, now)
             .await
@@ -732,7 +741,7 @@ async fn hcp_decision_18_a_decline_is_permission_denied_and_never_reopened() {
         ConsentStatus::NotRaised,
         ConsentStatus::Pending,
     ] {
-        let err = submit(&h, "t-decline", consent, now + Duration::seconds(10))
+        let err = submit(&h, "t-decline", consent, now + Duration::from_secs(10))
             .await
             .unwrap_err();
         assert_denied(&h, &err, NotPermittedCause::Declined).await;
@@ -747,7 +756,7 @@ async fn hcp_decision_18_a_decline_is_permission_denied_and_never_reopened() {
 #[tokio::test]
 async fn hcp_decision_18_a_hold_not_approved_in_300_seconds_is_denied_and_never_reopened() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     held(
         submit(&h, "t-timeout", ConsentStatus::NotRaised, now)
             .await
@@ -757,7 +766,7 @@ async fn hcp_decision_18_a_hold_not_approved_in_300_seconds_is_denied_and_never_
         &h,
         "t-timeout",
         ConsentStatus::Pending,
-        now + Duration::seconds(301),
+        now + Duration::from_secs(301),
     )
     .await
     .unwrap_err();
@@ -774,7 +783,7 @@ async fn hcp_decision_18_a_hold_not_approved_in_300_seconds_is_denied_and_never_
         &h,
         "t-timeout",
         ConsentStatus::Approved(evidence(now)),
-        now + Duration::seconds(320),
+        now + Duration::from_secs(320),
     )
     .await
     .unwrap_err();
@@ -794,7 +803,7 @@ async fn hcp_decision_18_a_hold_not_approved_in_300_seconds_is_denied_and_never_
             &h,
             "t-expired",
             ConsentStatus::Expired,
-            now + Duration::seconds(30),
+            now + Duration::from_secs(30),
         )
         .await
         .unwrap(),
@@ -804,7 +813,7 @@ async fn hcp_decision_18_a_hold_not_approved_in_300_seconds_is_denied_and_never_
         &h,
         "t-expired",
         ConsentStatus::Expired,
-        now + Duration::seconds(301),
+        now + Duration::from_secs(301),
     )
     .await
     .unwrap_err();
@@ -818,21 +827,21 @@ async fn hcp_decision_18_a_hold_not_approved_in_300_seconds_is_denied_and_never_
 #[tokio::test]
 async fn hcp_question_39_a_racing_resubmission_never_ends_a_hold_being_approved() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let thread = "t-race";
     held(
         submit(&h, thread, ConsentStatus::NotRaised, now)
             .await
             .unwrap(),
     );
-    approve(&h, thread, now + Duration::seconds(10)).await;
+    approve(&h, thread, now + Duration::from_secs(10)).await;
     // The loser reads the consent as spent before the winner's grant lands.
     held(
         submit(
             &h,
             thread,
             ConsentStatus::Expired,
-            now + Duration::seconds(11),
+            now + Duration::from_secs(11),
         )
         .await
         .unwrap(),
@@ -841,8 +850,8 @@ async fn hcp_question_39_a_racing_resubmission_never_ends_a_hold_being_approved(
         submit(
             &h,
             thread,
-            ConsentStatus::Approved(evidence(now + Duration::seconds(10))),
-            now + Duration::seconds(12),
+            ConsentStatus::Approved(evidence(now + Duration::from_secs(10))),
+            now + Duration::from_secs(12),
         )
         .await
         .unwrap(),
@@ -852,7 +861,7 @@ async fn hcp_question_39_a_racing_resubmission_never_ends_a_hold_being_approved(
             &h,
             thread,
             ConsentStatus::Expired,
-            now + Duration::seconds(13),
+            now + Duration::from_secs(13),
         )
         .await
         .unwrap(),
@@ -871,7 +880,7 @@ async fn hcp_question_39_a_racing_resubmission_never_ends_a_hold_being_approved(
 #[tokio::test]
 async fn hcp_grants_request_rule_3_a_nul_in_a_thread_id_does_not_block_another_thread() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     // An attacker tries to hold "t-qr\0x" first.
     let err = submit_with(
         &h,
@@ -900,7 +909,7 @@ async fn hcp_grants_request_rule_3_a_nul_in_a_thread_id_does_not_block_another_t
 async fn hcp_grants_request_a_control_character_in_a_thread_id_is_malformed() {
     for thread in ["t-nul\0", "\0", "t-tab\tx", "t-us\u{1f}x", "t-del\u{7f}"] {
         let h = Harness::new();
-        let err = submit(&h, thread, ConsentStatus::NotRaised, Utc::now())
+        let err = submit(&h, thread, ConsentStatus::NotRaised, crate::clock::now())
             .await
             .unwrap_err();
         assert!(
@@ -933,7 +942,7 @@ async fn hcp_grants_request_a_control_character_in_a_thread_id_is_malformed() {
 #[tokio::test]
 async fn hcp_10_an_ended_hold_is_kept_while_a_resubmission_is_answerable_then_swept() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     // A declined thread, a granted one, and one still pending.
     held(
         submit(&h, "t-declined", ConsentStatus::NotRaised, now)
@@ -944,7 +953,7 @@ async fn hcp_10_an_ended_hold_is_kept_while_a_resubmission_is_answerable_then_sw
         &h,
         "t-declined",
         ConsentStatus::Declined,
-        now + Duration::seconds(10),
+        now + Duration::from_secs(10),
     )
     .await
     .unwrap_err();
@@ -955,7 +964,7 @@ async fn hcp_10_an_ended_hold_is_kept_while_a_resubmission_is_answerable_then_sw
             &h,
             "t-pending",
             ConsentStatus::NotRaised,
-            now + Duration::seconds(60),
+            now + Duration::from_secs(60),
         )
         .await
         .unwrap(),
@@ -975,14 +984,14 @@ async fn hcp_10_an_ended_hold_is_kept_while_a_resubmission_is_answerable_then_sw
     let declined = h.stores.hold(&key("t-declined")).await.unwrap().unwrap();
     let until = crate::request::remembered_until(&h.policy, &declined);
     assert_eq!(
-        until - declined.expires_at,
-        Duration::seconds(600 + 3600),
+        until.duration_since(declined.expires_at).unwrap(),
+        Duration::from_secs(600 + 3600),
         "the collection window and the hour"
     );
 
     // Just before: only the orphan goes, and the ended thread still refuses.
     let swept =
-        crate::request::sweep_ended_holds(&h.stores, &h.policy, until - Duration::seconds(1))
+        crate::request::sweep_ended_holds(&h.stores, &h.policy, until - Duration::from_secs(1))
             .await
             .unwrap();
     assert_eq!(
@@ -996,7 +1005,7 @@ async fn hcp_10_an_ended_hold_is_kept_while_a_resubmission_is_answerable_then_sw
         &h,
         "t-declined",
         ConsentStatus::NotRaised,
-        until - Duration::seconds(1),
+        until - Duration::from_secs(1),
     )
     .await
     .unwrap_err();
@@ -1029,16 +1038,16 @@ async fn hcp_10_an_ended_hold_is_kept_while_a_resubmission_is_answerable_then_sw
 #[tokio::test]
 async fn hcp_10_the_latest_collected_grant_is_answered_until_its_hour_ends_inside_the_record() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     held(
         submit(&h, "t-late", ConsentStatus::NotRaised, now)
             .await
             .unwrap(),
     );
     let hold = h.stores.hold(&key("t-late")).await.unwrap().unwrap();
-    let approved_at = hold.expires_at - Duration::seconds(1);
+    let approved_at = hold.expires_at - Duration::from_secs(1);
     approve(&h, "t-late", approved_at).await;
-    let collected_at = approved_at + Duration::seconds(599);
+    let collected_at = approved_at + Duration::from_secs(599);
     issued(
         submit(
             &h,
@@ -1049,14 +1058,14 @@ async fn hcp_10_the_latest_collected_grant_is_answered_until_its_hour_ends_insid
         .await
         .unwrap(),
     );
-    let last = collected_at + Duration::seconds(3599);
+    let last = collected_at + Duration::from_secs(3599);
     issued(
         submit(&h, "t-late", ConsentStatus::NotRaised, last)
             .await
             .unwrap(),
     );
     let until = crate::request::remembered_until(&h.policy, &hold);
-    assert!(last < until, "{last} < {until}");
+    assert!(last < until, "{last:?} < {until:?}");
     let swept = crate::request::sweep_ended_holds(&h.stores, &h.policy, last)
         .await
         .unwrap();
@@ -1074,7 +1083,7 @@ async fn hcp_5_1_each_grant_names_the_request_it_was_approved_from() {
     use crate::wire::audit_read;
 
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     // Two holds for the same client, open at once, approved in turn.
     let (_, ask_a) = held(
         submit(&h, "t-overlap-a", ConsentStatus::NotRaised, now)
@@ -1088,14 +1097,14 @@ async fn hcp_5_1_each_grant_names_the_request_it_was_approved_from() {
     );
     assert_eq!(ask_a.unwrap().parent_thread_id, "t-overlap-a");
     assert_eq!(ask_b.unwrap().parent_thread_id, "t-overlap-b");
-    approve(&h, "t-overlap-a", now + Duration::seconds(5)).await;
-    approve(&h, "t-overlap-b", now + Duration::seconds(5)).await;
-    let collected = now + Duration::seconds(10);
+    approve(&h, "t-overlap-a", now + Duration::from_secs(5)).await;
+    approve(&h, "t-overlap-b", now + Duration::from_secs(5)).await;
+    let collected = now + Duration::from_secs(10);
     let a = issued(
         submit(
             &h,
             "t-overlap-a",
-            ConsentStatus::Approved(evidence(now + Duration::seconds(5))),
+            ConsentStatus::Approved(evidence(now + Duration::from_secs(5))),
             collected,
         )
         .await
@@ -1105,7 +1114,7 @@ async fn hcp_5_1_each_grant_names_the_request_it_was_approved_from() {
         submit(
             &h,
             "t-overlap-b",
-            ConsentStatus::Approved(evidence(now + Duration::seconds(5))),
+            ConsentStatus::Approved(evidence(now + Duration::from_secs(5))),
             collected,
         )
         .await
@@ -1212,7 +1221,7 @@ async fn hcp_5_1_each_grant_names_the_request_it_was_approved_from() {
 async fn hcp_question_77_a_fetched_record_goes_with_its_hold() {
     use crate::model::{FetchedDelivery, FetchedRequest};
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     held(
         submit(&h, "t-fetched", ConsentStatus::NotRaised, now)
             .await

@@ -24,10 +24,9 @@
 //! 8. Emit `ServicesDidcommDisable` telemetry.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use chrono::Utc;
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -73,7 +72,7 @@ pub struct DisableDidcommResult {
     pub prior_mediator_did: String,
     /// `Some(deadline)` if the prior listener entered drain state;
     /// `None` if the listener was torn down immediately (TTL = 0).
-    pub drains_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub drains_until: Option<SystemTime>,
     /// The VTA's own DID. See [`super::enable_rest::EnableRestResult`].
     pub vta_did: String,
     /// True when the VTA's DID is self-hosted.
@@ -213,9 +212,13 @@ pub async fn disable_didcomm(
         // the subsequent drain insert isn't refused with
         // `ActiveMediatorMustBeReplaced`.
         deps.registry.record_deactivate().await;
-        let deadline = Utc::now()
-            + chrono::Duration::from_std(params.drain_ttl).map_err(|e| {
-                DisableDidcommError::ConfigPersistence(format!("drain TTL out of range: {e}"))
+        let deadline = crate::clock::now()
+            .checked_add(params.drain_ttl)
+            .ok_or_else(|| {
+                DisableDidcommError::ConfigPersistence(format!(
+                    "drain TTL out of range: {:?}",
+                    params.drain_ttl
+                ))
             })?;
         // Resolve a best-effort endpoint string for the drain
         // entry. Re-resolving the prior mediator here is bounded

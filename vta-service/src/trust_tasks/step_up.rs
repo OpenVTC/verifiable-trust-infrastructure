@@ -1,4 +1,5 @@
-//! AAL step-up gate verification (`auth/step-up/approve-response/0.7`).
+//! AAL step-up gate verification (`auth/step-up/approve-response/0.7` and
+//! `0.8`).
 //!
 //! The relying party (this VTA) elevates a session only when the approve-
 //! response carries exactly one verifiable cryptographic gate, per the spec's
@@ -12,10 +13,15 @@
 //!   `verify_passkey_login`), by a passkey verification method of the
 //!   approver's own DID, with user verification.
 //!
-//! A proof, wherever one is carried, is the approver's own attestation: made
-//! for `assertionMethod` with a key the approver lists under `assertionMethod`
-//! ([`crate::auth::verify_approval_proof`]), as the did-hosting RP's
-//! `verify_approval` requires. A proof made for `authentication` is refused.
+//! A proof, wherever one is carried, is the approver's own: on 0.7 made for
+//! `assertionMethod` with a key the approver lists under `assertionMethod`, as
+//! the did-hosting RP's `verify_approval` requires; on 0.8 made for
+//! `authentication` with a key the approver lists under `authentication` — the
+//! version an approver at key level 2 or 3 signs with its `operational` key
+//! (VTI-KEY-089, VTI-KEY-234). [`crate::auth::verify_approval_proof`] picks
+//! the relationship by the document's version and refuses the other. The two
+//! versions' payloads are one schema, read through 0.7's generated type
+//! ([`read_payload`]).
 //! 0.7 requires one on a `didSigned` answer and on every denial; a `webauthn`
 //! approval may carry none, its assertion being the evidence, and then decides
 //! nothing the assertion and this VTA's own state do not (consumer item 4a).
@@ -47,6 +53,7 @@ use base64::engine::general_purpose;
 use serde_json::{Value, json};
 use vti_specs::auth::step_up::approve_request::v0_5 as approve_request;
 use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
+use vti_specs::auth::step_up::approve_response::v0_8 as approve_response_v0_8;
 // Only the DIDComm sends name the envelope; TSP carries the document bytes
 // directly, so this is unused when the binding is compiled out. Imported from the
 // binding crate rather than copied — one source, no local literals (#900).
@@ -92,9 +99,10 @@ pub(super) enum GateError {
 /// identity: the proof's `verificationMethod` DID MUST equal the signer, and the
 /// `eddsa-jcs-2022` signature MUST verify under that `did:key`.
 ///
-/// The proof must be made for `assertionMethod`, with a key listed under the
-/// signer's `assertionMethod` relationship: the approval is an attestation by
-/// the approver, not an operational message.
+/// The proof must be made for the relationship the document's version names —
+/// `assertionMethod` on 0.7, `authentication` on 0.8 (VTI-KEY-089) — with a
+/// key listed under it, and from an approver that separates its keys by role,
+/// with its `operational` key (VTI-KEY-234).
 ///
 /// `did:key` resolution is local (no I/O); the mobile holder key is always a
 /// `did:key`, matching the engine's signing side.
@@ -135,6 +143,24 @@ pub(super) async fn verify_did_signed_gate(
     }
 
     Ok(())
+}
+
+/// Read an approve-response's payload, of either served version, as 0.7's
+/// generated type.
+///
+/// 0.8's payload schema is 0.7's: the versions differ only in the relationship
+/// the approver's proof is verified under (approve-response/0.8, Changes from
+/// 0.7), which [`verify_did_signed_gate`] reads from the document's own type.
+/// A 0.8 payload is parsed as 0.8's generated type first, so it is held to its
+/// own schema; nothing is mirrored.
+pub(super) fn read_payload(doc: &TrustTask<Value>) -> Result<approve_response::Payload, String> {
+    if doc.type_uri.bare().to_string()
+        == vta_sdk::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8
+    {
+        serde_json::from_value::<approve_response_v0_8::Payload>(doc.payload.clone())
+            .map_err(|e| e.to_string())?;
+    }
+    serde_json::from_value(doc.payload.clone()).map_err(|e| e.to_string())
 }
 
 /// A `task_failed` reject carrying a spec error code (e.g.
@@ -299,7 +325,7 @@ async fn authorize_step_up_signer(
         // (super-admin covers all). Expired approver entries can't ratify.
         let now = now_epoch();
         let issuer_entry = match get_acl_entry(&state.acl_ks, issuer).await {
-            Ok(Some(e)) if !e.is_expired(now) => e,
+            Ok(Some(e)) if vti_common::acl::entry_stands(&state.acl_ks, &e, now).await => e,
             _ => {
                 return Err(reject_with(
                     doc,
@@ -351,7 +377,7 @@ fn plan_binding(pending: &PendingStepUp) -> Option<&str> {
         .and_then(|b| b.strip_prefix(super::dids_step_up::PLAN_BINDING))
 }
 
-/// Handler for `auth/step-up/approve-response/0.7`.
+/// Handler for `auth/step-up/approve-response/0.7` and `0.8`.
 ///
 /// Consumes the approver's ratification of a pending step-up and, on a verified
 /// gate, elevates the *subject's* session `amr`/`acr` — or, for a step-up bound
@@ -368,7 +394,8 @@ fn plan_binding(pending: &PendingStepUp) -> Option<&str> {
 /// issuer is authorized against the recorded approver before the subject's
 /// session is elevated.
 ///
-/// 0.1–0.6 are no longer served. The `approverSigned` gate is never offered
+/// 0.8 is 0.7 with the approver's proof made for `authentication` (VTI-KEY-089,
+/// VTI-KEY-234); both are served. 0.1–0.6 are no longer served. The `approverSigned` gate is never offered
 /// by this VTA, so it is refused as `noGate` like any gate not offered.
 ///
 /// The proof is settled before the pending step-up is consumed (0.7 consumer
@@ -380,7 +407,7 @@ pub(super) async fn handle_approve_response(
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     // 1. Parse the typed payload.
-    let payload: approve_response::Payload = match serde_json::from_value(doc.payload.clone()) {
+    let payload: approve_response::Payload = match read_payload(&doc) {
         Ok(p) => p,
         Err(e) => {
             return reject_with(
@@ -415,9 +442,10 @@ pub(super) async fn handle_approve_response(
         );
     }
 
-    // 2a. The proof, before anything is consulted (0.7 consumer item 1a). A
-    //     proof, when carried, must be the approver's own — made for
-    //     `assertionMethod` by the issuer. Only a `webauthn` approval may come
+    // 2a. The proof, before anything is consulted (0.7 / 0.8 consumer item
+    //     1a). A proof, when carried, must be the approver's own — made by the
+    //     issuer for the relationship the version names (`assertionMethod` on
+    //     0.7, `authentication` on 0.8). Only a `webauthn` approval may come
     //     without one: a `didSigned` answer's proof is its evidence, and a
     //     refusal is a statement the assertion could not make.
     let proved = doc.proof.is_some();
@@ -697,13 +725,16 @@ pub(super) async fn handle_approve_response(
 
     // 8. Elevated ack with the updated session snapshot. The client refreshes
     //    to mint a new access token at the elevated acr (refresh preserves it).
-    let issued_at = chrono::DateTime::from_timestamp(session.created_at as i64, 0)
-        .map(|d| d.to_rfc3339())
+    let issued_at = i64::try_from(session.created_at)
+        .ok()
+        .and_then(crate::clock::from_unix_secs)
+        .map(crate::clock::rfc3339_offset)
         .unwrap_or_default();
     let expires_at = session
         .refresh_expires_at
-        .and_then(|e| chrono::DateTime::from_timestamp(e as i64, 0))
-        .map(|d| d.to_rfc3339())
+        .and_then(|e| i64::try_from(e).ok())
+        .and_then(crate::clock::from_unix_secs)
+        .map(crate::clock::rfc3339_offset)
         .unwrap_or_default();
     success_response(
         &doc,
@@ -722,7 +753,7 @@ pub(super) async fn handle_approve_response(
 }
 
 /// Target assurance level and lifetime for a minted step-up challenge.
-pub(super) const STEP_UP_TARGET_ACR: &str = "aal2";
+pub(crate) const STEP_UP_TARGET_ACR: &str = "aal2";
 pub(super) const STEP_UP_TTL_SECS: u64 = 300;
 /// How long a step-up elevation stays in force on the elevated session, after
 /// which the raised `acr` lapses back to `aal1`. Matches the REST access-token
@@ -912,7 +943,7 @@ async fn mint_pending_step_up(
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": STEP_UP_APPROVE_REQUEST_TYPE,
         "issuer": vta_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     });
     // Address the request to the approver for `self`/`delegated`; `delegated-any`
@@ -1262,7 +1293,7 @@ pub(crate) fn push_wake_document(
     json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/push/wake/0.2",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": vta_did,
         "recipient": gateway,
         "payload": {
@@ -1492,12 +1523,33 @@ pub(super) async fn initiate_disclosure_step_up(
                 // strong sense: the same preview, once approved.
                 "previewRetained": true,
                 "approveRequest": approve_request,
+                "expects": disclosure_step_up_expects(),
             }))
         }
         Err(()) => Err(RejectReason::InternalError {
             reason: "failed to initiate step-up for disclosure".to_string(),
         }),
     }
+}
+
+/// The approve-response versions a disclosure step-up refusal says it accepts,
+/// as `trust-task-next-step` `expects` entries: 0.7, and 0.8 beside it.
+///
+/// approve-response/0.8 consumer item 6a, VTI-KEY-089: the entries are
+/// alternatives. Without 0.8 named, a wallet whose key signs only for
+/// `authentication` — a holder at key level 2 or 3 — falls back to 0.7, which
+/// it cannot sign, and is shut out of the disclosure. 0.7 stays so a wallet
+/// that speaks only 0.7 can still answer. The approve-request itself is
+/// `approveRequest`, beside this list, so no entry repeats it as a `hint`.
+fn disclosure_step_up_expects() -> Value {
+    let reason = "a step-up bound to this disclosure's preview is required";
+    json!([{
+        "typeUri": <approve_response::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+        "reason": reason,
+    }, {
+        "typeUri": <approve_response_v0_8::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+        "reason": reason,
+    }])
 }
 
 pub(super) async fn initiate_self_step_up(
@@ -1887,7 +1939,7 @@ mod tests {
         let doc_json = json!({
             "id": "approve-resp-1",
             "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": subject,
             "recipient": "did:web:vta.example",
             "payload": {
@@ -1912,7 +1964,7 @@ mod tests {
         let sig = sk.sign(&input);
         di.proof_value = Some(multibase::encode(Base::Base58Btc, sig.to_bytes()));
         let proof_json = serde_json::to_value(&di).unwrap();
-        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap());
+        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap().into());
         doc
     }
 
@@ -2000,6 +2052,7 @@ mod tests {
         resolver_fail_doc
             .proof
             .as_mut()
+            .and_then(|p| p.iter_mut().next())
             .unwrap()
             .verification_method = "did:webvh:QmScid:example.com:glenn#key-0".to_string();
 
@@ -2042,7 +2095,7 @@ mod tests {
         let doc_json = json!({
             "id": format!("urn:uuid:{}", Uuid::new_v4()),
             "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": issuer_did,
             "recipient": "did:web:vta.example",
             "payload": payload,
@@ -2060,7 +2113,7 @@ mod tests {
         let sig = sk.sign(&input);
         di.proof_value = Some(multibase::encode(Base::Base58Btc, sig.to_bytes()));
         let proof_json = serde_json::to_value(&di).unwrap();
-        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap());
+        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap().into());
         doc
     }
 
@@ -2674,7 +2727,7 @@ mod tests {
             serde_json::from_value(json!({
                 "id": format!("urn:uuid:{}", Uuid::new_v4()),
                 "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "issuer": subject_did,
                 "recipient": "did:web:vta.example",
                 "payload": payload,
@@ -2771,7 +2824,7 @@ mod tests {
         let approval: TrustTask<Value> = serde_json::from_value(json!({
             "id": format!("urn:uuid:{}", Uuid::new_v4()),
             "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": outsider,
             "recipient": "did:web:vta.example",
             "payload": {
@@ -2908,32 +2961,32 @@ mod tests {
         let approval =
             |challenge: &str, assertion: &crate::test_support::SoftAssertion| -> TrustTask<Value> {
                 serde_json::from_value(json!({
-                "id": format!("urn:uuid:{}", Uuid::new_v4()),
-                "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                "issuer": subject_did,
-                "recipient": "did:web:vta.example",
-                "payload": {
-                    "subject": subject_did,
-                    "sessionId": session_id,
-                    "challenge": challenge,
-                    "decision": "approved",
-                    "evidence": {
-                        "kind": "webauthn",
-                        "assertion": {
-                            "id": assertion.credential_id,
-                            "rawId": assertion.credential_id,
-                            "type": "public-key",
-                            "response": {
-                                "authenticatorData": assertion.authenticator_data,
-                                "clientDataJSON": assertion.client_data_json,
-                                "signature": assertion.signature,
+                    "id": format!("urn:uuid:{}", Uuid::new_v4()),
+                    "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                    "issuer": subject_did,
+                    "recipient": "did:web:vta.example",
+                    "payload": {
+                        "subject": subject_did,
+                        "sessionId": session_id,
+                        "challenge": challenge,
+                        "decision": "approved",
+                        "evidence": {
+                            "kind": "webauthn",
+                            "assertion": {
+                                "id": assertion.credential_id,
+                                "rawId": assertion.credential_id,
+                                "type": "public-key",
+                                "response": {
+                                    "authenticatorData": assertion.authenticator_data,
+                                    "clientDataJSON": assertion.client_data_json,
+                                    "signature": assertion.signature,
+                                },
                             },
                         },
                     },
-                },
-            }))
-            .unwrap()
+                }))
+                .unwrap()
             };
         let b64 = |c: &str| general_purpose::URL_SAFE_NO_PAD.encode(c.as_bytes());
 
@@ -3033,7 +3086,7 @@ mod envelope_push_tests {
         let approve_request = json!({
             "id": "urn:uuid:11111111-1111-1111-1111-111111111111",
             "type": super::STEP_UP_APPROVE_REQUEST_TYPE,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": "did:key:zVta",
             "payload": { "subject": CALLER, "challenge": "c" },
         });
@@ -3207,7 +3260,9 @@ pub(crate) async fn wake_devices_in_context(state: &AppState, context: &str) {
             let Some(device) = entry.device.as_ref() else {
                 continue;
             };
-            if !device.push_capable() || entry.is_expired(now) || !entry.act_scope().covers(context)
+            if !device.push_capable()
+                || !entry.act_scope().covers(context)
+                || !vti_common::acl::entry_stands(&state.acl_ks, &entry, now).await
             {
                 continue;
             }

@@ -1,5 +1,5 @@
 //! Community elections on the signed-document spine — `vtc/elections/create/0.5` (and 0.4,
-//! 0.3), `list/0.5` (and 0.3), `show/0.6` (and 0.3, 0.2), `{close,cancel,certify}/0.1`,
+//! 0.3), `list/0.6` (and 0.5, 0.3), `show/0.7` (and 0.6, 0.3, 0.2), `{close,cancel,certify}/0.1`,
 //! `vtc/elections/tickets/issue/0.3` (and 0.1) and
 //! `vtc/elections/ballot-boxes/list/0.1` ([`crate::elections`], VTI-VOT-001 – 100).
 //!
@@ -42,15 +42,16 @@
 //! A certified result authorizes nothing by itself (item 12).
 
 use super::routing::{Routes, on};
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vtc_audit::{AuditEvent, ElectionChangedData, ElectionTicketIssuedData};
 use vti_specs::vtc::elections::{
     ballot_boxes::list::v0_1 as ballot_boxes_list, cancel::v0_1 as cancel,
-    certify::v0_1 as certify, close::v0_1 as close, create::v0_5 as create, list::v0_5 as list,
-    show::v0_6 as show, tickets::issue::v0_3 as issue, tombstones::show::v0_1 as tombstone_show,
+    certify::v0_1 as certify, close::v0_1 as close, create::v0_5 as create, list::v0_6 as list,
+    show::v0_7 as show, tickets::issue::v0_3 as issue, tombstones::show::v0_1 as tombstone_show,
 };
 // Still served: a client composing a manifest under voting/_shared/0.2 or 0.3 sends these. The
 // 0.2 schema holds `textReleaseThreshold` to 10 or more (VTI-VOT-065), and neither carries a
@@ -58,7 +59,8 @@ use vti_specs::vtc::elections::{
 #[allow(deprecated)]
 use vti_specs::vtc::elections::{
     create::v0_3 as create_0_3, create::v0_4 as create_0_4, list::v0_3 as list_0_3,
-    show::v0_2 as show_0_2, show::v0_3 as show_0_3, tickets::issue::v0_1 as issue_0_1,
+    list::v0_5 as list_0_5, show::v0_2 as show_0_2, show::v0_3 as show_0_3, show::v0_6 as show_0_6,
+    tickets::issue::v0_1 as issue_0_1,
 };
 
 use super::helpers::{
@@ -80,18 +82,26 @@ pub(crate) const TOMBSTONE_SHOW_TYPE: &str =
 #[cfg(test)]
 pub(crate) const SHOW_TYPE: &str = <show::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-#[allow(deprecated)] // superseded by show/0.6, and still served
+#[allow(deprecated)] // superseded by show/0.7, and still served
+#[cfg(test)]
+pub(crate) const SHOW_0_6_TYPE: &str = <show_0_6::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+#[allow(deprecated)] // superseded by show/0.7, and still served
 #[cfg(test)]
 pub(crate) const SHOW_0_3_TYPE: &str = <show_0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-#[allow(deprecated)] // superseded by show/0.6, and still served
+#[allow(deprecated)] // superseded by show/0.7, and still served
 #[cfg(test)]
 pub(crate) const SHOW_0_2_TYPE: &str = <show_0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 #[cfg(test)]
 pub(crate) const LIST_TYPE: &str = <list::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-#[allow(deprecated)] // superseded by list/0.5, and still served
+#[allow(deprecated)] // superseded by list/0.6, and still served
+#[cfg(test)]
+pub(crate) const LIST_0_5_TYPE: &str = <list_0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+#[allow(deprecated)] // superseded by list/0.6, and still served
 #[cfg(test)]
 pub(crate) const LIST_0_3_TYPE: &str = <list_0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -158,14 +168,13 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, create::Payload => |state, ctx, doc| handle_create(state, ctx, doc, Shared::V0_4));
     let routes = on!(routes, create_0_4::Payload => |state, ctx, doc| handle_create(state, ctx, doc, Shared::V0_3));
     let routes = on!(routes, create_0_3::Payload => |state, ctx, doc| handle_create(state, ctx, doc, Shared::V0_2));
-    let routes =
-        on!(routes, list::Payload => |state, ctx, doc| handle_list(state, ctx, doc, false));
-    let routes =
-        on!(routes, list_0_3::Payload => |state, ctx, doc| handle_list(state, ctx, doc, true));
-    let routes =
-        on!(routes, show::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_4));
-    let routes = on!(routes, show_0_3::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_3));
-    let routes = on!(routes, show_0_2::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_2));
+    let routes = on!(routes, list::Payload => |state, ctx, doc| handle_list(state, ctx, doc, ListVersion::V0_6));
+    let routes = on!(routes, list_0_5::Payload => |state, ctx, doc| handle_list(state, ctx, doc, ListVersion::V0_5));
+    let routes = on!(routes, list_0_3::Payload => |state, ctx, doc| handle_list(state, ctx, doc, ListVersion::V0_3));
+    let routes = on!(routes, show::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_4, true));
+    let routes = on!(routes, show_0_6::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_4, false));
+    let routes = on!(routes, show_0_3::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_3, false));
+    let routes = on!(routes, show_0_2::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_2, false));
     let routes = on!(routes, close::Payload => |state, ctx, doc| handle_close(state, ctx, doc));
     let routes = on!(routes, cancel::Payload => |state, ctx, doc| handle_cancel(state, ctx, doc));
     let routes =
@@ -347,7 +356,7 @@ async fn handle_create(
     }
     // The manifest as received: its digest is taken over these bytes, never a re-serialisation.
     let manifest = doc.payload["manifest"].clone();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let refuse = |e: CreateError| -> TrustTaskOutcome {
         match e {
             CreateError::InvalidManifest(reason) => reject_with_code(
@@ -527,25 +536,35 @@ fn offset_of(key: &[u8; 32], cursor: &str, caller: &str, filter: Option<&str>) -
     super::offset_cursor::read(key, CURSOR_FAMILY, &cursor_binding(caller, filter), cursor)
 }
 
-/// `vtc/elections/list/0.5` (items 1 – 6), and 0.3, whose payload is the same. Both list an
-/// election only to a caller who may see it without a presentation: an election put to a member
-/// party's members is listed to managers and the party itself alone, never as a stub
+/// Which `vtc/elections/list` a request is answered at: 0.6 alone carries
+/// `ballotBoxAttention` (item 7).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListVersion {
+    V0_3,
+    V0_5,
+    V0_6,
+}
+
+/// `vtc/elections/list/0.6` (items 1 – 7), and 0.5 and 0.3, whose payloads are the same. Each
+/// lists an election only to a caller who may see it without a presentation: an election put to
+/// a member party's members is listed to managers and the party itself alone, never as a stub
 /// (VTI-VOT-015). A list carries no presentation; its schema has no member for one (item 5).
 async fn handle_list(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
-    v0_3: bool,
+    version: ListVersion,
 ) -> TrustTaskOutcome {
     let (who, manager) = match caller(state, ctx, &doc).await {
         Ok(c) => c,
         Err(reject) => return reject,
     };
-    let parsed = if v0_3 {
+    let parsed = match version {
         #[allow(deprecated)]
-        parse_spec_payload::<list_0_3::Payload>(&doc).map(drop)
-    } else {
-        parse_spec_payload::<list::Payload>(&doc).map(drop)
+        ListVersion::V0_3 => parse_spec_payload::<list_0_3::Payload>(&doc).map(drop),
+        #[allow(deprecated)]
+        ListVersion::V0_5 => parse_spec_payload::<list_0_5::Payload>(&doc).map(drop),
+        ListVersion::V0_6 => parse_spec_payload::<list::Payload>(&doc).map(drop),
     };
     if let Err(reject) = parsed {
         return reject;
@@ -572,7 +591,7 @@ async fn handle_list(
             }
         },
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let all = match store::all(state.elections.ks()).await {
         Ok(a) => a,
         Err(e) => return app_error_to_reject(&doc, &e),
@@ -612,6 +631,13 @@ async fn handle_list(
         if let Some(t) = rec.manifest.get("title") {
             item["title"] = t.clone();
         }
+        // Item 7: managers only, exactly when show/0.7 carries `ballotBox.attention`.
+        if manager
+            && version == ListVersion::V0_6
+            && let Some(trouble) = store::box_trouble(rec, now)
+        {
+            item["ballotBoxAttention"] = json!(trouble.reason());
+        }
         items.push(item);
     }
     let mut body = json!({ "elections": items });
@@ -622,16 +648,16 @@ async fn handle_list(
     success_response(&doc, body)
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 // ─── show ────────────────────────────────────────────────────────────────
 
 /// How long a read's presentation is accepted after the read's `issuedAt`, and how far ahead of
 /// this clock an `issuedAt` may be (show/0.6 Conformance item 8.1).
-const PRESENTATION_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
-const PRESENTATION_SKEW: chrono::Duration = chrono::Duration::minutes(1);
+const PRESENTATION_WINDOW: Duration = clock::minutes(10);
+const PRESENTATION_SKEW: Duration = clock::minutes(1);
 
 /// The framework's `indeterminate` (SPEC §8.3, retryable): a presentation's check needed a
 /// reference that could not be obtained. Its `details` name only that reference's kind, never
@@ -647,11 +673,11 @@ fn indeterminate(doc: &TrustTask<Value>, reference: &str) -> TrustTaskOutcome {
     )
 }
 
-/// `vtc/elections/show/0.6` (items 1 – 8), and 0.3 and 0.2, which carry no presentation and
-/// whose manifests cannot carry what later ones can: an election under a credential roll is
-/// refused `unsupportedVersion` under 0.3 and 0.2, naming 0.6, and one releasing text below 10
-/// under 0.2, naming 0.3 — never answered in a shape the version forbids, and only to a caller
-/// who may see it.
+/// `vtc/elections/show/0.7` (items 1 – 10), 0.6, which is the same without `ballotBox`, and 0.3
+/// and 0.2, which carry no presentation and whose manifests cannot carry what later ones can: an
+/// election under a credential roll is refused `unsupportedVersion` under 0.3 and 0.2, naming
+/// 0.7, and one releasing text below 10 under 0.2, naming 0.3 — never answered in a shape the
+/// version forbids, and only to a caller who may see it.
 /// `tombstones/show/0.1` (items 1 – 4, VTI-BRD-009): what the community keeps of an election on a
 /// deleted board, to an active member or an elections manager. No tombstone and an unreadable
 /// one are the same `electionUnknown`.
@@ -687,7 +713,7 @@ async fn handle_tombstone_show(
         return unknown(&doc, TOMBSTONE_ERR_ELECTION_UNKNOWN);
     };
     // Items 3 – 4: as kept; a tombstone holds nothing else.
-    let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let stamp = |at: SystemTime| clock::secs(at);
     let mut body = json!({
         "electionId": t.election_id,
         "manifestDigest": t.manifest_digest,
@@ -706,23 +732,26 @@ async fn handle_show(
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
     shared: Shared,
+    carries_box: bool,
 ) -> TrustTaskOutcome {
     let (who, manager) = match caller(state, ctx, &doc).await {
         Ok(c) => c,
         Err(reject) => return reject,
     };
-    let parsed = match shared {
-        Shared::V0_4 => parse_spec_payload::<show::Payload>(&doc).map(drop),
+    let parsed = match (shared, carries_box) {
+        (Shared::V0_4, true) => parse_spec_payload::<show::Payload>(&doc).map(drop),
         #[allow(deprecated)]
-        Shared::V0_3 => parse_spec_payload::<show_0_3::Payload>(&doc).map(drop),
+        (Shared::V0_4, false) => parse_spec_payload::<show_0_6::Payload>(&doc).map(drop),
         #[allow(deprecated)]
-        Shared::V0_2 => parse_spec_payload::<show_0_2::Payload>(&doc).map(drop),
+        (Shared::V0_3, _) => parse_spec_payload::<show_0_3::Payload>(&doc).map(drop),
+        #[allow(deprecated)]
+        (Shared::V0_2, _) => parse_spec_payload::<show_0_2::Payload>(&doc).map(drop),
     };
     if let Err(reject) = parsed {
         return reject;
     }
     let election_id = doc.payload["electionId"].as_str().unwrap_or_default();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let community = ops::community_did(state).await;
 
     // Item 8.1 – 8.2: a presentation in a signed, fresh document not already accepted is
@@ -733,8 +762,10 @@ async fn handle_show(
             let fresh = doc
                 .issued_at
                 .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
-                .is_some_and(|t| t <= now + PRESENTATION_SKEW && now - t <= PRESENTATION_WINDOW);
+                .map(|t| t.system_time())
+                .is_some_and(|t| {
+                    t <= now + PRESENTATION_SKEW && clock::since(now, t) <= PRESENTATION_WINDOW
+                });
             let reused =
                 match store::presentation_accepted(state.elections.ks(), &doc.id, now).await {
                     Ok(r) => r,
@@ -805,7 +836,7 @@ async fn handle_show(
     if shared != Shared::V0_4 && rec.roll_member_of().is_some() {
         return unsupported(
             "this election's roll is the holders of a membership credential, which this version \
-             of vtc/elections/show cannot carry; read it with vtc/elections/show/0.6",
+             of vtc/elections/show cannot carry; read it with vtc/elections/show/0.7",
         );
     }
     if shared == Shared::V0_2
@@ -832,7 +863,14 @@ async fn handle_show(
     });
     // Item 4.
     if manager {
-        body["ticketsIssued"] = json!(rec.tickets_issued);
+        body["ticketsIssued"] = match store::tickets_issued(state.elections.ks(), &rec).await {
+            Ok(n) => json!(n),
+            Err(e) => return app_error_to_reject(&doc, &e),
+        };
+    }
+    // Items 9 – 10 (0.7): managers only.
+    if manager && carries_box {
+        body["ballotBox"] = store::ballot_box_view(&rec, now);
     }
     // Item 6.
     if let Some(k) = &rec.election_key {
@@ -904,7 +942,7 @@ async fn handle_close(
     }
     let election_id = doc.payload["electionId"].as_str().unwrap_or_default();
     let reason = doc.payload["reason"].as_str();
-    let out = ops::close(state, election_id, reason, Utc::now()).await;
+    let out = ops::close(state, election_id, reason, SystemTime::now()).await;
     let answer = match &out {
         Ok(_) => "success".to_string(),
         Err(EndError::BallotBoxRefused { code, .. }) => code.clone(),
@@ -953,7 +991,7 @@ async fn handle_cancel(
     }
     let election_id = doc.payload["electionId"].as_str().unwrap_or_default();
     let reason = doc.payload["reason"].as_str().unwrap_or_default();
-    let out = ops::cancel(state, election_id, reason, Utc::now()).await;
+    let out = ops::cancel(state, election_id, reason, SystemTime::now()).await;
     let answer = match &out {
         Ok(_) => "success".to_string(),
         Err(EndError::BallotBoxRefused { code, .. }) => code.clone(),
@@ -1016,7 +1054,7 @@ async fn handle_issue(
         Ok(bytes) => hex::encode(Sha256::digest(bytes)),
         Err(e) => return app_error_to_reject(&doc, &AppError::Internal(e.to_string())),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let answered = |pre: String| {
         success_response(
             &doc,
@@ -1180,7 +1218,7 @@ async fn handle_certify(
     let declared = |code: &str, message: String, details: Option<Value>| {
         reject_with_code(&doc, extended_code(code), message, details)
     };
-    match ops::certify(state, election_id, &attestations, Utc::now()).await {
+    match ops::certify(state, election_id, &attestations, SystemTime::now()).await {
         Ok(c) => {
             let head_size = c.head["treeSize"].as_u64();
             let head_root = c.head["rootHash"].as_str().map(str::to_string);

@@ -179,10 +179,22 @@ pub const TASK_AUTH_AUTHENTICATE_0_3: &str = spec_uri!(
 /// (at most 64 tags of at most 256 characters) — which is why 0.4 does not
 /// extend 0.3. Refused and honoured as 0.3 is. Pre-session; see
 /// [`TASK_AUTH_CHALLENGE_0_1`].
+#[allow(deprecated)] // 0.4 is superseded by 0.5 and still served beside it.
 pub const TASK_AUTH_AUTHENTICATE_0_4: &str = spec_uri!(
     core,
     vti_specs::auth::authenticate::v0_4::Payload,
     "https://trusttasks.org/spec/auth/authenticate/0.4"
+);
+
+/// `spec/auth/authenticate/0.5` — 0.4 with a `principal` of up to 8,192
+/// characters, the bound the registry sets for every DID member
+/// (trust-tasks-tf #1648), so a post-quantum `did:peer:2` client fits.
+/// `sessionKey` stays at 4,096: it is always a `did:key`. Refused and honoured
+/// as 0.4 is. Pre-session; see [`TASK_AUTH_CHALLENGE_0_1`].
+pub const TASK_AUTH_AUTHENTICATE_0_5: &str = spec_uri!(
+    core,
+    vti_specs::auth::authenticate::v0_5::Payload,
+    "https://trusttasks.org/spec/auth/authenticate/0.5"
 );
 
 /// `spec/auth/refresh/0.2` — exchange a refresh token for a fresh access
@@ -212,10 +224,20 @@ pub const TASK_AUTH_REVOKE_SESSION_0_2: &str = spec_uri!(
 /// `spec/auth/revoke-session/0.3` — 0.2 with a `subject` of up to 4,096
 /// characters (trust-tasks-tf #1552), so the sessions of a subject whose DID
 /// is a post-quantum `did:key` can be revoked. Extends 0.2.
+#[allow(deprecated)] // 0.3 is superseded by 0.4 and still served beside it.
 pub const TASK_AUTH_REVOKE_SESSION_0_3: &str = spec_uri!(
     core,
     vti_specs::auth::revoke_session::v0_3::Payload,
     "https://trusttasks.org/spec/auth/revoke-session/0.3"
+);
+
+/// `spec/auth/revoke-session/0.4` — 0.3 with a `subject` of up to 8,192
+/// characters (trust-tasks-tf #1648), so the sessions of a post-quantum
+/// `did:peer:2` client can be revoked.
+pub const TASK_AUTH_REVOKE_SESSION_0_4: &str = spec_uri!(
+    core,
+    vti_specs::auth::revoke_session::v0_4::Payload,
+    "https://trusttasks.org/spec/auth/revoke-session/0.4"
 );
 
 /// `spec/auth/whoami/0.1` — introspect the caller's current session: the
@@ -258,6 +280,17 @@ pub const TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7: &str = spec_uri!(
     core,
     vti_specs::auth::step_up::approve_response::v0_7::Payload,
     "https://trusttasks.org/spec/auth/step-up/approve-response/0.7"
+);
+
+/// `auth/step-up/approve-response/0.8` — 0.7's payload, with the approver's
+/// proof (`didSigned`, `approverSigned`, every denial) made for
+/// `authentication` rather than `assertionMethod`: the version an approver at
+/// key level 2 or 3 signs with its `operational` key (VTI-KEY-089). Served
+/// beside 0.7, which a level-1 approver may still send (VTI-KEY-234).
+pub const TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8: &str = spec_uri!(
+    core,
+    vti_specs::auth::step_up::approve_response::v0_8::Payload,
+    "https://trusttasks.org/spec/auth/step-up/approve-response/0.8"
 );
 
 // ─── Device slice (spec/device/*) ────────────────────────────────────────
@@ -333,6 +366,43 @@ pub const TASK_ACL_CHANGE_ROLE_0_3: &str = "https://trusttasks.org/spec/acl/chan
 /// Auth: Admin or Initiator.
 pub const TASK_ACL_REVOKE_0_3: &str = "https://trusttasks.org/spec/acl/revoke/0.3";
 
+/// `acl/revoke/0.4` — remove an entry, stating whether everything it wrote is
+/// transferred to a named adopting administrator or suspended (or stating it
+/// compromised, which suspends everything), or narrow its act scope
+/// (VTI-ACL-074 – 076). Auth: Admin or Initiator.
+pub const TASK_ACL_REVOKE_0_4: &str = "https://trusttasks.org/spec/acl/revoke/0.4";
+
+/// `acl/show/0.5` — read one entry as AclEntry 0.5: with its `writer`,
+/// `version`, `claimBy` and any `suspension`.
+pub const TASK_ACL_SHOW_0_5: &str = "https://trusttasks.org/spec/acl/show/0.5";
+
+/// `acl/suspended/list/0.1` — the suspended dependants of departed
+/// administrators the caller's act scope covers, earliest deadline first
+/// (VTI-ACL-078).
+pub const TASK_ACL_SUSPENDED_LIST_0_1: &str = "https://trusttasks.org/spec/acl/suspended/list/0.1";
+
+/// `acl/revoke/0.5` — [`TASK_ACL_REVOKE_0_4`] on AclEntry 0.6: a narrowing
+/// answers with an entry whose suspension may be `removed`.
+pub const TASK_ACL_REVOKE_0_5: &str = "https://trusttasks.org/spec/acl/revoke/0.5";
+
+/// `acl/show/0.6` — read one entry as AclEntry 0.6, whose suspension may be
+/// `removed`: its writer departed by a removal that was not a revocation
+/// (VTI-ACL-078). [`TASK_ACL_SHOW_0_5`] answers such an entry as absent.
+pub const TASK_ACL_SHOW_0_6: &str = "https://trusttasks.org/spec/acl/show/0.6";
+
+/// `acl/list/0.7` — the entries as AclEntry 0.6, suspended ones included,
+/// with the filters of [`TASK_ACL_LIST_0_4`].
+pub const TASK_ACL_LIST_0_7: &str = "https://trusttasks.org/spec/acl/list/0.7";
+
+/// `acl/suspended/list/0.2` — [`TASK_ACL_SUSPENDED_LIST_0_1`] on AclEntry
+/// 0.6: every suspended dependant under its own cause, `removed` included.
+pub const TASK_ACL_SUSPENDED_LIST_0_2: &str = "https://trusttasks.org/spec/acl/suspended/list/0.2";
+
+/// `acl/suspended/re-establish/0.1` — the caller adopts one suspended
+/// dependant, unchanged, so it confers authority again (VTI-ACL-077).
+pub const TASK_ACL_SUSPENDED_REESTABLISH_0_1: &str =
+    "https://trusttasks.org/spec/acl/suspended/re-establish/0.1";
+
 /// `spec/acl/swap-key/0.1` — self-service rotation of the caller's own ACL
 /// entry onto a new subject DID, proven by a `link_proof` VP-JWT. Payload:
 /// [`crate::protocols::acl_management::swap::SwapKeyBody`]. Auth: any
@@ -390,6 +460,15 @@ pub const TASK_CONTEXTS_GET_1_0: &str = "https://trusttasks.org/spec/vta/context
 /// mnemonic export: it took a `key_id` and returned one key, and a caller
 /// assembling a bundle made one Admin-gated call per key.
 pub const TASK_CONTEXTS_SECRETS_1_0: &str = "https://trusttasks.org/spec/vta/contexts/secrets/1.0";
+
+/// `spec/vta/contexts/secrets/2.0` — the private keys of a context's own DID,
+/// sealed with sealed transfer v3 to the request's single-use ML-KEM-1024
+/// `sealingKey` (`ContextSecretsPayload`, never in the clear).
+///
+/// Served under the additive capability `context-secrets-release` (VTI-CTX-030
+/// – 037): an entry acting in exactly the named context, over TSP or DIDComm.
+/// Payload and response: `vti_specs::vta::contexts::secrets::v2_0`.
+pub const TASK_CONTEXTS_SECRETS_2_0: &str = "https://trusttasks.org/spec/vta/contexts/secrets/2.0";
 
 /// `spec/vta/contexts/update/1.0` — update name/did/description.
 /// Payload: [`crate::protocols::context_management::update::UpdateContextBody`].
@@ -456,10 +535,19 @@ pub const TASK_VTA_DIDS_GET_0_1: &str = spec_uri!(
 
 /// `spec/vta/dids/get/0.2` — 0.1 with a `did` of up to 4,096 characters
 /// (trust-tasks-tf #1552), which every `did:key` fits, ML-DSA-87's included.
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_VTA_DIDS_GET_0_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::get::v0_2::Payload,
     "https://trusttasks.org/spec/vta/dids/get/0.2"
+);
+
+/// `spec/vta/dids/get/0.3` — 0.2 with a `did` of up to 8,192 characters
+/// (trust-tasks-tf #1648), so a post-quantum `did:peer:2` can be asked for.
+pub const TASK_VTA_DIDS_GET_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::get::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/get/0.3"
 );
 
 /// `spec/vta/dids/create/1.2` — create a key-role identity at key assurance
@@ -641,6 +729,7 @@ pub const TASK_VTA_DIDS_UPGRADE_1_2: &str = spec_uri!(
 // name.
 
 /// `spec/vta/dids/create/1.4` — as 1.3 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by create 1.5 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_CREATE_1_4: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::create::v1_4::Payload,
@@ -648,6 +737,7 @@ pub const TASK_VTA_DIDS_CREATE_1_4: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/keys/list/1.2` — as 1.1 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by keys/list 1.3 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_LIST_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::list::v1_2::Payload,
@@ -665,6 +755,7 @@ pub const TASK_VTA_DIDS_ATTEST_0_1: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/update/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by update 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::update::v1_3::Payload,
@@ -673,6 +764,7 @@ pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/add/1.4` — as 1.3 over `vta/dids/_shared/0.4`: an
 /// `mlkem1024` key may join `messaging`.
+#[allow(deprecated)] // superseded by keys/add 1.5 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_ADD_1_4: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::add::v1_4::Payload,
@@ -680,6 +772,7 @@ pub const TASK_VTA_DIDS_KEYS_ADD_1_4: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/keys/rotate/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by keys/rotate 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_ROTATE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::rotate::v1_3::Payload,
@@ -688,6 +781,7 @@ pub const TASK_VTA_DIDS_KEYS_ROTATE_1_3: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/retire/1.3` — as 1.2 over `vta/dids/_shared/0.4`: an
 /// `mlkem1024` key may be retired, completing or aborting its rotation.
+#[allow(deprecated)] // superseded by keys/retire 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_RETIRE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::retire::v1_3::Payload,
@@ -697,6 +791,7 @@ pub const TASK_VTA_DIDS_KEYS_RETIRE_1_3: &str = spec_uri!(
 /// `spec/vta/dids/keys/revoke/1.3` — as 1.2 over `vta/dids/_shared/0.4`: an
 /// `mlkem1024` key may be revoked, and its replacement is an ML-KEM key of
 /// the same or a higher parameter set (CONVENTIONS §14 item 7).
+#[allow(deprecated)] // superseded by keys/revoke 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_REVOKE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::revoke::v1_3::Payload,
@@ -704,10 +799,75 @@ pub const TASK_VTA_DIDS_KEYS_REVOKE_1_3: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/upgrade/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by upgrade 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_UPGRADE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::upgrade::v1_3::Payload,
     "https://trusttasks.org/spec/vta/dids/upgrade/1.3"
+);
+
+// ─── vta/dids over vta/dids/_shared/0.5: cryptographic posture ────────────
+//
+// CONVENTIONS §21: an identity's posture — `classical`, `hybrid` or `pq` —
+// fixes the post-quantum keys it holds, its DIDComm `accept` lists, its
+// pre-rotation and its `cryptoPosture` declaration.
+
+/// `spec/vta/dids/create/1.5` — as 1.4 over `vta/dids/_shared/0.5`, with
+/// `posture`: the new identity's cryptographic posture.
+pub const TASK_VTA_DIDS_CREATE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::create::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/dids/create/1.5"
+);
+
+/// `spec/vta/dids/posture/set/1.0` — move an identity to a cryptographic
+/// posture: preview, then apply, one version. Auth: super-admin.
+#[allow(deprecated)] // superseded by 1.1, still served
+pub const TASK_VTA_DIDS_POSTURE_SET_1_0: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::posture::set::v1_0::Payload,
+    "https://trusttasks.org/spec/vta/dids/posture/set/1.0"
+);
+
+// ─── Keys held outside the VTA (`vta/dids/_shared/0.6` §22) ────────────────
+//
+// The next version of every break-before-make key change on a held identity:
+// a typed `acknowledgeHolderBreak` member (the stop-gap
+// `ext["org.openvtc.holder-break"]` on the versions before) and the declared
+// refusal codes `heldElsewhere`, `wouldStrandTransport` and `lastKeyOfRole`
+// (VTI-KEY-230, VTI-KEY-231, VTI-KEY-233).
+
+/// `spec/vta/dids/upgrade/1.5` — as 1.3 over `vta/dids/_shared/0.6`, with
+/// `acknowledgeHolderBreak` and the held-key refusal codes.
+pub const TASK_VTA_DIDS_UPGRADE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::upgrade::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/dids/upgrade/1.5"
+);
+
+/// `spec/vta/dids/keys/retire/1.5` — as 1.3 over `vta/dids/_shared/0.6`, with
+/// `acknowledgeHolderBreak` and the held-key refusal codes.
+pub const TASK_VTA_DIDS_KEYS_RETIRE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::retire::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/retire/1.5"
+);
+
+/// `spec/vta/dids/keys/revoke/1.5` — as 1.3 over `vta/dids/_shared/0.6`, with
+/// the declared `lastKeyOfRole` and `wouldStrandTransport` (no override: a
+/// revocation is never acknowledged online, §22.4).
+pub const TASK_VTA_DIDS_KEYS_REVOKE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::revoke::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/revoke/1.5"
+);
+
+/// `spec/vta/dids/posture/set/1.1` — as 1.0, with `acknowledgeHolderBreak`
+/// and the held-key refusal codes.
+pub const TASK_VTA_DIDS_POSTURE_SET_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::posture::set::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/posture/set/1.1"
 );
 
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
@@ -735,10 +895,20 @@ pub const TASK_VTA_DIDS_RESOLVE_0_1: &str = spec_uri!(
 /// `spec/vta/dids/resolve/0.2` — 0.1 with a `did` of up to 4,096 characters
 /// and a request of up to 32,768 bytes (trust-tasks-tf #1552), so an
 /// ML-DSA-87 `did:key` is resolved and a request signed by one fits.
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_VTA_DIDS_RESOLVE_0_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::resolve::v0_2::Payload,
     "https://trusttasks.org/spec/vta/dids/resolve/0.2"
+);
+
+/// `spec/vta/dids/resolve/0.3` — 0.2 with a `did` of up to 8,192 characters
+/// and a request of up to 65,536 bytes (trust-tasks-tf #1648), so a
+/// post-quantum `did:peer:2` is resolved and a request signed by one fits.
+pub const TASK_VTA_DIDS_RESOLVE_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::resolve::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/resolve/0.3"
 );
 
 // ─── Keys under owner namespaces (keys/_shared/0.2, VTI-B084) ──────────────
@@ -976,10 +1146,21 @@ pub const TASK_KEYS_SIGN_DOCUMENT_0_4: &str = spec_uri!(
 /// ML-DSA-87 key's own `did:key` (at most 3,552 characters) may sign. A signer
 /// DID over 4,096 characters is still refused `failedPrecondition` before
 /// signing.
+#[allow(deprecated)] // superseded by 0.6, still served
 pub const TASK_KEYS_SIGN_DOCUMENT_0_5: &str = spec_uri!(
     core,
     vti_specs::keys::sign_document::v0_5::Payload,
     "https://trusttasks.org/spec/keys/sign-document/0.5"
+);
+
+/// `keys/sign-document/0.6` — 0.5 with `signerDid` admitting 8,192 characters
+/// (trust-tasks-tf #1648), the bound the registry sets for every DID member.
+/// A signer DID over 8,192 characters is refused `failedPrecondition` before
+/// signing.
+pub const TASK_KEYS_SIGN_DOCUMENT_0_6: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_document::v0_6::Payload,
+    "https://trusttasks.org/spec/keys/sign-document/0.6"
 );
 
 // ─── Keys over keys/_shared/0.4: ML-KEM ──────────────────────────────────
@@ -1549,6 +1730,16 @@ pub const TASK_VAULT_PROXY_LOGIN_0_2: &str = "https://trusttasks.org/spec/vault/
 /// Auth: SignTrustTask capability.
 pub const TASK_VAULT_SIGN_TRUST_TASK_0_2: &str =
     "https://trusttasks.org/spec/vault/sign-trust-task/0.2";
+
+/// `spec/vault/sign-trust-task/0.4` — 0.2's signature, with item 7a: an
+/// approval signed for `authentication` (`auth/oob/grant/0.5`,
+/// `auth/step-up/approve-response/0.8`, `task-consent/decision/0.3`) that does
+/// not decline is signed only on the principal's user verification for that
+/// envelope, carried in `userVerification` (VTI-KEY-089). The proof purpose is
+/// decided by the envelope's type and version (item 9).
+/// Auth: SignTrustTask capability.
+pub const TASK_VAULT_SIGN_TRUST_TASK_0_4: &str =
+    "https://trusttasks.org/spec/vault/sign-trust-task/0.4";
 
 // ─── Credential-vault slice (spec/vault/credentials/*) ───────────────────
 //
@@ -2402,6 +2593,15 @@ pub const TASK_ROOMS_OWNER_REVOKE_0_2: &str = spec_uri!(
     "https://trusttasks.org/spec/rooms/owner/revoke/0.2"
 );
 
+/// `spec/rooms/owner/retire/0.1` — retire a data room through its owner (VTI-VTA-021,
+/// VTI-KEY-064): the key holder withdraws everything the room issued at every host,
+/// deactivates the room's identifier, stops acting for it and destroys its keys.
+pub const TASK_ROOMS_OWNER_RETIRE_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::retire::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/owner/retire/0.1"
+);
+
 /// `spec/rooms/owner/group/renew/0.2` — renew a sealed room: advance its group with a
 /// commit that adds and removes nobody, and the room's epoch at its host with that commit
 /// (host first, then this agent's group). The only correct renewal of an `attributed` or
@@ -3135,6 +3335,26 @@ pub const TASK_WEBVH_DIDS_UPDATE_1_4: &str =
 pub const TASK_WEBVH_DIDS_ROTATE_KEYS_1_0: &str =
     "https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.0";
 
+/// `spec/vta/webvh/dids/update/1.5` — `update/1.4` plus
+/// `acknowledgeHolderBreak`, and the declared `vta/webvh:heldElsewhere` and
+/// `vta/webvh:wouldStrandTransport` (`vta/dids/_shared/0.6` §22). Payload:
+/// [`crate::protocols::did_management::update::UpdateDidWebvhBody`]. Auth:
+/// Admin role on the DID's context.
+pub const TASK_WEBVH_DIDS_UPDATE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webvh::dids::update::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/webvh/dids/update/1.5"
+);
+
+/// `spec/vta/webvh/dids/rotate-keys/1.1` — `rotate-keys/1.0` plus
+/// `acknowledgeHolderBreak`, and the declared `vta/webvh:heldElsewhere` and
+/// `vta/webvh:wouldStrandTransport`. Auth: Admin role on the DID's context.
+pub const TASK_WEBVH_DIDS_ROTATE_KEYS_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webvh::dids::rotate_keys::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.1"
+);
+
 // ─── did:webs DIDs (`vta/webs/dids/*/0.1`, trust-tasks-tf #1082) ──────────
 // A did:webs relationship, persona or (0.2, when enabled) service DID the VTA
 // creates, hosts, updates, rotates, deactivates and acts as (level 1). Docs:
@@ -3665,6 +3885,19 @@ pub const TASK_TASK_CONSENT_DECISION_0_2: &str = spec_uri!(
     core,
     vti_specs::task_consent::decision::v0_2::Payload,
     "https://trusttasks.org/spec/task-consent/decision/0.2"
+);
+
+/// `task-consent/decision/0.3` — the approver's decision signed for
+/// `authentication` rather than `assertionMethod`: the version an approver at
+/// key level 2 or 3 signs with its `operational` key (VTI-KEY-089). Served
+/// beside 0.2 (VTI-KEY-234). Its new `pin` evidence kind is a user
+/// verification the VTA checks for `vault/sign-trust-task/0.4`; as for every
+/// other kind, this VTA verifies none on a decision it executes, so a
+/// decision carrying one is refused (`evidenceInvalid`).
+pub const TASK_TASK_CONSENT_DECISION_0_3: &str = spec_uri!(
+    core,
+    vti_specs::task_consent::decision::v0_3::Payload,
+    "https://trusttasks.org/spec/task-consent/decision/0.3"
 );
 
 /// `consent/revoke/1.0` — an operator withdraws a standing grant, reverting the
@@ -5513,14 +5746,17 @@ pub const ALL_URIS: &[&str] = &[
     TASK_AUTH_CHALLENGE_0_1,
     TASK_AUTH_AUTHENTICATE_0_3,
     TASK_AUTH_AUTHENTICATE_0_4,
+    TASK_AUTH_AUTHENTICATE_0_5,
     TASK_AUTH_REFRESH_0_2,
     TASK_AUTH_REVOKE_SESSION_0_2,
     TASK_AUTH_REVOKE_SESSION_0_3,
+    TASK_AUTH_REVOKE_SESSION_0_4,
     TASK_AUTH_WHOAMI_0_1,
     TASK_AUTH_SESSIONS_LIST_0_1,
     TASK_AUTH_PASSKEY_LOGIN_START_0_2,
     TASK_AUTH_PASSKEY_LOGIN_FINISH_0_2,
     TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7,
+    TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8,
     // Device slice
     TASK_DEVICE_REGISTER_0_2,
     TASK_DEVICE_HEARTBEAT_0_3,
@@ -5537,7 +5773,15 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ACL_UPDATE_0_3,
     TASK_ACL_CHANGE_ROLE_0_3,
     TASK_ACL_REVOKE_0_3,
+    TASK_ACL_REVOKE_0_4,
+    TASK_ACL_SHOW_0_5,
+    TASK_ACL_SUSPENDED_LIST_0_1,
+    TASK_ACL_SUSPENDED_REESTABLISH_0_1,
     TASK_ACL_SWAP_KEY_0_1,
+    TASK_ACL_REVOKE_0_5,
+    TASK_ACL_SHOW_0_6,
+    TASK_ACL_LIST_0_7,
+    TASK_ACL_SUSPENDED_LIST_0_2,
     // Contexts slice
     TASK_CONTEXTS_LIST_1_0,
     TASK_CONTEXTS_CREATE_1_0,
@@ -5545,12 +5789,14 @@ pub const ALL_URIS: &[&str] = &[
     TASK_CONTEXTS_UPDATE_1_0,
     TASK_CONTEXTS_UPDATE_DID_1_2,
     TASK_CONTEXTS_SECRETS_1_0,
+    TASK_CONTEXTS_SECRETS_2_0,
     TASK_CONTEXTS_PREVIEW_DELETE_2_0,
     TASK_CONTEXTS_DELETE_1_2,
     // Method-neutral DIDs (spec/vta/dids/*)
     TASK_VTA_DIDS_LIST_0_1,
     TASK_VTA_DIDS_GET_0_1,
     TASK_VTA_DIDS_GET_0_2,
+    TASK_VTA_DIDS_GET_0_3,
     TASK_VTA_DIDS_CREATE_1_2,
     TASK_VTA_DIDS_CREATE_1_3,
     TASK_VTA_DIDS_KEYS_LIST_1_1,
@@ -5576,9 +5822,16 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_KEYS_RETIRE_1_3,
     TASK_VTA_DIDS_KEYS_REVOKE_1_3,
     TASK_VTA_DIDS_UPGRADE_1_3,
+    TASK_VTA_DIDS_CREATE_1_5,
+    TASK_VTA_DIDS_POSTURE_SET_1_0,
+    TASK_VTA_DIDS_UPGRADE_1_5,
+    TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+    TASK_VTA_DIDS_KEYS_REVOKE_1_5,
+    TASK_VTA_DIDS_POSTURE_SET_1_1,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     TASK_VTA_DIDS_RESOLVE_0_2,
+    TASK_VTA_DIDS_RESOLVE_0_3,
     // Keys slice
     TASK_KEYS_LIST_0_2,
     TASK_KEYS_CREATE_0_1,
@@ -5623,6 +5876,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_SIGN_DOCUMENT_0_3,
     TASK_KEYS_SIGN_DOCUMENT_0_4,
     TASK_KEYS_SIGN_DOCUMENT_0_5,
+    TASK_KEYS_SIGN_DOCUMENT_0_6,
     TASK_KEYS_LIST_0_5,
     TASK_KEYS_CREATE_0_4,
     TASK_KEYS_SHOW_0_4,
@@ -5664,6 +5918,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VAULT_RELEASE_0_2,
     TASK_VAULT_PROXY_LOGIN_0_2,
     TASK_VAULT_SIGN_TRUST_TASK_0_2,
+    TASK_VAULT_SIGN_TRUST_TASK_0_4,
     // DID-management slice (canonical spec/did-management/*)
     TASK_DID_MANAGEMENT_DID_REGISTER_0_1,
     TASK_DID_MANAGEMENT_DID_DELETE_0_1,
@@ -5718,6 +5973,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_WEBVH_DIDS_UPDATE_1_1,
     TASK_WEBVH_DIDS_UPDATE_1_4,
     TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+    TASK_WEBVH_DIDS_UPDATE_1_5,
+    TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
     TASK_VTA_WEBS_DIDS_CREATE_0_1,
     TASK_VTA_WEBS_DIDS_CREATE_0_2,
     TASK_VTA_WEBS_DIDS_GET_0_1,
@@ -5781,6 +6038,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_CONSENT_REQUEST_1_0,
     TASK_CONSENT_DECISION_1_0,
     TASK_TASK_CONSENT_DECISION_0_2,
+    TASK_TASK_CONSENT_DECISION_0_3,
     TASK_CONSENT_REVOKE_1_0,
     TASK_CONSENT_LIST_1_1,
     TASK_CONSENT_APPROVER_SET_1_0,
@@ -5864,6 +6122,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ROOMS_OWNER_GROUP_REMOVE_0_5,
     TASK_ROOMS_OWNER_REVOKE_0_1,
     TASK_ROOMS_OWNER_REVOKE_0_2,
+    TASK_ROOMS_OWNER_RETIRE_0_1,
     TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
     TASK_ROOMS_OWNER_GROUP_RENEW_0_3,
     TASK_VTA_MEMORY_DELETE_0_1,
@@ -6171,6 +6430,7 @@ pub const REST_ROUTED_URIS: &[&str] = &[
     TASK_AUTH_CHALLENGE_0_1,
     TASK_AUTH_AUTHENTICATE_0_3,
     TASK_AUTH_AUTHENTICATE_0_4,
+    TASK_AUTH_AUTHENTICATE_0_5,
     TASK_AUTH_REFRESH_0_2,
     TASK_AUTH_PASSKEY_LOGIN_START_0_2,
     TASK_AUTH_PASSKEY_LOGIN_FINISH_0_2,

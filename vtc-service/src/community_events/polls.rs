@@ -20,9 +20,10 @@
 //! `voters` setting treat both alike. Once the member answers themselves, the agent's answers are
 //! refused for good (VTI-EVT-276).
 
+use crate::clock;
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vti_common::error::AppError;
@@ -84,18 +85,21 @@ pub struct Poll {
     /// Fixed for the poll's life (VTI-EVT-271).
     pub voters: Voters,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closes_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub closes_at: Option<SystemTime>,
     pub closed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen_slot_id: Option<String>,
     /// The draft made from it on closing (VTI-EVT-272).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// The DID of the party who opened it: its creator sees it and may close it.
     pub created_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closed_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub closed_at: Option<SystemTime>,
     /// The counts, kept once the answers were deleted (VTI-EVT-273): `slotId → [yes, ifNeedBe,
     /// no]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,13 +126,13 @@ impl Poll {
 
     /// Takes answers: not closed, and not past `closesAt`.
     #[must_use]
-    pub fn takes_answers(&self, now: DateTime<Utc>) -> bool {
+    pub fn takes_answers(&self, now: SystemTime) -> bool {
         !self.closed && self.closes_at.is_none_or(|t| now < t)
     }
 
     /// `EventPoll` as the wire states it.
     #[must_use]
-    pub fn wire(&self, now: DateTime<Utc>) -> Value {
+    pub fn wire(&self, now: SystemTime) -> Value {
         let mut o = Map::new();
         o.insert("pollId".into(), json!(self.poll_id));
         o.insert("calendarId".into(), json!(self.calendar_id));
@@ -199,7 +203,8 @@ pub struct PollAnswers {
     pub poll_id: String,
     pub entry_id: String,
     pub answers: BTreeMap<String, String>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
     /// Who gave them (VTI-EVT-275). Answers held before agents could answer were the member's.
     #[serde(default)]
     pub answered_by: AnsweredBy,
@@ -224,8 +229,8 @@ pub fn may_replace(held: Option<&PollAnswers>, by: AnsweredBy) -> Replace {
     }
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 fn poll_key(id: &str) -> String {
@@ -328,7 +333,7 @@ pub fn tallies(poll: &Poll, answers: &[PollAnswers], with_voters: bool) -> Vec<V
 /// A store failure.
 pub async fn sweep_answers(state: &AppState, retention_days: u32) -> Result<usize, AppError> {
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut cleared = 0;
     for poll in all(ks).await? {
         if poll.kept_counts.is_some() {
@@ -340,7 +345,7 @@ pub async fn sweep_answers(state: &AppState, retention_days: u32) -> Result<usiz
             (None, Some(t)) if t <= now => t,
             _ => continue,
         };
-        if closed_at + Duration::days(i64::from(retention_days)) > now {
+        if closed_at + clock::days(i64::from(retention_days)) > now {
             continue;
         }
         let _guard = super::WRITE_LOCK.lock().await;
@@ -386,7 +391,7 @@ mod tests {
             closed: false,
             chosen_slot_id: None,
             event_id: None,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by: "did:example:mary".into(),
             closed_at: None,
             kept_counts: None,
@@ -403,7 +408,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            updated_at: Utc::now(),
+            updated_at: SystemTime::now(),
             answered_by: AnsweredBy::Member,
         }
     }
@@ -478,9 +483,9 @@ mod tests {
     #[test]
     fn a_poll_past_closes_at_takes_no_answers() {
         let mut p = poll(Voters::Visible);
-        let now = Utc::now();
+        let now = SystemTime::now();
         assert!(p.takes_answers(now));
-        p.closes_at = Some(now - Duration::minutes(1));
+        p.closes_at = Some(now - clock::minutes(1));
         assert!(!p.takes_answers(now));
         assert_eq!(p.wire(now)["state"], "closed");
     }

@@ -23,9 +23,9 @@
 //! times, creator or audience (VTI-NTF-003). It states no period and is never relayed: a poll's
 //! answers come only from the community's own members (VTI-NTF-075).
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_sdk::notifications::{KIND_SCHEDULING_POLL, SCHEDULING_POLL_OPEN_WITH};
 use vta_sdk::trust_tasks::TASK_NOTIFICATIONS_NOTIFY_0_1;
 use vti_common::error::AppError;
@@ -113,7 +113,7 @@ pub fn payload(community: &str, n: &PollNotice) -> Value {
 #[must_use]
 pub fn reconcile(
     poll: &Poll,
-    now: DateTime<Utc>,
+    now: SystemTime,
     notices: Vec<PollNotice>,
     admitted: &[(String, String)],
 ) -> Vec<PollNotice> {
@@ -163,7 +163,7 @@ pub fn reconcile(
 ///
 /// # Errors
 /// A store failure.
-pub async fn settle(state: &AppState, now: DateTime<Utc>) -> Result<(), AppError> {
+pub async fn settle(state: &AppState, now: SystemTime) -> Result<(), AppError> {
     let Some(community) = crate::notifications::own_did(state).await else {
         return Ok(());
     };
@@ -255,8 +255,8 @@ pub async fn settle(state: &AppState, now: DateTime<Utc>) -> Result<(), AppError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock;
     use crate::community_events::polls::Voters;
-    use chrono::Duration;
 
     fn poll() -> Poll {
         Poll {
@@ -272,7 +272,7 @@ mod tests {
             closed: false,
             chosen_slot_id: None,
             event_id: None,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by: "did:example:mary".into(),
             closed_at: None,
             kept_counts: None,
@@ -326,7 +326,7 @@ mod tests {
     /// leaves the audience is withdrawn; closing withdraws everyone.
     #[test]
     fn vti_evt_274_told_while_open_withdrawn_on_close_or_leaving() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let p = poll();
         let first = reconcile(&p, now, Vec::new(), &admitted(&["dir_a", "dir_b"]));
         assert_eq!(first.len(), 2);
@@ -349,7 +349,7 @@ mod tests {
 
         // The poll passes `closesAt`: everyone is withdrawn, nobody new is told.
         let mut closed = p.clone();
-        closed.closes_at = Some(now - Duration::minutes(1));
+        closed.closes_at = Some(now - clock::minutes(1));
         let after = reconcile(&closed, now, sent, &admitted(&["dir_a", "dir_b", "dir_c"]));
         assert_eq!(after.len(), 2);
         assert!(after.iter().all(|n| n.withdrawn && n.revision == 2));

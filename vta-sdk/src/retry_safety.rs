@@ -102,6 +102,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // (challenge spent) or leaves a spare expiring session.
     (trust_tasks::TASK_AUTH_AUTHENTICATE_0_3, RetrySafe),
     (trust_tasks::TASK_AUTH_AUTHENTICATE_0_4, RetrySafe),
+    (trust_tasks::TASK_AUTH_AUTHENTICATE_0_5, RetrySafe),
     // Refresh-token *rotation*: the old token is consumed as the new one is
     // issued, so a lost reply leaves the caller holding a spent token and no
     // replacement — locked out until re-auth. The one auth task that genuinely
@@ -111,6 +112,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // `revokedCount: 0`, which the spec makes a success.
     (trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2, RetrySafe),
     (trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3, RetrySafe),
+    (trust_tasks::TASK_AUTH_REVOKE_SESSION_0_4, RetrySafe),
     (trust_tasks::TASK_AUTH_WHOAMI_0_1, ReadOnly),
     (trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_AUTH_PASSKEY_LOGIN_START_0_2, RetrySafe),
@@ -120,6 +122,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // No looser for being answerable with `recorded`: a bound approval is
     // still a one-shot, and a lost reply still spends it.
     (trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7, Keyed),
+    // 0.7 signed for `authentication` (VTI-KEY-089): the same one-shot.
+    (trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8, Keyed),
     // ── Device ──────────────────────────────────────────────────────────
     // Registration is keyed by a caller-supplied device identity, so a repeat
     // lands on the same record — but it also mints device credentials, and
@@ -141,10 +145,22 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_ACL_UPDATE_0_3, RetrySafe),
     (trust_tasks::TASK_ACL_CHANGE_ROLE_0_3, RetrySafe),
     (trust_tasks::TASK_ACL_REVOKE_0_3, RetrySafe),
+    // A repeat finds no entry (`subjectNotPresent`) and moves or suspends no
+    // dependant again (the spec's retry class `harmless`).
+    (trust_tasks::TASK_ACL_REVOKE_0_4, RetrySafe),
+    (trust_tasks::TASK_ACL_SHOW_0_5, ReadOnly),
+    (trust_tasks::TASK_ACL_SUSPENDED_LIST_0_1, ReadOnly),
+    // A repeat finds no suspended dependant (`notFound`) and changes nothing.
+    (trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1, RetrySafe),
     // Swap deletes the current subject's entry as it creates the new one. A lost
     // reply strands the caller: old entry gone, new one unknown to them. This is
     // remediation-plan F6 seen from the wire.
     (trust_tasks::TASK_ACL_SWAP_KEY_0_1, Keyed),
+    // AclEntry 0.6 versions of the above, with the same retry behaviour.
+    (trust_tasks::TASK_ACL_REVOKE_0_5, RetrySafe),
+    (trust_tasks::TASK_ACL_SHOW_0_6, ReadOnly),
+    (trust_tasks::TASK_ACL_LIST_0_7, ReadOnly),
+    (trust_tasks::TASK_ACL_SUSPENDED_LIST_0_2, ReadOnly),
     // ── Contexts ────────────────────────────────────────────────────────
     (trust_tasks::TASK_CONTEXTS_LIST_1_0, ReadOnly),
     // Allocates an immutable BIP-32 base path. A second create is a second
@@ -263,6 +279,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6, ReadOnly),
     (trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1, ReadOnly),
     (
         trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1,
@@ -283,6 +300,11 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // response body is stored — the same protection, reached by the
     // classification actually being true rather than by a stronger one.
     (trust_tasks::TASK_CONTEXTS_SECRETS_1_0, ReadOnly),
+    // 2.0: the keys sealed v3 to the request's `sealingKey`. A retry resends
+    // the same document, so the same key; the VTA evaluates a duplicate anew
+    // (entitlement and the DID's current keys) and keeps no response. Its one
+    // durable effect, the holder-of-record row, converges.
+    (trust_tasks::TASK_CONTEXTS_SECRETS_2_0, RetrySafe),
     // ── Audit ───────────────────────────────────────────────────────────
     (trust_tasks::TASK_AUDIT_LIST_0_2, ReadOnly),
     (trust_tasks::TASK_AUDIT_VERIFY_0_1, ReadOnly),
@@ -315,6 +337,11 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VAULT_RELEASE_0_2, ReadOnly),
     (trust_tasks::TASK_VAULT_PROXY_LOGIN_0_2, ReadOnly),
     (trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_2, ReadOnly),
+    // `Keyed`, not `ReadOnly`: on 0.4 a signature can spend a single-use user
+    // verification (item 7a). A repeat after a lost reply would be refused as
+    // `userVerificationSpent`, and the signature the first attempt made would
+    // be lost; dedup on the idempotency key replays it instead.
+    (trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_4, Keyed),
     // ── did-management (remote DID-hosting control plane) ───────────────
     // Register/publish create a hosted record and a log entry respectively.
     (trust_tasks::TASK_DID_MANAGEMENT_DID_REGISTER_0_1, Keyed),
@@ -417,6 +444,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_GET_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_GET_0_2, ReadOnly),
+    (trust_tasks::TASK_VTA_DIDS_GET_0_3, ReadOnly),
     // A preview (no `previewId`) writes only a plan, and a repeat supersedes it
     // — the sweep destroys the first plan's keys. An apply spends its plan, so a
     // repeat cannot create a second identity: it is refused `previewStale`. But
@@ -468,6 +496,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5, Keyed),
     // As keys/retire: a preview writes only a plan, and an apply spends it, so
     // a repeat cannot revoke twice — it resumes the same entry or is refused
     // `previewStale` (a key already revoked is `keyNotFound`). Keyed, so a
@@ -475,13 +504,19 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_CREATE_1_5, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),
     // Fetches public DID material and changes nothing the VTA keeps.
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2, ReadOnly),
+    (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_3, ReadOnly),
     // The finding that opened all of this. Production callers use
     // `WebvhPathMode::AutoAssign`, so a retried create is assigned a *different*
     // path: the first DID stays published in the log with no local reference.
@@ -497,6 +532,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1, Keyed),
     (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4, Keyed),
     (trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0, Keyed),
+    (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5, Keyed),
+    (trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1, Keyed),
     // ── did:webs DIDs ───────────────────────────────────────────────────
     // Every create incepts a new AID: a retried one is a second DID.
     (trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_1, Keyed),
@@ -603,6 +640,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_CONSENT_REQUEST_1_0, RetrySafe),
     (trust_tasks::TASK_CONSENT_DECISION_1_0, RetrySafe),
     (trust_tasks::TASK_TASK_CONSENT_DECISION_0_2, RetrySafe),
+    // 0.2 signed for `authentication` (VTI-KEY-089): the same decision.
+    (trust_tasks::TASK_TASK_CONSENT_DECISION_0_3, RetrySafe),
     (trust_tasks::TASK_CONSENT_REVOKE_1_0, RetrySafe),
     (trust_tasks::TASK_CONSENT_LIST_1_1, ReadOnly),
     (trust_tasks::TASK_CONSENT_APPROVER_SET_1_0, RetrySafe),
@@ -693,21 +732,26 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_MEMBER_ATTEST_0_2, Keyed),
     // A repeat finds no request in flight; keyed so it gets the original answer.
     (trust_tasks::TASK_VTA_PCS_VOTER_ACCEPT_0_1, Keyed),
-    // Each execution is a new cast, signed by a new one-time key: keyed so a
-    // retry is answered with the same document, which is what the client must
-    // resend to the ballot box (a second cast would be a second board entry).
-    (trust_tasks::TASK_VTA_PCS_VOTE_0_2, Keyed),
-    (trust_tasks::TASK_VTA_PCS_VOTE_0_3, Keyed),
-    (trust_tasks::TASK_VTA_PCS_VOTE_0_4, Keyed),
+    // Not `Keyed`, though each execution is a new cast under a new one-time key:
+    // answering a retry from a record means keeping the response, and with it the
+    // ballot, beside the caller. Nothing is lost by it. A client whose response was
+    // lost never held the first cast, so never sent it, and every cast under one
+    // ticket carries the same tag, of which the ballot box counts one ballot
+    // (VTI-VOT-031, VTI-VOT-041). What a repeat leaves is one more cast's hash in the
+    // voter's own record, which admits no cast. A client that holds a cast resends
+    // that document and never calls again for the same ballot.
+    (trust_tasks::TASK_VTA_PCS_VOTE_0_2, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_0_3, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_0_4, RetrySafe),
     // Keeping a receipt already kept stores nothing new.
     (trust_tasks::TASK_VTA_PCS_VOTER_RECEIPT_0_1, RetrySafe),
     // A read of what is kept: a repeat is the same answer.
     (trust_tasks::TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1, RetrySafe),
-    // As vote: a new encrypted cast under a new one-time key each time; keyed so a
-    // retry is answered with the same document.
-    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_3, Keyed),
-    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_4, Keyed),
-    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_5, Keyed),
+    // As vote: a new encrypted cast each time, and its response, kept, would tie the
+    // caller to the cast's tag.
+    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_3, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_4, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_5, RetrySafe),
     // The trustee role: the transport key and the dealing are fixed on first use and
     // derived again after, so a repeat is the same enrolment or dealing re-signed —
     // which the ballot box answers as the first. keys keeps a share that is a
@@ -1180,6 +1224,12 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // a re-delivery and could simply run again; the key costs nothing there.
     (trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_1, Keyed),
     (trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2, Keyed),
+    // `RetrySafe`: `rooms/owner/retire/0.1` defines its own repeat (*Repeats*, item 1). The
+    // VTA records the retirement before signing anything and answers a repeat from that
+    // record — the same `retiredAt`, list, head and deactivation, nothing signed again — so
+    // a second execution after a lost reply converges on the first, and a retirement cut off
+    // part way resumes from its record (VTI-VTA-021).
+    (trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1, RetrySafe),
     // `Keyed`, like add and remove. A second execution after a lost reply is not
     // refused — it renews again, advancing the room a second epoch the caller
     // asked for once, and every member's key holder then has two commits to

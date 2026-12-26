@@ -23,12 +23,13 @@
 //!   `Failed`. Permanent rejections (e.g. the capability is disabled at the
 //!   registry) fail immediately and loudly for both.
 
+use crate::clock;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -113,11 +114,13 @@ pub struct HookJob {
     /// (they share `created_at`, and a UUID tiebreak would be random).
     #[serde(default)]
     pub order: u32,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    pub next_attempt_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub next_attempt_at: SystemTime,
     pub state: HookJobState,
 }
 
@@ -128,7 +131,7 @@ impl HookJob {
         subject_did: String,
         resource: String,
         reason: Option<String>,
-        created_at: DateTime<Utc>,
+        created_at: SystemTime,
     ) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -178,7 +181,7 @@ fn jobs_for_event_unordered(
     };
     let seq = format!(
         "{}:{}",
-        chrono::DateTime::<chrono::Utc>::from(envelope.timestamp).to_rfc3339(),
+        clock::rfc3339_offset(envelope.timestamp),
         envelope.event_id
     );
     let at = envelope.timestamp;
@@ -189,7 +192,7 @@ fn jobs_for_event_unordered(
             subject.clone(),
             resource.clone(),
             reason,
-            chrono::DateTime::<chrono::Utc>::from(at),
+            at,
         )
     };
 
@@ -248,7 +251,7 @@ const CURSOR_KEY: &[u8] = b"hooks_cursor";
 fn job_key(job: &HookJob) -> String {
     format!(
         "{}:{:03}:{}",
-        job.created_at.to_rfc3339(),
+        clock::rfc3339_offset(job.created_at),
         job.order,
         job.id
     )
@@ -261,7 +264,7 @@ pub async fn enqueue_grants(
     ks: &KeyspaceHandle,
     seq: &str,
     grants: &[(String, String)],
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<(), AppError> {
     for (i, (did, resource)) in grants.iter().enumerate() {
         let mut job = HookJob::new(
@@ -299,21 +302,19 @@ pub async fn list_jobs(ks: &KeyspaceHandle) -> Result<Vec<HookJob>, AppError> {
     Ok(out)
 }
 
-pub async fn get_cursor(ks: &KeyspaceHandle) -> Result<Option<DateTime<Utc>>, AppError> {
+pub async fn get_cursor(ks: &KeyspaceHandle) -> Result<Option<SystemTime>, AppError> {
     let Some(bytes) = ks.get_raw(CURSOR_KEY.to_vec()).await? else {
         return Ok(None);
     };
     let s = std::str::from_utf8(&bytes)
         .map_err(|e| AppError::Internal(format!("hooks_cursor not utf-8: {e}")))?;
-    Ok(Some(
-        DateTime::parse_from_rfc3339(s)
-            .map_err(|e| AppError::Internal(format!("hooks_cursor not rfc3339: {e}")))?
-            .with_timezone(&Utc),
-    ))
+    Ok(Some(affinidi_time::parse_rfc3339(s).map_err(|e| {
+        AppError::Internal(format!("hooks_cursor not rfc3339: {e}"))
+    })?))
 }
 
-pub async fn set_cursor(ks: &KeyspaceHandle, ts: DateTime<Utc>) -> Result<(), AppError> {
-    ks.insert_raw(CURSOR_KEY.to_vec(), ts.to_rfc3339().into_bytes())
+pub async fn set_cursor(ks: &KeyspaceHandle, ts: SystemTime) -> Result<(), AppError> {
+    ks.insert_raw(CURSOR_KEY.to_vec(), clock::rfc3339_offset(ts).into_bytes())
         .await
 }
 
@@ -471,7 +472,7 @@ impl HookRelay {
         let pairs = match cursor {
             Some(c) => {
                 self.audit_ks
-                    .range_from_raw(format!("{}:", c.to_rfc3339()).into_bytes())
+                    .range_from_raw(format!("{}:", clock::rfc3339_offset(c)).into_bytes())
                     .await?
             }
             None => self.audit_ks.prefix_iter_raw(Vec::new()).await?,
@@ -481,9 +482,7 @@ impl HookRelay {
             let Ok(envelope) = serde_json::from_slice::<AuditEnvelope>(&v) else {
                 continue;
             };
-            if cursor
-                .is_some_and(|c| chrono::DateTime::<chrono::Utc>::from(envelope.timestamp) <= c)
-            {
+            if cursor.is_some_and(|c| envelope.timestamp <= c) {
                 continue;
             }
             for job in jobs_for_event(&self.config, &envelope) {
@@ -495,9 +494,8 @@ impl HookRelay {
                 );
                 store_job(&self.queue_ks, &job).await?;
             }
-            if newest.is_none_or(|n| chrono::DateTime::<chrono::Utc>::from(envelope.timestamp) > n)
-            {
-                newest = Some(chrono::DateTime::<chrono::Utc>::from(envelope.timestamp));
+            if newest.is_none_or(|n| envelope.timestamp > n) {
+                newest = Some(envelope.timestamp);
             }
         }
         if let Some(ts) = newest
@@ -510,7 +508,7 @@ impl HookRelay {
 
     /// Dispatch every due `Pending` job, in queue order.
     async fn dispatch_due(&self) -> Result<(), AppError> {
-        let now = Utc::now();
+        let now = SystemTime::now();
         for mut job in list_jobs(&self.queue_ks).await? {
             if job.state != HookJobState::Pending || job.next_attempt_at > now {
                 continue;
@@ -587,11 +585,11 @@ fn detail_suffix(message: &Option<String>) -> String {
         .unwrap_or_default()
 }
 
-fn backoff(attempts: u32) -> chrono::Duration {
+fn backoff(attempts: u32) -> Duration {
     let secs = BACKOFF_BASE_SECONDS
         .saturating_mul(2u64.saturating_pow(attempts.min(16)))
         .min(BACKOFF_CAP_SECONDS);
-    chrono::Duration::seconds(secs as i64)
+    clock::seconds(secs as i64)
 }
 
 pub mod reply;

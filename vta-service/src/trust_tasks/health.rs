@@ -173,8 +173,7 @@ pub(super) async fn handle_restore_status(
     // `restore` is present exactly when `restored` is true (consumer rule 3):
     // both are derived from the one read above.
     if let Some(p) = provenance {
-        let rfc3339 =
-            |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let rfc3339 = crate::clock::rfc3339_secs;
         // `stagedBy` must be a DID. A restore committed by the offline operator
         // before staging recorded the VTA's DID for it held the operator's
         // `cli:` sentinel instead; that operator acts as the VTA, so report the
@@ -191,8 +190,8 @@ pub(super) async fn handle_restore_status(
                 .unwrap_or(p.staged_by)
         };
         let mut record = serde_json::json!({
-            "appliedAt": rfc3339(p.applied_at.into()),
-            "stagedAt": rfc3339(p.staged_at.into()),
+            "appliedAt": rfc3339(p.applied_at),
+            "stagedAt": rfc3339(p.staged_at),
             "stagedBy": staged_by,
             "targetEnvironment": p.target_environment.to_string(),
         });
@@ -232,7 +231,7 @@ mod tests {
         let mut doc = json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": type_uri,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         });
         if let Some(vta_did) = state.config.read().await.vta_did.clone() {
@@ -261,7 +260,7 @@ mod tests {
             "type": type_uri,
             "issuer": did,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         }))
         .unwrap();
@@ -402,7 +401,7 @@ mod tests {
             "type": vta_sdk::trust_tasks::TASK_VTA_RESTORE_STATUS_0_1,
             "issuer": did,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         }))
         .unwrap();
@@ -422,8 +421,8 @@ mod tests {
         let (state, _dir) = build_signing_test_app_state().await;
         let provenance = vta_backup::restore::RestoreProvenance {
             restore_id: "restore-1".into(),
-            applied_at: chrono::Utc::now().into(),
-            staged_at: chrono::Utc::now().into(),
+            applied_at: crate::clock::now(),
+            staged_at: crate::clock::now(),
             staged_by: "did:key:z6MkStager".into(),
             source_did: Some("did:webvh:QmOld:vta-old.example.com".into()),
             source_environment: Some(
@@ -480,8 +479,8 @@ mod tests {
         let (state, _dir) = build_signing_test_app_state().await;
         let provenance = vta_backup::restore::RestoreProvenance {
             restore_id: "restore-cli".into(),
-            applied_at: chrono::Utc::now().into(),
-            staged_at: chrono::Utc::now().into(),
+            applied_at: crate::clock::now(),
+            staged_at: crate::clock::now(),
             staged_by: "cli:setup".into(),
             source_did: Some("did:webvh:QmOld:vta-old.example.com".into()),
             source_environment: None,

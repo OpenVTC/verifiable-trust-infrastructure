@@ -68,6 +68,36 @@ pub fn extension_uv_key<'a>(
         .map_err(|e| AppError::Validation(format!("device:uvKeyInvalid — {e}")))
 }
 
+/// Claim a `vtaPin` enrolment's salt before the enrolment is written: each
+/// PIN enrolment has a salt no other enrolment used, this device's earlier
+/// PINs included (`task-consent/decision/0.3` consumer item 7). Any other kind
+/// passes. A salt used before refuses the enrolment, naming the fix.
+///
+/// Also where an enrolment meets the device it is for: a `hardwareKey` or
+/// `prfSealedKey` that is the device's own transport key is refused
+/// ([`UvKeyEnrolment::validate_for_device`]).
+async fn claim_enrolment_salt(
+    acl_ks: &KeyspaceHandle,
+    did: &str,
+    enrolment: &UvKeyEnrolment,
+) -> Result<(), AppError> {
+    enrolment
+        .validate_for_device(did)
+        .map_err(|e| AppError::Validation(format!("device:uvKeyInvalid — {e}")))?;
+    let UvKeyMaterial::VtaPin { salt, .. } = &enrolment.key else {
+        return Ok(());
+    };
+    if uv_pin::claim_salt(acl_ks, did, salt, true).await? {
+        Ok(())
+    } else {
+        Err(AppError::Validation(
+            "device:uvKeyInvalid — this PIN salt has been used by an earlier enrolment; \
+             derive the PIN key with a fresh random salt of at least 16 bytes"
+                .into(),
+        ))
+    }
+}
+
 /// Ceiling on a display name, mirroring the `device/register` schema's
 /// `maxLength: 128`. The `ext` slot is untyped, so a bound the schema would have
 /// enforced has to be enforced here — a heartbeat must not become a way to store
@@ -137,8 +167,11 @@ pub async fn register_device(
     channel: &str,
 ) -> Result<Value, AppError> {
     let did = auth.did.clone();
+    if let Some(enrolment) = &uv_key {
+        claim_enrolment_salt(acl_ks, &did, enrolment).await?;
+    }
 
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let binding = DeviceBinding {
         device_id: format!("dev-{}", Uuid::new_v4()),
         display_name,
@@ -244,7 +277,7 @@ pub async fn heartbeat_device(
         platform,
         ext,
         None,
-        chrono::Utc::now().timestamp(),
+        crate::clock::now_secs(),
     )
     .await
     .map_err(AppError::from)
@@ -385,7 +418,7 @@ pub async fn heartbeat_device_with_remote(
         .ok_or_else(not_registered)?;
     let binding = read.device.as_ref().ok_or_else(not_registered)?;
 
-    let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+    let now_rfc3339 = vta_sdk::tt_time::now_rfc3339_offset();
     let renamed = extension_display_name(ext).filter(|renamed| *renamed != binding.display_name);
     if let Some(renamed) = &renamed {
         info!(
@@ -408,6 +441,11 @@ pub async fn heartbeat_device_with_remote(
                 ))
                 .into());
             }
+            // Structural, before the change is authorized: a replacement that
+            // could never be enrolled counts no wrong PIN and resets no count.
+            enrolment
+                .validate_for_device(&did)
+                .map_err(|e| AppError::Validation(format!("device:uvKeyInvalid — {e}")))?;
             if let Some(current) = binding.uv_key.as_ref() {
                 if matches!(current.enrolment.key, UvKeyMaterial::VtaPin { .. }) {
                     authorize_pin_change(
@@ -447,6 +485,9 @@ pub async fn heartbeat_device_with_remote(
                     .await?;
                 }
             }
+            // After the change is authorized, so a refused change claims no
+            // salt.
+            claim_enrolment_salt(acl_ks, &did, &enrolment).await?;
             let replaced = binding.uv_key.is_some();
             let key = UvKey {
                 enrolment,
@@ -540,16 +581,19 @@ pub(crate) struct HeartbeatChanges {
 
 /// How old a binding's stored `lastSeenAt` may get before a heartbeat that
 /// changes nothing else writes a new one.
-pub(crate) const LAST_SEEN_WRITE_INTERVAL: chrono::Duration = chrono::Duration::seconds(60);
+pub(crate) const LAST_SEEN_WRITE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Whether `stored` is less than [`LAST_SEEN_WRITE_INTERVAL`] before `now`
 /// (both RFC 3339). Unreadable, absent or future values are not recent.
 fn last_seen_is_recent(stored: Option<&str>, now: &str) -> bool {
-    let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
-    match (stored.and_then(parse), parse(now)) {
+    match (
+        stored.and_then(crate::clock::parse),
+        crate::clock::parse(now),
+    ) {
         (Some(stored), Some(now)) => {
-            let age = now.signed_duration_since(stored);
-            age >= chrono::Duration::zero() && age < LAST_SEEN_WRITE_INTERVAL
+            // A stored time after `now` is an error, not recent.
+            now.duration_since(stored)
+                .is_ok_and(|age| age < LAST_SEEN_WRITE_INTERVAL)
         }
         _ => false,
     }
@@ -676,7 +720,7 @@ async fn authorize_uv_key_change(
         )),
         Some(decision) => {
             let expected = uv_key_change_digest_bytes(did, sent)?;
-            let at = chrono::DateTime::from_timestamp(now, 0).unwrap_or_else(chrono::Utc::now);
+            let at = crate::clock::from_unix_secs(now).unwrap_or_else(crate::clock::now);
             match super::vault::oob_sign_in::verify_uv_key_change_decision(
                 did, current, decision, &expected, vta_did, at,
             )
@@ -795,6 +839,12 @@ async fn authorize_pin_change(
                 PinRefusal::NotAPin => HeartbeatError::App(AppError::Internal(
                     "the stored PIN verifier is unreadable".into(),
                 )),
+                PinRefusal::SaltReused => refuse(
+                    "device:uvKeyChangeProofInvalid",
+                    "this PIN's salt is not registered to this device (another enrolment holds it, or it was never claimed), so it is no longer \
+                     accepted; an administrator re-provisions the device",
+                    json!({ "code": "device:uvKeyChangeProofInvalid" }),
+                ),
                 PinRefusal::App(e) => HeartbeatError::App(e),
             })
         }
@@ -842,7 +892,7 @@ pub fn uv_approver_eligible(
     approver_set_members: &std::collections::HashSet<String>,
     now_unix: u64,
 ) -> bool {
-    if candidate.did == device.did || candidate.is_expired(now_unix) {
+    if candidate.did == device.did || !candidate.confers_authority(now_unix) {
         return false;
     }
     let designated = device.step_up_approver.as_deref() == Some(candidate.did.as_str())
@@ -1015,23 +1065,19 @@ pub async fn list_devices(
                 continue;
             }
         }
-        if let Some(since) = payload
-            .last_seen_since
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
-        {
+        if let Some(since) = payload.last_seen_since.as_ref().map(|t| t.system_time()) {
             let seen = b
                 .last_seen_at
                 .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.with_timezone(&chrono::Utc) >= since)
+                .and_then(crate::clock::parse)
+                .map(|t| t >= since)
                 .unwrap_or(false);
             if !seen {
                 continue;
             }
         }
         let pin = match b.uv_key.as_ref() {
-            Some(key) => pin_status(acl_ks, &entry.did, key, chrono::Utc::now().timestamp()).await,
+            Some(key) => pin_status(acl_ks, &entry.did, key, crate::clock::now_secs()).await,
             None => None,
         };
         devices.push((b.device_id.clone(), to_wire_binding_with(entry, pin)));
@@ -1211,7 +1257,7 @@ pub async fn disable_device(
 
     let found = find_manageable_device(acl_ks, auth, device_id, "device/disable").await?;
     let did = found.did;
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
 
     // Sets `disabledAt` on the entry as it stands when the write lands, after
     // checking again that it is this device and that the caller may manage it.
@@ -1268,7 +1314,7 @@ pub async fn wipe_device(
 
     let found = find_manageable_device(acl_ks, auth, device_id, "device/wipe").await?;
     let did = found.did;
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
 
     // Marks the binding on the entry as it stands when the write lands, after
     // checking again that it is this device and that the caller may manage it.
@@ -2309,7 +2355,7 @@ mod tests {
     ) -> HeartbeatChanges {
         HeartbeatChanges {
             device_id: device_id_of(acl_ks, did).await,
-            last_seen_at: chrono::Utc::now().to_rfc3339(),
+            last_seen_at: vta_sdk::tt_time::now_rfc3339_offset(),
             platform: platform.map(str::to_string),
             display_name: name.map(str::to_string),
             uv_key: None,
@@ -2378,7 +2424,7 @@ mod tests {
                     let mut other = get_acl_entry(&acl_ks, did).await.unwrap().unwrap();
                     let b = other.device.as_mut().unwrap();
                     b.platform = Some("iOS 21".into());
-                    b.disabled_at = Some(chrono::Utc::now().to_rfc3339());
+                    b.disabled_at = Some(vta_sdk::tt_time::now_rfc3339_offset());
                     store_acl_entry(&acl_ks, &other).await.unwrap();
                 });
             }
@@ -2517,7 +2563,8 @@ mod tests {
 
         // A stale lastSeenAt is refreshed even with nothing else to change.
         let mut entry = get_acl_entry(&acl_ks, did).await.unwrap().unwrap();
-        let stale = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        let stale =
+            crate::clock::rfc3339_offset(crate::clock::now() - std::time::Duration::from_secs(120));
         entry.device.as_mut().unwrap().last_seen_at = Some(stale.clone());
         store_acl_entry(&acl_ks, &entry).await.unwrap();
         heartbeat_device(&acl_ks, &audit, &device_auth(did), None, None)

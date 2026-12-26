@@ -49,7 +49,7 @@ vtc setup --setup-key-out /srv/vtc/setup-key.json --context default
   create the vtc context and grant admin access to the setup DID:
 
     pnm contexts create --id default --name "VTC" \
-      --admin-did did:key:z6Mk… --admin-expires 1h --admin-handoff
+      --admin-did did:key:z6Mk… --admin-claim-by 1h
 
   Then finalise with:
     vtc setup --from <your-setup.toml>   (with setup_key_file = "/srv/vtc/setup-key.json")
@@ -58,16 +58,18 @@ vtc setup --setup-key-out /srv/vtc/setup-key.json --context default
 ## Phase 1½ — grant at the VTA
 
 Run the printed command on a host with `pnm` authenticated to the VTA (or
-`pnm acl create --did <setup-did> --role admin --contexts <ctx> --expires 1h --handoff`
-if the context already exists). The `--admin-expires 1h` grant is a one-time
-hand-off (VTI-ACL-054): in phase 2 the setup DID rolls over, once, to a
-long-term admin DID the VTA mints, bounded by your own authority. Without
-`--admin-handoff` the VTA refuses that rollover, and phase 2 fails with
-`provision-integration call failed: forbidden: … carries no one-time hand-off`.
-The marker can only be set when the entry is created, so the error prints the
-re-grant — `pnm acl delete <setup-did>`, then the `pnm acl create … --handoff`
-above — after which you rerun phase 2 unchanged. See
-[the hand-off](../02-vta/provision-integration.md#who-writes-the-long-term-row-the-one-time-hand-off).
+`pnm acl create --did <setup-did> --role admin --contexts <ctx> --claim-by 1h`
+if the context already exists). The `--admin-claim-by 1h` grant is a bootstrap
+entry (VTI-CLT-014): no expiry, but a one-hour claim deadline (`claimBy`). In
+phase 2 the VTA rotates the setup DID's entry onto a long-term admin DID it
+mints (a claim rotation), which clears `claimBy` and keeps the entry's scope
+and absent expiry, so the long-term admin is standing. A setup DID granted
+with a plain `--admin-expires` / `--expires` has no `claimBy`, and the VTA
+refuses the rotation with a hint to re-grant with `--claim-by 1h`. `claimBy`
+can only be set when the entry is created, so re-grant — `pnm acl delete
+<setup-did>`, then the `pnm acl create … --claim-by 1h` above — and rerun
+phase 2 unchanged. See
+[the claim rotation](../02-vta/provision-integration.md#who-writes-the-long-term-row-the-claim-rotation).
 
 ## Phase 2 — provision
 
@@ -79,7 +81,7 @@ vtc setup --from /srv/vtc/vtc-setup.toml
 
 The full TOML schema is
 [`examples/vtc-setup.example.toml`](examples/vtc-setup.example.toml). A
-minimal Vault-backed file:
+minimal Vault-backed file (a level-2 community, so it names its mediator):
 
 ```toml
 config_path    = "/srv/vtc/config.toml"
@@ -87,6 +89,10 @@ base_url       = "https://vtc.example.com"
 vta_did        = "did:webvh:vta.example.com:abc"
 context        = "default"
 setup_key_file = "/srv/vtc/setup-key.json"
+
+[messaging]
+mediator_did = "did:webvh:mediator.example.com:abc"
+transports   = ["tsp", "didcomm"]
 
 [secrets]
 backend           = "vault"
@@ -109,10 +115,94 @@ overwritten — a re-run writes `admin-key.<timestamp>.json` beside it) and
 `admin_key_file` names that file. Move it to wherever the client that acts as
 the admin DID keeps its keys, then delete this copy.
 
+### Key assurance level
+
+A new community is set up at **key assurance level 2** unless the file says
+otherwise (VTI-KEY-070 onward). Its DID is minted from `vtc-key-roles`: the
+VTA keeps its `attestation` keys (Ed25519 and ML-DSA-44) and its `update` key,
+never exported, and the VTC holds only its `operational` key (Trust Task and
+DIDComm signatures) and its `messaging` key. Every credential, invitation and
+status list the community issues is signed by its VTA as the community, through
+`vta/dids/attest/0.1` (VTI-KEY-080, VTI-KEY-111). If the VTA cannot be reached,
+issuing fails; the VTC never signs one with a key of its own instead.
+
+`key_assurance_level = 1` in the file, or `vtc setup --from <file>
+--key-assurance 1`, opts out: the DID is minted from `vtc-host`, with one
+signing key held by the VTC, as before. The flag replaces the file's value.
+Only a new community chooses; an existing one keeps its level.
+
+Level 2 is refused, before anything is minted and with the setup key's grant
+unspent, when:
+
+| Refusal | Fix |
+|---|---|
+| no `[messaging]` table | name the mediator (the VTC reaches its VTA over it), or opt out |
+| the VTA's DID document shares neither `TSPTransport` nor `DIDCommMessaging` with the community's `transports` (a REST-only VTA, a DIDComm-only VTA beside `transports = ["tsp"]`, TSP in a build without the `tsp` feature) | advertise a transport the VTA does, or use a VTA that advertises TSP or DIDComm: the community's link to its VTA has no REST arm |
+| `identity_method = "webs"` with `key_assurance_level = 2` | a did:webs community is level 1 (its default); choose did:webvh for level 2 |
+| `did_method = "scid"` or `scid_also_known_as = true` | the VTA presents a key-role identity as did:webvh only, so far: omit them, or opt out |
+| the VTA does not serve `vta/dids/attest/0.1`, or cannot be asked | upgrade the VTA (`pnm vta tasks --check vta/dids/attest/0.1` says whether it does), or opt out |
+
+The last two checks are made against the VTA's DID document and, with the
+setup key, the VTA itself, before provisioning. The attest question goes over
+`provision_transport` if the file names one, otherwise first over the leg the
+community's link will use (TSP > DIDComm), then whatever else the VTA
+advertises. Each transport has 30 seconds to connect before the next is
+tried, and the VTA 60 seconds to answer. A headless
+setup never falls back to level 1 on its own: with nobody to ask, that would
+make a community nobody chose.
+
+**The community's entry at the VTA.** A level-2 community signs only through
+an entry holding its seal, a `sign-attestation` grant qualified by its own DID
+(Appendix C.2, VTI-ACL-111). Once the DID is minted and everything is saved
+locally (the minted keys exist nowhere else until then), setup writes that entry
+as the admin DID the setup DID handed off to (an administrator of `context`,
+which holds `sign-attestation` for the community's DID by its role): `initiator`
+in `context`, with `key-mint`, `credential-write`, `vault-write` and `room-open`
+for the community's rooms ([`community-rooms.md`](community-rooms.md)), the
+same entry those rooms need: an empty capability list would mean every power
+an `initiator` has, so this is the narrowest entry that also serves the rooms.
+The write has the same limits (30 seconds per transport to connect, 60 to
+answer) and uses the same transport order as the
+attest question.
+
+The grant lasts only while the entry of the administrator who wrote it does
+(VTI-ACL-112). **Before retiring the admin DID setup rolled over to, have
+another administrator of the context write the grant again** (`pnm acl update
+<vtc-did> --remove-attestation-grant <vtc-did>`, then `pnm acl update <vtc-did>
+--attestation-grant <vtc-did>`), or the community stops issuing.
+
+Phase 2 prints `key_assurance_level=2`, `attestation_grant=written`,
+`attestation_grant_writer=<admin-did>` and a one-line `attestation_grant_note=`
+saying the above. When the write fails or times out (an approval policy, a
+lost connection) setup still completes, and prints
+`attestation_grant=not_written`, a one-line `attestation_grant_error=…` and the
+command to run instead as an administrator of the context:
+
+```bash
+pnm acl create --did <vtc-did> --role initiator --contexts <context> \
+    --capabilities key-mint,credential-write,vault-write,room-open \
+    --attestation-grant <vtc-did> --label "community (rooms)"
+```
+
+A write that timed out may still have landed. Check with `pnm acl get
+<vtc-did>` first; if the entry exists, run `pnm acl update <vtc-did>
+--attestation-grant <vtc-did>` instead of the create. The error line says so.
+
+If the VTA delivers a level-1 community for a level-2 ask, phase 2 saves it,
+prints the summary (`key_assurance_level=1`), and exits with status 1 saying so
+(the same status as any other setup failure; read `key_assurance_level=` to
+tell them apart, which prints `unknown` when the bundle declares no level):
+the level is fixed when the DID is minted.
+
+A level-2 bundle also stores a **derivation root** generated for it from the
+operating system's random source. The at-rest storage key, the install-token
+signer, the audit key and the hidden-vetting and voting keys derive from it,
+never from the operational key (VTI-KEY-079, VTI-KEY-114).
+
 ### A did:webs community
 
 `identity_method = "webs"` makes the community's own DID a level-1 `did:webs`
-(alpha; VTI-KEY-001) instead of a `did:webvh`. The VTA publishes it at a
+(alpha; VTI-KEY-001; `key_assurance_level` defaults to 1 for it) instead of a `did:webvh`. The VTA publishes it at a
 did-hosting server, so `[webvh] server_id` is required — there is no
 serverless did:webs — and `path` may not be `.well-known`;
 `scid_also_known_as` does not apply. `did_method` still decides how the DIDs
@@ -166,7 +256,7 @@ keep it only if that DID is another of your own identifiers. See
 provisions over; the interactive wizard asks the same when the VTA advertises
 more than one. Omitted, the runner picks TSP > DIDComm > REST and moves on only
 when a transport fails to *connect*. Once the VTA has acted on the request a lost
-reply is final: the setup DID's one-time hand-off is spent, and the VTA holds an
+reply is final: the setup DID's entry has been rotated away, and the VTA holds an
 admin entry whose key was only in that reply. Re-grant the setup DID, delete that
 entry (`pnm acl list --context <context>` shows it), and force a transport the
 mediator delivers. The SDK reconnects once on a reply timeout to collect a reply

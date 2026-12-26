@@ -24,9 +24,9 @@ use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -158,7 +158,7 @@ impl Harness {
                 credential_schema: None,
                 kind: vtc_service::schemas::SchemaKind::Accepts,
                 description: None,
-                created_at: Utc::now(),
+                created_at: SystemTime::now(),
                 created_by_did: "did:key:zAdmin".into(),
             },
         )
@@ -181,7 +181,7 @@ impl Harness {
             description: None,
             vetting: None,
             hidden_vetting: Some(serde_json::to_value(&config).unwrap()),
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: "did:key:zAdmin".into(),
         };
         vtc_service::schemas::accepts::store_accepts(&self.tv.state.schemas_ks, &criterion)
@@ -214,7 +214,7 @@ impl Harness {
     /// task, because what is under test here is what happens *after* a grant exists.
     async fn grant_vetter(&self, did: &str) {
         let mut member = vtc_service::members::Member::fresh(did);
-        member.joined_at = Utc::now() - Duration::days(1);
+        member.joined_at = SystemTime::now() - vtc_service::clock::days(1);
         vtc_service::members::store_member(&self.tv.state.members_ks, &member)
             .await
             .unwrap();
@@ -226,7 +226,7 @@ impl Harness {
             claim: json!({ "role": "vetter" }),
             status_list_index: 0,
             credential_id: format!("urn:uuid:{}", Uuid::new_v4()),
-            created_at: Utc::now() - Duration::hours(1),
+            created_at: (SystemTime::now() - vtc_service::clock::hours(1)),
             revoked_at: None,
             valid_until: None,
             auto_granted: false,
@@ -265,15 +265,15 @@ impl Harness {
 
     async fn sign(&self, secret: &Secret, typ: &str, payload: Value) -> Value {
         let did = secret.id.split('#').next().unwrap().to_string();
-        let now = Utc::now();
-        let stamp = |t: chrono::DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now = SystemTime::now();
+        let stamp = |t: SystemTime| vtc_service::clock::secs(t);
         let mut doc = json!({
             "type": typ,
             "id": format!("urn:uuid:{}", Uuid::new_v4()),
             "issuer": did,
             "recipient": self.community,
             "issuedAt": stamp(now),
-            "expiresAt": stamp(now + Duration::hours(1)),
+            "expiresAt": stamp(now + vtc_service::clock::hours(1)),
             "payload": payload,
         });
         let proof = DataIntegrityProof::sign(&doc, secret, SignOptions::new())
@@ -371,7 +371,7 @@ async fn a_vetter_enrols_draws_and_an_applicant_gets_a_challenge() {
         record.reissues = vec![ReissueRecord {
             label: format!("vetter/{PERIOD}"),
             count: MAX_REISSUES_PER_LABEL,
-            last_at: Utc::now(),
+            last_at: vti_rooms::clock::now(),
         }];
         ks.insert(key, &record).await.unwrap();
     }
@@ -517,8 +517,8 @@ const EVENT_DRIP: usize = 20;
 fn summit(approved_by: Option<&str>) -> vtc_service::vetting::pcs::HiddenVettingEvent {
     vtc_service::vetting::pcs::HiddenVettingEvent {
         event_id: EVENT.into(),
-        start_date: Utc::now().date_naive(),
-        end_date: Utc::now().date_naive() + Duration::days(2),
+        start_date: vti_rooms::clock::Day::today(),
+        end_date: vti_rooms::clock::Day::today().saturating_add_days(2),
         grace_days: 14,
         group_floor: 3,
         tiers: vec![vtc_service::vetting::pcs::HiddenVettingTier {
@@ -532,8 +532,8 @@ fn summit(approved_by: Option<&str>) -> vtc_service::vetting::pcs::HiddenVetting
 /// The window a vetter asks for: the whole event.
 fn window() -> Value {
     json!({
-        "startDate": Utc::now().date_naive().to_string(),
-        "endDate": (Utc::now().date_naive() + Duration::days(2)).to_string(),
+        "startDate": vtc_service::clock::date(SystemTime::now()),
+        "endDate": vtc_service::clock::date(vtc_service::clock::shift_days(SystemTime::now(), 2)),
     })
 }
 
@@ -652,7 +652,10 @@ async fn an_approved_event_opens_its_label_at_the_tier_rate() {
             assert_eq!(body.pointer("/payload/dripPerTick").unwrap(), EVENT_DRIP);
             assert_eq!(
                 body.pointer("/payload/closesAfter").unwrap(),
-                &json!((Utc::now().date_naive() + Duration::days(16)).to_string()),
+                &json!(vtc_service::clock::date(vtc_service::clock::shift_days(
+                    SystemTime::now(),
+                    16
+                ))),
                 "the window plus this community's grace"
             );
         }
@@ -836,8 +839,8 @@ async fn an_event_request_refuses_with_the_codes_it_declares() {
                 "eventId": EVENT,
                 "tier": "desk",
                 "window": {
-                    "startDate": Utc::now().date_naive().to_string(),
-                    "endDate": (Utc::now().date_naive() + Duration::days(30)).to_string(),
+                    "startDate": vtc_service::clock::date(SystemTime::now()),
+                    "endDate": vtc_service::clock::date(vtc_service::clock::shift_days(SystemTime::now(), 30)),
                 },
             }),
         )
@@ -850,8 +853,8 @@ async fn an_event_request_refuses_with_the_codes_it_declares() {
     let mut config = h.publish().await;
     let past = vtc_service::vetting::pcs::HiddenVettingEvent {
         event_id: "last-years-summit".into(),
-        start_date: Utc::now().date_naive() - Duration::days(30),
-        end_date: Utc::now().date_naive() - Duration::days(28),
+        start_date: vti_rooms::clock::Day::today().saturating_sub_days(30),
+        end_date: vti_rooms::clock::Day::today().saturating_sub_days(28),
         grace_days: 14,
         group_floor: 3,
         tiers: vec![vtc_service::vetting::pcs::HiddenVettingTier {
@@ -1292,14 +1295,14 @@ async fn a_refused_challenge_says_which_way() {
     assert_eq!(reason(&body), reasons::GONE, "{body}");
 
     // 4. A challenge whose window has closed, with when.
-    let issued_at = Utc::now() - Duration::hours(1);
+    let issued_at = vti_rooms::clock::now() - std::time::Duration::from_secs(3600);
     vtc_service::vetting::pcs_challenge::record(
         &h.tv.state.join_requests_ks,
         &applicant,
         f["extensions"]["hiddenVetting"]["challenge"]
             .as_str()
             .unwrap(),
-        Duration::minutes(15),
+        std::time::Duration::from_secs(15 * 60),
         issued_at,
     )
     .await
@@ -1311,15 +1314,15 @@ async fn a_refused_challenge_says_which_way() {
         "{body}"
     );
     assert_eq!(reason(&body), reasons::GONE, "{body}");
-    let expired_at: chrono::DateTime<Utc> = body
-        .pointer("/payload/details/expiredAt")
-        .and_then(Value::as_str)
-        .expect("an expired challenge says when")
-        .parse()
-        .unwrap();
+    let expired_at = vti_rooms::clock::parse_rfc3339(
+        body.pointer("/payload/details/expiredAt")
+            .and_then(Value::as_str)
+            .expect("an expired challenge says when"),
+    )
+    .unwrap();
     assert_eq!(
-        expired_at.timestamp(),
-        (issued_at + Duration::minutes(15)).timestamp()
+        vti_rooms::clock::unix_secs(expired_at),
+        vti_rooms::clock::unix_secs(issued_at + std::time::Duration::from_secs(15 * 60))
     );
 }
 
@@ -1427,8 +1430,8 @@ async fn a_refused_supplement_challenge_says_which_way() {
         f["extensions"]["hiddenVetting"]["challenge"]
             .as_str()
             .unwrap(),
-        Duration::minutes(15),
-        Utc::now() - Duration::hours(1),
+        std::time::Duration::from_secs(15 * 60),
+        vti_rooms::clock::now() - std::time::Duration::from_secs(3600),
     )
     .await
     .unwrap();
@@ -1480,7 +1483,7 @@ fn summit_json(approved_by: Option<&str>) -> Value {
 fn publish_with_summit(approved_by: Option<&str>) -> Value {
     json!({
         "criterionId": "vetted-member",
-        "liveTokenLabels": [format!("token/{}", Utc::now().format("%Y-%m")), EVENT_LABEL],
+        "liveTokenLabels": [format!("token/{}", &vtc_service::clock::date(SystemTime::now())[..7]), EVENT_LABEL],
         "events": [summit_json(approved_by)],
     })
 }
@@ -1639,7 +1642,10 @@ async fn hidden_vetting_turns_off_and_shows_what_it_stores() {
         p["published"]["events"][0].get("approvedBy").is_none(),
         "{body}"
     );
-    let label = format!("vetter/{}", Utc::now().format("%Y-%m"));
+    let label = format!(
+        "vetter/{}",
+        &vtc_service::clock::date(SystemTime::now())[..7]
+    );
     assert_eq!(p["enrolledVetters"][&label], json!(0), "{body}");
     // One vetter has asked; the floor is three. Counts only — no DID of theirs anywhere.
     assert_eq!(

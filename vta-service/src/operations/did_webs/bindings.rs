@@ -35,7 +35,7 @@ use serde_json::Value;
 use tracing::{error, info};
 use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleBinding};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -105,6 +105,36 @@ fn role_keys(record: &WebsDidRecord) -> Vec<(IdentityKeyRole, String)> {
     out
 }
 
+/// The level `document` states, where it states one; a key-role document
+/// without it is level 2.
+fn level_of(document: &Value) -> KeyAssuranceLevel {
+    document
+        .get("keyAssurance")
+        .and_then(|a| a.get("level"))
+        .and_then(Value::as_u64)
+        .and_then(KeyAssuranceLevel::from_number)
+        .unwrap_or(KeyAssuranceLevel::RoleSeparated)
+}
+
+/// The key assurance level of a `did:webs` identity this VTA holds, as its
+/// `DidSummary` reports it (VTI-KEY-194): level 1 for an identity without
+/// role keys, otherwise what the document its own key event stream derives
+/// states — never a copy kept beside the record, which could go stale.
+///
+/// A deactivated key-role identity whose document can no longer be derived
+/// keeps level 2, the only level this VTA creates a `did:webs` key-role
+/// identity at; a live one whose document cannot be derived is a fault.
+pub(crate) fn assurance_level(record: &WebsDidRecord) -> Result<KeyAssuranceLevel, AppError> {
+    if role_keys(record).is_empty() {
+        return Ok(KeyAssuranceLevel::SingleKey);
+    }
+    match document_of(record) {
+        Ok(document) => Ok(level_of(&document)),
+        Err(_) if record.deactivated => Ok(KeyAssuranceLevel::RoleSeparated),
+        Err(e) => Err(e),
+    }
+}
+
 /// What a record's document says, read once.
 struct Derived {
     did: String,
@@ -116,16 +146,11 @@ struct Derived {
 impl Derived {
     fn of(record: &WebsDidRecord) -> Result<Self, AppError> {
         let document = document_of(record)?;
-        let ids = vta_sdk::node_keys::NodeKeyIds::from_document(&record.did, &document)
+        // Binding reads the `attestation` and `operational` keys only, so an
+        // identity without a `messaging` key is not refused for it here.
+        let ids = vta_sdk::node_keys::NodeKeyIds::for_sending(&record.did, &document)
             .map_err(|e| AppError::Internal(format!("{}: {e}", record.did)))?;
-        // The level the document states, where it states one; a key-role
-        // document without it is level 2.
-        let level = document
-            .get("keyAssurance")
-            .and_then(|a| a.get("level"))
-            .and_then(Value::as_u64)
-            .and_then(KeyAssuranceLevel::from_number)
-            .unwrap_or(KeyAssuranceLevel::RoleSeparated);
+        let level = level_of(&document);
         Ok(Self {
             did: record.did.clone(),
             document,
@@ -161,7 +186,7 @@ impl Derived {
             assurance_level: self.level.number(),
             export: ExportPolicy::of(role, self.level),
             preview_id: preview_id(&self.did),
-            bound_at: chrono::Utc::now().timestamp(),
+            bound_at: crate::clock::now_secs(),
         }
     }
 }
@@ -180,7 +205,7 @@ fn refusing(did: &str, key_id: &str) -> RoleBinding {
             in_backups: false,
         },
         preview_id: refusing_preview_id(did),
-        bound_at: chrono::Utc::now().timestamp(),
+        bound_at: crate::clock::now_secs(),
     }
 }
 

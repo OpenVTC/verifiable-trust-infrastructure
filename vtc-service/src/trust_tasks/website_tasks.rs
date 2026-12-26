@@ -31,10 +31,10 @@
 
 use super::routing::{Routes, on};
 use base64::Engine as _;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use uuid::Uuid;
 use vti_common::backup_transfer::bundle_store::{self, BundleState};
@@ -256,15 +256,13 @@ async fn collect_records(state: &AppState) -> Result<(), AppError> {
         .backup_bundles_ks
         .prefix_iter_raw(b"website-upload:".to_vec())
         .await?;
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     for (key, raw) in rows {
         let Ok(r) = serde_json::from_slice::<UploadRecord>(&raw) else {
             continue;
         };
         let live = match bundle_store::get_bundle(&state.backup_bundles_ks, &r.upload_id).await? {
-            Some(b) => {
-                !b.state.is_terminal() && chrono::DateTime::<chrono::Utc>::from(b.expires_at) > now
-            }
+            Some(b) => !b.state.is_terminal() && b.expires_at > now,
             None => false,
         };
         if !live {
@@ -337,9 +335,10 @@ fn chunked_reject(doc: &TrustTask<Value>, err: ChunkedError, not_found: &str) ->
         ChunkedError::RateLimited { retry_after_secs } => reject_with(
             doc,
             RejectReason::Unavailable {
-                retry_after: Some(vta_sdk::tt_time::stamp(
-                    Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-                )),
+                retry_after: Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    Duration::from_secs(retry_after_secs),
+                ))),
             },
         ),
         ChunkedError::App(e) => app_error_to_reject(doc, &e),
@@ -711,12 +710,7 @@ async fn handle_deploy(state: &AppState, actor: &str, doc: TrustTask<Value>) -> 
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     let slot = match bundle_store::get_bundle(&state.backup_bundles_ks, &record.upload_id).await {
-        Ok(Some(b))
-            if !b.state.is_terminal()
-                && chrono::DateTime::<chrono::Utc>::from(b.expires_at) > Utc::now() =>
-        {
-            b
-        }
+        Ok(Some(b)) if !b.state.is_terminal() && b.expires_at > vti_rooms::clock::now() => b,
         Ok(_) => return not_found(&doc),
         Err(e) => return app_error_to_reject(&doc, &e),
     };

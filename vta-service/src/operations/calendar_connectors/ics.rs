@@ -11,9 +11,11 @@
 //! instance only — under-counting busy time, never inventing it — and every expansion is
 //! bounded, so no published calendar can make the reader loop.
 
-use chrono::{
-    DateTime, Datelike as _, Duration, NaiveDate, NaiveDateTime, TimeZone as _, Utc, Weekday,
-};
+use std::time::{Duration, SystemTime};
+
+use time::{Date, Month, PrimitiveDateTime, Time, Weekday};
+
+use crate::operations::calendar_tz::{self, add_days, add_local};
 
 use super::provider::{ical_instant, unfold};
 
@@ -32,10 +34,10 @@ pub fn is_calendar(body: &[u8]) -> bool {
 }
 
 /// When an instant was written: a UTC or zoned date-time, a floating one, or a date.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Zone {
-    Utc,
-    Tz(chrono_tz::Tz),
+    Universal,
+    Tz(calendar_tz::Zone),
     /// Floating, or a date: read as UTC.
     Floating,
 }
@@ -43,63 +45,60 @@ enum Zone {
 impl Zone {
     fn of(params: &str, value: &str) -> Self {
         if value.trim().ends_with('Z') {
-            return Self::Utc;
+            return Self::Universal;
         }
         match params
             .split(';')
             .find_map(|p| p.strip_prefix("TZID="))
-            .and_then(|t| t.trim_matches('"').parse::<chrono_tz::Tz>().ok())
+            .and_then(|t| calendar_tz::Zone::parse(t.trim_matches('"')))
         {
             Some(tz) => Self::Tz(tz),
             None => Self::Floating,
         }
     }
 
-    fn to_utc(self, n: NaiveDateTime) -> Option<DateTime<Utc>> {
+    fn to_utc(&self, n: PrimitiveDateTime) -> Option<SystemTime> {
         match self {
-            Self::Utc | Self::Floating => Some(Utc.from_utc_datetime(&n)),
-            Self::Tz(tz) => tz
-                .from_local_datetime(&n)
-                .earliest()
-                .map(|t| t.with_timezone(&Utc)),
+            Self::Universal | Self::Floating => Some(calendar_tz::utc_instant(n)),
+            Self::Tz(tz) => tz.local_to_instant(n),
         }
     }
 }
 
 /// The local date-time an iCalendar value names, without its zone.
-fn local(value: &str) -> Option<NaiveDateTime> {
+fn local(value: &str) -> Option<PrimitiveDateTime> {
     let v = value.trim().trim_end_matches('Z');
     if v.len() == 8 {
-        return NaiveDate::parse_from_str(v, "%Y%m%d")
-            .ok()?
-            .and_hms_opt(0, 0, 0);
+        return calendar_tz::parse_date(v, "%Y%m%d").map(Date::midnight);
     }
-    NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S").ok()
+    calendar_tz::parse_local(v, "%Y%m%dT%H%M%S")
 }
 
 /// One `VEVENT`, as far as busy time needs it.
 #[derive(Default)]
 struct Event {
     uid: String,
-    start: Option<(Zone, NaiveDateTime)>,
-    end: Option<(Zone, NaiveDateTime)>,
+    start: Option<(Zone, PrimitiveDateTime)>,
+    end: Option<(Zone, PrimitiveDateTime)>,
     duration: Option<Duration>,
     free: bool,
     rrule: Option<String>,
-    exdates: Vec<DateTime<Utc>>,
-    recurrence_id: Option<DateTime<Utc>>,
+    exdates: Vec<SystemTime>,
+    recurrence_id: Option<SystemTime>,
 }
 
 impl Event {
     /// How long each instance lasts, in local time where both ends share a zone (so an
-    /// instance across a change of offset keeps its wall-clock length).
-    fn length(&self) -> Duration {
-        match (self.start, self.end, self.duration) {
-            (Some((_, s)), Some((_, e)), _) => e - s,
-            (_, _, Some(d)) => d,
+    /// instance across a change of offset keeps its wall-clock length). Signed: an end
+    /// before its start is a negative length, which yields no interval.
+    fn length(&self) -> time::Duration {
+        match (&self.start, &self.end, self.duration) {
+            (Some((_, s)), Some((_, e)), _) => *e - *s,
+            // Past what a local time can be moved by: no instance ends, so none is counted.
+            (_, _, Some(d)) => time::Duration::try_from(d).unwrap_or(time::Duration::MAX),
             // A date with no end is one day; a date-time with no end, no time (RFC 5545).
-            (Some((_, s)), None, None) if s.time() == chrono::NaiveTime::MIN => Duration::days(1),
-            _ => Duration::zero(),
+            (Some((_, s)), None, None) if s.time() == Time::MIDNIGHT => time::Duration::DAY,
+            _ => time::Duration::ZERO,
         }
     }
 }
@@ -163,7 +162,7 @@ struct Rule {
     freq: Freq,
     interval: u32,
     count: Option<usize>,
-    until: Option<DateTime<Utc>>,
+    until: Option<SystemTime>,
     /// `(ordinal, weekday)`; ordinal 0 means every such weekday.
     by_day: Vec<(i32, Weekday)>,
     by_month_day: Vec<i32>,
@@ -179,13 +178,13 @@ enum Freq {
 
 fn weekday(s: &str) -> Option<Weekday> {
     Some(match s {
-        "MO" => Weekday::Mon,
-        "TU" => Weekday::Tue,
-        "WE" => Weekday::Wed,
-        "TH" => Weekday::Thu,
-        "FR" => Weekday::Fri,
-        "SA" => Weekday::Sat,
-        "SU" => Weekday::Sun,
+        "MO" => Weekday::Monday,
+        "TU" => Weekday::Tuesday,
+        "WE" => Weekday::Wednesday,
+        "TH" => Weekday::Thursday,
+        "FR" => Weekday::Friday,
+        "SA" => Weekday::Saturday,
+        "SU" => Weekday::Sunday,
         _ => return None,
     })
 }
@@ -245,15 +244,26 @@ fn rule(s: &str) -> Option<Rule> {
     ok.then_some(r)
 }
 
+/// The date `y`-`m`-`d`, where it exists.
+fn ymd(y: i32, m: u32, d: u32) -> Option<Date> {
+    let month = Month::try_from(u8::try_from(m).ok()?).ok()?;
+    Date::from_calendar_date(y, month, u8::try_from(d).ok()?).ok()
+}
+
 fn days_in_month(y: i32, m: u32) -> u32 {
-    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    NaiveDate::from_ymd_opt(ny, nm, 1)
-        .and_then(|d| d.pred_opt())
-        .map_or(28, |d| d.day())
+    u8::try_from(m)
+        .ok()
+        .and_then(|m| Month::try_from(m).ok())
+        .map_or(28, |m| u32::from(m.length(y)))
+}
+
+/// The month of `d`, 0 for January.
+fn month0(d: Date) -> u32 {
+    u32::from(u8::from(d.month())) - 1
 }
 
 /// The days of one month a monthly rule names, in order.
-fn month_days(r: &Rule, y: i32, m: u32, dtstart_day: u32) -> Vec<NaiveDate> {
+fn month_days(r: &Rule, y: i32, m: u32, dtstart_day: u32) -> Vec<Date> {
     let last = days_in_month(y, m);
     let mut days: Vec<u32> = Vec::new();
     if !r.by_month_day.is_empty() {
@@ -272,7 +282,7 @@ fn month_days(r: &Rule, y: i32, m: u32, dtstart_day: u32) -> Vec<NaiveDate> {
     } else if !r.by_day.is_empty() {
         for (ord, wd) in &r.by_day {
             let all: Vec<u32> = (1..=last)
-                .filter(|d| NaiveDate::from_ymd_opt(y, m, *d).is_some_and(|x| x.weekday() == *wd))
+                .filter(|d| ymd(y, m, *d).is_some_and(|x| x.weekday() == *wd))
                 .collect();
             match *ord {
                 0 => days.extend(all),
@@ -290,9 +300,7 @@ fn month_days(r: &Rule, y: i32, m: u32, dtstart_day: u32) -> Vec<NaiveDate> {
     }
     days.sort_unstable();
     days.dedup();
-    days.into_iter()
-        .filter_map(|d| NaiveDate::from_ymd_opt(y, m, d))
-        .collect()
+    days.into_iter().filter_map(|d| ymd(y, m, d)).collect()
 }
 
 /// Each instance's local start, in order, from `dtstart`: stops at `COUNT`, `UNTIL`, `to`
@@ -300,21 +308,22 @@ fn month_days(r: &Rule, y: i32, m: u32, dtstart_day: u32) -> Vec<NaiveDate> {
 /// meeting begun years ago still counts this week.
 fn instances(
     r: &Rule,
-    zone: Zone,
-    dtstart: NaiveDateTime,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Vec<NaiveDateTime> {
+    zone: &Zone,
+    dtstart: PrimitiveDateTime,
+    from: SystemTime,
+    to: SystemTime,
+) -> Vec<PrimitiveDateTime> {
     let time = dtstart.time();
     let start_date = dtstart.date();
     let mut out = Vec::new();
     let mut steps = 0usize;
     let interval = i64::from(r.interval);
-    // Each period's candidate dates.
-    let period = |k: i64| -> Vec<NaiveDate> {
-        match r.freq {
+    // Each period's candidate dates; a period past the dates `time` holds has none.
+    let period = |k: i64| -> Option<Vec<Date>> {
+        let moved = k.checked_mul(interval)?;
+        Some(match r.freq {
             Freq::Daily => {
-                let d = start_date + Duration::days(k * interval);
+                let d = add_days(start_date, moved)?;
                 if r.by_day.is_empty() || r.by_day.iter().any(|(_, w)| *w == d.weekday()) {
                     vec![d]
                 } else {
@@ -322,62 +331,61 @@ fn instances(
                 }
             }
             Freq::Weekly => {
-                let monday = start_date
-                    - Duration::days(i64::from(start_date.weekday().num_days_from_monday()))
-                    + Duration::weeks(k * interval);
-                let mut days: Vec<NaiveDate> = if r.by_day.is_empty() {
-                    vec![
-                        monday
-                            + Duration::days(i64::from(
-                                start_date.weekday().num_days_from_monday(),
-                            )),
-                    ]
+                let back = i64::from(start_date.weekday().number_days_from_monday());
+                let monday = add_days(start_date, moved.checked_mul(7)?.checked_sub(back)?)?;
+                let mut days: Vec<Date> = if r.by_day.is_empty() {
+                    vec![add_days(monday, back)?]
                 } else {
                     r.by_day
                         .iter()
-                        .map(|(_, w)| monday + Duration::days(i64::from(w.num_days_from_monday())))
-                        .collect()
+                        .map(|(_, w)| add_days(monday, i64::from(w.number_days_from_monday())))
+                        .collect::<Option<_>>()?
                 };
                 days.sort_unstable();
                 days.dedup();
                 days
             }
             Freq::Monthly => {
-                let months = i64::from(start_date.month0()) + k * interval;
-                let y = start_date.year() + i32::try_from(months.div_euclid(12)).unwrap_or(0);
+                let months = i64::from(month0(start_date)).checked_add(moved)?;
+                let y = start_date
+                    .year()
+                    .checked_add(i32::try_from(months.div_euclid(12)).unwrap_or(0))?;
                 let m = u32::try_from(months.rem_euclid(12)).unwrap_or(0) + 1;
-                month_days(r, y, m, start_date.day())
+                month_days(r, y, m, u32::from(start_date.day()))
             }
             Freq::Yearly => {
-                let y = start_date.year() + i32::try_from(k * interval).unwrap_or(0);
-                NaiveDate::from_ymd_opt(y, start_date.month(), start_date.day())
+                let y = start_date
+                    .year()
+                    .checked_add(i32::try_from(moved).unwrap_or(0))?;
+                Date::from_calendar_date(y, start_date.month(), start_date.day())
                     .into_iter()
                     .collect()
             }
-        }
+        })
     };
     // Periods wholly before `from` are skipped where no `COUNT` needs them counted.
     let mut k = 0i64;
     if r.count.is_none() {
-        let from_date = from.date_naive();
+        let from_date = calendar_tz::utc_date(from);
+        let days = i64::from(from_date.to_julian_day()) - i64::from(start_date.to_julian_day());
+        let years = i64::from(from_date.year()) - i64::from(start_date.year());
         let span = match r.freq {
-            Freq::Daily => (from_date - start_date).num_days(),
-            Freq::Weekly => (from_date - start_date).num_weeks(),
+            Freq::Daily => days,
+            Freq::Weekly => days / 7,
             Freq::Monthly => {
-                i64::from(from_date.year() - start_date.year()) * 12 + i64::from(from_date.month0())
-                    - i64::from(start_date.month0())
+                years * 12 + i64::from(month0(from_date)) - i64::from(month0(start_date))
             }
-            Freq::Yearly => i64::from(from_date.year() - start_date.year()),
+            Freq::Yearly => years,
         };
         k = (span / interval - 1).max(0);
     }
     'periods: loop {
-        for d in period(k) {
+        for d in period(k).unwrap_or_default() {
             steps += 1;
             if steps > MAX_STEPS {
                 break 'periods;
             }
-            let at = d.and_time(time);
+            let at = PrimitiveDateTime::new(d, time);
             if at < dtstart {
                 continue;
             }
@@ -406,29 +414,25 @@ fn instances(
 /// cancelled is not busy, a recurring one is expanded (module docs). Nothing but times is
 /// kept (VTI-CAL-124).
 #[must_use]
-pub fn busy(
-    text: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+pub fn busy(text: &str, from: SystemTime, to: SystemTime) -> Vec<(SystemTime, SystemTime)> {
     let evs = events(text);
     // Instances an override replaces, by event and original start.
-    let overridden: std::collections::HashSet<(String, DateTime<Utc>)> = evs
+    let overridden: std::collections::HashSet<(String, SystemTime)> = evs
         .iter()
         .filter_map(|e| e.recurrence_id.map(|r| (e.uid.clone(), r)))
         .collect();
     let mut out = Vec::new();
     for e in &evs {
-        let Some((zone, start)) = e.start else {
+        let Some((zone, start)) = &e.start else {
             continue;
         };
         let length = e.length();
-        let starts: Vec<NaiveDateTime> = match (&e.rrule, e.recurrence_id) {
+        let starts: Vec<PrimitiveDateTime> = match (&e.rrule, e.recurrence_id) {
             (Some(r), None) => match rule(r) {
-                Some(r) => instances(&r, zone, start, from, to),
-                None => vec![start],
+                Some(r) => instances(&r, zone, *start, from, to),
+                None => vec![*start],
             },
-            _ => vec![start],
+            _ => vec![*start],
         };
         for s in starts {
             let Some(su) = zone.to_utc(s) else {
@@ -442,9 +446,12 @@ pub fn busy(
             if e.free {
                 continue;
             }
-            let eu = match e.end {
-                Some((ez, _)) => ez.to_utc(s + length),
-                None => zone.to_utc(s + length),
+            let Some(local_end) = add_local(s, length) else {
+                continue;
+            };
+            let eu = match &e.end {
+                Some((ez, _)) => ez.to_utc(local_end),
+                None => zone.to_utc(local_end),
             };
             let Some(eu) = eu else {
                 continue;
@@ -465,8 +472,8 @@ pub fn busy(
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> SystemTime {
+        crate::clock::parse(s).unwrap()
     }
 
     fn cal(events: &str) -> String {
@@ -521,6 +528,73 @@ mod tests {
     }
 
     #[test]
+    fn a_tzid_is_read_exactly_and_an_unknown_one_floats() {
+        // Quoted or bare, a known zone places the time; a zone in the wrong case or an
+        // unknown one is no zone, and the time floats (read as UTC), as under chrono-tz.
+        let ev = |uid: &str, tzid: &str| {
+            format!(
+                "BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART;TZID={tzid}:20261201T090000\r\nDTEND;TZID={tzid}:20261201T100000\r\nEND:VEVENT\r\n"
+            )
+        };
+        for (tzid, start) in [
+            ("\"America/New_York\"", "2026-12-01T14:00:00Z"),
+            ("America/New_York", "2026-12-01T14:00:00Z"),
+            ("US/Eastern", "2026-12-01T14:00:00Z"),
+            ("america/new_york", "2026-12-01T09:00:00Z"),
+            ("Mars/Olympus", "2026-12-01T09:00:00Z"),
+            ("Etc/Unknown", "2026-12-01T09:00:00Z"),
+        ] {
+            let b = busy(
+                &cal(&ev("z", tzid)),
+                at("2026-11-30T00:00:00Z"),
+                at("2026-12-31T00:00:00Z"),
+            );
+            let s = at(start);
+            assert_eq!(b, vec![(s, crate::clock::add_secs(s, 3600))], "{tzid}");
+        }
+    }
+
+    #[test]
+    fn a_daily_rule_skips_the_time_a_spring_gap_removes() {
+        // 02:30 New York daily: 2026-03-08 02:30 does not exist and is no instance; the
+        // rule's count is met by the days after it.
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:g\r\nDTSTART;TZID=America/New_York:20260307T023000\r\nDTEND;TZID=America/New_York:20260307T033000\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\n",
+        );
+        let b = busy(
+            &text,
+            at("2026-03-01T00:00:00Z"),
+            at("2026-04-01T00:00:00Z"),
+        );
+        assert_eq!(
+            b,
+            vec![
+                (at("2026-03-07T07:30:00Z"), at("2026-03-07T08:30:00Z")),
+                (at("2026-03-09T06:30:00Z"), at("2026-03-09T07:30:00Z")),
+                (at("2026-03-10T06:30:00Z"), at("2026-03-10T07:30:00Z")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_start_in_an_autumn_fold_is_its_first_occurrence() {
+        // New York 2026-11-01 01:30 happens twice; the event starts at the first (EDT)
+        // and ends at 02:00 EST, so it is busy for ninety minutes.
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:f\r\nDTSTART;TZID=America/New_York:20261101T013000\r\nDTEND;TZID=America/New_York:20261101T020000\r\nEND:VEVENT\r\n",
+        );
+        let b = busy(
+            &text,
+            at("2026-10-31T00:00:00Z"),
+            at("2026-11-02T00:00:00Z"),
+        );
+        assert_eq!(
+            b,
+            vec![(at("2026-11-01T05:30:00Z"), at("2026-11-01T07:00:00Z"))]
+        );
+    }
+
+    #[test]
     fn exdates_and_overrides_replace_their_instances() {
         let text = cal(
             "BEGIN:VEVENT\r\nUID:d\r\nDTSTART:20261201T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY;UNTIL=20261205T090000Z\r\nEXDATE:20261202T090000Z\r\nEND:VEVENT\r\n\
@@ -534,7 +608,10 @@ mod tests {
         );
         let starts: Vec<String> = b
             .iter()
-            .map(|(s, _)| s.format("%d %H").to_string())
+            .map(|(s, _)| {
+                let p = calendar_tz::utc_local(*s);
+                format!("{:02} {:02}", p.day(), p.hour())
+            })
             .collect();
         assert_eq!(starts, vec!["01 09", "03 15", "05 09"]);
     }
@@ -552,7 +629,7 @@ mod tests {
         );
         let days: Vec<String> = b
             .iter()
-            .map(|(s, _)| s.format("%Y-%m-%d").to_string())
+            .map(|(s, _)| calendar_tz::date_text(calendar_tz::utc_date(*s)))
             .collect();
         // Last Fridays; and the 31st only in months that have one.
         assert_eq!(

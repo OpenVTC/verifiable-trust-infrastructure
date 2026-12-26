@@ -19,8 +19,8 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use tracing::{info, warn};
 use trust_tasks_rs::TrustTask;
 use uuid::Uuid;
@@ -375,7 +375,8 @@ pub struct MemberMeResponse {
     pub access_expires_at: u64,
     /// How this session was established: `did` (wallet) or `passkey`.
     pub amr: Vec<String>,
-    pub joined_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub joined_at: SystemTime,
     /// The member's community role (`member`, `moderator`, …) — what it is,
     /// not a grant of anything in the portal.
     pub role: String,
@@ -432,7 +433,9 @@ struct PasskeyMeta {
 pub struct MemberPasskey {
     pub credential_id: String,
     pub label: Option<String>,
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub registered_at: SystemTime,
 }
 
 fn meta_key(did: &str) -> String {
@@ -679,7 +682,7 @@ pub async fn register_finish(
     let entry = MemberPasskey {
         credential_id: credential_id.clone(),
         label: label.clone(),
-        registered_at: Utc::now(),
+        registered_at: SystemTime::now(),
     };
     let mut meta = load_meta(&state, &auth.did).await?;
     meta.passkeys.push(entry.clone());

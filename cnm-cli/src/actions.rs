@@ -203,7 +203,7 @@ fn print_line(action: &Value) {
     }
     let progress = match (action["landsAt"].as_str(), action["category"].as_str()) {
         // A cooling-off waits on time, not on decisions (VTI-APV-019).
-        (Some(lands), _) => format!("cooling off · {}", lands_in(lands, chrono::Utc::now())),
+        (Some(lands), _) => format!("cooling off · {}", lands_in(lands, affinidi_time::now())),
         (None, Some("acknowledge")) => format!(
             "{} acknowledged",
             action["approvals"].as_array().map(Vec::len).unwrap_or(0)
@@ -225,14 +225,14 @@ fn print_line(action: &Value) {
 
 /// "lands in 2 d 4 h", from `now` until a cooling-off's `landsAt` — or
 /// "landing now" once it is due (the VTC lands it on its next sweep).
-pub fn lands_in(lands_at: &str, now: chrono::DateTime<chrono::Utc>) -> String {
-    let Ok(at) = chrono::DateTime::parse_from_rfc3339(lands_at) else {
+pub fn lands_in(lands_at: &str, now: std::time::SystemTime) -> String {
+    let Ok(at) = affinidi_time::parse_rfc3339(lands_at) else {
         return format!("lands at {lands_at}");
     };
+    // Whole seconds toward zero; a `landsAt` at or before `now` is due.
     let secs = at
-        .with_timezone(&chrono::Utc)
-        .signed_duration_since(now)
-        .num_seconds();
+        .duration_since(now)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     if secs <= 0 {
         return "landing now".into();
     }
@@ -307,7 +307,7 @@ pub fn render(v: &VerifiedAction) {
         // requester cancels it first.
         println!(
             "  {DIM}cooling-off:{RESET} {} ({lands}) unless {} cancels it",
-            lands_in(lands, chrono::Utc::now()),
+            lands_in(lands, affinidi_time::now()),
             a["requester"].as_str().unwrap_or("its requester")
         );
         if a["status"] == "open" {
@@ -430,10 +430,8 @@ pub fn report_decision(r: &vtc_client::actions::decision_v0_2::Response) {
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .unwrap()
-            .with_timezone(&chrono::Utc)
+    fn at(s: &str) -> std::time::SystemTime {
+        affinidi_time::parse_rfc3339(s).unwrap()
     }
 
     #[test]
@@ -444,6 +442,8 @@ mod tests {
         assert_eq!(lands_in("2026-10-03T11:30:00Z", now), "lands in 2 h 30 m");
         assert_eq!(lands_in("2026-10-03T09:00:20Z", now), "lands in 1 m");
         assert_eq!(lands_in("2026-10-03T08:00:00Z", now), "landing now");
+        assert_eq!(lands_in("2026-10-03T09:00:00.5Z", now), "landing now");
+        assert_eq!(lands_in("2026-10-03T11:30:00+02:00", now), "lands in 30 m");
         assert_eq!(lands_in("soon", now), "lands at soon");
     }
 }

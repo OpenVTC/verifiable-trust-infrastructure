@@ -112,10 +112,8 @@ pub fn render_context_list(contexts: &[ContextResponse]) {
         print_full_list_title("Contexts", contexts.len());
         for ctx in contexts {
             let did = ctx.did.as_deref().unwrap_or("—");
-            let created = chrono::DateTime::<chrono::Utc>::from(ctx.created_at)
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S %:z")
-                .to_string();
+            let created =
+                crate::time_fmt::format_local(ctx.created_at, crate::time_fmt::Layout::Full);
             print_full_entry(&[
                 ("ID", &ctx.id),
                 ("Name", &ctx.name),
@@ -138,10 +136,8 @@ pub fn render_context_list(contexts: &[ContextResponse]) {
         .iter()
         .map(|ctx| {
             let did = ctx.did.clone().unwrap_or_else(|| "\u{2014}".into());
-            let created = chrono::DateTime::<chrono::Utc>::from(ctx.created_at)
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d")
-                .to_string();
+            let created =
+                crate::time_fmt::format_local(ctx.created_at, crate::time_fmt::Layout::Date);
 
             Row::new(vec![
                 Cell::from(ctx.id.clone()),
@@ -193,15 +189,11 @@ pub fn render_context_record(ctx: &ContextResponse) {
     println!("Base Path:   {}", ctx.base_path);
     println!(
         "Created At:  {}",
-        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
-            ctx.created_at
-        ))
+        crate::duration::format_local_datetime(ctx.created_at)
     );
     println!(
         "Updated At:  {}",
-        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
-            ctx.updated_at
-        ))
+        crate::duration::format_local_datetime(ctx.updated_at)
     );
 }
 
@@ -261,9 +253,14 @@ pub struct AdminAclOptions {
     /// with this flag it also manages the identity of the person who owns the
     /// agent. Super-admin only, refused server-side otherwise.
     pub holder: bool,
-    /// Mark the entry as a one-time hand-off (VTI-ACL-054), so the admin DID
-    /// can roll over to a VTA-minted long-term admin. Requires `expires_at`.
-    pub handoff: bool,
+    /// Bootstrap claim deadline (`claimBy`, VTI-CLT-014), unix-epoch seconds:
+    /// the admin DID must rotate the entry onto a long-term key by then
+    /// (`acl/swap-key`, or provision-integration's VTA-minted admin), or it
+    /// lapses. `None` = an ordinary entry.
+    pub claim_by: Option<u64>,
+    /// Raw `--admin-claim-by` input, kept like [`Self::expires_duration`] for
+    /// the conflict hint.
+    pub claim_by_duration: Option<String>,
 }
 
 impl AdminAclOptions {
@@ -317,8 +314,13 @@ pub async fn cmd_context_create(
                 }
                 (None, None) => {}
             }
-            if admin.handoff {
-                hint.push_str(" --handoff");
+            match (admin.claim_by_duration.as_deref(), admin.claim_by) {
+                (Some(raw), _) => hint.push_str(&format!(" --claim-by {raw}")),
+                (None, Some(claim_by)) => {
+                    let remaining = claim_by.saturating_sub(crate::duration::now_unix());
+                    hint.push_str(&format!(" --claim-by {remaining}s"));
+                }
+                (None, None) => {}
             }
             eprintln!("{hint}");
             return Ok(());
@@ -354,8 +356,8 @@ pub async fn cmd_context_create(
             // the holder-scoped persona tasks on top.
             acl_req = acl_req.capabilities(vec!["persona-holder".to_string()]);
         }
-        if admin.handoff {
-            acl_req = acl_req.handoff();
+        if let Some(claim_by) = admin.claim_by {
+            acl_req = acl_req.claim_by(claim_by);
         }
         let acl = client.create_acl(acl_req).await?;
 
@@ -370,8 +372,13 @@ pub async fn cmd_context_create(
         if admin.holder {
             println!("  Identity:   holder (persona-holder capability granted)");
         }
-        if acl.handoff() {
-            println!("  Hand-off:   one-time (may roll over once to a VTA-minted admin)");
+        if let Ok(Some(secs)) = acl.claim_by() {
+            println!(
+                "  Claim by:   {} ({}) — bootstrap entry: rotate it onto a long-term key \
+                 before then, or it lapses",
+                crate::duration::format_local_time(secs),
+                crate::duration::format_remaining(secs),
+            );
         }
         match acl.expires_at {
             Some(secs) => {
@@ -429,9 +436,7 @@ pub async fn cmd_context_clear_did(
     );
     println!(
         "  Updated At: {}",
-        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
-            resp.updated_at
-        ))
+        crate::duration::format_local_datetime(resp.updated_at)
     );
     Ok(())
 }
@@ -450,9 +455,7 @@ pub async fn cmd_context_update_did(
     );
     println!(
         "  Updated At: {}",
-        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
-            resp.updated_at
-        ))
+        crate::duration::format_local_datetime(resp.updated_at)
     );
     Ok(())
 }
@@ -789,11 +792,8 @@ pub async fn cmd_context_provision(
         );
         // Key-agreement key
         secrets.push(client.get_key_secret(&did_result.ka_key_id).await?.into());
-        // Pre-rotation keys
-        for i in 0..did_result.pre_rotation_key_count {
-            let pre_rot_id = format!("{}#pre-rotation-{i}", did_result.did);
-            secrets.push(client.get_key_secret(&pre_rot_id).await?.into());
-        }
+        // Not the pre-rotation keys: they authorize the DID's next update, which
+        // the VTA signs. The service only operates the two above.
 
         Some(ProvisionedDid {
             id: did_result.did,
@@ -946,8 +946,8 @@ async fn credential_from_key(
 ///
 /// It is how a later reprovision finds the entries earlier ones created
 /// ([`is_reprovision_admin`]). The ACL entry model has no structural marker a
-/// client can set for this (a hand-off marker is consumed by the rollover, and
-/// `createdBy` names whoever wrote the successor), so the label is it, and it
+/// client can set for this (`claimBy` is cleared by the rotation, and
+/// `createdBy` names the producer, not the recipient), so the label is it, and it
 /// is always kept: `--admin-label` adds to it, never replaces it.
 pub const REPROVISION_ADMIN_LABEL: &str = "admin-reprovision";
 
@@ -1005,9 +1005,9 @@ pub enum ReprovisionAdmin {
     #[default]
     Auto,
     /// The most secure: the recipient's own request key (`client_did`) is
-    /// enrolled as the admin, provisionally and marked as a hand-off, and the
-    /// bundle carries no admin private key (VTI-CLT-001/002, VTI-CLT-014,
-    /// VTI-ACL-054). `--grant` asks for it outright, refusing a request
+    /// enrolled as the admin in a bootstrap entry (`claimBy`), and the bundle
+    /// carries no admin private key (VTI-CLT-001/002, VTI-CLT-014).
+    /// `--grant` asks for it outright, refusing a request
     /// that does not declare it can take one up.
     RecipientKey,
     /// Mint a new key in this process and seal its private half into the
@@ -1260,19 +1260,17 @@ fn new_admin_acl_request(
 }
 
 /// The entry a default reprovision writes for the recipient's own key: an
-/// admin acting in exactly this context (VTI-CLT-012), expiring at
-/// `expires_at` (VTI-CLT-014), and marked as a one-time hand-off
-/// (VTI-ACL-054) so the recipient can roll it over to a long-term key of its
-/// own that outlives it (VTI-CLT-017).
+/// admin acting in exactly this context (VTI-CLT-012), a bootstrap entry whose
+/// claim deadline is `expires_at` and with no expiry of its own (VTI-CLT-014),
+/// so the recipient rotates it onto a long-term key of its own with
+/// `acl/swap-key` and that key stands (VTI-CLT-025, VTI-CLT-029).
 fn recipient_admin_acl_request(
     recipient_did: &str,
     context_id: &str,
     admin_label: Option<&str>,
     expires_at: u64,
 ) -> vta_sdk::client::CreateAclRequest {
-    new_admin_acl_request(recipient_did, context_id, admin_label)
-        .expires_at(expires_at)
-        .handoff()
+    new_admin_acl_request(recipient_did, context_id, admin_label).claim_by(expires_at)
 }
 
 /// The DID material of a context's DID, for a reprovision bundle.
@@ -1437,9 +1435,9 @@ pub async fn cmd_context_reprovision(
             let sealed =
                 crate::sealed_producer::seal_context_admin_grant(bundle, &recipient).await?;
 
-            // The only write: the recipient's own key, provisional and marked
-            // as a hand-off. A failure here writes nothing; a crash after it
-            // leaves an entry that lapses at `expires_at`.
+            // The only write: the recipient's own key, a bootstrap entry. A
+            // failure here writes nothing; a crash after it leaves an entry
+            // that lapses at its claim deadline, `expires_at`.
             eprintln!(
                 "Enrolling the recipient's request key {admin_did} as a provisional admin of \
                  context '{id}'..."
@@ -1702,7 +1700,7 @@ mod tests {
     /// An Ed25519 key whose public key is `[byte; 32]`, and its `did:key`.
     fn ed25519_key(key_id: &str, byte: u8, label: Option<&str>) -> (KeyRecord, String) {
         let mb = vta_sdk::did_key::ed25519_multibase_pubkey(&[byte; 32]);
-        let now = chrono::Utc::now();
+        let now = affinidi_time::now();
         let record = KeyRecord {
             key_id: key_id.replace("{mb}", &mb),
             owner: None,
@@ -1717,8 +1715,8 @@ mod tests {
             exportable: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         (record, format!("did:key:{mb}"))
     }
@@ -1848,16 +1846,17 @@ mod tests {
         assert_eq!(named.label.as_deref(), Some("admin-reprovision: ops"));
     }
 
-    /// VTI-CLT-014, VTI-ACL-054: the recipient's own key is enrolled
-    /// provisionally, in exactly this context, marked as a hand-off.
+    /// VTI-CLT-014: the recipient's own key is enrolled in exactly this
+    /// context as a bootstrap entry: a claim deadline, and no expiry, so the
+    /// key it is rotated onto stands.
     #[test]
-    fn vti_clt_014_the_recipient_key_entry_is_provisional_and_a_handoff() {
+    fn vti_clt_014_the_recipient_key_entry_is_a_bootstrap_entry() {
         let req = recipient_admin_acl_request("did:key:z6MkR", "app", None, 1_000);
         assert_eq!(req.role, "admin");
         assert_eq!(req.allowed_contexts, vec!["app".to_string()]);
-        assert_eq!(req.expires_at, Some(1_000));
+        assert_eq!(req.claim_by, Some(1_000));
+        assert_eq!(req.expires_at, None);
         assert_eq!(req.label.as_deref(), Some(REPROVISION_ADMIN_LABEL));
-        assert!(req.handoff, "the entry must be marked as a hand-off");
     }
 
     #[test]

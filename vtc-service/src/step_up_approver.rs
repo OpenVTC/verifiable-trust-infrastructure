@@ -35,13 +35,14 @@
 //!   `vtc/admin/bootstrap` to write the administrator it belongs to; discarded
 //!   if the setup-session token lapses unused (claim/finish 0.3 item 6).
 
+use crate::clock;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 use uuid::Uuid;
 use vtc_audit::{AuditEvent, StepUpApproverData};
@@ -241,8 +242,8 @@ fn pending_key(jti: &str) -> String {
     format!("pending:{jti}")
 }
 
-fn epoch_to_utc(t: u64) -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(t as i64, 0).unwrap_or_default()
+fn epoch_to_utc(t: u64) -> SystemTime {
+    clock::from_unix_secs(t as i64).unwrap_or(UNIX_EPOCH)
 }
 
 /// 256 bits from the CSPRNG, base64url (VTI-SES-001).
@@ -529,7 +530,7 @@ pub async fn issue_invite(
         StepUpApproverData {
             enrolled_via: Some(EnrolledVia::Invite.as_str().into()),
             anchor: Some(admin_did.into()),
-            expires_at: Some(epoch_to_utc(minted.expires_at).into()),
+            expires_at: Some(epoch_to_utc(minted.expires_at)),
             ..stage("invited", &subject)
         },
     )
@@ -541,7 +542,7 @@ pub async fn issue_invite(
         "inviteId": minted.invite_id,
         "url": minted.url,
         "claimCode": minted.claim_code,
-        "expiresAt": epoch_to_utc(minted.expires_at),
+        "expiresAt": crate::clock::rfc3339(epoch_to_utc(minted.expires_at)),
     }))
 }
 
@@ -581,7 +582,7 @@ pub(crate) async fn invite_new_administrator(
         StepUpApproverData {
             enrolled_via: Some(EnrolledVia::Invite.as_str().into()),
             anchor: Some(creator.into()),
-            expires_at: Some(epoch_to_utc(minted.expires_at).into()),
+            expires_at: Some(epoch_to_utc(minted.expires_at)),
             ..stage("invited", subject)
         },
     )
@@ -591,7 +592,7 @@ pub(crate) async fn invite_new_administrator(
         "inviteId": minted.invite_id,
         "url": minted.url,
         "claimCode": minted.claim_code,
-        "expiresAt": epoch_to_utc(minted.expires_at),
+        "expiresAt": crate::clock::rfc3339(epoch_to_utc(minted.expires_at)),
     })))
 }
 
@@ -767,7 +768,7 @@ pub async fn redeem_start(
         "enrollmentId": enrollment_id,
         "challenge": challenge,
         "audience": audience,
-        "expiresAt": epoch_to_utc(expires_at),
+        "expiresAt": crate::clock::rfc3339(epoch_to_utc(expires_at)),
     }))
     .map_err(|e| AppError::Internal(format!("redeem/start response: {e}")).into())
 }
@@ -868,7 +869,7 @@ pub async fn redeem_finish(
             .as_ref()
             .map(|l| l.to_string())
             .or(invite.label.clone()),
-        enrolled_at: Utc::now(),
+        enrolled_at: SystemTime::now(),
         enrolled_via: invite.via,
         anchor: invite.invited_by.clone(),
         last_used_at: None,
@@ -1073,7 +1074,7 @@ pub async fn enroll(
         approver_did: approver_did.clone(),
         subject: subject.to_string(),
         label: payload.label.as_ref().map(|l| l.to_string()),
-        enrolled_at: Utc::now(),
+        enrolled_at: SystemTime::now(),
         enrolled_via: EnrolledVia::SelfService,
         anchor: anchor.clone(),
         last_used_at: None,
@@ -1131,7 +1132,7 @@ pub async fn check_revoke(
     state: &AppState,
     subject: &str,
     approver_did: &str,
-) -> Result<Option<DateTime<Utc>>> {
+) -> Result<Option<SystemTime>> {
     match approver::get(&state.step_up_approvers_ks, approver_did).await? {
         Some(r) if r.subject == subject => Ok(r.revoked_at),
         _ => Err(refused(
@@ -1176,7 +1177,7 @@ pub async fn revoke(
         let at = approver::get(ks, &approver_did)
             .await?
             .and_then(|t| t.revoked_at)
-            .unwrap_or_else(Utc::now);
+            .unwrap_or_else(SystemTime::now);
         // Item 7: against the caller, naming the approver, the subject and
         // the reason.
         audit(
@@ -1196,7 +1197,7 @@ pub async fn revoke(
     drop(guard);
     serde_json::from_value(json!({
         "revoked": revoked.to_wire(),
-        "revokedAt": revoked_at,
+        "revokedAt": crate::clock::rfc3339(revoked_at),
         "remainingApprovers": remaining,
     }))
     .map_err(|e| AppError::Internal(format!("revoke response: {e}")).into())
@@ -1231,7 +1232,9 @@ pub async fn claim_start_v0_3(
     let jti = Uuid::parse_str(&claims.jti).map_err(|_| install_invalid_token_start())?;
     let store = &state.install_store;
     let exp = match store.get_token(&jti).await? {
-        Some(crate::install::InstallTokenState::Issued { exp, .. }) if Utc::now() < exp => exp,
+        Some(crate::install::InstallTokenState::Issued { exp, .. }) if SystemTime::now() < exp => {
+            exp
+        }
         _ => {
             let _ = tokio::task::spawn_blocking(|| claim_secret::hash("timing")).await;
             return Err(install_invalid_token_start());
@@ -1289,7 +1292,7 @@ pub async fn claim_start_v0_3(
     let now = now_epoch();
     let expires_at = now
         .saturating_add(CEREMONY_TTL_SECS)
-        .min(exp.timestamp().max(0) as u64);
+        .min(clock::unix_secs(exp).max(0) as u64);
     state
         .step_up_approvers_ks
         .insert(
@@ -1310,7 +1313,7 @@ pub async fn claim_start_v0_3(
         "adminDid": claims.admin_did,
         "challenge": challenge,
         "audience": audience,
-        "expiresAt": epoch_to_utc(expires_at),
+        "expiresAt": crate::clock::rfc3339(epoch_to_utc(expires_at)),
     }))
     .map_err(|e| AppError::Internal(format!("claim/start 0.3 response: {e}")).into())
 }
@@ -1364,7 +1367,7 @@ pub async fn claim_finish_v0_3(
         ));
     };
     match state.install_store.get_token(&claim.jti).await? {
-        Some(crate::install::InstallTokenState::Issued { exp, .. }) if Utc::now() < exp => {}
+        Some(crate::install::InstallTokenState::Issued { exp, .. }) if SystemTime::now() < exp => {}
         _ => {
             ks.remove(claim_key(claim_id)).await?;
             return Err(refused(
@@ -1468,7 +1471,7 @@ pub async fn claim_finish_v0_3(
             approver_did: Some(approver_did.clone()),
             enrolled_via: Some(EnrolledVia::Install.as_str().into()),
             anchor: Some(claim.jti.to_string()),
-            expires_at: Some(epoch_to_utc(session_expires).into()),
+            expires_at: Some(epoch_to_utc(session_expires)),
             ..stage("claimed", &claim.admin_did)
         },
     )
@@ -1555,7 +1558,7 @@ fn installed_record(install_jti: &str, pending: &PendingInstallBinding) -> Appro
         approver_did: pending.approver_did.clone(),
         subject: pending.admin_did.clone(),
         label: pending.label.clone(),
-        enrolled_at: Utc::now(),
+        enrolled_at: SystemTime::now(),
         enrolled_via: EnrolledVia::Install,
         anchor: install_jti.to_string(),
         last_used_at: None,
@@ -1590,12 +1593,12 @@ async fn audit_installed(
 /// ended, and spent statement ids past their window. A storage bound: every
 /// read above already treats an expired row as absent. The bindings
 /// themselves, and their tombstones, are kept.
-pub async fn sweep_expired(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn sweep_expired(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     #[derive(Deserialize)]
     struct Expiring {
         expires_at: u64,
     }
-    let t = now.timestamp().max(0) as u64;
+    let t = clock::unix_secs(now).max(0) as u64;
     let mut removed = 0;
     for prefix in [&b"invite:"[..], b"redeem:", b"claim:", b"pending:"] {
         for (key, value) in ks.prefix_iter_raw(prefix.to_vec()).await? {

@@ -15,6 +15,7 @@
 //! So this returns the row and nothing derived from the room's contents. There is no
 //! endpoint here that returns records, and there is no member list to return.
 
+use crate::clock;
 use serde::Serialize;
 use vti_common::error::AppError;
 
@@ -91,7 +92,5 @@ pub(crate) fn hosted(r: vti_rooms::Room, now: u64) -> HostedRoom {
 /// Unix seconds as an RFC 3339 instant, to the second.
 fn rfc3339(secs: u64) -> String {
     let secs = i64::try_from(secs).unwrap_or(i64::MAX);
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    clock::secs(clock::from_unix_secs(secs).unwrap_or_else(clock::latest))
 }

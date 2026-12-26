@@ -119,8 +119,8 @@ async fn fresh_credentials(
         member.did.clone(),
         f.room_key.did.clone(),
         vec!["read".into()],
-        from.into(),
-        (clock::now() + Duration::from_secs(86_400)).into(),
+        from,
+        clock::now() + Duration::from_secs(86_400),
     )
     .expect("VAC")
     .with_id(format!("urn:uuid:{}", uuid_ish()));
@@ -129,8 +129,8 @@ async fn fresh_credentials(
         f.room_key.did.clone(),
         dtg_credentials::IssuerScope::Public,
         member.did.clone(),
-        from.into(),
-        Some((clock::now() + Duration::from_secs(86_400)).into()),
+        from,
+        Some(clock::now() + Duration::from_secs(86_400)),
         false,
     );
     vmc.sign(&f.room_key.secret, None).await.expect("sign");

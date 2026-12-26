@@ -10,6 +10,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::common::signed::{
     admin, bearer_route_served, call, error_code, party_with_role, payload, post, unsigned,
@@ -601,7 +602,7 @@ async fn edge(vtc: &TestVtc, issuer: &str, subject: &str) -> uuid::Uuid {
         subject_did: subject.into(),
         vrc_jsonld: vrc,
         vrc_digest_multibase: "zQmSeeded".into(),
-        created_at: chrono::Utc::now(),
+        created_at: SystemTime::now(),
         persona: None,
         lifecycle: Default::default(),
     };
@@ -653,7 +654,7 @@ async fn the_lifecycle_and_join_codes_are_answered() {
         &vtc.state.relationships_by_did_ks,
         id,
         vtc_service::relationships::LifecycleEventKind::Withdrawn { reason: None },
-        chrono::Utc::now(),
+        SystemTime::now(),
     )
     .await
     .unwrap();

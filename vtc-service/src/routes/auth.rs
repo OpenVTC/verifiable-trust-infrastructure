@@ -1,11 +1,12 @@
+use crate::clock;
 use axum::Json;
 use axum::extract::State;
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::{SystemTime, UNIX_EPOCH};
 use trust_tasks_rs::TrustTask;
 use uuid::Uuid;
 use vti_common::auth::extractor::ADMIN_REFRESH_COOKIE;
@@ -495,7 +496,9 @@ pub struct AdminSessionResponse {
     pub session_id: String,
     /// The token's own expiry — the same instant the cookies' `Max-Age` is
     /// derived from, so the two cannot disagree. RFC 3339 on the wire.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: SystemTime,
 }
 
 /// `vtc/auth/admin_session:invalidToken` — the mirrored access token did not
@@ -1311,12 +1314,8 @@ async fn step_up_finish(
                     session_id: binding.session_id.clone(),
                     credential_id: hex::encode(<_ as AsRef<[u8]>>::as_ref(auth_result.cred_id())),
                     acr: session.acr.clone(),
-                    expires_at: chrono::DateTime::<chrono::Utc>::from_timestamp(
-                        expires_at as i64,
-                        0,
-                    )
-                    .unwrap_or_default()
-                    .into(),
+                    expires_at: clock::from_unix_secs(expires_at as i64)
+                        .unwrap_or(std::time::UNIX_EPOCH),
                 }),
             )
             .await?;
@@ -1784,8 +1783,12 @@ pub struct SessionView {
     pub subject: String,
     /// When the session was issued — the JWT's `iat`, required by the
     /// component and simply never surfaced before.
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub issued_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: SystemTime,
     /// Authentication methods per RFC 8176, when the token records any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub amr: Vec<String>,
@@ -1892,8 +1895,8 @@ pub(crate) fn session_key_from_ext(ext: Option<&JsonValue>) -> Result<Option<Str
 /// Unix seconds to a `DateTime`, for the `format: date-time` members the
 /// canonical components use. Out-of-range input clamps to the epoch rather
 /// than panicking — a malformed timestamp should not take the endpoint down.
-fn epoch_to_datetime(secs: u64) -> DateTime<Utc> {
-    DateTime::from_timestamp(secs as i64, 0).unwrap_or(DateTime::UNIX_EPOCH)
+fn epoch_to_datetime(secs: u64) -> SystemTime {
+    clock::from_unix_secs(secs as i64).unwrap_or(UNIX_EPOCH)
 }
 
 // ---------- POST /auth/sign-out ----------

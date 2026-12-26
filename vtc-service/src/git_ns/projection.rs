@@ -95,9 +95,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -186,7 +185,7 @@ impl ProjectionView {
         &self,
         did: &str,
         target: &Resource,
-        t: DateTime<Utc>,
+        t: SystemTime,
     ) -> std::collections::BTreeSet<Right> {
         super::rules::effective_on(&self.records, did, target, t)
     }
@@ -202,10 +201,10 @@ impl ProjectionView {
 pub const FRAMEWORK: &str = "https://trusttasks.org/spec/git-ns/right/grant/0.1";
 
 /// How often a pass runs with nothing new in the audit log.
-const FULL_PASS_SECONDS: i64 = 60;
+const FULL_PASS_SECONDS: u64 = 60;
 /// How often the projection is verified against the registry itself.
-const VERIFY_SECONDS: i64 = 900;
-const BACKOFF_CAP_SECONDS: i64 = 3600;
+const VERIFY_SECONDS: u64 = 900;
+const BACKOFF_CAP_SECONDS: u64 = 3600;
 
 /// One record the registry should hold.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -301,7 +300,7 @@ fn merge(into: &mut Tuple, other: Tuple) {
 
 /// Everything the registry should hold, from the records at `t` as the
 /// projection sees them (a suspended subject holds nothing).
-pub fn desired(view: &ProjectionView, t: DateTime<Utc>) -> BTreeMap<String, Tuple> {
+pub fn desired(view: &ProjectionView, t: SystemTime) -> BTreeMap<String, Tuple> {
     let snap = &view.records;
     let mut out: BTreeMap<String, Tuple> = BTreeMap::new();
     let mut add = |tuple: Tuple| {
@@ -369,7 +368,7 @@ pub fn desired(view: &ProjectionView, t: DateTime<Utc>) -> BTreeMap<String, Tupl
 pub async fn desired_all(
     state: &AppState,
     view: &ProjectionView,
-    t: DateTime<Utc>,
+    t: SystemTime,
 ) -> Result<BTreeMap<String, Tuple>, AppError> {
     let mapped = role_mapped(state).await?;
     Ok(desired_with(view, t, &mapped))
@@ -380,7 +379,7 @@ pub async fn desired_all(
 /// is a `git.commit.sign` like any other to the verifier.
 fn desired_with(
     view: &ProjectionView,
-    t: DateTime<Utc>,
+    t: SystemTime,
     mapped: &[(String, String)],
 ) -> BTreeMap<String, Tuple> {
     let mut out = desired(view, t);
@@ -536,7 +535,8 @@ const CURSOR_KEY: &str = "cursor";
 pub struct Published {
     #[serde(flatten)]
     pub tuple: Tuple,
-    pub published_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub published_at: SystemTime,
 }
 
 pub async fn published(state: &AppState) -> Result<BTreeMap<String, Published>, AppError> {
@@ -586,19 +586,21 @@ pub struct PassReport {
 /// which is the right thing after a restart.
 #[derive(Default)]
 pub struct Backoff {
-    next: HashMap<String, (u32, DateTime<Utc>)>,
+    next: HashMap<String, (u32, SystemTime)>,
 }
 
 impl Backoff {
-    fn due(&self, key: &str, t: DateTime<Utc>) -> bool {
+    fn due(&self, key: &str, t: SystemTime) -> bool {
         self.next.get(key).is_none_or(|(_, at)| *at <= t)
     }
 
-    fn failed(&mut self, key: &str, t: DateTime<Utc>) {
+    fn failed(&mut self, key: &str, t: SystemTime) {
         let n = self.next.get(key).map_or(0, |(n, _)| *n) + 1;
-        let secs = (5i64.saturating_mul(2i64.saturating_pow(n.min(16)))).min(BACKOFF_CAP_SECONDS);
-        self.next
-            .insert(key.to_string(), (n, t + chrono::Duration::seconds(secs)));
+        let secs = (5u64.saturating_mul(2u64.saturating_pow(n.min(16)))).min(BACKOFF_CAP_SECONDS);
+        self.next.insert(
+            key.to_string(),
+            (n, vti_rooms::clock::add(t, Duration::from_secs(secs))),
+        );
     }
 
     fn succeeded(&mut self, key: &str) {
@@ -816,7 +818,8 @@ const WITHHELD_PREFIX: &str = "withheld:";
 #[serde(rename_all = "camelCase")]
 struct Withheld {
     action_id: String,
-    since: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    since: SystemTime,
 }
 
 /// Audit each change in whose rights the projection withholds
@@ -951,17 +954,16 @@ pub async fn note_withheld(state: &AppState) -> Result<bool, AppError> {
 /// advancing the cursor past what it read.
 pub async fn tail(state: &AppState) -> Result<bool, AppError> {
     let ks = &state.git_ns.projection_ks;
-    let cursor: Option<DateTime<Utc>> = ks
+    let cursor: Option<SystemTime> = ks
         .get_raw(CURSOR_KEY.as_bytes().to_vec())
         .await?
         .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-        .map(|d| d.with_timezone(&Utc));
+        .and_then(|s| vti_rooms::clock::parse_rfc3339(&s));
     let rows = match cursor {
         Some(c) => {
             state
                 .audit_ks
-                .range_from_raw(format!("{}:", c.to_rfc3339()).into_bytes())
+                .range_from_raw(format!("{}:", vta_sdk::tt_time::stamp_offset(c)).into_bytes())
                 .await?
         }
         None => state.audit_ks.prefix_iter_raw(Vec::new()).await?,
@@ -972,7 +974,7 @@ pub async fn tail(state: &AppState) -> Result<bool, AppError> {
         let Ok(env) = serde_json::from_slice::<AuditEnvelope>(&v) else {
             continue;
         };
-        if cursor.is_some_and(|c| chrono::DateTime::<chrono::Utc>::from(env.timestamp) <= c) {
+        if cursor.is_some_and(|c| env.timestamp <= c) {
             continue;
         }
         if matches!(
@@ -984,15 +986,18 @@ pub async fn tail(state: &AppState) -> Result<bool, AppError> {
         ) {
             relevant = true;
         }
-        if newest.is_none_or(|n| chrono::DateTime::<chrono::Utc>::from(env.timestamp) > n) {
-            newest = Some(chrono::DateTime::<chrono::Utc>::from(env.timestamp));
+        if newest.is_none_or(|n| env.timestamp > n) {
+            newest = Some(env.timestamp);
         }
     }
     if let Some(n) = newest
         && Some(n) != cursor
     {
-        ks.insert_raw(CURSOR_KEY.as_bytes().to_vec(), n.to_rfc3339().into_bytes())
-            .await?;
+        ks.insert_raw(
+            CURSOR_KEY.as_bytes().to_vec(),
+            vta_sdk::tt_time::stamp_offset(n).into_bytes(),
+        )
+        .await?;
     }
     Ok(relevant)
 }
@@ -1006,8 +1011,8 @@ pub struct Projector {
     registry: Option<(Arc<dyn TrustRegistryClient>, String)>,
     tick: Duration,
     backoff: Backoff,
-    last_full: Option<DateTime<Utc>>,
-    last_verify: Option<DateTime<Utc>>,
+    last_full: Option<SystemTime>,
+    last_verify: Option<SystemTime>,
 }
 
 impl Projector {
@@ -1064,10 +1069,10 @@ impl Projector {
         let t = now();
         let due = self
             .last_full
-            .is_none_or(|l| l + chrono::Duration::seconds(FULL_PASS_SECONDS) <= t);
+            .is_none_or(|l| vti_rooms::clock::add(l, Duration::from_secs(FULL_PASS_SECONDS)) <= t);
         let verify_due = self
             .last_verify
-            .is_none_or(|l| l + chrono::Duration::seconds(VERIFY_SECONDS) <= t);
+            .is_none_or(|l| vti_rooms::clock::add(l, Duration::from_secs(VERIFY_SECONDS)) <= t);
         if let Some((client, authority)) = &self.registry
             && verify_due
         {

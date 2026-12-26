@@ -65,11 +65,12 @@
 //! [`revoke_inner`] are the shared operations every transport calls; the
 //! caller-identity gate is the document's proof signer throughout.
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_vc::VerifiableCredential;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use tracing::{info, warn};
@@ -128,7 +129,8 @@ struct PersonhoodChallenge {
     /// Bound to the path-DID at mint time. The assert handler
     /// refuses if the path-DID on the assert URL doesn't match.
     member_did: String,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    expires_at: SystemTime,
 }
 
 fn challenge_key(id: Uuid) -> Vec<u8> {
@@ -169,7 +171,9 @@ async fn take_challenge(
 #[schema(as = PersonhoodChallengeResponse)]
 pub struct ChallengeResponse {
     pub challenge_id: Uuid,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: SystemTime,
     /// Vendor-namespaced extension members (SPEC §4.5.1). Carries
     /// [`match_code::MATCH_CODE_EXT_KEY`] — the eight characters the
     /// admin and the member read to each other to confirm they are
@@ -202,7 +206,7 @@ pub(crate) async fn challenge_inner(
         })?;
 
     let id = Uuid::new_v4();
-    let expires_at = Utc::now() + chrono::Duration::seconds(CHALLENGE_TTL_SECS);
+    let expires_at = SystemTime::now() + clock::seconds(CHALLENGE_TTL_SECS);
     let chal = PersonhoodChallenge {
         id,
         member_did: member_did.to_string(),
@@ -342,7 +346,7 @@ pub(crate) async fn assert_inner(
         ))
         .into());
     }
-    if Utc::now() > chal.expires_at {
+    if SystemTime::now() > chal.expires_at {
         return Err(TaskError::declared(
             ASSERT_ERR_CHALLENGE_EXPIRED,
             AppError::Validation("challenge expired".into()),
@@ -384,6 +388,7 @@ pub(crate) async fn assert_inner(
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
     let resolver = state.did_resolver.as_ref().cloned().ok_or_else(|| {
         AppError::Internal("DID resolver not configured — personhood assert requires it".into())
     })?;
@@ -433,54 +438,72 @@ pub(crate) async fn assert_inner(
     // a pseudonym is claimed to anyone who can present anything.
     enforce_single_membership(state, member_did, signer.issuer_did(), &vp_claims).await?;
 
-    // 7. Allocate/reuse status-list slot + mint a fresh VMC. The
-    //    `list_credential_id` read here is immutable; the allocation goes
-    //    through `with_locked` (P0.1) which re-reads the row under the
-    //    lock so it can't be lost to a concurrent writer.
+    // 7. Reuse the member's status-list slot, or reserve one (R2.1): held
+    //    pending until the member row naming it is stored, settled on a
+    //    failure — released if the VTA signed nothing, kept (bit set) if it
+    //    may have. The `list_credential_id` read here is immutable.
     let sl_state = status_list::get_state(
         &state.status_lists_ks,
         affinidi_status_list::StatusPurpose::Revocation,
     )
     .await?
     .ok_or_else(|| AppError::Internal("revocation status list not initialised".into()))?;
-    let slot = match member.status_list_index {
-        Some(s) => s,
+    let signed_before = issuer.vta_signatures();
+    let (slot, reservation) = match member.status_list_index {
+        Some(s) => (s, None),
         None => {
-            status_list::with_locked(
+            let Some(r) = status_list::pending::Reservation::try_take(
                 &state.status_lists_ks,
                 affinidi_status_list::StatusPurpose::Revocation,
-                |row| {
-                    status_list::allocate(row).ok_or_else(|| {
-                        AppError::Internal(
-                            "revocation status list is full — cannot allocate slot".into(),
-                        )
-                    })
-                },
             )
             .await?
+            else {
+                return Err(AppError::Internal(
+                    "revocation status list is full — cannot allocate slot".into(),
+                )
+                .into());
+            };
+            (r.slot(), Some(r))
         }
     };
     let status_ref = CredentialStatusRef::revocation(sl_state.list_credential_id.clone(), slot);
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
-    let vmc = build_vmc(
-        signer,
-        VmcParams::new(member_did)
-            .with_id(vmc_id.clone())
-            .with_status_ref(status_ref)
-            .with_personhood(true),
-    )
-    .await?;
     let vac_id = format!("urn:uuid:{}", Uuid::new_v4());
-    let acl_row = get_acl_entry(&state.acl_ks, member_did)
-        .await?
-        .ok_or_else(|| AppError::Internal("ACL row disappeared mid-assert".into()))?;
-    let role_vac = build_role_vac(
-        signer,
-        RoleVacParams::new(member_did, acl_row.role.clone()).with_id(vac_id.clone()),
-    )
-    .await?;
+    let minted: Result<_, AppError> = async {
+        let vmc = build_vmc(
+            &issuer,
+            VmcParams::new(member_did)
+                .with_id(vmc_id.clone())
+                .with_status_ref(status_ref)
+                .with_personhood(true),
+        )
+        .await?;
+        let acl_row = get_acl_entry(&state.acl_ks, member_did)
+            .await?
+            .ok_or_else(|| AppError::Internal("ACL row disappeared mid-assert".into()))?;
+        let role_vac = build_role_vac(
+            &issuer,
+            RoleVacParams::new(member_did, acl_row.role.clone()).with_id(vac_id.clone()),
+        )
+        .await?;
+        let vmc_value = serde_json::to_value(&vmc)
+            .map_err(|e| AppError::Internal(format!("serialise VMC: {e}")))?;
+        let role_vac_value = serde_json::to_value(&role_vac)
+            .map_err(|e| AppError::Internal(format!("serialise role VAC: {e}")))?;
+        Ok((vmc_value, role_vac_value))
+    }
+    .await;
+    let (vmc_value, role_vac_value) = match minted {
+        Ok(x) => x,
+        Err(e) => {
+            if let Some(r) = reservation {
+                r.settle(issuer.vta_signatures() > signed_before).await;
+            }
+            return Err(e.into());
+        }
+    };
 
     // 8. Update Member row, re-read under the members edit lock.
     // Keep the bodies, not just the ids — see [`crate::members::Member::current_vmc`].
@@ -488,19 +511,48 @@ pub(crate) async fn assert_inner(
     // it), so the digest changes and the acknowledgement bound to the previous
     // grant no longer matches: `record_issued_credentials` drops it, leaving the
     // member visibly owing a fresh one.
-    let vmc_value = serde_json::to_value(&vmc)
-        .map_err(|e| AppError::Internal(format!("serialise VMC: {e}")))?;
-    let role_vac_value = serde_json::to_value(&role_vac)
-        .map_err(|e| AppError::Internal(format!("serialise role VAC: {e}")))?;
-    crate::members::storage::edit_member(&state.members_ks, member_did, |m| {
+    //
+    // From here the row's write settles a reserved slot: it completes even if
+    // the request is cancelled, and the boot sweep finds its owner.
+    let reserved = reservation.map(|r| {
+        r.hand_over();
+        slot
+    });
+    let edited = crate::members::storage::edit_member(&state.members_ks, member_did, |m| {
         m.personhood = true;
         m.personhood_asserted_at = Some(now);
         m.status_list_index = Some(slot);
-        m.record_issued_credentials(vmc_value, role_vac_value);
+        m.record_issued_credentials(vmc_value.clone(), role_vac_value.clone());
         true
     })
-    .await?
-    .ok_or_else(|| AppError::Conflict("the member left while this was in progress".into()))?;
+    .await
+    .and_then(|m| {
+        m.ok_or_else(|| AppError::Conflict("the member left while this was in progress".into()))
+    });
+    if let Some(slot) = reserved {
+        match &edited {
+            // Signed and not recorded: kept, since the credentials name it.
+            Err(_) => {
+                status_list::settle_unissued(
+                    &state.status_lists_ks,
+                    affinidi_status_list::StatusPurpose::Revocation,
+                    slot,
+                    &sl_state.list_credential_id,
+                    true,
+                )
+                .await;
+            }
+            Ok(_) => {
+                status_list::confirm_issued(
+                    &state.status_lists_ks,
+                    affinidi_status_list::StatusPurpose::Revocation,
+                    slot,
+                )
+                .await;
+            }
+        }
+    }
+    edited?;
 
     // 9. Audit.
     audit_writer
@@ -519,10 +571,8 @@ pub(crate) async fn assert_inner(
     Ok(AssertResponse {
         did: member_did.to_string(),
         personhood: true,
-        vmc: serde_json::to_value(&vmc)
-            .map_err(|e| AppError::Internal(format!("serialise VMC: {e}")))?,
-        role_vac: serde_json::to_value(&role_vac)
-            .map_err(|e| AppError::Internal(format!("serialise VAC: {e}")))?,
+        vmc: vmc_value,
+        role_vac: role_vac_value,
     })
 }
 
@@ -575,10 +625,11 @@ pub(crate) async fn revoke_inner(
         .audit_writer
         .as_ref()
         .ok_or_else(|| AppError::Internal("audit_writer not initialised".into()))?;
-    let signer = state
+    state
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
     let member = get_member(&state.members_ks, &member_did)
         .await?
@@ -613,7 +664,7 @@ pub(crate) async fn revoke_inner(
 
     let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
     let vmc = build_vmc(
-        signer,
+        &issuer,
         VmcParams::new(&member_did)
             .with_id(vmc_id.clone())
             .with_status_ref(status_ref)
@@ -625,7 +676,7 @@ pub(crate) async fn revoke_inner(
         .await?
         .ok_or_else(|| AppError::Internal("ACL row disappeared mid-revoke".into()))?;
     let role_vac = build_role_vac(
-        signer,
+        &issuer,
         RoleVacParams::new(&member_did, acl_row.role.clone()).with_id(vac_id.clone()),
     )
     .await?;
@@ -927,8 +978,8 @@ async fn evaluate_personhood_assert(
         .unwrap_or(false))
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 // Suppress unused-import warning for `VerifiableCredential` —
@@ -1193,7 +1244,7 @@ mod witness_binding_tests {
             ALICE.into(),
             IssuerScope::Pairwise,
             BOB.into(),
-            Utc::now(),
+            SystemTime::now(),
             None,
         );
         let mut vrc_jsonld = dtg_json(&vrc);
@@ -1211,7 +1262,7 @@ mod witness_binding_tests {
             vrc_digest_multibase: crate::credentials::ingress::digest_multibase(&vrc_jsonld)
                 .unwrap(),
             vrc_jsonld,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             persona: None,
             lifecycle: Default::default(),
         };
@@ -1231,7 +1282,7 @@ mod witness_binding_tests {
             ALICE.into(),
             IssuerScope::Pairwise,
             BOB.into(),
-            Utc::now(),
+            SystemTime::now(),
             None,
         ))
     }
@@ -1373,7 +1424,7 @@ mod witness_binding_tests {
             "did:key:zCarol".into(),
             IssuerScope::Pairwise,
             "did:key:zDave".into(),
-            Utc::now(),
+            SystemTime::now(),
             None,
         )
         .digest_multibase()

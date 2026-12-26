@@ -154,8 +154,8 @@ pub fn room_pass(
         holder.to_string(),
         room_scope(network, room),
         vec![ROOM_ENTER.to_string()],
-        crate::time::to_dtg(valid_from),
-        crate::time::to_dtg(crate::time::add(valid_from, lifetime)?),
+        valid_from,
+        crate::time::add(valid_from, lifetime)?,
     )?
     .with_id(new_credential_id()))
 }

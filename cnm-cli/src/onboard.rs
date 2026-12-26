@@ -294,6 +294,7 @@ pub async fn grant_from_pnm(
             private_key_multibase: pnm.private_key_multibase.clone(),
             vta_did: vta_did.to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token.access_token,
     )

@@ -23,6 +23,7 @@ non-interactive setup flow.
 | `tsp`            | Round-trip TSP probe in `pnm health` -- opens a TSP websocket to the mediator and sends a Trust Task to the VTA. Without it `pnm health` still reports an advertised `TSPTransport` service but never exercises it.    | Yes     |
 | `config-session` | Store sessions in `~/.config/pnm/sessions.json`. Useful for containers and CI where no keyring is available. **Warning:** sessions are stored on disk unprotected -- do not use in production.                        | No      |
 | `azure-secrets`  | Store sessions in Azure Key Vault, vault URL read from `AZURE_KEYVAULT_URL`. Only takes effect when `keyring` is disabled.                                                                                            | No      |
+| `vendored-dbus`  | Compile libdbus from source and link it in, for fully static Linux builds (`*-unknown-linux-musl`). Without it the Linux keyring links the system libdbus. No effect off Linux. | No      |
 
 The session backend is chosen at compile time in the order **`keyring` ->
 `azure-secrets` -> `config-session` -> plaintext fallback**; the first enabled
@@ -47,6 +48,11 @@ cargo build --package pnm-cli --release \
 # Azure Key Vault sessions (requires keyring off; set AZURE_KEYVAULT_URL)
 cargo build --package pnm-cli --release \
   --no-default-features --features azure-secrets,tsp
+
+# Fully static Linux binary, no libdbus needed at runtime (needs musl-tools;
+# on aarch64 also CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics)
+cargo build --package pnm-cli --release \
+  --features vendored-dbus --target x86_64-unknown-linux-musl
 ```
 
 ## Installation
@@ -304,7 +310,7 @@ The `keys import` command accepts `--private-key <multibase>` or `--private-key-
 | ------------------------------------------------------------------- | --------------------------------------- |
 | `contexts list`                                                     | List application contexts               |
 | `contexts get <id>`                                                 | Get a context by ID                     |
-| `contexts create --id ID --name NAME [--description DESC]`          | Create a context                        |
+| `contexts create --id ID --name NAME [--description DESC] [--admin-did DID [--admin-expires DUR] [--admin-claim-by DUR]]` | Create a context (and, optionally, its first admin) |
 | `contexts update <id> [--name ...] [--did ...] [--description ...]` | Update a context                        |
 | `contexts delete <id>`                                              | Delete a context                        |
 | `contexts bootstrap --id ID --name NAME [--admin-label LABEL]`      | Create context + first admin credential |
@@ -315,12 +321,20 @@ The `keys import` command accepts `--private-key <multibase>` or `--private-key-
 | ------------------------------------------------------------------------- | ----------------------- |
 | `acl list [--context ID]`                                                 | List ACL entries        |
 | `acl get <did>`                                                           | Get an ACL entry by DID |
-| `acl create --did DID --role ROLE [--label LABEL] [--contexts ctx1,ctx2] [--expires N[s\|m\|h\|d\|w]]` | Create an ACL entry     |
+| `acl create --did DID --role ROLE [--label LABEL] [--contexts ctx1,ctx2] [--expires N[s\|m\|h\|d\|w]] [--claim-by N[s\|m\|h\|d\|w]]` | Create an ACL entry     |
 | `acl update <did> [--role ROLE] [--label LABEL] [--contexts ctx1,ctx2]`   | Update an ACL entry     |
 | `acl delete <did>`                                                        | Delete an ACL entry     |
 
 Roles: `admin`, `initiator`, `application`. An admin with no contexts listed
 has unrestricted access across all contexts.
+
+`--claim-by` (and `contexts create --admin-claim-by`) grants a **bootstrap
+entry** (VTI-CLT-014): until its subject rotates it with `acl/swap-key` onto a
+key its client minted, it may not write entries for anyone else
+(VTI-ACL-053) and it lapses at the deadline. The rotation clears the deadline
+and keeps everything else, expiry included — so for a standing admin set up
+by a short-lived setup key, use `--claim-by 1h` with **no** `--expires`. The
+old `--handoff` / `--admin-handoff` are deprecated aliases for it.
 
 ### Auth Credentials
 
@@ -347,10 +361,51 @@ Backups are encrypted with Argon2id + AES-256-GCM using a user-provided password
 | `vta info`    | Show current VTA details                              |
 | `vta qr`      | Show the VTA's DID as a QR code for a phone (Keyring) to scan. Offline; `--did <DID>` draws another DID, `--out <file.svg>` also writes an SVG |
 | `vta restart` | Trigger a soft restart (reloads config, reconnects)   |
+| `vta tasks [--check <type>]…` | List the Trust Tasks the VTA serves, grouped by family, with the versions of each; or check for specific ones (exit 3 if any is not served) |
 
 The QR code holds the bare DID and nothing else, so it is safe to show on a
 shared screen. It is always drawn dark on white, whatever the terminal's
 theme, because many phone cameras refuse an inverted code.
+
+#### What the VTA serves
+
+`pnm vta tasks` asks the VTA itself (`trust-task-discovery`), which answers
+from its own dispatch table, so the list is what is actually routed. It needs
+the authenticated connection every other command uses: the VTA answers
+discovery for any caller its ACL knows. (A VTA running its HCP provider tells a
+DID it does not know only the tasks that DID may invoke.)
+
+```sh
+pnm vta tasks                                     # everything, by family
+pnm vta tasks --check rooms/owner/retire/0.1      # served or missing
+pnm vta tasks --check vta/dids/attest             # which versions are served
+pnm vta tasks --check https://trusttasks.org/spec/acl/list/0.4 --json
+```
+
+```text
+✓ rooms/owner/retire/0.1  served
+✓ vta/dids/attest  served at 0.1
+✗ trust-task-discovery/0.1  not served (this VTA serves 0.3, 0.4)
+```
+
+A check is the short form (`rooms/owner/retire/0.1`) or the full Type URI. With
+a version it is served or missing; a bare slug lists the versions served and is
+missing only when none is. Any missing check exits `3`, so the command can gate
+a script before it relies on a task. A check that is not a Trust Task type (another URI scheme or
+host, a host without its scheme, a bare version) exits `4` before the VTA is
+reached. `--json` (or a non-terminal stdout) prints
+`{"node": "VTA", "frameworkVersion", "tasks": [{slug, family, versions}], "other": []}`
+for the list — `other` holds any served URI that is not a versioned Trust Task
+type, and is always present — and
+`{"node": "VTA", "frameworkVersion", "checks": [{query, typeUri, version, served, servedVersions}]}`
+for checks. `frameworkVersion` is always present: the discovery framework
+version the VTA states, or `null` when it states none (the field is optional in
+discovery, so an older or foreign node may omit it).
+
+Discovery says whether the VTA knows a task at a version, not that a payload
+will decode: two ends serving the same version can still disagree about a
+field. When the VTA refuses a task as unsupported, `pnm` points at this
+command.
 
 ### HCP Management Client
 
@@ -443,6 +498,12 @@ this VTA can name:
 - anyone with access to the VTA, by their ACL label (listing ACLs needs an
   admin; otherwise this source is skipped);
 - the VTA itself and this pnm session.
+
+pnm closes its own connection to the VTA once the console has its identity and
+these names, so a console can stay open for hours while you use other `pnm`
+commands. The exception is `--as-session` (or picking "this pnm session"): the
+console then holds pnm's own DID, and the mediator keeps one live session per
+DID, so other `pnm` commands and the console interrupt each other.
 
 Those names aren't saved. Names you add in the console with `n` are saved to
 the same address book the standalone `mediator-console` uses

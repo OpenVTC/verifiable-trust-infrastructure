@@ -4,7 +4,6 @@ use crate::acl::{
 };
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
-use chrono::{TimeZone, Utc};
 use dialoguer::Confirm;
 #[allow(unused_imports)]
 use std::ops::Deref as _;
@@ -298,16 +297,10 @@ pub async fn run_acl_update(
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
+    // Empty or `none` clears the requirement, `self` sets it; a delegated
+    // mode is refused here as on every other write path.
     let step_up_require = step_up_require
-        .map(|require| {
-            // Empty string clears the per-entry override; otherwise parse +
-            // validate.
-            if require.trim().is_empty() {
-                Ok(None)
-            } else {
-                crate::operations::acl::parse_step_up_require(Some(&require))
-            }
-        })
+        .map(|require| crate::operations::acl::parse_step_up_require(Some(&require)))
         .transpose()?;
 
     // Applied to the entry as it stands when the write lands and written only
@@ -352,6 +345,13 @@ pub async fn run_acl_update(
             entry.capabilities = parse_capabilities(&entry.role, names)
                 .map_err(|e| vti_common::error::AppError::Validation(e.to_string()))?;
         }
+        // An offline role change is held to the same ceiling as the running
+        // service's (VTI-ACL-111): a DID-qualified sign-attestation grant stays
+        // on an initiator or application entry only.
+        crate::operations::attestation_grants::require_grants_admitted(
+            &entry.role,
+            &entry.attestation_grants,
+        )?;
         Ok(())
     })
     .await?
@@ -382,6 +382,7 @@ pub async fn run_acl_delete(
     config_path: Option<PathBuf>,
     did: String,
     skip_confirm: bool,
+    suspend_dependants: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
@@ -390,6 +391,20 @@ pub async fn run_acl_delete(
     let (entry, bytes) = vti_common::acl::get_acl_entry_with_bytes(&acl_ks, &did)
         .await?
         .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    // VTI-ACL-076: a removal states what becomes of the entries and grants the
+    // entry wrote. Offline there is no adopter to name, so the one disposition
+    // is suspension, and it is stated by flag.
+    let dependants = vti_common::acl::acl_dependants_of(&acl_ks, &entry).await?;
+    if !dependants.is_empty() && !suspend_dependants {
+        return Err(format!(
+            "{did} stands behind {} dependant(s) — entries or grants it wrote — and its removal \
+             must say what becomes of them (VTI-ACL-076). Rerun with --suspend-dependants to \
+             suspend them, or revoke it against the running VTA naming an adopting \
+             administrator. Nothing was deleted.",
+            dependants.len()
+        )
+        .into());
+    }
 
     eprintln!("About to delete:\n");
     print_entry_details(&entry);
@@ -398,6 +413,26 @@ pub async fn run_acl_delete(
          lifted (`vta acl lift-revocation`).\n",
         vti_common::acl::Reach::of_entry(&entry)
     );
+    if !dependants.is_empty() {
+        eprintln!(
+            "  It wrote {} dependant(s); each is suspended, confers nothing until an \
+             administrator re-establishes it, and is withdrawn after the review period \
+             (VTI-ACL-075, VTI-ACL-078):",
+            dependants.len()
+        );
+        for d in &dependants {
+            eprintln!(
+                "    {} {}{}",
+                d.kind.as_str(),
+                d.subject.as_deref().unwrap_or("-"),
+                d.resource
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default()
+            );
+        }
+        eprintln!();
+    }
 
     if !skip_confirm
         && !Confirm::new()
@@ -437,7 +472,18 @@ pub async fn run_acl_delete(
         .ok_or("the revocation record just written is missing")?;
     // The undo puts the entry and the record back only while nothing has
     // changed either since.
+    let suspended_any = !dependants.is_empty();
     cs.audit_or_undo("acl.delete", &did, None, || async {
+        // The dependants were suspended in the removal's batch: putting the
+        // entry back does not lift their suspension, so the removal is not
+        // undone. Each suspension's own event row is in the keyspace and
+        // reaches the audit log when the VTA starts (VTI-ACL-079).
+        if suspended_any {
+            return Err(vti_common::error::AppError::Conflict(format!(
+                "{did}'s dependants were suspended with it; re-establish them with \
+                 acl/suspended/re-establish once the VTA is running"
+            )));
+        }
         if vti_common::acl::undo_revocation(&acl_ks, &entry, record_before, record_written).await? {
             Ok(())
         } else {
@@ -566,12 +612,14 @@ fn format_role(entry: &AclEntry) -> String {
     }
 }
 
+/// `epoch` (Unix seconds) in the operator's local time; the bare number where it
+/// is past what the layout writes (the year 9999).
 fn format_timestamp(epoch: u64) -> String {
-    match Utc.timestamp_opt(epoch as i64, 0) {
-        chrono::LocalResult::Single(dt) => dt
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M:%S %:z")
-            .to_string(),
+    use vta_cli_common::time_fmt::{Layout, format_local};
+    // 9999-12-31T23:59:59Z: later instants have no four-digit year.
+    const LAST: u64 = 253_402_300_799;
+    match std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(epoch)) {
+        Some(at) if epoch <= LAST => format_local(at, Layout::Full),
         _ => format!("{epoch}"),
     }
 }
@@ -661,7 +709,7 @@ mod tests {
                 ),
                 ("admin-key", ADMIN, KeyPurpose::AdminCredential),
             ] {
-                let now = chrono::Utc::now();
+                let now = affinidi_time::now();
                 let record = KeyRecord {
                     owner: None,
                     owner_handle: None,
@@ -676,8 +724,8 @@ mod tests {
                     exportable: None,
                     origin: KeyOrigin::Derived,
                     purpose: Some(purpose),
-                    created_at: std::time::SystemTime::from(now),
-                    updated_at: std::time::SystemTime::from(now),
+                    created_at: now,
+                    updated_at: now,
                 };
                 keys_ks
                     .insert(crate::keys::store_key(key_id), &record)

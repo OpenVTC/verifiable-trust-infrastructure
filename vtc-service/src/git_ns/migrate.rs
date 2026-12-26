@@ -245,7 +245,7 @@ async fn raise_unmappable(state: &AppState, unmappable: &[String]) -> Result<(),
             dids
         },
         operator_host: gethostname::gethostname().to_string_lossy().into_owned(),
-        invoked_at: chrono::Utc::now(),
+        invoked_at: std::time::SystemTime::now(),
         acknowledgers: (!acknowledgers.is_empty()).then_some(acknowledgers),
     };
     crate::admin_actions::raise_operator_item(state, &write).await?;

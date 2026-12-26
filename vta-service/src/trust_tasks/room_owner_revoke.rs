@@ -87,7 +87,7 @@ pub(super) async fn handle_revoke(
         );
     }
     // Item 1: `noSigningKey`.
-    if let Err(e) = crate::operations::keys::require_key_nameable(
+    let signing_key = match crate::operations::keys::require_key_nameable(
         &state.keys_ks,
         &state.acl_ks,
         auth,
@@ -95,15 +95,18 @@ pub(super) async fn handle_revoke(
     )
     .await
     {
-        return reject_with_code(
-            &doc,
-            declared(codes::NO_SIGNING_KEY),
-            format!(
-                "this agent will not sign as room `{room_id}` with key `{signing_key_id}`: {e}"
-            ),
-            None,
-        );
-    }
+        Ok(k) => k,
+        Err(e) => {
+            return reject_with_code(
+                &doc,
+                declared(codes::NO_SIGNING_KEY),
+                format!(
+                    "this agent will not sign as room `{room_id}` with key `{signing_key_id}`: {e}"
+                ),
+                None,
+            );
+        }
+    };
     // Item 1: `noAuthority` — the owner persona's `admin`, which every delivery presents.
     let (_, resolver) = match outbound_identity(state, &doc).await {
         Ok(v) => v,
@@ -201,7 +204,7 @@ pub(super) async fn handle_revoke(
             // Item 3: `revokedAt` is the time this agent signs — never a time the caller
             // chose, so a `subject` or `room` entry withdraws exactly what the room had
             // issued until now.
-            let signed_at = chrono::Utc::now();
+            let signed_at = crate::clock::now();
             let added: Vec<Entry> = match withdraw
                 .iter()
                 .map(|w| withdrawal(w, signed_at))
@@ -210,9 +213,22 @@ pub(super) async fn handle_revoke(
                 Ok(a) => a,
                 Err(e) => return app_error_to_reject(&doc, e),
             };
-            let signed = match revocation::sign_next(
+            // The method the room's document lists the key under, so a host verifying the
+            // list against that document finds it.
+            let method = match revocation::list_method(
+                crate::operations::persona::PersonaStores::from_state(state),
+                &room_id,
+                &signing_key,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(e) => return app_error_to_reject(&doc, e),
+            };
+            let signed = match revocation::sign_next_as(
                 signing_context(state, auth),
                 &signing_key_id,
+                &method,
                 &room_id,
                 held.as_ref(),
                 &added,
@@ -281,12 +297,11 @@ pub(super) async fn handle_revoke(
 }
 
 /// One `Withdrawal` as the entry it adds, stamped `revoked_at`.
-fn withdrawal(w: &Value, revoked_at: chrono::DateTime<chrono::Utc>) -> Result<Entry, AppError> {
+fn withdrawal(w: &Value, revoked_at: std::time::SystemTime) -> Result<Entry, AppError> {
     let until = match w.get("until").and_then(Value::as_str) {
         Some(s) => Some(
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map_err(|e| AppError::Validation(format!("`until`: {e}")))?
-                .with_timezone(&chrono::Utc),
+            affinidi_time::parse_rfc3339(s)
+                .map_err(|e| AppError::Validation(format!("`until`: {e}")))?,
         ),
         None => None,
     };
@@ -299,18 +314,15 @@ fn withdrawal(w: &Value, revoked_at: chrono::DateTime<chrono::Utc>) -> Result<En
     Ok(match w.get("kind").and_then(Value::as_str) {
         Some("credential") => Entry::Credential {
             credential_id: text("credentialId")?,
-            revoked_at: revoked_at.into(),
-            until: until.map(Into::into),
+            revoked_at,
+            until,
         },
         Some("subject") => Entry::Subject {
             subject: text("subject")?,
-            revoked_at: revoked_at.into(),
-            until: until.map(Into::into),
+            revoked_at,
+            until,
         },
-        Some("room") => Entry::Room {
-            revoked_at: revoked_at.into(),
-            until: until.map(Into::into),
-        },
+        Some("room") => Entry::Room { revoked_at, until },
         _ => return Err(AppError::Validation("a withdrawal of no known kind".into())),
     })
 }

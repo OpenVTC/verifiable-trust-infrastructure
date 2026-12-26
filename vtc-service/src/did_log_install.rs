@@ -281,7 +281,9 @@ impl std::error::Error for InstallError {}
 
 #[cfg(test)]
 mod tests {
+    use crate::clock;
     use std::sync::Arc;
+    use std::time::SystemTime;
 
     use didwebvh_rs::DIDWebVHState;
     use didwebvh_rs::prelude::*;
@@ -312,13 +314,13 @@ mod tests {
         };
         // Backdated, so the updates below stay strictly increasing and never
         // in the future at second granularity.
-        let then = chrono::Utc::now() - chrono::Duration::minutes(10);
+        let then = SystemTime::now() - clock::minutes(10);
         let config = CreateDIDConfig::builder()
             .address(format!("https://{host}/"))
             .authorization_key(key.clone())
             .did_document(document)
             .parameters(parameters)
-            .version_time(then.into())
+            .version_time(then)
             .build()
             .unwrap();
         let created = create_did(config).await.unwrap();

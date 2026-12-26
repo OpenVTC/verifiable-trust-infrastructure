@@ -21,7 +21,6 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 time = "0.3"
-chrono = "0.4"
 serde_json = "1"
 # The parse + verify entry points under test (issue #449). `attest-verify`
 # pulls in the local COSE/CBOR decoder + cert-chain verifier; `sealed-transfer`

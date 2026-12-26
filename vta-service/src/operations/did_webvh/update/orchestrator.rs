@@ -6,7 +6,6 @@
 //! → CAS check → persist log + handles → publish to host → audit.
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use didwebvh_rs::log_entry::LogEntryMethods;
 use didwebvh_rs::multibase_type::Multibase;
 use didwebvh_rs::update::{UpdateDIDConfig, update_did};
@@ -1884,7 +1883,7 @@ async fn run_update(
                 "revealed pre-rotation key (was version {})",
                 signing_handle.version_id
             ),
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
         };
         webvh_keys::install(keys_ks, &revealed)
             .await
@@ -1920,7 +1919,7 @@ async fn run_update(
 
     record.log_entry_count += 1;
     record.pre_rotation_count = derived_pre_rotation.len() as u32;
-    record.updated_at = std::time::SystemTime::from(Utc::now());
+    record.updated_at = crate::clock::now();
     webvh_store::store_did(webvh_ks, &record)
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("store_did: {e}")))?;

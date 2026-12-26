@@ -334,6 +334,17 @@ pub(super) async fn sign_payload_bytes(
         }
     };
 
+    // The key's force read again now that the signature exists: a key that
+    // went out of force while it was being made — a room retirement's marks
+    // (VTI-VTA-021: a credential signed after the room's final list would
+    // escape it), a revocation, a retirement being published — signs nothing.
+    // The gates above read the key before the signature; this read closes the
+    // window between them and its release. Audited and alerted like the first.
+    crate::operations::key_custody::require_key_in_force(
+        keys_ks, audit, &auth.did, key_id, channel,
+    )
+    .await?;
+
     info!(channel, key_id = %key_id, "payload signed");
 
     // A signature is the most consequential thing this agent does with a key,
@@ -653,7 +664,7 @@ pub enum KeysVocabulary {
     Before0_3,
     /// `keys/_shared/0.3`: `mldsa87` and `ML-DSA-87` included; no `mlkem1024`.
     Shared0_3,
-    /// `keys/_shared/0.4`: `mlkem1024` included.
+    /// `keys/_shared/0.4`: `mlkem1024` included; no `mlkem768x25519`.
     Shared0_4,
 }
 
@@ -664,7 +675,9 @@ impl KeysVocabulary {
         match self {
             Self::Before0_3 => key_type.listed_before_keys_shared_0_3(),
             Self::Shared0_3 => key_type.listed_before_keys_shared_0_4(),
-            Self::Shared0_4 => true,
+            // `mlkem768x25519` arrived with `keys/_shared/0.5`; no `keys/*`
+            // door speaks it yet, so none names such a key.
+            Self::Shared0_4 => key_type.listed_before_keys_shared_0_5(),
         }
     }
 }
@@ -874,7 +887,7 @@ pub async fn sign_http_message(
         Some(k) => k.to_string(),
         None => default_keyid(request.named_key_id, &public),
     };
-    let created = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let created = u64::try_from(crate::clock::now_secs()).unwrap_or(0);
     let mut params = http_sig::SignatureParams::new(created, request.lifetime_secs, keyid)
         .with_label(request.label);
     if let Some(nonce) = request.nonce {
@@ -1044,6 +1057,24 @@ pub async fn sign_csr(
     Ok((pem, record.public_key))
 }
 
+/// Refuse a document whose `expiresAt` is not an RFC 3339 time or has passed,
+/// as `vault/sign-trust-task` does: a proof over an expired document serves
+/// only a verifier that does not read times.
+fn refuse_expired(document: &serde_json::Value) -> Result<(), String> {
+    let Some(expires) = document.get("expiresAt") else {
+        return Ok(());
+    };
+    let text = expires
+        .as_str()
+        .ok_or_else(|| "expiresAt is not an RFC 3339 time".to_string())?;
+    let at = affinidi_time::parse_rfc3339(text)
+        .map_err(|e| format!("expiresAt is not an RFC 3339 time: {e}"))?;
+    if at < crate::clock::now() {
+        return Err(format!("the document expired at {text}; it is not signed"));
+    }
+    Ok(())
+}
+
 /// What [`sign_document`] returns: the document with its proof, the proof on
 /// its own, and the DID it was signed as.
 #[derive(Debug, Clone)]
@@ -1055,14 +1086,21 @@ pub struct SignedDocument {
 
 /// How far a `created` the producer names may be from this VTA's clock
 /// (`keys/sign-document` item 10).
-pub(super) const DOCUMENT_CREATED_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
+pub(super) const DOCUMENT_CREATED_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(5 * 60);
+
+/// The `maxLength` of `keys/sign-document/0.6`'s response `signerDid`: 8,192
+/// characters, the bound the registry sets for every DID member
+/// (trust-tasks-tf #1648). A longer signer DID is refused before signing
+/// (item 6); `signer_did_bounds_are_the_pinned_schemas` holds it to the pinned
+/// bundle.
+pub(crate) const SIGNER_DID_MAX_CHARS: usize = 8192;
 
 /// The `maxLength` of `keys/sign-document/0.5`'s response `signerDid`: 4,096
 /// characters, which every `did:key` of a key type that signs a document fits
-/// (an ML-DSA-87 one, the longest, is at most 3,552). A longer signer DID is
-/// refused before signing (item 6); `signer_did_bounds_are_the_pinned_schemas`
-/// holds it to the pinned bundle.
-pub(crate) const SIGNER_DID_MAX_CHARS: usize = 4096;
+/// (an ML-DSA-87 one, the longest, is at most 3,552). A request at 0.5 with a
+/// longer signer DID is refused `failedPrecondition` before signing.
+pub(crate) const SIGNER_DID_MAX_CHARS_0_5: usize = 4096;
 
 /// The `maxLength` of `signerDid` in `keys/sign-document/0.1` – `0.4`'s
 /// responses: 2,048 characters, which an ML-DSA-65 or -87 key's own `did:key`
@@ -1080,8 +1118,8 @@ pub(crate) const SIGNER_DID_MAX_CHARS_THROUGH_0_4: usize = 2048;
 /// the document names** in `issuer` or `controller`, and only for a
 /// relationship that DID's document grants the key. The signer DID may be at
 /// most `signer_did_max_chars` long — the version's `signerDid` bound
-/// (`SIGNER_DID_MAX_CHARS` at 0.5, `SIGNER_DID_MAX_CHARS_THROUGH_0_4`
-/// before).
+/// (`SIGNER_DID_MAX_CHARS` at 0.6, `SIGNER_DID_MAX_CHARS_0_5` at 0.5,
+/// `SIGNER_DID_MAX_CHARS_THROUGH_0_4` before).
 ///
 /// The checks run in the specification's order — the document's own before the
 /// key is looked up, the key's DID document after — so no refusal says
@@ -1098,12 +1136,14 @@ pub(crate) const SIGNER_DID_MAX_CHARS_THROUGH_0_4: usize = 2048;
 /// document's `id` and `type`, and the SHA-256 of the hash data — never the
 /// document.
 ///
-/// It never signs a document that carries the member's authority — an
-/// `auth/oob/identify`, an `auth/oob/grant` or an `auth/signing-key/authorize`
-/// ([`oob_sign_in::gated_document_slug`](crate::operations::vault::oob_sign_in::gated_document_slug)):
-/// those are signed only through `vault/sign-trust-task`, which holds them to
-/// the member's approval. Refused as `permissionDenied`, after the capability
-/// gate.
+/// It never signs a document whose type
+/// [`signing_classification`](crate::operations::signing_classification)
+/// keeps to `vault/sign-trust-task` — an approval (`task-consent/decision`,
+/// `auth/step-up/approve-response`, item 7a's user verification), a sign-in
+/// (`auth/oob/identify`, `auth/oob/grant`, `auth/signing-key/authorize`) — nor
+/// a registry type it does not classify (VTI-KEY-089). Refused as
+/// `permissionDenied`, after the capability gate. Nor does it sign a document
+/// whose `expiresAt` has passed.
 #[allow(clippy::too_many_arguments)]
 pub async fn sign_document(
     keys_ks: &KeyspaceHandle,
@@ -1141,15 +1181,17 @@ pub async fn sign_document(
         "sign-document",
     )
     .await?;
-    // A document that carries the member's authority is signed only through
-    // `vault/sign-trust-task`, which asks for the member's approval first.
-    if let Some(slug) = crate::operations::vault::oob_sign_in::gated_document_slug(document) {
-        return Err(AppError::Forbidden(format!(
-            "keys/sign-document does not sign {slug} documents; a persona signs them through \
-             vault/sign-trust-task, with the member's approval"
-        ))
-        .into());
+    // A document the signing classification keeps to `vault/sign-trust-task`
+    // (an approval, a sign-in) or does not classify is never signed here
+    // (VTI-KEY-089, `vault/sign-trust-task/0.4` item 7a).
+    if let Some(refusal) =
+        crate::operations::signing_classification::general_signer_refusal(document)
+    {
+        return Err(AppError::Forbidden(refusal.message("keys/sign-document")).into());
     }
+    // An expired document is not signed, as `vault/sign-trust-task` refuses
+    // one: a proof over it serves only a verifier that does not read times.
+    refuse_expired(document).map_err(FormatRefusal::InvalidArgument)?;
     // Items 3 – 4: the document alone.
     let signer = document_signer(document)?;
     // Items 5 – 7: the key — in scope and active (item 5); a signer DID the
@@ -1269,12 +1311,13 @@ pub async fn sign_document(
 
     // Item 10: the key's signature dates the proof, so the producer cannot
     // back- or forward-date it beyond the window.
-    let now = Utc::now();
+    let now = crate::clock::now();
     let created = match created {
         Some(c) => {
-            let at = chrono::DateTime::parse_from_rfc3339(c)
+            let at = affinidi_time::parse_rfc3339(c)
                 .map_err(|e| FormatRefusal::InvalidArgument(format!("created: {e}")))?;
-            if (at.with_timezone(&Utc) - now).abs() > DOCUMENT_CREATED_WINDOW {
+            let offset = at.duration_since(now).unwrap_or_else(|e| e.duration());
+            if offset > DOCUMENT_CREATED_WINDOW {
                 return Err(FormatRefusal::InvalidArgument(format!(
                     "created {c} is more than five minutes from this VTA's clock"
                 ))
@@ -1282,7 +1325,7 @@ pub async fn sign_document(
             }
             c.to_string()
         }
-        None => now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        None => crate::clock::rfc3339_secs(now),
     };
 
     // Item 11: the proof is built here, and the suite's hash data is all that
@@ -1446,13 +1489,17 @@ pub async fn derive_and_sign_document(
     // `Sign`, as for `derive_and_sign`: the document is the caller's, and any
     // JSON object is accepted, so this is a general signing request.
     ensure_may_sign(acl_ks, auth, "keys/derive-and-sign-document").await?;
-    // Never a document that carries a member's authority (see
-    // [`sign_document`]), whatever key signs it.
-    if let Some(slug) = crate::operations::vault::oob_sign_in::gated_document_slug(&document) {
-        return Err(AppError::Forbidden(format!(
-            "keys/derive-and-sign-document does not sign {slug} documents"
-        )));
+    // Never a document the signing classification keeps to
+    // `vault/sign-trust-task` or does not classify (see [`sign_document`]),
+    // whatever key signs it.
+    if let Some(refusal) =
+        crate::operations::signing_classification::general_signer_refusal(&document)
+    {
+        return Err(AppError::Forbidden(
+            refusal.message("keys/derive-and-sign-document"),
+        ));
     }
+    refuse_expired(&document).map_err(AppError::Validation)?;
     // A proof no verifier accepts is refused before any key is derived: the
     // purpose must name a signing relationship (VTI-KEY-022), never
     // `keyAgreement` or an arbitrary string. A did:key's key is listed under
@@ -1645,7 +1692,7 @@ mod tests {
         // Defence in depth (custody rule 6): a record already planted this way,
         // by a build before the fix or through a restore, is inert. It can be
         // neither exported nor used to sign, even by its own context's admin.
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let planted = KeyRecord {
             owner: None,
             owner_handle: None,
@@ -1660,8 +1707,8 @@ mod tests {
             seed_id: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         h.keys_ks
             .insert(keys::store_key("planted"), &planted)
@@ -1976,7 +2023,7 @@ mod tests {
         let admin = h.super_admin_auth();
 
         // A context whose policy only permits a *different* key id.
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         store_context(
             &h.contexts_ks,
             &ContextRecord {
@@ -1987,8 +2034,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/9'".into(),
                 index: 9,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
                 context_policy: Some(ContextPolicy {
                     signable_keys: Some(["allowed-key".to_string()].into_iter().collect()),
                     ..ContextPolicy::unrestricted()
@@ -2335,7 +2382,7 @@ mod tests {
         let admin = h.super_admin_auth();
 
         // A key in a context the caller does NOT hold.
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         store_context(
             &h.contexts_ks,
             &ContextRecord {
@@ -2346,8 +2393,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/31'".into(),
                 index: 31,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
                 context_policy: Some(ContextPolicy::unrestricted()),
             },
         )
@@ -2498,7 +2545,7 @@ mod tests {
         // Two tenant contexts, both with an unrestricted policy — so the only
         // thing that can refuse below is the caller's context scope, not the
         // `signable_keys` guardrail (which has its own test above).
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         for (idx, id) in [(21u32, "domain-a"), (22, "domain-b")] {
             store_context(
                 &h.contexts_ks,
@@ -2510,8 +2557,8 @@ mod tests {
                     parent: None,
                     base_path: format!("m/26'/2'/{idx}'"),
                     index: idx,
-                    created_at: std::time::SystemTime::from(now),
-                    updated_at: std::time::SystemTime::from(now),
+                    created_at: now,
+                    updated_at: now,
                     context_policy: Some(ContextPolicy::unrestricted()),
                 },
             )
@@ -3813,6 +3860,7 @@ pub async fn sign_raise_entry(
         uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
             || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
             || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
     };
     let fits = plan.as_ref().is_some_and(|p| {
         matches!(&p.subject, vta_key_roles::plan::PlanSubject::Identity { did } if did == head.did)
@@ -3864,7 +3912,7 @@ pub async fn sign_raise_entry(
     )
     .await?;
     let key_id = format!("{}#raise-{}", head.did, key.public_key);
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     // Transient: names the handle's path for key custody, never stored.
     let record = KeyRecord {
         owner: None,
@@ -3880,8 +3928,8 @@ pub async fn sign_raise_entry(
         exportable: None,
         origin: KeyOrigin::Derived,
         purpose: None,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     let derived = crate::operations::key_custody::derive_record_key(
         contexts_ks,

@@ -734,6 +734,150 @@ async fn a_bad_context_plane_request_is_refused_locally() {
     );
 }
 
+fn create_request() -> Value {
+    json!({
+        "schema": "https://hcp.example/spec/entry/2.0",
+        "subject": { "id": "urn:uuid:5f0e4c1a-8b2d-4e6f-9a3c-7d1b2e4f6a80" },
+        "content": {
+            "profile": "https://hcp.example/spec/profiles/general-context/2.0",
+            "value": "Prefers a window seat",
+        },
+        "assertion": { "declarationType": "person-declared" },
+        "classification": { "categories": ["preferences"] },
+        "record": { "provenance": { "source": "person-input" } },
+        "purpose": PURPOSE,
+    })
+}
+
+/// Step 6: a create goes out as `hcp/entries/create/0.2`, signed, with the
+/// grant's token in the payload and the idempotency key as a top-level member
+/// the proof covers; the answer comes back without the token.
+#[tokio::test]
+async fn a_create_is_sent_keyed_and_its_answer_is_scrubbed() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([
+        granted(&v),
+        reply(
+            &v,
+            &format!("{ENTRIES_CREATE}#response"),
+            json!({ "entry": { "id": "urn:uuid:3f2504e0-4f89-41d3-9a0c-0305e82c3301" }, "echo": TOKEN }),
+        ),
+    ]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    let answer = c
+        .create_entry(&handle, create_request(), "create-seat-1")
+        .await
+        .unwrap();
+    assert!(
+        !answer.payload.to_string().contains(TOKEN),
+        "{}",
+        answer.payload
+    );
+    let sent = vta.sent();
+    let doc = &sent[1];
+    assert_eq!(doc["type"], ENTRIES_CREATE);
+    assert_eq!(doc["idempotencyKey"], "create-seat-1");
+    assert_eq!(doc["payload"]["accessToken"], TOKEN);
+    assert!(doc.get("proof").is_some());
+    assert!(doc["payload"].get("idempotencyKey").is_none());
+}
+
+/// The same key is sent again on a repeat (the VTA dedups on it); and a lost
+/// answer is returned, never resent by the client.
+#[tokio::test]
+async fn a_lost_create_answer_is_returned_not_resent() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([granted(&v)]);
+    vta.replies
+        .lock()
+        .unwrap()
+        .push_back(Err(VtaError::DidcommTransport("socket closed".into())));
+    vta.script([reply(
+        &v,
+        &format!("{ENTRIES_CREATE}#response"),
+        json!({ "entry": { "id": "urn:uuid:3f2504e0-4f89-41d3-9a0c-0305e82c3301" } }),
+    )]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    let err = c
+        .create_entry(&handle, create_request(), "k-1")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HcpError::NoAnswer(_)), "{err}");
+    assert_eq!(vta.sent().len(), 2, "sent once, not resent");
+    c.create_entry(&handle, create_request(), "k-1")
+        .await
+        .unwrap();
+    let sent = vta.sent();
+    assert_eq!(sent[1]["idempotencyKey"], sent[2]["idempotencyKey"]);
+    assert_eq!(
+        sent[1]["threadId"], sent[2]["threadId"],
+        "one thread per key"
+    );
+    assert_ne!(sent[1]["id"], sent[2]["id"], "a new document, the same key");
+}
+
+/// A refusal of the write is typed with the operation, keeps the handle
+/// (a missing `write` does not end the grant) and carries no token.
+#[tokio::test]
+async fn a_refused_create_keeps_the_grant() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([
+        granted(&v),
+        refused(&v, "permissionDenied", &format!("no write {TOKEN}")),
+        query_answer(&v),
+    ]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    let err = c
+        .create_entry(&handle, create_request(), "k-2")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, HcpError::Refused { operation: Operation::CreateEntry, code, .. } if code == "permissionDenied"),
+        "{err}"
+    );
+    assert!(!err.to_string().contains(TOKEN), "{err}");
+    c.query(&handle, query_args())
+        .await
+        .expect("the grant still works");
+}
+
+/// Nothing leaves for an unusable key, a key in the request, a token in the
+/// request or a payload that fails the pinned schema.
+#[tokio::test]
+async fn a_bad_create_never_leaves_the_client() {
+    let vta = FakeVta::new();
+    vta.script([granted(&vta.did)]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    for key in ["", "   ", &"k".repeat(256)] {
+        let e = c
+            .create_entry(&handle, create_request(), key)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HcpError::InvalidArguments(_)), "{e}");
+    }
+    let mut keyed = create_request();
+    keyed["idempotencyKey"] = json!("x");
+    let e = c.create_entry(&handle, keyed, "k").await.unwrap_err();
+    assert!(matches!(e, HcpError::InvalidArguments(_)), "{e}");
+    let mut own = create_request();
+    own["accessToken"] = json!("mine");
+    let e = c.create_entry(&handle, own, "k").await.unwrap_err();
+    assert!(matches!(e, HcpError::TokenInRequest), "{e}");
+    let mut bad = create_request();
+    bad["schema"] = json!("https://hcp.example/spec/entry/1.0");
+    let e = c.create_entry(&handle, bad, "k").await.unwrap_err();
+    assert!(matches!(e, HcpError::InvalidRequest { .. }), "{e}");
+    assert!(!e.to_string().contains(TOKEN));
+    assert_eq!(vta.sent().len(), 1, "only the grant request");
+}
+
 // ─── What a host outside vta-mcp needs ────────────────────────────────────
 
 /// The host hears each decision as it is made — held, then granted — with
@@ -1466,7 +1610,7 @@ fn site(vta: &Arc<FakeVta>) -> (Arc<HcpClient>, Arc<Recorder>) {
 }
 
 fn now_text() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap()
 }
 
 async fn signed(doc: Value, by: &(String, String)) -> Value {
@@ -1837,7 +1981,7 @@ async fn a_fetch_for_another_request_is_refused_and_silence_expires_the_code() {
         .await
         .unwrap();
     let late = fetch(&vta, &site, &offer.code.request_id).await;
-    site.handle_inbound_as_of(late, chrono::Utc::now() + chrono::TimeDelta::seconds(2))
+    site.handle_inbound_as_of(late, affinidi_time::now() + Duration::from_secs(2))
         .await;
     assert_eq!(acks(&vta)[0]["payload"]["code"], "permissionDenied");
     assert_eq!(acks(&vta).len(), 1, "nothing handed over");
@@ -1926,8 +2070,8 @@ async fn a_failed_acknowledgement_keeps_the_grant_and_a_repush_is_acknowledged()
 async fn a_stale_or_wrong_issuer_response_on_a_handed_over_thread_is_refused() {
     let (vta, site, _, handle, thread) = handed_over().await;
     let base = acks(&vta).len();
-    let an_hour_ago = (chrono::Utc::now() - chrono::TimeDelta::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let an_hour_ago =
+        affinidi_time::format_rfc3339_secs(affinidi_time::now() - Duration::from_hours(1)).unwrap();
     let old = grant_response(&site, &thread, &vta.did, &vta.key, &an_hour_ago).await;
     site.handle_inbound(push(&site, &vta.did, &vta.key, json!({ "response": old })).await)
         .await;
@@ -1967,7 +2111,7 @@ async fn a_fetch_after_the_code_expired_is_not_answered_once_handed_over() {
         }
     };
     let late = fetch(&vta, &site, &code).await;
-    site.handle_inbound_as_of(late, chrono::Utc::now() + chrono::TimeDelta::seconds(601))
+    site.handle_inbound_as_of(late, affinidi_time::now() + Duration::from_secs(601))
         .await;
     assert_eq!(acks(&vta).len(), base, "not answered");
     assert!(matches!(
@@ -2028,9 +2172,8 @@ async fn a_failed_hand_over_stays_handed_over_and_a_refetch_answers_again() {
 #[tokio::test]
 async fn a_handed_over_offer_ends_when_no_push_comes_in_time() {
     let (vta, site, events, handle, thread) = handed_over().await;
-    let later = chrono::Utc::now()
-        + chrono::TimeDelta::from_std(crate::one_scan::HANDED_OVER_LIFETIME).unwrap()
-        + chrono::TimeDelta::seconds(1);
+    let later =
+        affinidi_time::now() + crate::one_scan::HANDED_OVER_LIFETIME + Duration::from_secs(1);
     // Any inbound document, read at that time, sweeps the offers.
     site.handle_inbound_as_of(json!({ "type": "urn:example:nothing" }), later)
         .await;
@@ -2080,7 +2223,7 @@ async fn a_handed_over_offer_ends_when_no_push_comes_in_time() {
     };
     site.handle_inbound_as_of(
         json!({ "type": "urn:example:nothing" }),
-        chrono::Utc::now() + chrono::TimeDelta::seconds(2),
+        affinidi_time::now() + Duration::from_secs(2),
     )
     .await;
     assert_eq!(
@@ -2089,3 +2232,6 @@ async fn a_handed_over_offer_ends_when_no_push_comes_in_time() {
     );
     assert!(!site.state.lock().await.threads.contains(&thread_id));
 }
+
+mod persistent;
+mod restore;

@@ -20,6 +20,11 @@
 //! `Value` still verifies once parsed into its typed form.** If that ever stops
 //! holding, typed dispatch silently starts rejecting valid proofs.
 
+// `trust_task_proof` is behind `proof-verify` and `trust_task_sign` behind
+// `client`: a `cargo test -p vta-sdk` without them compiles this file away rather
+// than failing the whole crate's tests.
+#![cfg(all(feature = "client", feature = "proof-verify"))]
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;

@@ -75,7 +75,7 @@ pub(super) async fn handle_request(
     let response = match crate::credentials::redeem(
         &state.join_requests_ks,
         &body.credential_request,
-        chrono::Utc::now(),
+        vti_rooms::clock::now(),
         &crate::credentials::vm_resolver::DidVmResolver::new(state.did_resolver.clone()),
     )
     .await
@@ -145,7 +145,7 @@ pub(super) async fn handle_present(
         );
     };
 
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let challenge = match crate::credentials::present_challenge::consume(
         &state.join_requests_ks,
         &thread_id,

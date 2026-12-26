@@ -69,7 +69,7 @@ const IN_FLIGHT_GRACE_MINS: u64 = 10;
 const MAX_CACHED_BODY: usize = 64 * 1024;
 
 /// Suggested wait before retrying a request whose first attempt is running.
-const IN_FLIGHT_RETRY_AFTER_SECS: i64 = 2;
+const IN_FLIGHT_RETRY_AFTER_SECS: u64 = 2;
 
 /// The class every keyed Trust Task is recorded under: the floor of its
 /// retention. The record is kept longer when a document under the key is
@@ -183,7 +183,7 @@ pub(crate) async fn claim(
     let principal = Principal::Did(actor.to_string()).hash();
     let grace = std::time::Duration::from_secs(IN_FLIGHT_GRACE_MINS * 60);
 
-    let retain_until = super::retain_until(doc, chrono::Utc::now());
+    let retain_until = super::retain_until(doc, crate::clock::now());
     let outcome = match store
         .claim_retained(
             &principal,
@@ -199,7 +199,7 @@ pub(crate) async fn claim(
         Err(e) => {
             tracing::warn!(error = %e, actor, key, %type_uri, "idempotency claim failed; refusing the keyed request rather than running it unguarded");
             let retry_after =
-                chrono::Utc::now() + chrono::Duration::seconds(IN_FLIGHT_RETRY_AFTER_SECS);
+                crate::clock::now() + std::time::Duration::from_secs(IN_FLIGHT_RETRY_AFTER_SECS);
             return Claim::Answer(Box::new(reject_with(
                 doc,
                 RejectReason::Unavailable {
@@ -218,7 +218,7 @@ pub(crate) async fn claim(
             // Nobody knows the outcome yet, so the honest answer is "ask
             // again", not "duplicate".
             let retry_after =
-                chrono::Utc::now() + chrono::Duration::seconds(IN_FLIGHT_RETRY_AFTER_SECS);
+                crate::clock::now() + std::time::Duration::from_secs(IN_FLIGHT_RETRY_AFTER_SECS);
             Claim::Answer(Box::new(reject_with(
                 doc,
                 RejectReason::Unavailable {
@@ -236,7 +236,7 @@ pub(crate) async fn claim(
                 actor,
                 key,
                 %type_uri,
-                claimed_at = %chrono::DateTime::<chrono::Utc>::from(claimed_at).to_rfc3339(),
+                claimed_at = %crate::clock::rfc3339_offset(claimed_at),
                 "keyed request's earlier attempt was abandoned with its outcome unknown; not re-running it"
             );
             Claim::Answer(Box::new(reject_with(
@@ -248,7 +248,7 @@ pub(crate) async fn claim(
                     details: Some(serde_json::json!({
                         "idempotencyKey": key,
                         "task": type_uri,
-                        "claimedAt": chrono::DateTime::<chrono::Utc>::from(claimed_at).to_rfc3339(),
+                        "claimedAt": crate::clock::rfc3339_offset(claimed_at),
                         "reason": "an earlier attempt under this key was interrupted before \
                                    its outcome was recorded, so whether it took effect is \
                                    unknown, and it is not run again because that could \
@@ -302,7 +302,7 @@ fn replay(
                 details: Some(serde_json::json!({
                     "idempotencyKey": key,
                     "task": type_uri,
-                    "completedAt": chrono::DateTime::<chrono::Utc>::from(entry.created_at).to_rfc3339(),
+                    "completedAt": crate::clock::rfc3339_offset(entry.created_at),
                     "reason": "this request was already performed and its effect is not \
                                duplicated. The original response is deliberately not retained \
                                — it carried secret material, or exceeded the replay size cap \
@@ -450,7 +450,7 @@ mod tests {
     /// stating 25 days extends it to that.
     #[tokio::test]
     async fn vti_ops_066_the_record_lasts_until_the_latest_acceptance_end() {
-        use chrono::{SubsecRound, TimeDelta, Utc};
+        use crate::clock;
         use vti_common::config::StoreConfig;
         use vti_common::idempotency::{IdempotencyStore, Principal};
         use vti_common::store::Store;
@@ -464,8 +464,8 @@ mod tests {
         let ks = store.keyspace(crate::keyspaces::IDEMPOTENCY).unwrap();
         let actor = "did:example:caller";
         let key = "urn:uuid:long-lived";
-        let now = Utc::now().trunc_subsecs(0);
-        let attempt = |id: &str, days: i64| {
+        let now = vta_sdk::tt_time::truncate_to_seconds(clock::now());
+        let attempt = |id: &str, days: u64| {
             let mut d = doc_with(
                 trust_tasks::TASK_KEYS_CREATE_0_1,
                 serde_json::json!({ "keyType": "ed25519" }),
@@ -473,7 +473,7 @@ mod tests {
             );
             d.id = id.into();
             d.issued_at = Some(vta_sdk::tt_time::stamp(now));
-            d.expires_at = Some(vta_sdk::tt_time::stamp(now + TimeDelta::days(days)));
+            d.expires_at = Some(vta_sdk::tt_time::stamp(now + clock::days(days)));
             d
         };
         let record = || async {
@@ -490,10 +490,7 @@ mod tests {
         else {
             panic!("the first attempt runs");
         };
-        assert_eq!(
-            chrono::DateTime::<chrono::Utc>::from(record().await.expires_at),
-            now + TimeDelta::days(20) + skew
-        );
+        assert_eq!(record().await.expires_at, now + clock::days(20) + skew);
         record_outcome(
             &ks,
             actor,
@@ -512,8 +509,8 @@ mod tests {
             Claim::Answer(_)
         ));
         assert_eq!(
-            chrono::DateTime::<chrono::Utc>::from(record().await.expires_at),
-            now + TimeDelta::days(25) + skew,
+            record().await.expires_at,
+            now + clock::days(25) + skew,
             "the later attempt's acceptance end extends the record"
         );
     }

@@ -6,8 +6,8 @@
 
 #![allow(deprecated)] // the superseded versions are still served and still tested.
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::StandardCode;
 
 use crate::check::{Demand, verify_grant};
@@ -61,7 +61,7 @@ fn as_client(vid: &str, thread: &str) -> RequestOrigin {
     )
 }
 
-async fn write(h: &Harness, value: &str, category: &str, now: DateTime<Utc>) {
+async fn write(h: &Harness, value: &str, category: &str, now: SystemTime) {
     let o = admin();
     let p: entries_create::Payload = serde_json::from_value(json!({
         "schema": "https://hcp.example/spec/entry/2.0",
@@ -79,7 +79,7 @@ async fn write(h: &Harness, value: &str, category: &str, now: DateTime<Utc>) {
 }
 
 /// A grant for `client` (the stub approves at once, with a real token).
-async fn grant_for(h: &Harness, client: &str, now: DateTime<Utc>) -> IssuedGrant {
+async fn grant_for(h: &Harness, client: &str, now: SystemTime) -> IssuedGrant {
     grant_over(h, client, &["preferences", "health_context"], now).await
 }
 
@@ -88,7 +88,7 @@ async fn grant_over(
     h: &Harness,
     client: &str,
     categories: &[&str],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> IssuedGrant {
     let origin = as_client(client, &format!("t-{client}"));
     let payload: crate::wire::grants_request::Payload = serde_json::from_value(json!({
@@ -117,7 +117,7 @@ async fn grant_over(
     }
 }
 
-async fn query(h: &Harness, client: &str, issued: &IssuedGrant, text: &str, now: DateTime<Utc>) {
+async fn query(h: &Harness, client: &str, issued: &IssuedGrant, text: &str, now: SystemTime) {
     let origin = as_client(client, &format!("t-{client}"));
     let ctx = h.ctx(&origin, now);
     let grant = verify_grant(&ctx, &issued.token, &Demand::read(None, PURPOSE))
@@ -130,7 +130,7 @@ async fn query(h: &Harness, client: &str, issued: &IssuedGrant, text: &str, now:
     VtaHcp.query_entries(&ctx, &grant, &q).await.unwrap();
 }
 
-async fn revoke(h: &Harness, issued: &IssuedGrant, now: DateTime<Utc>) -> Option<NoticeId> {
+async fn revoke(h: &Harness, issued: &IssuedGrant, now: SystemTime) -> Option<NoticeId> {
     let o = admin();
     let p: grants_revoke::Payload =
         serde_json::from_value(json!({ "grantId": issued.grant.grant_id.to_string() })).unwrap();
@@ -142,14 +142,14 @@ async fn revoke(h: &Harness, issued: &IssuedGrant, now: DateTime<Utc>) -> Option
         .map(|n| n.notice_id)
 }
 
-async fn read(h: &Harness, body: Value, now: DateTime<Utc>) -> Result<Value, HcpError> {
+async fn read(h: &Harness, body: Value, now: SystemTime) -> Result<Value, HcpError> {
     let o = admin();
     let p: audit_read::Payload = serde_json::from_value(body).unwrap();
     let r = VtaHcp.read_audit(&h.ctx(&o, now), &by(&o), &p).await?;
     Ok(assert_valid(&r))
 }
 
-async fn summary(h: &Harness, body: Value, now: DateTime<Utc>) -> Result<Value, HcpError> {
+async fn summary(h: &Harness, body: Value, now: SystemTime) -> Result<Value, HcpError> {
     let o = admin();
     let p: disclosures_summary::Payload = serde_json::from_value(body).unwrap();
     let r = VtaHcp
@@ -186,28 +186,28 @@ fn assert_cursor_refused(err: &HcpError) {
 #[tokio::test]
 async fn hcp_8_2_the_audit_log_is_each_event_oldest_first_by_reference_only() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     write(&h, "Prefers a window seat", "preferences", t0).await;
-    let g = grant_for(&h, AGENT, t0 + Duration::seconds(1)).await;
+    let g = grant_for(&h, AGENT, t0 + Duration::from_secs(1)).await;
     query(
         &h,
         AGENT,
         &g,
         "window seat please",
-        t0 + Duration::seconds(2),
+        t0 + Duration::from_secs(2),
     )
     .await;
     // A refusal is in the chain, not in the person's log.
     let origin = as_client(AGENT, "t-x");
     events::record(
-        &h.ctx(&origin, t0 + Duration::seconds(3)),
+        &h.ctx(&origin, t0 + Duration::from_secs(3)),
         &HcpEvent::denied(HcpEventKind::ContextRead, &HcpError::WrongClient),
     )
     .await
     .unwrap();
-    revoke(&h, &g, t0 + Duration::seconds(4)).await;
+    revoke(&h, &g, t0 + Duration::from_secs(4)).await;
 
-    let page = read(&h, json!({}), t0 + Duration::seconds(5))
+    let page = read(&h, json!({}), t0 + Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(
@@ -254,14 +254,14 @@ async fn hcp_8_2_the_audit_log_is_each_event_oldest_first_by_reference_only() {
 #[tokio::test]
 async fn hcp_8_3_the_audit_log_filters_by_client_category_type_and_time() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     let other = "did:key:z6MkSecondAgent";
     write(&h, "Window seat", "preferences", t0).await;
-    let a = grant_for(&h, AGENT, t0 + Duration::seconds(1)).await;
-    let b = grant_for(&h, other, t0 + Duration::seconds(2)).await;
-    query(&h, AGENT, &a, "seat", t0 + Duration::seconds(3)).await;
-    query(&h, other, &b, "seat", t0 + Duration::seconds(4)).await;
-    let now = t0 + Duration::seconds(5);
+    let a = grant_for(&h, AGENT, t0 + Duration::from_secs(1)).await;
+    let b = grant_for(&h, other, t0 + Duration::from_secs(2)).await;
+    query(&h, AGENT, &a, "seat", t0 + Duration::from_secs(3)).await;
+    query(&h, other, &b, "seat", t0 + Duration::from_secs(4)).await;
+    let now = t0 + Duration::from_secs(5);
 
     let only = read(&h, json!({ "eventType": "context.read" }), now)
         .await
@@ -276,7 +276,7 @@ async fn hcp_8_3_the_audit_log_filters_by_client_category_type_and_time() {
         types(&cat),
         ["context.created", "context.read", "context.read"]
     );
-    let at3 = (t0 + Duration::seconds(3)).to_rfc3339();
+    let at3 = crate::clock::rfc3339_offset(t0 + Duration::from_secs(3));
     let window = read(&h, json!({ "from": at3, "to": at3 }), now)
         .await
         .unwrap();
@@ -293,17 +293,17 @@ async fn hcp_8_3_the_audit_log_filters_by_client_category_type_and_time() {
 #[tokio::test]
 async fn hcp_9_5_the_audit_log_pages_by_an_opaque_cursor_absent_on_the_last_page() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     for i in 0..5 {
         write(
             &h,
             &format!("note {i}"),
             "preferences",
-            t0 + Duration::seconds(i),
+            t0 + Duration::from_secs(i),
         )
         .await;
     }
-    let now = t0 + Duration::seconds(10);
+    let now = t0 + Duration::from_secs(10);
     let p1 = read(&h, json!({ "limit": 2 }), now).await.unwrap();
     let c1 = p1["nextCursor"].as_str().unwrap().to_owned();
     assert_eq!(c1.len(), 32, "an opaque handle, not an offset");
@@ -352,12 +352,12 @@ async fn hcp_9_5_the_audit_log_pages_by_an_opaque_cursor_absent_on_the_last_page
     let lapsed = read(
         &h,
         json!({ "limit": 2, "cursor": c1 }),
-        now + CURSOR_LIFETIME + Duration::seconds(1),
+        now + CURSOR_LIFETIME + Duration::from_secs(1),
     )
     .await
     .unwrap_err();
     assert_cursor_refused(&lapsed);
-    assert!(CURSOR_LIFETIME >= Duration::seconds(300), "HCP 9.5");
+    assert!(CURSOR_LIFETIME >= Duration::from_secs(300), "HCP 9.5");
     // The summary does not honour the audit read's cursor.
     let crossed = summary(&h, json!({ "cursor": c1 }), now).await.unwrap_err();
     assert!(matches!(crossed, HcpError::Malformed(m) if m == CURSOR_REFUSED));
@@ -371,7 +371,7 @@ async fn hcp_9_5_the_audit_log_pages_by_an_opaque_cursor_absent_on_the_last_page
 #[tokio::test]
 async fn hcp_8_6_the_summary_is_per_client_and_computed_from_the_log() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     let other = "did:key:z6MkSecondAgent";
     let never = "did:key:z6MkNeverQueried";
     write(&h, "Window seat", "preferences", t0).await;
@@ -379,13 +379,13 @@ async fn hcp_8_6_the_summary_is_per_client_and_computed_from_the_log() {
     let a = grant_for(&h, AGENT, t0).await;
     let b = grant_over(&h, other, &["preferences"], t0).await;
     let _c = grant_for(&h, never, t0).await;
-    let q1 = t0 + Duration::seconds(10);
-    let q2 = t0 + Duration::seconds(20);
+    let q1 = t0 + Duration::from_secs(10);
+    let q2 = t0 + Duration::from_secs(20);
     query(&h, AGENT, &a, "seat", q1).await;
     query(&h, AGENT, &a, "allergy", q2).await;
     query(&h, other, &b, "seat", q2).await;
-    revoke(&h, &b, q2 + Duration::seconds(1)).await;
-    let now = q2 + Duration::seconds(2);
+    revoke(&h, &b, q2 + Duration::from_secs(1)).await;
+    let now = q2 + Duration::from_secs(2);
 
     let s = summary(&h, json!({}), now).await.unwrap();
     let clients = s["clients"].as_array().unwrap();
@@ -407,10 +407,7 @@ async fn hcp_8_6_the_summary_is_per_client_and_computed_from_the_log() {
         mine["usableUntil"],
         crate::entries::at(crate::entries::use_until(
             q2,
-            a.grant
-                .expires_at
-                .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
+            a.grant.expires_at.as_ref().map(|t| t.system_time())
         ))
     );
     assert_eq!(mine["notification"], "none");
@@ -418,9 +415,13 @@ async fn hcp_8_6_the_summary_is_per_client_and_computed_from_the_log() {
     let theirs = clients.iter().find(|c| c["client"]["id"] == other).unwrap();
     assert_eq!(theirs["grants"][0]["status"], "revoked");
     // Expired, an hour past every grant.
-    let late = summary(&h, json!({ "client": AGENT }), now + Duration::hours(5))
-        .await
-        .unwrap();
+    let late = summary(
+        &h,
+        json!({ "client": AGENT }),
+        now + Duration::from_hours(5),
+    )
+    .await
+    .unwrap();
     assert_eq!(late["clients"][0]["grants"][0]["status"], "expired");
 
     // Filters narrow what each summary is computed from.
@@ -435,7 +436,7 @@ async fn hcp_8_6_the_summary_is_per_client_and_computed_from_the_log() {
     // filters); the other client's grant reads only `preferences`.
     assert_eq!(only[0]["retrievals"], 2);
     assert_eq!(only[0]["categories"], json!(["health_context"]));
-    let early = summary(&h, json!({ "to": q1.to_rfc3339() }), now)
+    let early = summary(&h, json!({ "to": crate::clock::rfc3339_offset(q1) }), now)
         .await
         .unwrap();
     let early = early["clients"].as_array().unwrap();
@@ -449,21 +450,21 @@ async fn hcp_8_6_the_summary_is_per_client_and_computed_from_the_log() {
 #[tokio::test]
 async fn hcp_6_2_4_the_summary_carries_the_notice_state() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     write(&h, "Window seat", "preferences", t0).await;
     let other = "did:key:z6MkSecondAgent";
     let a = grant_for(&h, AGENT, t0).await;
     let b = grant_for(&h, other, t0).await;
     query(&h, AGENT, &a, "seat", t0).await;
     query(&h, other, &b, "seat", t0).await;
-    let notice_a = revoke(&h, &a, t0 + Duration::seconds(1)).await.unwrap();
-    let notice_b = revoke(&h, &b, t0 + Duration::seconds(1)).await.unwrap();
-    let pending = summary(&h, json!({ "client": AGENT }), t0 + Duration::seconds(2))
+    let notice_a = revoke(&h, &a, t0 + Duration::from_secs(1)).await.unwrap();
+    let notice_b = revoke(&h, &b, t0 + Duration::from_secs(1)).await.unwrap();
+    let pending = summary(&h, json!({ "client": AGENT }), t0 + Duration::from_secs(2))
         .await
         .unwrap();
     assert_eq!(pending["clients"][0]["notification"], "none");
 
-    let delivered_at = t0 + Duration::seconds(3);
+    let delivered_at = t0 + Duration::from_secs(3);
     VtaHcp
         .notice_answered(
             &h.ctx(&as_client(AGENT, "n"), delivered_at),
@@ -480,7 +481,7 @@ async fn hcp_6_2_4_the_summary_carries_the_notice_state() {
         )
         .await
         .unwrap();
-    let s = summary(&h, json!({}), t0 + Duration::seconds(4))
+    let s = summary(&h, json!({}), t0 + Duration::from_secs(4))
         .await
         .unwrap();
     let find = |id: &str| {
@@ -501,10 +502,7 @@ async fn hcp_6_2_4_the_summary_carries_the_notice_state() {
         theirs["usableUntil"],
         crate::entries::at(crate::entries::use_until(
             t0,
-            b.grant
-                .expires_at
-                .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
+            b.grant.expires_at.as_ref().map(|t| t.system_time())
         )),
         "an abandoned notice leaves the copies usable until their useUntil"
     );
@@ -514,13 +512,13 @@ async fn hcp_6_2_4_the_summary_carries_the_notice_state() {
 #[tokio::test]
 async fn hcp_9_5_the_summary_pages_by_client() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     write(&h, "Window seat", "preferences", t0).await;
     for c in ["did:key:z6MkA", "did:key:z6MkB", "did:key:z6MkC"] {
         let g = grant_for(&h, c, t0).await;
         query(&h, c, &g, "seat", t0).await;
     }
-    let now = t0 + Duration::seconds(1);
+    let now = t0 + Duration::from_secs(1);
     let mut seen = Vec::new();
     let mut body = json!({ "limit": 1 });
     loop {

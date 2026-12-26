@@ -311,8 +311,7 @@ async fn send_didcomm(
     .from(identifier.to_string())
     .to(recipient.to_string())
     .finalize();
-    let (packed, _) = atm
-        .pack_encrypted(&msg, recipient, Some(identifier), Some(identifier))
+    let packed = vti_common::didcomm_pack::pack_authcrypt(atm, &msg, recipient, identifier)
         .await
         .map_err(|e| format!("pack: {e}"))?;
     atm.forward_and_send_message(

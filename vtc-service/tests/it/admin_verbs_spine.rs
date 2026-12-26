@@ -15,6 +15,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_rooms_dtg::test_support::Party;
 
 use crate::common::signed::{
@@ -67,7 +68,7 @@ fn failed_job() -> SyncJob {
     let mut job = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:z6MkStranded");
     job.state = SyncJobState::Failed;
     job.attempts = 3;
-    job.last_attempted_at = Some(chrono::Utc::now());
+    job.last_attempted_at = Some(SystemTime::now());
     job
 }
 

@@ -211,10 +211,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("sending trust-ping to mediator...");
     let ping = TrustPing::default().generate_ping_message(Some(&did), &args.mediator_did, true)?;
 
-    let (packed, _) = atm
-        .pack_encrypted(&ping, &args.mediator_did, Some(&did), Some(&did))
+    let packed = vti_common::didcomm_pack::pack_authcrypt(&atm, &ping, &args.mediator_did, &did)
         .await
-        .map_err(|e| format!("pack_encrypted failed: {e}"))?;
+        .map_err(|e| format!("pack_authcrypt failed: {e}"))?;
 
     atm.send_message(&profile, &packed, &ping.id, false, false)
         .await

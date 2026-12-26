@@ -2,7 +2,47 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.64.0...vta-config-v0.65.0) — 2026-12-16
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.71.0...vta-config-v0.72.0) — 2026-12-26
+
+
+### Added
+
+- **acl**: Replace the withdrawn hand-off with claimBy bootstrap entries (VTI-ACL-004/053/059, CLT-014/029) ([#3503](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3503))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+
+
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.70.0...vta-config-v0.71.0) — 2026-12-23
+
+
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.69.0...vta-config-v0.70.0) — 2026-12-20
+
+
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.67.0...vta-config-v0.69.0) — 2026-12-18
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.66.0...vta-config-v0.67.0) — 2026-12-17
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.64.0...vta-config-v0.66.0) — 2026-12-16
 
 
 ## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.63.0...vta-config-v0.64.0) — 2026-12-15

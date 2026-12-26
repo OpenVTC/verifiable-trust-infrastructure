@@ -323,7 +323,7 @@ async fn mount_auth_mocks(server: &MockServer) {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -645,6 +645,7 @@ async fn admin_rotated_via_rest_round_trip() {
             private_key_multibase: key.private_key_multibase().to_string(),
             vta_did: test_vta_did_key(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token.access_token,
     )

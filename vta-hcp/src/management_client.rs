@@ -66,8 +66,8 @@
 //! write made by a key marked compromised from before it, until the person
 //! confirms it from a key that is not.
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::ctx::{HcpCtx, Vid};
 use crate::error::HcpError;
@@ -160,7 +160,7 @@ pub struct ResolvedKey {
     /// Its DID.
     pub did: Vid,
     /// When it joined the list; `None` from config or as the sole admin.
-    pub added_at: Option<DateTime<Utc>>,
+    pub added_at: Option<SystemTime>,
     /// Who put it there; `None` where `added_at` is.
     pub added_by: Option<Vid>,
 }
@@ -393,7 +393,7 @@ pub async fn drop_stale_with_events(
     };
     let _write = LIST_WRITE.lock().await;
     let mut next = read.record.clone();
-    let now = Utc::now();
+    let now = crate::clock::now();
     for did in &resolution.dropped {
         close(&mut next, did, now, None);
     }
@@ -429,7 +429,7 @@ pub async fn drop_stale_with_events(
 
 /// Take `did` off `record`'s list, closing its open period at `at`, removed
 /// by `by`; the first remaining key becomes primary where `did` was.
-fn close(record: &mut ManagementClientRecord, did: &Vid, at: DateTime<Utc>, by: Option<&Vid>) {
+fn close(record: &mut ManagementClientRecord, did: &Vid, at: SystemTime, by: Option<&Vid>) {
     record.keys.retain(|k| &k.did != did);
     for period in record
         .history
@@ -455,7 +455,7 @@ fn settle_departed(record: &mut ManagementClientRecord) {
 }
 
 /// Put `did` at the end of `record`'s list, opening its period.
-fn append(record: &mut ManagementClientRecord, did: &Vid, at: DateTime<Utc>, by: &Vid) {
+fn append(record: &mut ManagementClientRecord, did: &Vid, at: SystemTime, by: &Vid) {
     record.keys.push(ManagementClientKeyRecord {
         did: did.clone(),
         added_at: at,
@@ -515,9 +515,9 @@ pub struct SetRequest {
     /// `compromised`, as given.
     pub compromised: Option<bool>,
     /// `compromisedSince`, as given.
-    pub compromised_since: Option<DateTime<Utc>>,
+    pub compromised_since: Option<SystemTime>,
     /// The request's `issuedAt`, which `compromisedSince` may not follow.
-    pub issued_at: Option<DateTime<Utc>>,
+    pub issued_at: Option<SystemTime>,
 }
 
 impl SetRequest {
@@ -543,7 +543,7 @@ impl SetRequest {
 
     /// With `compromised: true` from `since`.
     #[must_use]
-    pub fn compromised(mut self, since: Option<DateTime<Utc>>) -> Self {
+    pub fn compromised(mut self, since: Option<SystemTime>) -> Self {
         self.compromised = Some(true);
         self.compromised_since = since;
         self
@@ -551,14 +551,14 @@ impl SetRequest {
 
     /// With the request's `issuedAt`.
     #[must_use]
-    pub fn issued_at(mut self, at: Option<DateTime<Utc>>) -> Self {
+    pub fn issued_at(mut self, at: Option<SystemTime>) -> Self {
         self.issued_at = at;
         self
     }
 
     /// The members given with an action they do not belong to
     /// (`malformedRequest`).
-    fn check(&self, now: DateTime<Utc>) -> Result<(), HcpError> {
+    fn check(&self, now: SystemTime) -> Result<(), HcpError> {
         if self.replace.is_some() && self.action != Action::Set {
             return Err(HcpError::Malformed("replace is given only with set"));
         }
@@ -632,8 +632,8 @@ impl SetOutcome {
     }
 }
 
-fn at(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn at(t: SystemTime) -> String {
+    crate::clock::secs(t)
 }
 
 fn key_json(k: &ManagementClientKeyRecord) -> Value {
@@ -730,8 +730,7 @@ pub async fn set(
     request: &Value,
 ) -> Result<SetOutcome, HcpError> {
     let now = ctx.now();
-    let delay = chrono::Duration::from_std(ctx.policy().removal_delay())
-        .map_err(|e| HcpError::Internal(format!("removal delay: {e}")))?;
+    let delay = ctx.policy().removal_delay();
     req.check(now)?;
     // Rule 1: the configuration wins, and nothing is recorded.
     if let Some(current) = configured {
@@ -797,8 +796,8 @@ fn plan(
     candidates: &[Vid],
     req: &SetRequest,
     issuer: &Vid,
-    now: DateTime<Utc>,
-    delay: chrono::Duration,
+    now: SystemTime,
+    delay: std::time::Duration,
     request: &Value,
 ) -> Result<Change, HcpError> {
     let mut record = read.map(|r| r.record.clone());
@@ -978,8 +977,8 @@ fn remove_key(
     record: &mut ManagementClientRecord,
     req: &SetRequest,
     issuer: &Vid,
-    now: DateTime<Utc>,
-    delay: chrono::Duration,
+    now: SystemTime,
+    delay: std::time::Duration,
 ) -> Result<Removal, HcpError> {
     if !record.lists(&req.did) {
         if req.marks_compromised() && record.history.iter().any(|p| p.did == req.did) {
@@ -1014,8 +1013,8 @@ fn request_removal(
     record: &mut ManagementClientRecord,
     req: &SetRequest,
     issuer: &Vid,
-    now: DateTime<Utc>,
-    delay: chrono::Duration,
+    now: SystemTime,
+    delay: std::time::Duration,
 ) -> Result<(), HcpError> {
     if let Some(p) = record.pending_for(&req.did) {
         return Err(HcpError::ManagementClientRemovalPending {
@@ -1031,7 +1030,7 @@ fn request_removal(
         did: req.did.clone(),
         requested_by: issuer.clone(),
         requested_at: now,
-        effective_at: now + delay,
+        effective_at: crate::clock::add(now, delay),
         compromised: req.marks_compromised(),
         compromised_since: req.compromised_since,
         held_since: None,
@@ -1052,7 +1051,7 @@ fn cancel_removal(record: &mut ManagementClientRecord, did: &Vid) -> Result<(), 
 
 /// Mark `did`'s most recent period compromised from `since`; `false` where
 /// it has none.
-fn mark(record: &mut ManagementClientRecord, did: &Vid, since: Option<DateTime<Utc>>) -> bool {
+fn mark(record: &mut ManagementClientRecord, did: &Vid, since: Option<SystemTime>) -> bool {
     match record.history.iter_mut().rev().find(|p| &p.did == did) {
         Some(period) => {
             period.mark_compromised(since);
@@ -1128,7 +1127,7 @@ pub async fn apply_due(
     configured: Option<&str>,
     candidates: &[Vid],
     policy: &crate::policy::HcpPolicy,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<DueOutcome, HcpError> {
     apply_due_with_events(stores, audit, configured, candidates, policy, now)
         .await
@@ -1145,12 +1144,11 @@ pub async fn apply_due_with_events(
     configured: Option<&str>,
     candidates: &[Vid],
     policy: &crate::policy::HcpPolicy,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(DueOutcome, Vec<RemovalEvent>), HcpError> {
-    let delay = chrono::Duration::from_std(policy.removal_delay())
-        .map_err(|e| HcpError::Internal(format!("removal delay: {e}")))?;
+    let delay = policy.removal_delay();
     let _write = LIST_WRITE.lock().await;
-    let mut audited: Vec<(Vid, Vid, DateTime<Utc>, &'static str)> = Vec::new();
+    let mut audited: Vec<(Vid, Vid, SystemTime, &'static str)> = Vec::new();
     for _ in 0..CAS_ATTEMPTS {
         let Some(read) = stores.management_client_for_update().await? else {
             return Ok((DueOutcome::default(), Vec::new()));
@@ -1236,10 +1234,7 @@ pub async fn apply_due_with_events(
 
 /// Under `[hcp] management_client`: mark every pending removal not yet held
 /// as held from `now`. Nothing applies or lapses.
-fn hold_pending(
-    record: &mut ManagementClientRecord,
-    now: DateTime<Utc>,
-) -> (Vec<DueRow>, DueOutcome) {
+fn hold_pending(record: &mut ManagementClientRecord, now: SystemTime) -> (Vec<DueRow>, DueOutcome) {
     let mut rows = Vec::new();
     let mut outcome = DueOutcome::default();
     for p in record.pending.iter_mut().filter(|p| p.held_since.is_none()) {
@@ -1255,13 +1250,13 @@ fn hold_pending(
 fn settle_pending(
     record: &mut ManagementClientRecord,
     candidates: &[Vid],
-    now: DateTime<Utc>,
-    delay: chrono::Duration,
+    now: SystemTime,
+    delay: std::time::Duration,
 ) -> (Vec<DueRow>, DueOutcome) {
     let mut rows = Vec::new();
     let mut outcome = DueOutcome::default();
     for p in record.pending.iter_mut().filter(|p| p.held_since.is_some()) {
-        p.effective_at = now + delay;
+        p.effective_at = crate::clock::add(now, delay);
         // The row names when it was held and its new `effectiveAt`.
         rows.push((p.clone(), "removalResumed", None));
         p.held_since = None;
@@ -1392,7 +1387,7 @@ pub struct RemovalEvent {
     /// The removal, as recorded when it happened.
     pub removal: PendingRemovalRecord,
     /// When the provider recorded it.
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: SystemTime,
     /// For [`RemovalEventKind::Cancelled`]: the key that ended it.
     pub cancelled_by: Option<Vid>,
     /// For [`RemovalEventKind::Lapsed`]: why.
@@ -1488,7 +1483,7 @@ fn set_events(
     after: &ManagementClientRecord,
     req: &SetRequest,
     issuer: &Vid,
-    now: DateTime<Utc>,
+    now: SystemTime,
     candidates: &[Vid],
 ) -> Vec<RemovalEvent> {
     let event = |kind, p: &PendingRemovalRecord, cancelled_by, lapse_reason| RemovalEvent {
@@ -1543,14 +1538,14 @@ pub const REMOVAL_NOTICE_DELIVER_FOR: std::time::Duration =
 
 /// How long a finished or abandoned delivery row is kept past its
 /// `gives_up_at`, so a late acknowledgement still finds it.
-const REMOVAL_NOTICE_KEPT_AFTER: chrono::Duration = chrono::Duration::hours(1);
+const REMOVAL_NOTICE_KEPT_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Whether the removal notice on `thread_id` is still owed: pending, and
 /// before its `gives_up_at`. No row (never recorded, or swept) is not owed.
 pub async fn removal_notice_owed(
     stores: &HcpStores,
     thread_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, HcpError> {
     Ok(stores
         .removal_notice(thread_id)
@@ -1565,11 +1560,10 @@ pub async fn removal_notice_owed(
 /// queued is never doubled (as `notify::unsent` for `hcp/grants/revoked`).
 pub async fn unsent_removal_notices(
     stores: &HcpStores,
-    now: DateTime<Utc>,
+    now: SystemTime,
     in_flight: impl Fn(&str) -> bool,
 ) -> Result<Vec<crate::model::RemovalNoticeDelivery>, HcpError> {
-    let grace = chrono::Duration::from_std(crate::policy::NOTICE_REQUEUE_AFTER)
-        .unwrap_or(chrono::Duration::minutes(1));
+    let grace = crate::policy::NOTICE_REQUEUE_AFTER;
     Ok(stores
         .removal_notices()
         .await?
@@ -1577,7 +1571,7 @@ pub async fn unsent_removal_notices(
         .filter(|d| {
             d.state == RemovalNoticeState::Pending
                 && now < d.gives_up_at
-                && now >= d.first_attempt_at + grace
+                && now >= crate::clock::add(d.first_attempt_at, grace)
                 && !in_flight(&d.thread_id)
         })
         .collect())
@@ -1616,13 +1610,10 @@ pub async fn removal_notice_answered(
 
 /// Forget every removal notice delivery an hour past its `gives_up_at`;
 /// the number forgotten.
-pub async fn sweep_removal_notices(
-    stores: &HcpStores,
-    now: DateTime<Utc>,
-) -> Result<usize, HcpError> {
+pub async fn sweep_removal_notices(stores: &HcpStores, now: SystemTime) -> Result<usize, HcpError> {
     let mut n = 0;
     for d in stores.removal_notices().await? {
-        if d.gives_up_at + REMOVAL_NOTICE_KEPT_AFTER <= now {
+        if crate::clock::add(d.gives_up_at, REMOVAL_NOTICE_KEPT_AFTER) <= now {
             stores.remove_removal_notice(&d.thread_id).await?;
             n += 1;
         }
@@ -1679,7 +1670,7 @@ pub async fn key_history(stores: &HcpStores) -> Result<Vec<KeyPeriod>, HcpError>
 /// `at` and is marked from no later than it. A write with no period covering
 /// it (under `config` or `soleAdmin`) was the key in effect's, and counts.
 #[must_use]
-pub fn compromised_at(history: &[KeyPeriod], key: &Vid, at: DateTime<Utc>) -> bool {
+pub fn compromised_at(history: &[KeyPeriod], key: &Vid, at: SystemTime) -> bool {
     history.iter().any(|p| {
         &p.did == key && p.covers(at) && p.compromised_since.is_some_and(|since| since <= at)
     })
@@ -1715,7 +1706,7 @@ pub fn withheld_by_compromise(history: &[KeyPeriod], entry: &EntryRecord) -> boo
 /// Whether `key` could settle a withheld write at `at`: on the list then
 /// (a period covers `at`, or it has none: in effect from config or as the
 /// sole admin) and not compromised then.
-fn settles(history: &[KeyPeriod], key: &Vid, at: DateTime<Utc>) -> bool {
+fn settles(history: &[KeyPeriod], key: &Vid, at: SystemTime) -> bool {
     let mut periods = history.iter().filter(|p| &p.did == key).peekable();
     let listed = periods.peek().is_none() || periods.any(|p| p.covers(at));
     listed && !compromised_at(history, key, at)

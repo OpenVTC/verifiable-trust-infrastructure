@@ -768,37 +768,49 @@ digest = "sha256:a44564fae7cf328006721e4d60a80a17afd3f88a06759713144f026b9d658b0
 slug = "vtc/elections/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/elections/list/0.3"
-digest = "sha256:2cb5a29ecb320bdab7a3015ccb07aba3e34feede90631cd8be8f75c93b23e97f"
+digest = "sha256:d426a6d924a8236666b8b7f5ce8891f2737a32b60722c72730fad16371b76a1b"
 
 [[task]]
 slug = "vtc/elections/list"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/vtc/elections/list/0.5"
-digest = "sha256:9823069839de52ff94e867dc2a96e816923f9cbd20dbd5531d588cf01288ae76"
+digest = "sha256:6b4dd882d8bb7e3f912cd8dfb2fd39d158144ace0a91384b2936eb1d67f61ca8"
+
+[[task]]
+slug = "vtc/elections/list"
+version = "0.6"
+type_uri = "https://trusttasks.org/spec/vtc/elections/list/0.6"
+digest = "sha256:fe787e851dfbdf0872c98af5ddcd30fd1fd37b640d23e8cb9af127269c642dfb"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.1"
-digest = "sha256:b9007149496d636ed7dc6f3f6d787a9b714617d8d4d5e8dce9db12ffa36e136d"
+digest = "sha256:5043b4b765e5f3277cbd714ecf260e6e00d5a9ca4834b56a207c5de2e2c92435"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.2"
-digest = "sha256:265f284aea2a04f0ac959a7164ebc05bff75e04d5bc6247b14dcabb132d82c33"
+digest = "sha256:68dbdde8bedebdc69dfb61e35ca698dcb22a4d509f0b940751f5506b6f2520b7"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.3"
-digest = "sha256:658787336e859341ef1c4421dc36de5c35242dc0e27db402901df95d24c4e690"
+digest = "sha256:a6f9c1c5fa9a26d0d0f88f0cfbb8f86d7133be45bb4cdf738b40ae83a3577b1e"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.6"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.6"
-digest = "sha256:27c7cada9abd68512f6657a0f58d94b2417ea4b37525f03007982404f511db7e"
+digest = "sha256:080d7844d9b6317400f162b41f1d91535f15ce3591b8537d5e28d11ead1b08ff"
+
+[[task]]
+slug = "vtc/elections/show"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.7"
+digest = "sha256:5b79c421757ae16bda42ed8b05cc353abb910e71f019e0f31f92676391927a79"
 
 [[task]]
 slug = "vtc/elections/tickets/issue"
@@ -2094,37 +2106,49 @@ digest = "sha256:59ec172a93cec88cea4334206d4223070e1f1829c121ecfd90a3d1e31214033
 slug = "vtc/rooms/community/get"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/get/0.3"
-digest = "sha256:6a23a6b7efcb4b11624f10318f9d4da7d21e4c487c620b1b211dd4f423568560"
+digest = "sha256:38b9fd85401fb7ac0046847c24fabbc386329adfd43c78a77424f53b7b624b66"
 
 [[task]]
 slug = "vtc/rooms/community/get"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/get/0.4"
-digest = "sha256:3f49faa84746cecd2cc3b99b5a692f7ff17993face0b284728e0091944ada6dc"
+digest = "sha256:80a7e15981c559a0df6918e336ea9867f5761f21023b8ea96241dfb0a27e35aa"
 
 [[task]]
 slug = "vtc/rooms/community/get"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/get/0.5"
-digest = "sha256:168e2790244a26b4bc67801fb70051850ef0bd3380c22a5cabdf0a8be791dbb5"
+digest = "sha256:ed1e8dea39a9c6f9fc4efa0c56ac2e783e91eb4ddfd876ec3a65b71e15c59343"
 
 [[task]]
 slug = "vtc/rooms/community/get"
 version = "0.6"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/get/0.6"
-digest = "sha256:bbcdf789ec2c770b636ca8053e65c2b451c3592e59f0b84adcb7dfe26a48b689"
+digest = "sha256:98a1f15de0c9090c55c36b6f2220a8d9dd1a6dc113a08c220050aed66282258e"
+
+[[task]]
+slug = "vtc/rooms/community/get"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/get/0.7"
+digest = "sha256:f1676c96c93080b23b8b73788eac8c099cd961b9906e3adaf575224f4f8f2b53"
 
 [[task]]
 slug = "vtc/rooms/community/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/list/0.3"
-digest = "sha256:8881990df4c1308e454171d623631ec32f6acb02e26ee35770a0cd68424e4872"
+digest = "sha256:59a12274f9b4a7709989d186d54a1831af16b9e35157d90a013a5c72b9a6dc42"
 
 [[task]]
 slug = "vtc/rooms/community/list"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/list/0.4"
-digest = "sha256:8bfa102cad912d6cd7543a00a53429b0caa0bec58123b178a18c37ca00d65c15"
+digest = "sha256:929ca882d7fa01205dcf1bb07d2e85bd47e4180352688ed60164063aacf1c058"
+
+[[task]]
+slug = "vtc/rooms/community/list"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/list/0.5"
+digest = "sha256:71f7fc6ba71da3d38256f5815c12ba851d2626747a3f15221a3594d3ed325db7"
 
 [[task]]
 slug = "vtc/rooms/community/members/add"
@@ -2154,13 +2178,37 @@ digest = "sha256:72866c9ce3050974c85e99676fe8ea3257169333d0b0aca8985aac7d484d143
 slug = "vtc/rooms/community/removal/cancel"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.1"
-digest = "sha256:2bc82d6f9ef542e4defca9aa5e143f13db8d9c8c207e577d0f3ff34c63f2b95b"
+digest = "sha256:347cf5723ac9e53db05845732ddcf355c0c0513174070d85c706e58355ed3242"
+
+[[task]]
+slug = "vtc/rooms/community/removal/cancel"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.2"
+digest = "sha256:f854a5ecc5c72b87822fdca85c39a7f0a79f4c543053c92bdcff37cdffc2b34f"
+
+[[task]]
+slug = "vtc/rooms/community/removal/settings/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/show/0.1"
+digest = "sha256:3cb1b61aea56e8d69a88cadec3091346538cb1a0d0ccc0f10cc5bb805391250e"
+
+[[task]]
+slug = "vtc/rooms/community/removal/settings/update"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/update/0.1"
+digest = "sha256:626a48e97a0756f70e30248fa1eaa0d437d0b4ee0cf50533945e491250bdbc6a"
 
 [[task]]
 slug = "vtc/rooms/community/remove"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/remove/0.1"
-digest = "sha256:17d46de99391749379104668485c77613406ce47dc685db37d1d3a8e3db307a8"
+digest = "sha256:80c9d8959006b14ce5eba0416a1efb8fa36aa09998170097c464da8afb1deee4"
+
+[[task]]
+slug = "vtc/rooms/community/remove"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/remove/0.2"
+digest = "sha256:f9b83537dbb09e0d0fe05642b55cf75e0920ccbc2082f0a0a9c90d1e51f1b0c2"
 
 [[task]]
 slug = "vtc/rooms/community/unarchive"

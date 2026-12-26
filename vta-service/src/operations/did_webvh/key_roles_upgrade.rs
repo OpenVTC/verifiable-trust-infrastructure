@@ -20,6 +20,11 @@
 //!    other than the keys kept. The single key is settled as `previousKeys`
 //!    says: retired (removed), revoked (kept with `revoked` set to
 //!    `compromisedSince`), or kept as the `operational` key and nothing else.
+//!    An ML-KEM-1024 key-agreement key is never dropped with nothing in its
+//!    place: under `retire` and `keep` it is carried into `messaging` where
+//!    this VTA holds it, and otherwise a fresh one is minted there, so a
+//!    `didcomm/v2;env=pq-hybrid` advertisement stays served; one the raised
+//!    document cannot serve is taken out (CONVENTIONS §14 item 8).
 //!    Nothing is signed.
 //! 2. **The apply** (the same request with the `previewId`), held for the
 //!    plan-bound step-up (§6.5: MUST for a raise): the plan is claimed and its
@@ -51,8 +56,8 @@
 //! code (CONVENTIONS §12), every refusal alerted — and a stored preview
 //! `did.keys.preview`.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::plan::{
     DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject, new_preview_id, request_digest,
@@ -63,8 +68,9 @@ use vta_key_roles::{Assurance, render};
 use vta_key_roles::{RevokedKey, RoleKey, key_type_of_multikey};
 use vta_sdk::key_assurance::{KeyAssuranceLevel, establish_levels};
 use vta_sdk::keys::KeyOrigin;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
+use super::holder_guard::{self, Break, Family, redeliver_after};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, ChangePurpose, EntryAuthority,
     EntryChange, IdentityHead, commitment_of, read_head, refuse_in_flight_for,
@@ -83,13 +89,13 @@ pub const DID_UPGRADE_ACTION: &str = "did.upgrade";
 const CHANNEL: &str = "trust-task";
 
 /// What a refusal to raise the VTA's own identity at an earlier version says,
-/// on the wire and in the audit row: only `vta/dids/upgrade/1.3`, the highest
-/// served, raises it — the one whose `_shared/0.4` names the ML-KEM-1024 key
-/// the raise carries into `messaging` (VTI-KEY-147).
-pub(crate) const OWN_IDENTITY_UPGRADE_REFUSAL: &str = "the VTA's own identity is raised only by vta/dids/upgrade/1.3, which names \
-     every key it holds (its ML-KEM-1024 key among them) and carries them into the \
-     raised document: send the same request as \
-     https://trusttasks.org/spec/vta/dids/upgrade/1.3 (VTI-KEY-147)";
+/// on the wire and in the audit row: only `vta/dids/upgrade/1.3` and 1.5 raise
+/// it — the ones whose `_shared` (0.4, 0.6) names the ML-KEM-1024 key the raise
+/// carries into `messaging` (VTI-KEY-147).
+pub(crate) const OWN_IDENTITY_UPGRADE_REFUSAL: &str = "the VTA's own identity is raised only by vta/dids/upgrade/1.5 or \
+     vta/dids/upgrade/1.3, which name every key it holds (its ML-KEM-1024 key among \
+     them) and carry them into the raised document: send the same request as \
+     https://trusttasks.org/spec/vta/dids/upgrade/1.5 (VTI-KEY-147)";
 
 /// What a refusal to start raising the VTA's own identity while another
 /// change of its keys is settling says (#3342 review, L2).
@@ -152,6 +158,22 @@ impl From<AppError> for KeyRoleUpgradeError {
     }
 }
 
+/// A held-key refusal as the request's version takes it: the declared code
+/// with its `details` on a `vta/dids/_shared/0.6` §22 version, the conflict
+/// before it (`holder_guard`).
+impl From<holder_guard::CheckError> for KeyRoleUpgradeError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
+    }
+}
+
 impl From<KeyRoleRefusal> for KeyRoleUpgradeError {
     fn from(r: KeyRoleRefusal) -> Self {
         Self::Refused {
@@ -210,7 +232,7 @@ pub async fn upgrade_identity(
     stores: DidStores<'_>,
     auth: &AuthClaims,
     type_uri: &str,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
     raw: &Value,
 ) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
     let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
@@ -288,7 +310,7 @@ pub async fn upgrade_identity(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviousKeys {
     Retire,
-    Revoke(DateTime<Utc>),
+    Revoke(SystemTime),
     Keep,
 }
 
@@ -322,7 +344,7 @@ fn read_request<'a>(
     raw: &'a Value,
     type_uri: &'a str,
     did: &'a str,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
 ) -> Result<Request<'a>, KeyRoleUpgradeError> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str);
     let to_level = raw
@@ -333,9 +355,8 @@ fn read_request<'a>(
     let compromised = match s("compromisedSince") {
         None => None,
         Some(t) => Some(
-            DateTime::parse_from_rfc3339(t)
-                .map_err(|e| AppError::Validation(format!("compromisedSince: {e}")))?
-                .with_timezone(&Utc),
+            affinidi_time::parse_rfc3339(t)
+                .map_err(|e| AppError::Validation(format!("compromisedSince: {e}")))?,
         ),
     };
     let previous = match (s("previousKeys"), compromised) {
@@ -343,14 +364,14 @@ fn read_request<'a>(
         (Some("keep"), None) => PreviousKeys::Keep,
         (Some("revoke"), Some(at)) => {
             // VTI-KEY-121: never later than the request.
-            let now = issued_at.unwrap_or_else(Utc::now);
+            let now = issued_at.unwrap_or_else(crate::clock::now);
             if at > now {
                 return Err(refused(
                     COMPROMISE_TIME_IN_FUTURE,
                     format!(
                         "compromisedSince {} is later than the request ({})",
-                        at.to_rfc3339_opts(SecondsFormat::Secs, true),
-                        now.to_rfc3339_opts(SecondsFormat::Secs, true)
+                        crate::clock::rfc3339_secs(at),
+                        crate::clock::rfc3339_secs(now)
                     ),
                 ));
             }
@@ -444,7 +465,7 @@ async fn upgrade(
     stores: DidStores<'_>,
     auth: &AuthClaims,
     type_uri: &str,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
     did: &str,
     raw: &Value,
 ) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
@@ -480,7 +501,7 @@ async fn upgrade(
     // does to the running VTA — the level-1 keys refused from the publish,
     // the level-2 keys switched in once it is confirmed — is `own_raise`'s.
     let own = super::key_roles_rotate::is_own_identity(deps, did, &log_did).await?;
-    if own && request.type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3 {
+    if own && !speaks_shared_0_4(request.type_uri) {
         return Err(KeyRoleUpgradeError::App(AppError::Conflict(
             OWN_IDENTITY_UPGRADE_REFUSAL.into(),
         )));
@@ -502,6 +523,24 @@ async fn upgrade(
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
+    // A raise replaces every level-1 key in the entry that publishes the new
+    // ones — the key-agreement key a holder outside this VTA decrypts with
+    // included — so it strands that holder until it reloads (VTI-KEY-233,
+    // VTI-KEY-231; `holder_guard`). At the preview and again at the apply.
+    // The VTA's own identity is its own holder (`own_raise`).
+    if !own {
+        holder_guard::check(
+            deps.guard_stores(),
+            Family::Dids,
+            &auth.did,
+            did,
+            &log_did,
+            type_uri,
+            raw,
+            raise_break(request.previous),
+        )
+        .await?;
+    }
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         // The plan binds this request to the version it was computed against
@@ -576,10 +615,27 @@ async fn upgrade(
     })
 }
 
+/// What a raise does to a holder's keys, by what becomes of the replaced
+/// ones.
+fn raise_break(previous: PreviousKeys) -> Break {
+    match previous {
+        // Every level-1 key revoked, and the holder holds none of the new
+        // ones: the last key of every role (VTI-KEY-230).
+        PreviousKeys::Revoke(_) => Break::LastKey {
+            what: "a raise with `previousKeys: revoke` revokes every level-1 key in one entry"
+                .into(),
+        },
+        PreviousKeys::Retire | PreviousKeys::Keep => Break::Planned {
+            what: "a raise replaces its level-1 keys, its key-agreement key included, in the \
+                   entry that publishes the new ones"
+                .into(),
+            safe: redeliver_after("a raise"),
+        },
+    }
+}
+
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 fn digest(request: &Request<'_>) -> Result<String, KeyRoleUpgradeError> {
@@ -651,13 +707,21 @@ fn previous_keys(document: &Value, did: &str) -> Result<Vec<PreviousKey>, KeyRol
 /// no `mldsa87`, and 1.1 and 1.2 speak no `_shared` with `mlkem1024`: a
 /// response settling such a key cannot name it, so the raise is refused before
 /// anything is minted or a plan stored.
+/// Whether `type_uri` speaks `vta/dids/_shared` 0.4 or later — 1.3, or 1.5
+/// (`_shared` 0.6, with the held-key acknowledgement) — and so names an
+/// ML-KEM-1024 key.
+fn speaks_shared_0_4(type_uri: &str) -> bool {
+    type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
+        || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
+}
+
 fn refuse_unlisted_key_type(
     request: &Request<'_>,
     previous: &[PreviousKey],
 ) -> Result<(), KeyRoleUpgradeError> {
     #[allow(deprecated)] // 1.1 is still served
     let before_shared_0_3 = request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1;
-    let before_shared_0_4 = request.type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3;
+    let before_shared_0_4 = !speaks_shared_0_4(request.type_uri);
     let unlisted = previous.iter().find(|p| {
         (before_shared_0_3 && p.key_type == KeyType::Mldsa87)
             || (before_shared_0_4 && p.key_type == KeyType::Mlkem1024)
@@ -677,11 +741,14 @@ fn refuse_unlisted_key_type(
 /// The roles and algorithms to mint (item 2): the layout, or the default —
 /// one `attestation` key and one `operational` key of the level-1 key's
 /// algorithm, and one `x25519` `messaging` key. `keep` mints no other
-/// `operational` key of the kept key's algorithm.
+/// `operational` key of the kept key's algorithm. `mint_ml_kem`: the level-1
+/// document's ML-KEM-1024 capability is not carried by a kept key, so a fresh
+/// `mlkem1024` `messaging` key is minted, unless the layout names one.
 fn layout_to_mint(
     request: &Request<'_>,
     own_layout: Option<Vec<(IdentityKeyRole, Vec<KeyType>)>>,
     level_one: KeyType,
+    mint_ml_kem: bool,
 ) -> Result<Vec<RoleKeyRequest>, KeyRoleUpgradeError> {
     let layout = own_layout
         .or_else(|| request.layout.clone())
@@ -724,6 +791,17 @@ fn layout_to_mint(
             });
         }
     }
+    if mint_ml_kem
+        && !requests
+            .iter()
+            .any(|r| r.role == IdentityKeyRole::Messaging && r.key_type == KeyType::Mlkem1024)
+    {
+        requests.push(RoleKeyRequest {
+            role: IdentityKeyRole::Messaging,
+            key_type: KeyType::Mlkem1024,
+            slot: KeySlot::Current,
+        });
+    }
     requests.push(RoleKeyRequest {
         role: IdentityKeyRole::Update,
         // did:webvh's update authority signs eddsa-jcs-2022 log proofs.
@@ -753,6 +831,19 @@ async fn kept_key(
             ),
         )
     };
+    held_key(deps, context_id, previous, role)
+        .await?
+        .ok_or_else(cannot)
+}
+
+/// [`kept_key`], or `None` where this VTA does not hold `previous` as a
+/// derived key in `context_id` it can carry.
+async fn held_key(
+    deps: &AppendDeps<'_>,
+    context_id: &str,
+    previous: &PreviousKey,
+    role: IdentityKeyRole,
+) -> Result<Option<PendingKey>, KeyRoleUpgradeError> {
     // Scoped to the identity's context and active: a key of another context
     // with the same public half is never reached.
     let Some(record) = crate::operations::keys::find_key_by_public_multibase_in_context(
@@ -762,14 +853,14 @@ async fn kept_key(
     )
     .await?
     .filter(|r| r.origin == KeyOrigin::Derived) else {
-        return Err(cannot());
+        return Ok(None);
     };
     // The seed generation it was derived from: a record naming none cannot be
     // re-derived by a pending key, which always names one.
     let Some(seed_id) = record.seed_id else {
-        return Err(cannot());
+        return Ok(None);
     };
-    Ok(PendingKey {
+    Ok(Some(PendingKey {
         role: role.to_string(),
         slot: KeySlot::Current,
         key_type: previous.key_type,
@@ -781,7 +872,7 @@ async fn kept_key(
         },
         label: record.label.clone(),
         switch: None,
-    })
+    }))
 }
 
 /// The key roles of [`OWN_IDENTITY_TEMPLATE`] but `update` (the raise's own
@@ -814,8 +905,9 @@ fn own_identity_layout() -> Result<Vec<(IdentityKeyRole, Vec<KeyType>)>, KeyRole
 /// layout, the one a new VTA is created with (VTI-KEY-196); a different
 /// layout is refused. Its ML-KEM-1024 key-agreement keys are carried into
 /// `messaging` with their recorded derivation paths (VTI-KEY-147,
-/// VTI-KEY-150), never retired and minted again: the mediator and every
-/// sender encapsulating to them keep working.
+/// VTI-KEY-150), not retired and minted again: the mediator and every
+/// sender encapsulating to them keep working. Under `previousKeys: revoke`
+/// they are revoked with the rest, and a fresh one is minted.
 #[allow(clippy::too_many_arguments)]
 async fn preview(
     deps: &AppendDeps<'_>,
@@ -868,13 +960,39 @@ async fn preview(
     } else {
         None
     };
-    // The VTA's own ML-KEM-1024 keys go into `messaging` as they are.
+    // The post-quantum key agreement capability is carried across, never
+    // dropped: a level-1 document's ML-KEM-1024 keys are what its
+    // `didcomm/v2;env=pq-hybrid` advertisement needs, and the raise keeps every
+    // member but the keys (design note did-key-change-lifecycle, "A raise
+    // carries the PQ KEM keys across"; `vta/dids/_shared/0.4` CONVENTIONS §14
+    // item 8). Under `retire` and `keep` the VTA's own go into `messaging` as
+    // they are (VTI-KEY-147), and any other identity's are carried the same way
+    // where this VTA holds them as derived keys, so the holder keeps the
+    // secret it already has; under `revoke`, or for a key not held so, a fresh
+    // ML-KEM-1024 `messaging` key is minted with the other role keys and
+    // reaches the holder as they do.
+    let ml_kem_previous: Vec<&PreviousKey> = previous
+        .iter()
+        .filter(|p| p.key_type == KeyType::Mlkem1024)
+        .collect();
+    let layout_mints_ml_kem = request.layout.as_ref().is_some_and(|l| {
+        l.iter().any(|(role, algorithms)| {
+            *role == IdentityKeyRole::Messaging && algorithms.contains(&KeyType::Mlkem1024)
+        })
+    });
     let mut carried = Vec::new();
-    if own {
-        for p in previous.iter().filter(|p| p.key_type == KeyType::Mlkem1024) {
-            carried.push(kept_key(deps, context_id, p, IdentityKeyRole::Messaging).await?);
+    // Under `revoke` nothing is carried, the VTA's own included: a key the
+    // document lists as compromised cannot stay in use beside that entry.
+    if !matches!(request.previous, PreviousKeys::Revoke(_)) {
+        for p in &ml_kem_previous {
+            if own {
+                carried.push(kept_key(deps, context_id, p, IdentityKeyRole::Messaging).await?);
+            } else if !layout_mints_ml_kem {
+                carried.extend(held_key(deps, context_id, p, IdentityKeyRole::Messaging).await?);
+            }
         }
     }
+    let mint_ml_kem = !ml_kem_previous.is_empty() && carried.is_empty();
     let held_over: Vec<PendingKey> = kept.iter().chain(&carried).cloned().collect();
     // A previous method a held-over key keeps under its own id: no change
     // names it. One renamed (VTI-KEY-150) is retired under its old id.
@@ -933,7 +1051,7 @@ async fn preview(
         ));
     }
 
-    let requests = layout_to_mint(request, own_layout, level_one)?;
+    let requests = layout_to_mint(request, own_layout, level_one, mint_ml_kem)?;
     let mut minted = mint_pending(
         deps.contexts_ks,
         deps.keys_ks,
@@ -997,21 +1115,25 @@ async fn preview(
                         p.key_type,
                         &p.public_key_multibase,
                     )?,
-                    compromised_since: std::time::SystemTime::from(at),
+                    compromised_since: at,
                 })
             })
             .collect::<Result<_, vta_key_roles::RenderError>>()?,
         _ => Vec::new(),
     };
-    let document = render(
+    let mut document = render(
         &head.document,
         &role_keys,
         &revoked,
         &Assurance::RoleSeparated,
     )?;
+    // Never an advertisement its keys cannot serve: a profile the raised
+    // document has no ML-KEM-1024 `keyAgreement` key for is taken out in the
+    // same entry, and the preview shows it (CONVENTIONS §14 item 8).
+    vta_key_roles::posture::drop_unservable_pq_accept(&mut document);
     let commitment = commitment_of(&successor.public_key_multibase)?;
 
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let preview_id = new_preview_id();
     let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
     let protection = derived_protection(deps.config);
@@ -1044,14 +1166,14 @@ async fn preview(
             })),
             PreviousKeys::Revoke(_) => changes.push(json!({
                 "op": "revokeKey",
-                "role": IdentityKeyRole::Operational,
+                "role": role,
                 "verificationMethod": p.id,
                 "keyType": p.key_type,
                 "publicKeyMultibase": p.public_key_multibase,
             })),
             _ => changes.push(json!({
                 "op": "retireKey",
-                "role": IdentityKeyRole::Operational,
+                "role": role,
                 "verificationMethod": p.id,
                 "keyType": p.key_type,
                 "publicKeyMultibase": p.public_key_multibase,
@@ -1138,7 +1260,9 @@ async fn preview(
         // `PreviewWarning` cannot name: under `ext`, for the operator's
         // surface to say before it approves (decision D).
         response["ext"] = json!({
-            super::own_raise::PREVIEW_EXT: super::own_raise::preview_notes(),
+            super::own_raise::PREVIEW_EXT: super::own_raise::preview_notes(
+                matches!(request.previous, PreviousKeys::Revoke(_)),
+            ),
         });
     }
 

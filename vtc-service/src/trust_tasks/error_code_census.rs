@@ -1084,6 +1084,18 @@ fn witnesses() -> Vec<Witness> {
             "vtc_rooms_community_lifecycle_tasks_refuse_with_their_declared_codes"
         ),
         witness!(
+            s::rooms::community::remove::v0_2::error_codes::GRACE_BELOW_MINIMUM,
+            crate::rooms::community::codes::REMOVE_ROOM_GRACE_BELOW_MINIMUM,
+            "community_rooms.rs",
+            "an_expedited_removal_nobody_else_could_agree_to_is_refused"
+        ),
+        witness!(
+            s::rooms::community::removal::settings::update::v0_1::error_codes::DEFAULT_BELOW_MINIMUM,
+            crate::rooms::community::codes::SETTINGS_DEFAULT_BELOW_MINIMUM,
+            "community_rooms.rs",
+            "removal_settings_are_shown_raised_and_a_default_below_the_minimum_refused"
+        ),
+        witness!(
             s::rooms::community::removal::cancel::v0_1::error_codes::NOT_FOUND,
             crate::rooms::community::codes::REMOVAL_CANCEL_NOT_FOUND,
             "community_rooms.rs",

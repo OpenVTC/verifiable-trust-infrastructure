@@ -18,7 +18,7 @@ use std::io::Write as _;
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use vta_sdk::client::{RoomAction, RoomRegistration, VtaClient};
 
 use super::rooms::RoomTarget;
@@ -74,30 +74,27 @@ fn write_new(path: &Path, contents: &[u8]) -> CmdResult {
 pub fn validity(
     valid_until: Option<&str>,
     valid_for: Option<&str>,
-) -> Result<Option<DateTime<Utc>>, Box<dyn std::error::Error>> {
+) -> Result<Option<SystemTime>, Box<dyn std::error::Error>> {
     match (valid_until, valid_for) {
         (Some(_), Some(_)) => Err("give --valid-until or --expires, not both".into()),
         (Some(t), None) => {
-            let at = DateTime::parse_from_rfc3339(t)
-                .map_err(|e| {
-                    format!(
-                        "--valid-until `{t}` is not an RFC 3339 time (2027-01-01T00:00:00Z): {e}"
-                    )
-                })?
-                .with_timezone(&Utc);
-            if at <= Utc::now() {
+            let at = affinidi_time::parse_rfc3339(t).map_err(|e| {
+                format!("--valid-until `{t}` is not an RFC 3339 time (2027-01-01T00:00:00Z): {e}")
+            })?;
+            if at <= affinidi_time::now() {
                 return Err(format!("--valid-until `{t}` is already in the past").into());
             }
             Ok(Some(at))
         }
         (None, Some(d)) => {
             let secs = crate::duration::parse_duration_secs(d)?;
-            let secs = i64::try_from(secs).map_err(|_| format!("--expires `{d}` is too long"))?;
-            Ok(Some(
-                Utc::now()
-                    + chrono::Duration::try_seconds(secs)
-                        .ok_or_else(|| format!("--expires `{d}` is too long"))?,
-            ))
+            // Too long is what the request could not carry: past what RFC 3339
+            // writes, or what this clock holds.
+            affinidi_time::now()
+                .checked_add(std::time::Duration::from_secs(secs))
+                .filter(|at| vta_sdk::tt_time::rfc3339_secs(*at).is_ok())
+                .map(Some)
+                .ok_or_else(|| format!("--expires `{d}` is too long").into())
         }
         (None, None) => Ok(None),
     }
@@ -342,7 +339,7 @@ pub async fn cmd_rooms_owner_invite(
     room_id: &str,
     signing_key_id: &str,
     subject: &str,
-    valid_until: Option<DateTime<Utc>>,
+    valid_until: Option<SystemTime>,
     out: &Path,
 ) -> CmdResult {
     if out.exists() {
@@ -350,14 +347,7 @@ pub async fn cmd_rooms_owner_invite(
     }
     // Keyed: the answer is the only copy of the credential.
     let resp = client
-        .idempotent(|| {
-            client.room_owner_invite(
-                room_id,
-                signing_key_id,
-                subject,
-                valid_until.map(std::time::SystemTime::from),
-            )
-        })
+        .idempotent(|| client.room_owner_invite(room_id, signing_key_id, subject, valid_until))
         .await
         .map_err(|e| issuance_hint(e, signing_key_id))?;
     write_new(out, resp.credential.as_bytes())?;
@@ -456,18 +446,13 @@ pub async fn cmd_rooms_owner_issue_membership(
     room_id: &str,
     signing_key_id: &str,
     subject: &str,
-    valid_until: Option<DateTime<Utc>>,
+    valid_until: Option<SystemTime>,
     output: IssuedOutput<'_>,
 ) -> CmdResult {
     require_destination(&output)?;
     let resp = client
         .idempotent(|| {
-            client.room_owner_issue_membership(
-                room_id,
-                signing_key_id,
-                subject,
-                valid_until.map(std::time::SystemTime::from),
-            )
+            client.room_owner_issue_membership(room_id, signing_key_id, subject, valid_until)
         })
         .await
         .map_err(|e| issuance_hint(e, signing_key_id))?;
@@ -492,7 +477,7 @@ pub async fn cmd_rooms_owner_issue_authority(
     signing_key_id: &str,
     subject: &str,
     actions: &[String],
-    valid_until: Option<DateTime<Utc>>,
+    valid_until: Option<SystemTime>,
     output: IssuedOutput<'_>,
 ) -> CmdResult {
     let actions = parse_actions(actions)?;
@@ -510,7 +495,7 @@ pub async fn cmd_rooms_owner_issue_authority(
                 signing_key_id,
                 subject,
                 actions.clone(),
-                std::time::SystemTime::from(valid_until),
+                valid_until,
             )
         })
         .await
@@ -565,9 +550,7 @@ pub async fn cmd_rooms_keys_key_package(
     println!(
         "{verb} for {room_id}: wrote {}, unused until {}.",
         out.display(),
-        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
-            resp.expires_at.system_time()
-        ))
+        crate::duration::format_local_datetime(resp.expires_at.system_time())
     );
     println!(
         "  Next: send it to the room's owner for `pnm rooms owner group-add --key-package {}`, \
@@ -1378,7 +1361,7 @@ mod tests {
     fn validity_takes_either_form_and_refuses_the_past() {
         assert!(validity(None, None).unwrap().is_none());
         let soon = validity(None, Some("1h")).unwrap().unwrap();
-        assert!(soon > Utc::now());
+        assert!(soon > affinidi_time::now());
         assert!(
             validity(Some("2999-01-01T00:00:00Z"), None)
                 .unwrap()

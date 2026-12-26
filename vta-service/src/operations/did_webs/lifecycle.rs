@@ -24,7 +24,6 @@ use affinidi_did_webs::{
 };
 use affinidi_keri::controller::{ControllerState, KeySigner, NextKey, Rotation};
 use affinidi_keri_core::threshold::Threshold;
-use chrono::Utc;
 use serde_json::{Value, json};
 use vta_sdk::keys::{KeyRecord, KeyStatus};
 
@@ -262,7 +261,7 @@ async fn commit_staged(
         return Ok((record, None));
     };
     let retired_key_id = staged.retired_key_id.clone();
-    let now = Utc::now();
+    let now = crate::clock::now();
     // The installed successor becomes the signing key, under its VM id.
     if staged.signing_key_id != record.next_key_id
         && let Some(raw) = keys_ks.get_raw(store_key(&record.next_key_id)).await?
@@ -275,7 +274,7 @@ async fn commit_staged(
         // meanwhile stays (VTI-KEY-125) — and the move is conditional on the
         // record as read, in one write (#3268 review).
         successor.purpose = Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod);
-        successor.updated_at = std::time::SystemTime::from(now);
+        successor.updated_at = now;
         let mut batch = vti_common::store::Batch::new();
         batch.require_unchanged(store_key(&record.next_key_id), raw.to_vec());
         match keys_ks.get_raw(store_key(&staged.signing_key_id)).await? {
@@ -328,7 +327,7 @@ async fn commit_staged(
         .await?
     {
         retired.status = KeyStatus::Revoked;
-        retired.updated_at = std::time::SystemTime::from(now);
+        retired.updated_at = now;
         keys_ks
             .insert(store_key(&staged.retired_key_id), &retired)
             .await?;
@@ -343,7 +342,7 @@ async fn commit_staged(
             record.next_key_id = String::new();
         }
     }
-    record.updated_at = now.to_rfc3339();
+    record.updated_at = crate::clock::rfc3339_offset(now);
     webs_store::put(webs_ks, &record).await?;
     Ok((record, Some(retired_key_id)))
 }
@@ -770,7 +769,7 @@ pub async fn update_did_webs<H: WebsHost>(
     if params.label.is_some() {
         record.label = params.label.clone();
     }
-    record.updated_at = Utc::now().to_rfc3339();
+    record.updated_at = vta_sdk::tt_time::now_rfc3339_offset();
     webs_store::put(deps.webs_ks, &record).await?;
 
     vta_audit::record_best_effort(
@@ -1042,7 +1041,7 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         &preview_id,
         &record.did,
         &retired_ids,
-        Utc::now().timestamp(),
+        crate::clock::now_secs(),
     )
     .await
     {
@@ -1384,12 +1383,12 @@ async fn commit_staged_roles(
             && old_record.status == KeyStatus::Active
         {
             old_record.status = KeyStatus::Revoked;
-            old_record.updated_at = std::time::SystemTime::from(Utc::now());
+            old_record.updated_at = crate::clock::now();
             keys_ks.insert(store_key(old), &old_record).await?;
         }
     }
     next.staged_roles = None;
-    next.updated_at = Utc::now().to_rfc3339();
+    next.updated_at = vta_sdk::tt_time::now_rfc3339_offset();
     webs_store::put(webs_ks, &next).await?;
     Ok(next)
 }
@@ -1493,7 +1492,7 @@ pub async fn delete_did_webs<H: WebsHost>(
         {
             Ok(()) => {
                 record.slot_removed = true;
-                record.updated_at = Utc::now().to_rfc3339();
+                record.updated_at = vta_sdk::tt_time::now_rfc3339_offset();
                 webs_store::put(deps.webs_ks, &record).await?;
             }
             Err(e) => host_cleanup_error = Some(e.to_string()),

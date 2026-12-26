@@ -28,9 +28,9 @@ pub use accepts::{
     published_criteria, seed_default_criteria, store_accepts, validate_accepts_query,
 };
 pub use defaults::{DEFAULT_ISSUES_TYPES, seed_default_issues};
+use std::time::SystemTime;
 pub use validate::{check_schema, validate_instance, validate_issued};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use vti_common::error::AppError;
@@ -81,7 +81,9 @@ pub struct SchemaEntry {
     /// Free-form description shown in admin UIs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     /// Admin DID that registered the schema (audit correlation).
     pub created_by_did: String,
 }

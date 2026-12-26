@@ -270,13 +270,10 @@ pub async fn verify_signed_by(
     )
     .await?;
 
-    if crate::time::from_dtg(credential.valid_from()) > at {
+    if credential.valid_from() > at {
         return Err(VtnError::Rejected("credential is not yet valid".into()));
     }
-    if credential
-        .valid_until()
-        .is_some_and(|until| crate::time::from_dtg(until) <= at)
-    {
+    if credential.valid_until().is_some_and(|until| until <= at) {
         return Err(VtnError::Rejected("credential has expired".into()));
     }
     Ok(credential)

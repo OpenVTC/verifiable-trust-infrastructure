@@ -36,7 +36,6 @@
 //! test per clause rather than one "a bad invitation is refused" case — which passes with
 //! any five of six, and did.
 
-use chrono::Utc;
 use dtg_credentials::{DTGCredential, DTGCredentialType};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -103,14 +102,14 @@ pub async fn verify(
         )));
     }
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let common = credential.credential();
-    if common.valid_from > now {
+    if common.valid_from() > now {
         return Err(AppError::Validation(
             "the invitation is not valid yet".into(),
         ));
     }
-    if let Some(until) = common.valid_until
+    if let Some(until) = common.valid_until()
         && until < now
     {
         return Err(AppError::Validation("the invitation has expired".into()));
@@ -303,14 +302,14 @@ mod tests {
         subject: &str,
         id: &str,
     ) -> String {
-        let now = Utc::now();
+        let now = crate::clock::now();
         an_invitation_valid(
             issuer,
             signer,
             subject,
             id,
-            now - chrono::Duration::minutes(1),
-            Some(now + chrono::Duration::hours(1)),
+            now - std::time::Duration::from_secs(60),
+            Some(now + std::time::Duration::from_secs(3600)),
         )
         .await
     }
@@ -324,8 +323,8 @@ mod tests {
         signer: &affinidi_secrets_resolver::secrets::Secret,
         subject: &str,
         id: &str,
-        from: chrono::DateTime<Utc>,
-        until: Option<chrono::DateTime<Utc>>,
+        from: std::time::SystemTime,
+        until: Option<std::time::SystemTime>,
     ) -> String {
         // A room invites as itself: `public`.
         let mut vic = DTGCredential::new_vic(
@@ -351,15 +350,15 @@ mod tests {
     async fn an_invitation_outside_its_window_is_refused() {
         let (room, room_secret) = a_party(0x47);
         let me = "did:key:zMember";
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         let expired = an_invitation_valid(
             &room,
             &room_secret,
             me,
             "urn:uuid:w-1",
-            now - chrono::Duration::hours(2),
-            Some(now - chrono::Duration::hours(1)),
+            now - std::time::Duration::from_secs(2 * 3600),
+            Some(now - std::time::Duration::from_secs(3600)),
         )
         .await;
         let err = verify(&expired, &room, is(me), &DidKeyOnly)
@@ -372,8 +371,8 @@ mod tests {
             &room_secret,
             me,
             "urn:uuid:w-2",
-            now + chrono::Duration::hours(1),
-            Some(now + chrono::Duration::hours(2)),
+            now + std::time::Duration::from_secs(3600),
+            Some(now + std::time::Duration::from_secs(2 * 3600)),
         )
         .await;
         let err = verify(&premature, &room, is(me), &DidKeyOnly)
@@ -389,7 +388,7 @@ mod tests {
             &room_secret,
             me,
             "urn:uuid:w-3",
-            now - chrono::Duration::minutes(1),
+            now - std::time::Duration::from_secs(60),
             None,
         )
         .await;

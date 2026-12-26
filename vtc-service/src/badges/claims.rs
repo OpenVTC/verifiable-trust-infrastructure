@@ -12,10 +12,10 @@
 //! a code's last claim admit one (`claims/redeem` item 5), and a crash between the two
 //! steps can only under-admit, never over-admit.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -29,11 +29,13 @@ pub struct ClaimRecord {
     pub claim_id: String,
     pub badge_id: String,
     pub label: String,
-    pub valid_until: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub valid_until: SystemTime,
     pub limit: u32,
     pub claims: u32,
     pub withdrawn: bool,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
 }
@@ -45,11 +47,11 @@ impl ClaimRecord {
             "claimId": self.claim_id,
             "badgeId": self.badge_id,
             "label": self.label,
-            "validUntil": self.valid_until,
+            "validUntil": crate::clock::rfc3339(self.valid_until),
             "limit": self.limit,
             "claims": self.claims,
             "state": if self.withdrawn { "withdrawn" } else { "active" },
-            "createdAt": self.created_at,
+            "createdAt": crate::clock::rfc3339(self.created_at),
         });
         if let Some(by) = &self.created_by {
             out["createdBy"] = json!(by);
@@ -58,7 +60,7 @@ impl ClaimRecord {
     }
 
     /// Whether the code admits anyone now.
-    pub fn admits(&self, now: DateTime<Utc>) -> bool {
+    pub fn admits(&self, now: SystemTime) -> bool {
         !self.withdrawn && now < self.valid_until && self.claims < self.limit
     }
 }
@@ -88,7 +90,7 @@ pub async fn create(
     ks: &KeyspaceHandle,
     badge_id: &str,
     label: &str,
-    valid_until: DateTime<Utc>,
+    valid_until: SystemTime,
     limit: u32,
     created_by: Option<&str>,
 ) -> Result<(ClaimRecord, String), AppError> {
@@ -101,7 +103,7 @@ pub async fn create(
         limit,
         claims: 0,
         withdrawn: false,
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         created_by: created_by.map(str::to_string),
     };
     let _guard = super::WRITE_LOCK.lock().await;
@@ -184,7 +186,7 @@ pub async fn reserve(
     ks: &KeyspaceHandle,
     code: &str,
     entry_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Result<ClaimRecord, Refusal>, AppError> {
     let _guard = super::WRITE_LOCK.lock().await;
     let Some(mut r) = by_code(ks, code).await? else {
@@ -221,15 +223,16 @@ pub async fn release(ks: &KeyspaceHandle, claim_id: &str, entry_id: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock;
 
     #[test]
     fn a_code_admits_until_its_time_its_limit_or_its_withdrawal() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let mut r = ClaimRecord {
             claim_id: "bcl_x".into(),
             badge_id: "bdg_x".into(),
             label: "x".into(),
-            valid_until: now + chrono::Duration::hours(1),
+            valid_until: now + clock::hours(1),
             limit: 2,
             claims: 1,
             withdrawn: false,
@@ -240,7 +243,7 @@ mod tests {
         r.claims = 2;
         assert!(!r.admits(now));
         r.claims = 0;
-        assert!(!r.admits(now + chrono::Duration::hours(2)));
+        assert!(!r.admits(now + clock::hours(2)));
         r.withdrawn = true;
         assert!(!r.admits(now));
         assert_eq!(r.wire()["state"], "withdrawn");

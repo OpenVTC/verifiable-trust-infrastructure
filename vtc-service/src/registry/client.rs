@@ -607,15 +607,15 @@ impl TrustRegistryClient for MockRegistryClient {
 mod tests {
     use super::*;
     use crate::registry::model::RegistryStatus;
-    use chrono::Utc;
+    use vti_rooms::clock;
 
     fn fresh_record(did: &str) -> RegistryRecord {
         RegistryRecord {
             member_did: did.into(),
             status: RegistryStatus::Active,
-            active_from: Utc::now(),
+            active_from: clock::now(),
             active_to: None,
-            last_synced_at: Utc::now(),
+            last_synced_at: clock::now(),
             directory_card: None,
         }
     }

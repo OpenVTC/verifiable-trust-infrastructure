@@ -59,6 +59,13 @@
 //!    (refused like rule 5) and `keys/derive-and-sign*` cannot reach it
 //!    (rule 5 confines it to [`DELEGATED_IDENTITY_ROOT`]), so the node itself
 //!    never leaves the VTA.
+//! 9. **An existing key is recorded again only in the context that owns it**
+//!    ([`check_key_of_context`]). Naming a key for a new record (a new DID's
+//!    verification method) must not move it into another context: the new
+//!    record would carry a path from the source context's hierarchy under the
+//!    target's holders. Export applies the same owner test to a stored record.
+//!    Ownership is evaluated against the contexts that exist at the time of the
+//!    check, read whole: an unreadable context row refuses, never skips.
 //!
 //! ## The doors
 //!
@@ -167,6 +174,18 @@ pub enum CustodyViolation {
         record_context: Option<String>,
         scope_context: String,
     },
+    /// A key named to serve a new record in `target_context` (an existing key
+    /// given as a new DID's verification method) is not that context's own:
+    /// its record names another context, or none. Rule 9.
+    KeyOfAnotherContext {
+        key_id: String,
+        record_context: Option<String>,
+        target_context: String,
+    },
+    /// A stored record's derivation path is not owned (rule 3) by the context
+    /// the record names, though it may lie inside that context's base: a
+    /// descendant's key recorded under its ancestor. Rule 9, at use or release.
+    RecordPathNotOwned { key_id: String, context_id: String },
 }
 
 impl fmt::Display for CustodyViolation {
@@ -240,6 +259,23 @@ impl fmt::Display for CustodyViolation {
                  `{scope_context}`: a key referenced from a context-scoped resource must \
                  be in that context or a descendant of it (VTI-CTX-002)",
                 describe_context(record_context.as_deref()),
+            ),
+            Self::KeyOfAnotherContext {
+                key_id,
+                record_context,
+                target_context,
+            } => write!(
+                f,
+                "key `{key_id}` belongs to {} and cannot be recorded under context \
+                 `{target_context}`: an existing key serves a new record only in the context \
+                 whose key hierarchy it was derived from (VTI-KEY-030, VTI-KEY-032). Mint a \
+                 key in `{target_context}` instead",
+                describe_context(record_context.as_deref()),
+            ),
+            Self::RecordPathNotOwned { key_id, context_id } => write!(
+                f,
+                "key `{key_id}` is recorded under context `{context_id}`, but its derivation \
+                 path is not that context's own; refusing it (VTI-KEY-032)"
             ),
         }
     }
@@ -405,6 +441,56 @@ pub fn check_key_in_scope(record: &KeyRecord, scope_context: &str) -> Result<(),
             scope_context: scope_context.to_string(),
         }),
     }
+}
+
+/// Rule 9: an existing key may be recorded again (as a new DID's verification
+/// method, say) only in the context that owns it: its record must name
+/// `context_id`, and a derived key's path must belong to `context_id` by rule 3
+/// (the deepest base strictly above it).
+///
+/// Checking the record's context alone is not enough. A caller that reaches two
+/// contexts could otherwise plant a record in one whose key derives from the
+/// other's hierarchy, and every later per-context use, release or export of the
+/// first would act on the second's key. Rule 6 catches a path outside the
+/// record's base at derivation time, but a child context's path sits inside its
+/// parent's base, so only the owner test here refuses that copy.
+///
+/// Also what an export applies to a stored record against its own context
+/// (`context_id` = the record's), so a record that rule 6 would pass but rule 3
+/// does not is never released.
+///
+/// `contexts` yields every context's `(id, base_path)`, as they exist **now**:
+/// ownership is evaluated against the current set of contexts, so the caller
+/// must read it whole (a skipped, unreadable child would hand its paths to its
+/// parent) and in the same request. A non-derived record (imported) has no
+/// path to check; its record's context is the whole test.
+pub fn check_key_of_context<'a, I>(
+    record: &KeyRecord,
+    context_id: &str,
+    contexts: I,
+) -> Result<(), CustodyViolation>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    if record.context_id.as_deref() != Some(context_id) {
+        return Err(CustodyViolation::KeyOfAnotherContext {
+            key_id: record.key_id.clone(),
+            record_context: record.context_id.clone(),
+            target_context: context_id.to_string(),
+        });
+    }
+    if record.origin == KeyOrigin::Derived {
+        let path = parse_path(&record.derivation_path)?;
+        // Neither reserved subtree is any context's base, so `owning_context`
+        // answers `None` there and the comparison below refuses it.
+        if owning_context(&path, contexts) != Some(context_id) {
+            return Err(CustodyViolation::RecordPathNotOwned {
+                key_id: record.key_id.clone(),
+                context_id: context_id.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// A stored record whose derivation is authorized by the custody rules.
@@ -719,7 +805,7 @@ pub async fn derive_secret_in_base(
     let seed = engine
         .load_seed(keys_ks, seed_id)
         .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
+        .map_err(crate::engine::seed_load_error)?;
     let root = ExtendedSigningKey::from_seed(&seed)
         .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
     match key_type {
@@ -729,6 +815,7 @@ pub async fn derive_secret_in_base(
         KeyType::MlDsa65 => root.derive_ml_dsa_65(path),
         KeyType::MlDsa87 => root.derive_ml_dsa_87(path),
         KeyType::MlKem1024 => root.derive_ml_kem_1024(path),
+        KeyType::MlKem768X25519 => root.derive_mlkem768_x25519(path),
         other => Err(AppError::Validation(format!(
             "a {other} key cannot be derived as a resolver secret"
         ))),
@@ -1014,6 +1101,19 @@ impl RecordKey {
             KeyType::MlDsa65 => secret_pair(self.root.derive_ml_dsa_65(&self.path_str)?)?,
             KeyType::MlDsa87 => secret_pair(self.root.derive_ml_dsa_87(&self.path_str)?)?,
             KeyType::MlKem1024 => secret_pair(self.root.derive_ml_kem_1024(&self.path_str)?)?,
+            // No private multicodec exists (keys/_shared/0.5 §10.4): the seed
+            // is exported unprefixed under `KeyType::private_multibase_base`.
+            KeyType::MlKem768X25519 => {
+                let seed = crate::derivation::mlkem768_x25519_seed(&self.root, &self.path_str)?;
+                let secret = Secret::generate_mlkem768_x25519(None, Some(&seed));
+                let public = secret
+                    .get_public_keymultibase()
+                    .map_err(|e| AppError::Internal(format!("{e}")))?;
+                (
+                    public,
+                    encode_private_multibase(&KeyType::MlKem768X25519, seed.as_slice()),
+                )
+            }
             KeyType::P256 => {
                 let p256 = self.root.derive_p256(&self.path_str)?;
                 let point = p256.secret_key.public_key().to_sec1_point(true);
@@ -1180,6 +1280,55 @@ mod tests {
         ));
         // Context-less records are left to their (super-admin-only) callers.
         assert!(authorize_record_derivation(&record(None, "m/26'/0'/0'/0'"), None).is_ok());
+    }
+
+    /// Rule 9: a key named for a new record in a context must be that
+    /// context's own, by its record and by the owner of its path.
+    #[test]
+    fn rule_9_an_existing_key_is_recorded_again_only_in_its_own_context() {
+        let it = || CONTEXTS.iter().copied();
+        let own = record(Some("tenant-a"), "m/26'/2'/1'/4'");
+        assert!(check_key_of_context(&own, "tenant-a", it()).is_ok());
+
+        // Another context's key, recorded under that context.
+        assert!(matches!(
+            check_key_of_context(
+                &record(Some("tenant-j"), "m/26'/2'/10'/0'"),
+                "tenant-a",
+                it()
+            ),
+            Err(CustodyViolation::KeyOfAnotherContext { .. })
+        ));
+        // A child's key into its parent: inside the parent's base, so rule 6
+        // would pass a copy; the record names the child, and is refused.
+        assert!(matches!(
+            check_key_of_context(
+                &record(Some("tenant-a-child"), "m/26'/2'/1'/0'/2'"),
+                "tenant-a",
+                it()
+            ),
+            Err(CustodyViolation::KeyOfAnotherContext { .. })
+        ));
+        // A context-less (the VTA's) key into a tenant.
+        assert!(matches!(
+            check_key_of_context(&record(None, "m/26'/0'/0'/0'"), "tenant-a", it()),
+            Err(CustodyViolation::KeyOfAnotherContext { .. })
+        ));
+        // A record already planted with a child's path under the parent: its
+        // context matches, its path's owner does not.
+        assert!(matches!(
+            check_key_of_context(
+                &record(Some("tenant-a"), "m/26'/2'/1'/0'/2'"),
+                "tenant-a",
+                it()
+            ),
+            Err(CustodyViolation::RecordPathNotOwned { .. })
+        ));
+        // An imported key has no path: its record's context decides.
+        let mut imported = record(Some("tenant-a"), "");
+        imported.origin = KeyOrigin::Imported;
+        assert!(check_key_of_context(&imported, "tenant-a", it()).is_ok());
+        assert!(check_key_of_context(&imported, "tenant-j", it()).is_err());
     }
 
     /// Rule 7: a vault entry in `acme` may name a key in `acme` or below, never
@@ -1480,5 +1629,61 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AppError::Forbidden(_)), "{err}");
+    }
+    /// A retired seed generation whose archive no longer decrypts is a key derivation error —
+    /// deterministic — never `Internal`, which a caller reads as a read that may succeed if
+    /// retried.
+    #[tokio::test]
+    async fn an_undecryptable_seed_generation_is_a_derivation_error() {
+        type Fut<'a, T> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
+        struct Mem(Vec<u8>);
+        impl crate::seed_store::SeedStore for Mem {
+            fn get(&self) -> Fut<'_, Option<Vec<u8>>> {
+                let s = self.0.clone();
+                Box::pin(async move { Ok(Some(s)) })
+            }
+            fn set(&self, _: &[u8]) -> Fut<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let keys = store.keyspace("keys").unwrap();
+        let engine = KeyEngine::new(std::sync::Arc::new(Mem(vec![7u8; 32])));
+        // Generation 1 active; generation 0 retired, archived under some other seed's KEK.
+        crate::seeds::set_active_seed_id(&keys, 1).await.unwrap();
+        let salt = crate::imported::get_or_create_salt(&keys).await.unwrap();
+        crate::seeds::save_seed_record(
+            &keys,
+            &crate::seeds::SeedRecord {
+                id: 0,
+                seed_hex: None,
+                seed_enc: Some(
+                    crate::seeds::encrypt_archived_seed(&[0xEEu8; 32], &salt, 0, &[0u8; 32])
+                        .unwrap(),
+                ),
+                created_at: affinidi_time::now(),
+                retired_at: Some(affinidi_time::now()),
+            },
+        )
+        .await
+        .unwrap();
+        let err = derive_secret_in_base(
+            &keys,
+            &engine,
+            Some(0),
+            "m/26'/2'/1'",
+            "m/26'/2'/1'/4'",
+            &KeyType::Ed25519,
+        )
+        .await
+        .unwrap_err();
+        assert!(!matches!(err, AppError::Internal(_)), "{err}");
+        assert!(err.to_string().contains("key derivation error"), "{err}");
     }
 }

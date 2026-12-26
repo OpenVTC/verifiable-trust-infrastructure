@@ -228,7 +228,7 @@ pub fn acceptance(
         group.to_string(),
         GROUP_REGISTERED_V1,
         StatementObject::DigestMultibase(digest),
-        crate::time::to_dtg(valid_from),
+        valid_from,
         None,
     )?
     .with_id(new_credential_id())

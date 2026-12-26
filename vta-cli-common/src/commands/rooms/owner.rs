@@ -95,7 +95,7 @@ pub async fn cmd_rooms_owner_group_remove(
     member: &str,
     signing_key_id: Option<&str>,
     mirrors: &[String],
-    until: Option<chrono::DateTime<chrono::Utc>>,
+    until: Option<std::time::SystemTime>,
     reason: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let hint = |e: VtaError| {
@@ -130,7 +130,7 @@ pub async fn cmd_rooms_owner_group_remove(
                 member,
                 signing_key_id,
                 mirrors,
-                until.map(std::time::SystemTime::from),
+                until,
                 reason,
             )
         })
@@ -197,11 +197,14 @@ pub async fn cmd_rooms_owner_revoke(
     subjects: &[String],
     credentials: &[String],
     reset: bool,
-    until: Option<chrono::DateTime<chrono::Utc>>,
+    until: Option<std::time::SystemTime>,
     reason: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use vti_specs::rooms::owner::revoke::v0_2::Withdrawal;
-    let until = until.map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let until = until
+        .map(vta_sdk::tt_time::rfc3339_secs)
+        .transpose()
+        .map_err(|e| format!("--until: {e}"))?;
     let mut raw: Vec<serde_json::Value> = Vec::new();
     for s in subjects {
         raw.push(serde_json::json!({ "kind": "subject", "subject": s }));
@@ -259,6 +262,78 @@ pub async fn cmd_rooms_owner_revoke(
             }
             _ => println!("  {host}: no answer — run this again with no withdrawal to deliver it"),
         }
+    }
+    Ok(())
+}
+
+/// `rooms retire` — retire a room for good (`rooms/owner/retire/0.1`, VTI-VTA-021): after
+/// confirmation, the VTA signs the room's final list, delivers it to `hosts`, deactivates the
+/// room's DID and destroys its keys. RetrySafe, so no idempotency key: a repeat answers from
+/// the VTA's record.
+pub async fn cmd_rooms_owner_retire(
+    client: &VtaClient,
+    room_id: &str,
+    signing_key_id: &str,
+    hosts: &[String],
+    reason: Option<&str>,
+    yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let what = format!(
+        "retire room {room_id} for good: withdraw everything it issued at {} host(s), \
+         deactivate its DID and destroy its keys",
+        hosts.len()
+    );
+    if !crate::confirm::confirm_or_cancel(&what, yes)? {
+        return Ok(());
+    }
+    let resp = client
+        .room_owner_retire(room_id, signing_key_id, hosts, reason)
+        .await
+        .map_err(|e| {
+            format!(
+                "{e}\n\n`noSigningKey` means this VTA will not let you name `{signing_key_id}` \
+                 (check `pnm keys list`), or the room is already retired with another key. \
+                 `noAuthority` means it holds no `admin` grant of the room for a persona you act \
+                 as. `notDeactivatable` means it cannot deactivate the room's DID — a did:key \
+                 room, one it does not hold, or one with key roles. Where nothing was signed, \
+                 nothing changed; otherwise run the same command again to resume."
+            )
+        })?;
+    let r = serde_json::to_value(&resp).unwrap_or_default();
+    println!(
+        "{room_id} is retired (since {}). Final revocation list: sequence {} ({}).",
+        r["retiredAt"].as_str().unwrap_or_default(),
+        r["head"]["sequence"],
+        r["head"]["digest"].as_str().unwrap_or_default()
+    );
+    for d in r["deliveries"].as_array().into_iter().flatten() {
+        let host = d["host"].as_str().unwrap_or_default();
+        match d["outcome"].as_str().unwrap_or_default() {
+            "accepted" => println!(
+                "  {host}: in force from {}",
+                d["inForceAt"].as_str().unwrap_or_default()
+            ),
+            "refused" => println!(
+                "  {host}: REFUSED ({})",
+                d["code"].as_str().unwrap_or_default()
+            ),
+            _ => println!("  {host}: no answer yet — this VTA keeps delivering it"),
+        }
+    }
+    let dz = &r["deactivation"];
+    if dz["serverless"].as_bool() == Some(true) {
+        println!(
+            "The room's DID is serverless: append this deactivating entry to its did.jsonl \
+             wherever it is published:\n{}",
+            dz["logEntry"].as_str().unwrap_or_default()
+        );
+    } else if dz["published"].as_bool() == Some(true) {
+        println!("The room's DID is deactivated at its hosting service.");
+    } else {
+        println!(
+            "The room's DID deactivation is signed; its hosting service has not accepted it \
+             yet, and this VTA keeps publishing it."
+        );
     }
     Ok(())
 }

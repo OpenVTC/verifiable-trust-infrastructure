@@ -11,7 +11,9 @@
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use chrono::{Duration, Utc};
+use std::time::SystemTime;
+
+use crate::clock;
 
 use crate::operations::calendar as cal;
 use crate::server::AppState;
@@ -30,7 +32,7 @@ pub async fn calendar_feed_handler(
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let now = Utc::now();
+    let now = crate::clock::now();
     let feed = match cal::open_feed(&state, token, now).await {
         Ok(Some(f)) => f,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
@@ -66,14 +68,14 @@ pub async fn calendar_feed_handler(
 async fn render(
     state: &AppState,
     feed: &cal::Feed,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, vti_common::error::AppError> {
     let contexts = cal::feed_contexts(state, feed).await?;
     let listed = cal::list(
         state,
         &contexts,
-        now - Duration::days(FEED_PAST_DAYS),
-        now + Duration::days(FEED_AHEAD_DAYS),
+        clock::add_secs(now, -FEED_PAST_DAYS * 86_400),
+        clock::add_secs(now, FEED_AHEAD_DAYS * 86_400),
         &feed.tiers,
         false,
         false,

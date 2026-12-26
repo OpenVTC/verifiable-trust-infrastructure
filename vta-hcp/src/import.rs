@@ -65,8 +65,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::directives::SET_BY_CONTEXT_SUBJECT;
@@ -402,7 +402,7 @@ async fn plan_entry(
     entry: &Value,
     id: &str,
     category_map: &BTreeMap<String, String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Planned, HcpError> {
     let skip = |outcome| Planned {
         id: id.to_owned(),
@@ -487,7 +487,7 @@ fn record_for(
     entry: &Value,
     id: &str,
     category_map: &BTreeMap<String, String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Option<(EntryRecord, Option<(Vec<String>, Vec<String>)>)> {
     let mut classification = entry.get("classification")?.clone();
     // The person's purpose narrowing travels in `classification` (HCP 4.2.6);
@@ -542,8 +542,8 @@ fn record_for(
     let created_at = provenance
         .get("recordedAt")
         .and_then(Value::as_str)
-        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        .map_or(now, |t| t.with_timezone(&Utc));
+        .and_then(crate::clock::parse)
+        .unwrap_or(now);
     let author = EntryAuthorRecord::Imported {
         admin: by.admin().clone(),
         provenance,

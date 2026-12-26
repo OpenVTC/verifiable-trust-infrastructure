@@ -23,8 +23,9 @@
 //! (VTI-EVT-023). None has a REST route.
 
 use super::routing::{Routes, on};
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Map, Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vtc_audit::{AuditEvent, EventChangedData};
 use vti_common::error::AppError;
@@ -496,8 +497,8 @@ fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 macro_rules! tri {
@@ -755,8 +756,8 @@ async fn visible_event(state: &AppState, who: &Viewer, id: &str) -> Result<Optio
             .into_iter()
             .filter(|r| r.entry_id == k && (r.guest || !guest_only))
             .collect();
-        let now = Utc::now();
-        let ends: std::collections::HashMap<String, DateTime<Utc>> = ce::series::all(&ev)
+        let now = SystemTime::now();
+        let ends: std::collections::HashMap<String, std::time::SystemTime> = ce::series::all(&ev)
             .unwrap_or_default()
             .into_iter()
             .map(|o| (o.original, o.end))
@@ -843,7 +844,7 @@ fn named_occurrence(
 /// The occurrence a request concerns where the series is registered as a whole and names
 /// none: the one running at `now`, else the next (VTI-EVT-195). `None` on an event that is no
 /// series, or a series with nothing left.
-fn current_occurrence(ev: &EventRecord, now: DateTime<Utc>) -> Option<ce::series::Occurrence> {
+fn current_occurrence(ev: &EventRecord, now: SystemTime) -> Option<ce::series::Occurrence> {
     ev.recurrence.as_ref()?;
     ce::series::all(ev)
         .ok()?
@@ -898,7 +899,7 @@ async fn partner_presentation(
         &doc.id.to_string(),
         &community,
         &who.did,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     {
@@ -1151,7 +1152,7 @@ async fn policy_refusal(
         state,
         &ce::policy::Facts {
             operation,
-            now: Utc::now(),
+            now: SystemTime::now(),
             actor_did: &who.did,
             actor_role: role.as_deref(),
             actor_runs_all: who.runs_all(),
@@ -1226,7 +1227,7 @@ async fn handle_calendar_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -
             .unwrap_or_default(),
         counts_attendance: p.get("countsAttendance").and_then(Value::as_bool),
         state: CalendarState::Active,
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
     };
     // VTI-EVT-013: who runs it.
     if !who.runs_calendar(&draft) {
@@ -1679,7 +1680,7 @@ async fn make_draft(
         .map_err(DraftRefusal::Invalid)?;
     check_recurrence(p.get("recurrence"), &when).map_err(DraftRefusal::Recurrence)?;
     let entry = own_entry(state, who).await?;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let ev = EventRecord {
         event_id: ce::new_event_id(),
         calendar_id: cal.calendar_id.clone(),
@@ -1777,7 +1778,16 @@ async fn make_draft(
             Err(ce::identity::MintFailure::Local(e)) => return Err(DraftRefusal::App(e)),
         }
     }
-    ce::put_event(&state.events_ks, &ev).await?;
+    if let Err(e) = ce::put_event(&state.events_ks, &ev).await {
+        crate::groups::identity::abandon_authority(
+            state,
+            ev.identity.as_ref().map(|i| &i.authority),
+        )
+        .await;
+        return Err(e.into());
+    }
+    crate::groups::identity::confirm_authority(state, ev.identity.as_ref().map(|i| &i.authority))
+        .await;
     // VTI-EVT-070: the creator is the first host. A member is appointed, so they keep hosting
     // whatever happens to their calendar authority; a creator who is no member (an
     // administrator) hosts through that authority alone, since an appointment granted by
@@ -1815,7 +1825,7 @@ async fn attendance_badge_usable(state: &AppState, badge_id: &str) -> Result<boo
 /// and archiving end what it issued.
 async fn revoke_identity(state: &AppState, ev: &mut EventRecord) -> Result<bool, AppError> {
     match ev.identity.as_mut() {
-        Some(id) => ce::identity::revoke(state, id, Utc::now()).await,
+        Some(id) => ce::identity::revoke(state, id, SystemTime::now()).await,
         None => Ok(false),
     }
 }
@@ -2134,7 +2144,7 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     // VTI-RES-040: a resource booked for this event moves with it, or the change is refused,
     // leaving the event and the booking as they were. A series' occurrences move by
     // occurrences/update and series/split.
-    let res_now = Utc::now();
+    let res_now = SystemTime::now();
     let moves = if ev.recurrence.is_none() {
         tri!(
             &doc,
@@ -2173,7 +2183,7 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     if published && significant {
         ev.sequence += 1;
     }
-    ev.updated_at = Utc::now();
+    ev.updated_at = SystemTime::now();
     tri!(&doc, ce::put_event(&state.events_ks, &ev).await);
     tri!(
         &doc,
@@ -2254,7 +2264,7 @@ async fn handle_publish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
             "This event's calendar is archived.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if ev.ended(now) {
         return declared(
             &doc,
@@ -2369,7 +2379,7 @@ async fn handle_cancel(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             json!({ "status": ev.status.as_str() }),
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if ev.ended(now) {
         return declared(
             &doc,
@@ -2460,7 +2470,7 @@ async fn handle_delete(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             &ev.event_id,
             None,
             crate::resources::ReleaseReason::EventDeleted,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
     );
@@ -2529,15 +2539,13 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
 }
 
 /// `from` and `to` (VTI-EVT-192): both or neither, `to` after `from`, at most 400 days later.
-fn range_of(p: &Value) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, ()> {
-    let at = |k: &str| {
-        str_of(p, k)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc))
-    };
+fn range_of(p: &Value) -> Result<Option<(SystemTime, SystemTime)>, ()> {
+    let at = |k: &str| str_of(p, k).and_then(|s| affinidi_time::parse_rfc3339(s).ok());
     match (at("from"), at("to")) {
         (None, None) => Ok(None),
-        (Some(f), Some(t)) if t > f && t - f <= Duration::days(ce::series::MAX_WINDOW_DAYS) => {
+        (Some(f), Some(t))
+            if t > f && clock::since(t, f) <= clock::days(ce::series::MAX_WINDOW_DAYS) =>
+        {
             Ok(Some((f, t)))
         }
         _ => Err(()),
@@ -2561,14 +2569,10 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         return denied(&doc, "events are read by this community's active members");
     }
     let p = &doc.payload;
-    let at = |k: &str| {
-        str_of(p, k)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc))
-    };
+    let at = |k: &str| str_of(p, k).and_then(|s| affinidi_time::parse_rfc3339(s).ok());
     let (from, to) = (at("from"), at("to"));
     if let (Some(f), Some(t)) = (from, to)
-        && (t <= f || t - f > Duration::days(400))
+        && (t <= f || clock::since(t, f) > clock::days(400))
     {
         return declared(
             &doc,
@@ -2608,7 +2612,7 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
             .find(|r| occurrence.is_none_or(|o| r.occurrence.as_deref().is_none_or(|ro| ro == o)))
     };
     let mut rows: Vec<(
-        DateTime<Utc>,
+        SystemTime,
         EventRecord,
         bool,
         Option<ce::series::Occurrence>,
@@ -2619,7 +2623,7 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         }
         // A series listed within a range is one item per occurrence in it (VTI-EVT-192);
         // otherwise one item spanning its first start to its last end.
-        let windows: Vec<(DateTime<Utc>, DateTime<Utc>, Option<ce::series::Occurrence>)> =
+        let windows: Vec<(SystemTime, SystemTime, Option<ce::series::Occurrence>)> =
             match (&ev.recurrence, from, to) {
                 (Some(_), Some(f), Some(t)) => match ce::series::within(&ev, f, t) {
                     Ok(occ) => occ.into_iter().map(|o| (o.start, o.end, Some(o))).collect(),
@@ -2627,8 +2631,16 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
                 },
                 (Some(_), _, _) => match ce::series::all(&ev) {
                     Ok(all) if !all.is_empty() => {
-                        let s = all.iter().map(|o| o.start).min().unwrap_or_default();
-                        let e = all.iter().map(|o| o.end).max().unwrap_or_default();
+                        let s = all
+                            .iter()
+                            .map(|o| o.start)
+                            .min()
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        let e = all
+                            .iter()
+                            .map(|o| o.end)
+                            .max()
+                            .unwrap_or(std::time::UNIX_EPOCH);
                         vec![(s, e, None)]
                     }
                     _ => continue,
@@ -2763,9 +2775,7 @@ async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         MineCaller::Persona(did) => (Some(did.clone()), did.clone(), true),
     };
     let p = &doc.payload;
-    let since = str_of(p, "updatedSince")
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc));
+    let since = str_of(p, "updatedSince").and_then(|s| affinidi_time::parse_rfc3339(s).ok());
     let statuses: Option<Vec<String>> = p.get("statuses").and_then(Value::as_array).map(|a| {
         a.iter()
             .filter_map(Value::as_str)
@@ -2833,7 +2843,7 @@ async fn handle_access(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     // VTI-EVT-195: an occurrence's access details are its own, released to those going to it.
     let occ = match named_occurrence(&seen.ev, &doc.payload) {
         Ok(Some(o)) => Some(o),
-        Ok(None) => current_occurrence(&seen.ev, Utc::now()),
+        Ok(None) => current_occurrence(&seen.ev, SystemTime::now()),
         Err(problem) => {
             return refuse_occurrence(
                 &doc,
@@ -2885,14 +2895,14 @@ async fn handle_access(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         if let Some(at) = access
             .get("revealAt")
             .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            && at.with_timezone(&Utc) > Utc::now()
+            .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
+            && at > SystemTime::now()
         {
             return declared_with(
                 &doc,
                 ACCESS_ERR_NOT_YET,
                 "Where it happens is released closer to the time.",
-                json!({ "revealAt": stamp(at.with_timezone(&Utc)) }),
+                json!({ "revealAt": stamp(at) }),
             );
         }
     }
@@ -3094,7 +3104,7 @@ async fn register_as(
             "This event takes no registrations.",
         ));
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     // VTI-EVT-038.
     if settings.opens_at.is_some_and(|o| now < o)
         || ev.closes_at_for(occurrence).is_some_and(|c| now >= c)
@@ -3199,6 +3209,7 @@ async fn register_as(
         persona: partner && who.persona && !who.guest && who.partner.is_none(),
         checked_in: prior.as_ref().and_then(|r| r.checked_in.clone()),
         ticket: prior.as_ref().and_then(|r| r.ticket.clone()),
+        ticket_slot: prior.as_ref().and_then(|r| r.ticket_slot),
         occurrence: original.map(str::to_string),
         occurrence_check_ins: prior
             .as_ref()
@@ -3333,7 +3344,7 @@ async fn withdraw_as(
     // VTI-EVT-037: always allowed; a repeat, or a registration a host closed, changes nothing —
     // nor does withdrawing from a cancelled occurrence (VTI-EVT-196).
     let changed = reg.status.is_live() && !occurrence.as_ref().is_some_and(|o| o.cancelled);
-    let now = Utc::now();
+    let now = SystemTime::now();
     if changed {
         reg.status = RegStatus::Withdrawn;
         reg.waitlisted_at = None;
@@ -3559,7 +3570,7 @@ async fn handle_decide(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         .to_string();
     let ks = &state.events_ks;
     let regs = tri!(&doc, ce::registrations_of(ks, &reg.event_id).await);
-    let now = Utc::now();
+    let now = SystemTime::now();
     let settings = seen.ev.settings();
     reg.status = if decision == "approve" {
         let others: Vec<Registration> = regs
@@ -3612,7 +3623,7 @@ async fn handle_remove(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         Ok(x) => x,
         Err(r) => return r,
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     if seen.ev.ended(now) {
         return declared(
             &doc,
@@ -3830,11 +3841,11 @@ async fn handle_report(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             json!({ "reportId": open.report_id }),
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let limit = state.config.read().await.events.reports_per_day;
     let today = tri!(&doc, ce::reports(ks).await)
         .iter()
-        .filter(|r| r.entry_id == entry && now - r.created_at < Duration::days(1))
+        .filter(|r| r.entry_id == entry && clock::since(now, r.created_at) < clock::days(1))
         .count();
     if today >= limit as usize {
         return declared(
@@ -3948,7 +3959,7 @@ async fn handle_invite(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         })
         .unwrap_or_default();
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let inviter = tri!(&doc, own_entry(state, &who).await);
     if by == Inviter::Member {
         let limit = state.config.read().await.events.invitations_per_day;
@@ -4151,7 +4162,7 @@ async fn handle_respond(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
             "This event was cancelled.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut body = match str_of(&p, "answer") {
         // VTI-EVT-104: recorded on the invitation, registering nothing.
         Some("decline") => {
@@ -4216,12 +4227,10 @@ async fn handle_link_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
         );
     }
     let p = &doc.payload;
-    let now = Utc::now();
-    let expires = str_of(p, "expiresAt")
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc));
+    let now = SystemTime::now();
+    let expires = str_of(p, "expiresAt").and_then(|s| affinidi_time::parse_rfc3339(s).ok());
     let end = seen.ev.interval().ok().map(|(_, e)| e);
-    let Some(expires) = expires.filter(|t| *t > now && end.is_none_or(|e| *t <= e)) else {
+    let Some(expires) = expires.filter(|t| *t > now && end.is_none_or(|e| (*t) <= e)) else {
         return declared(
             &doc,
             LINKS_CREATE_ERR_EXPIRY_INVALID,
@@ -4289,7 +4298,7 @@ async fn handle_link_revoke(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
             "This link was revoked already.",
         );
     }
-    link.revoked_at = Some(Utc::now());
+    link.revoked_at = Some(SystemTime::now());
     tri!(&doc, inv::put_link(ks, &link).await);
     tri!(
         &doc,
@@ -4318,7 +4327,7 @@ async fn handle_link_redeem(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
         return invalid(&doc);
     }
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let code = str_of(&doc.payload, "code").unwrap_or_default();
     let _guard = ce::WRITE_LOCK.lock().await;
     let Some(mut link) = tri!(&doc, inv::link_for_code(ks, code).await) else {
@@ -4411,7 +4420,15 @@ async fn handle_optout_set(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
     let entry = tri!(&doc, own_entry(state, &who).await);
     let o = tri!(
         &doc,
-        inv::set_opt_out(&state.events_ks, &entry, scope, target, out, Utc::now()).await
+        inv::set_opt_out(
+            &state.events_ks,
+            &entry,
+            scope,
+            target,
+            out,
+            SystemTime::now()
+        )
+        .await
     );
     let mut body = json!({ "optedOut": o.is_some() });
     if let Some(o) = &o {
@@ -4468,7 +4485,7 @@ async fn handle_announce(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
         );
     }
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let limit = state.config.read().await.events.announcements_per_day;
     let today = tri!(&doc, inv::announcements_of(ks, &ev.event_id).await)
         .iter()
@@ -4647,7 +4664,7 @@ async fn handle_occurrence_update(
              start its rule gives it.",
         );
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     if before.end <= now {
         return declared(
             &doc,
@@ -4844,7 +4861,7 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
              vtc/events/update.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if all[idx].end <= now {
         return declared(
             &doc,
@@ -4981,7 +4998,29 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         copy.registration_id = ce::new_registration_id();
         copy.event_id = next.event_id.clone();
         copy.occurrence = target;
+        // The copy holds no ticket and no recorded slot: it is issued one of its own.
+        // A ticket slot has one owner and never passes to another registration (a copied
+        // series-wide registration keeps its own on the original).
         copy.ticket = None;
+        copy.ticket_slot = None;
+        // A moved per-occurrence registration's original goes below, so before anything
+        // is written it gives up what it holds: its live ticket is revoked (else it would
+        // verify until the old event ends beside the copy's), and a recorded slot is set
+        // (the VTA may have signed a ticket naming it). Each bit lands before the record
+        // changes, so an in-flight issue stores nothing live and a failed removal leaves
+        // no second registration naming the slot.
+        if reg.occurrence.is_some()
+            && (reg.ticket_slot.is_some() || reg.ticket.as_ref().is_some_and(|t| !t.revoked))
+        {
+            let mut given_up = reg.clone();
+            if let Some(t) = given_up.ticket.as_mut() {
+                tri!(&doc, ce::tickets::revoke(state, t).await);
+            }
+            if let Some(slot) = given_up.ticket_slot.take() {
+                tri!(&doc, ce::tickets::keep_unowed_slot(state, slot).await);
+            }
+            tri!(&doc, ce::put_registration(ks, &given_up).await);
+        }
         copy.event_sequence = 0;
         copy.updated_at = now;
         copy.occurrence_check_ins = reg
@@ -5109,7 +5148,7 @@ async fn handle_challenge(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trus
         Ok(s) => s,
         Err(r) => return r,
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     // VTI-EVT-195: a door is opened for one occurrence of a series.
     let occurrence = match named_occurrence(&seen.ev, &doc.payload) {
         Ok(Some(o)) => Some(o),
@@ -5195,7 +5234,7 @@ async fn handle_check_in(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
         return r;
     }
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let _guard = ce::WRITE_LOCK.lock().await;
     let (seen, mut reg, method, by, occurrence) = if staff {
         let seen = match staffed(state, &who, &doc).await {
@@ -5406,7 +5445,7 @@ async fn handle_check_ins(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trus
     };
     // VTI-EVT-195: one occurrence's check-ins; a series with none named, the current one.
     let occurrence = match str_of(&doc.payload, "occurrence") {
-        None => current_occurrence(&seen.ev, Utc::now()),
+        None => current_occurrence(&seen.ev, SystemTime::now()),
         Some(_) => match named_occurrence(&seen.ev, &doc.payload) {
             Ok(o) => o,
             Err(_) => {
@@ -5487,37 +5526,16 @@ async fn handle_ticket(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         None => {
             // Owed and not yet issued: issue it now rather than make the registrant wait for
             // the sweeper; the sweeper remains the retry owner.
-            let now = Utc::now();
+            let now = SystemTime::now();
             match ce::tickets::issue(state, &seen.ev, &reg, now).await {
-                Ok(t) => {
-                    let _guard = ce::WRITE_LOCK.lock().await;
-                    let ks = &state.events_ks;
-                    match tri!(&doc, ce::get_registration(ks, id, &reg.slot()).await) {
-                        Some(mut fresh)
-                            if fresh.status == RegStatus::Going && fresh.ticket.is_none() =>
-                        {
-                            fresh.ticket = Some(t.clone());
-                            fresh.updated_at = now;
-                            tri!(&doc, ce::put_registration(ks, &fresh).await);
-                            t
-                        }
-                        Some(fresh) if fresh.ticket.as_ref().is_some_and(|x| !x.revoked) => {
-                            let mut spare = t;
-                            tri!(&doc, ce::tickets::revoke(state, &mut spare).await);
-                            fresh.ticket.clone().expect("checked")
-                        }
-                        _ => {
-                            let mut spare = t;
-                            tri!(&doc, ce::tickets::revoke(state, &mut spare).await);
-                            return reject_with(
-                                &doc,
-                                RejectReason::Unavailable { retry_after: None },
-                            );
-                        }
+                Ok(t) => match tri!(&doc, ce::tickets::keep(state, &reg, t, now).await) {
+                    ce::tickets::Kept::Stored(t) | ce::tickets::Kept::Existing(t) => t,
+                    _ => {
+                        return reject_with(&doc, RejectReason::Unavailable { retry_after: None });
                     }
-                }
-                Err(why) => {
-                    tracing::warn!(event = %id, why, "a ticket could not be issued on request");
+                },
+                Err(e) => {
+                    tracing::warn!(event = %id, error = %e, "a ticket could not be issued on request");
                     return reject_with(&doc, RejectReason::Unavailable { retry_after: None });
                 }
             }
@@ -5549,7 +5567,7 @@ async fn handle_door_start(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
         Ok(s) => s,
         Err(r) => return r,
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Consumer rule 2, in its order: the event's state, its tickets, then the occurrence.
     match seen.ev.status {
         Lifecycle::Draft => {
@@ -5667,7 +5685,7 @@ async fn handle_door_status(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
     if !who.door_staff(&ev, cal.as_ref()) {
         return not_found();
     }
-    let (state_name, outcome) = ce::ticket_door::state_of(&session, Utc::now());
+    let (state_name, outcome) = ce::ticket_door::state_of(&session, SystemTime::now());
     let mut body = json!({
         "sessionId": session.id,
         "eventId": ev.event_id,
@@ -5759,7 +5777,7 @@ async fn handle_guest_register(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) ->
     let p = doc.payload.clone();
     let id = str_of(&p, "eventId").unwrap_or_default();
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let _guard = ce::WRITE_LOCK.lock().await;
     if !events_on(state).await {
         return not_found(&doc, "event");

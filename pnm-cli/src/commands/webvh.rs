@@ -136,6 +136,54 @@ pub(crate) async fn run(
             debug_assert!(remove);
             webvh::cmd_webvh_did_xwing_key_remove(client, &did, label, no_confirm).await
         }
+        WebvhCommands::UpgradeDid {
+            did,
+            level,
+            previous_keys,
+            compromised_since,
+            layout,
+            reason,
+            acknowledge_holder_break,
+            no_confirm,
+            approve,
+        } => {
+            // clap admits only "2" (level 3 needs a recovery commitment).
+            let to_level: u8 = level.parse()?;
+            webvh::cmd_did_upgrade(
+                client,
+                &did,
+                to_level,
+                &previous_keys,
+                compromised_since,
+                layout,
+                reason,
+                acknowledge_holder_break,
+                no_confirm,
+                approve,
+            )
+            .await
+        }
+        WebvhCommands::PostureDid {
+            did,
+            posture,
+            attestation_key_type,
+            reason,
+            acknowledge_holder_break,
+            no_confirm,
+            approve,
+        } => {
+            webvh::cmd_did_posture(
+                client,
+                &did,
+                &posture,
+                attestation_key_type,
+                reason,
+                acknowledge_holder_break,
+                no_confirm,
+                approve,
+            )
+            .await
+        }
         WebvhCommands::MlKemKeyDid {
             did,
             list,
@@ -145,6 +193,7 @@ pub(crate) async fn run(
             label,
             no_confirm,
         } => {
+            webvh::print_ml_kem_key_replacement(&did);
             let key = (list || remove).then_some(list);
             let pq = (pq_hybrid || no_pq_hybrid).then_some(pq_hybrid);
             webvh::cmd_webvh_did_ml_kem_key(client, &did, key, pq, label, no_confirm).await

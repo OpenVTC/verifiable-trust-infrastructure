@@ -96,16 +96,17 @@
 //! live/offline status is the console's to derive from bytes arriving (R6.2);
 //! nothing here latches one.
 
+use crate::clock;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
+use std::time::SystemTime;
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -244,7 +245,7 @@ pub(crate) enum Signal {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Change {
     pub signal: Signal,
-    pub at: DateTime<Utc>,
+    pub at: SystemTime,
 }
 
 /// How long a change stays in the resumption history. "Minutes, not days"
@@ -263,7 +264,7 @@ struct History {
     /// The highest position dropped from `entries` — a `since` at or below it
     /// cannot be resumed from, because what happened after it is partly gone.
     dropped_through: u64,
-    entries: VecDeque<(u64, Topic, DateTime<Utc>)>,
+    entries: VecDeque<(u64, Topic, SystemTime)>,
 }
 
 struct Bus {
@@ -303,7 +304,7 @@ pub fn notify(topic: Topic) {
     if matches!(topic, Topic::Members | Topic::Directory | Topic::Groups) {
         crate::community_events::kick();
     }
-    let at = Utc::now();
+    let at = SystemTime::now();
     {
         let mut h = lock_history();
         h.position += 1;
@@ -315,7 +316,7 @@ pub fn notify(topic: Topic) {
         // nothing a resume could need is lost.
         h.entries.retain(|e| e.1 != topic);
         h.entries.push_back((position, topic, at));
-        let horizon = at - chrono::TimeDelta::seconds(HISTORY_SECS);
+        let horizon = at - clock::seconds(HISTORY_SECS);
         while h.entries.len() > HISTORY_MAX || h.entries.front().is_some_and(|e| e.2 < horizon) {
             if let Some((p, _, _)) = h.entries.pop_front() {
                 h.dropped_through = p;
@@ -356,7 +357,7 @@ pub(crate) fn notify_actions() {
 pub(crate) fn notify_authority() {
     let _ = BUS.tx.send(Change {
         signal: Signal::Authority,
-        at: Utc::now(),
+        at: SystemTime::now(),
     });
     notify(Topic::Members);
     // A group manager's appointment is a resource grant on their entry; the
@@ -372,12 +373,12 @@ fn position() -> u64 {
 
 /// The topics changed after `since`, or `None` when the history no longer
 /// covers everything after it (or `since` is in the future of this process).
-fn changed_since(since: u64) -> Option<Vec<(Topic, DateTime<Utc>)>> {
+fn changed_since(since: u64) -> Option<Vec<(Topic, SystemTime)>> {
     let h = lock_history();
     if since > h.position || since < h.dropped_through {
         return None;
     }
-    let mut latest: Vec<(Topic, DateTime<Utc>)> = Vec::new();
+    let mut latest: Vec<(Topic, SystemTime)> = Vec::new();
     for (p, topic, at) in h.entries.iter() {
         if *p <= since {
             continue;
@@ -637,7 +638,7 @@ pub(crate) struct Standing {
     pub unrestricted: bool,
     /// When the authority the stream rests on lapses: the ACL entry's expiry,
     /// and a console key's delegation's.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<SystemTime>,
 }
 
 /// `signer`'s standing, or `None` when it holds no administrative role here
@@ -683,7 +684,7 @@ pub(crate) async fn standing(state: &AppState, signer: &str) -> Result<Option<St
     };
     let entry_until = entry
         .expires_at
-        .and_then(|e| DateTime::<Utc>::from_timestamp(e as i64, 0));
+        .and_then(|e| clock::from_unix_secs(e as i64));
     let expires_at = match (entry_until, delegated_until) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -714,11 +715,11 @@ struct Observation {
     /// With `rooms` or `communityRooms`: the next moment a room that topic
     /// covers changes lifecycle state by the clock alone, when the stream must
     /// look again unprompted ([`Topic::wakes`]).
-    wakes: HashMap<Topic, DateTime<Utc>>,
+    wakes: HashMap<Topic, SystemTime>,
 }
 
 /// A caller-independent fingerprint and the next clock-driven wake it found.
-type SharedPrint = ([u8; 32], Option<DateTime<Utc>>);
+type SharedPrint = ([u8; 32], Option<SystemTime>);
 
 /// One computation of a caller-independent fingerprint, shared by every
 /// stream that observes it at the same bus position.
@@ -759,7 +760,7 @@ async fn shared_print(
 ) -> Result<SharedPrint, AppError> {
     let owner = Arc::as_ptr(&state.room_files) as usize;
     let position = position();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let cell = {
         let mut held = slot.lock().unwrap_or_else(|p| p.into_inner());
         let current = held
@@ -927,10 +928,8 @@ fn band(used: u64, limit: u64) -> u8 {
 /// Nothing finer: a room's or a config's holdings moving inside a band, a
 /// migration's progress inside its state, a renewal of a live room or a new
 /// owner produce no hint.
-async fn rooms_fingerprint(
-    state: &AppState,
-) -> Result<([u8; 32], Option<DateTime<Utc>>), AppError> {
-    let now = Utc::now().timestamp().max(0) as u64;
+async fn rooms_fingerprint(state: &AppState) -> Result<([u8; 32], Option<SystemTime>), AppError> {
+    let now = clock::unix_secs(SystemTime::now()).max(0) as u64;
     let files = &state.room_files;
     let with_files: std::collections::HashSet<String> =
         files.rooms_with_files().await?.into_iter().collect();
@@ -979,7 +978,7 @@ async fn rooms_fingerprint(
             m.state.as_str()
         ]));
     }
-    let wake = wake.and_then(|w| DateTime::<Utc>::from_timestamp(w as i64, 0));
+    let wake = wake.and_then(|w| clock::from_unix_secs(w as i64));
     Ok((digest(&shape), wake))
 }
 
@@ -999,7 +998,7 @@ async fn groups_fingerprint(state: &AppState, principal: &str) -> Result<[u8; 32
     let requests = crate::groups::all_requests(ks).await?;
     // Every group's appointed managers, from the entries holding authority
     // (a manager holds a resource grant), never a pass over the whole ACL.
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut managers: HashMap<String, BTreeSet<String>> = HashMap::new();
     for e in crate::acl::list_authority_entries(&state.acl_ks).await? {
         for g in &e.resource_grants {
@@ -1061,8 +1060,8 @@ async fn groups_fingerprint(state: &AppState, principal: &str) -> Result<[u8; 32
 /// process, and the hint names none of it (rule 9).
 async fn community_rooms_fingerprint(
     state: &AppState,
-) -> Result<([u8; 32], Option<DateTime<Utc>>), AppError> {
-    let now = Utc::now().timestamp().max(0) as u64;
+) -> Result<([u8; 32], Option<SystemTime>), AppError> {
+    let now = clock::unix_secs(SystemTime::now()).max(0) as u64;
     let owner = &state.community_rooms;
     let rooms = owner.rooms().await?;
     let ids: Vec<String> = rooms.iter().map(|r| r.room_id.clone()).collect();
@@ -1126,7 +1125,7 @@ async fn community_rooms_fingerprint(
             .unwrap_or(Value::Null),
     );
     shape.push(crate::rooms::community_profile::list_ext(state, &ids).await?);
-    let wake = wake.and_then(|w| DateTime::<Utc>::from_timestamp(w as i64, 0));
+    let wake = wake.and_then(|w| clock::from_unix_secs(w as i64));
     Ok((digest(&shape), wake))
 }
 
@@ -1241,10 +1240,10 @@ pub(crate) struct Grant {
     vtc_did: String,
     parent_thread: String,
     topics: BTreeSet<Topic>,
-    backlog: Vec<(Topic, DateTime<Utc>)>,
+    backlog: Vec<(Topic, SystemTime)>,
     baseline: HashMap<Topic, Observed>,
-    wakes: HashMap<Topic, DateTime<Utc>>,
-    deadline: DateTime<Utc>,
+    wakes: HashMap<Topic, SystemTime>,
+    deadline: SystemTime,
     first_id: String,
     position: u64,
 }
@@ -1275,7 +1274,7 @@ pub(crate) async fn open(
     requested: &BTreeSet<Topic>,
     since: Option<&str>,
     parent_thread: String,
-    document_expires: Option<DateTime<Utc>>,
+    document_expires: Option<SystemTime>,
 ) -> Result<Opened, Refusal> {
     let topics: BTreeSet<Topic> = requested.intersection(&standing.topics).copied().collect();
     if topics.is_empty() {
@@ -1313,9 +1312,8 @@ pub(crate) async fn open(
         baseline.remove(topic);
     }
 
-    let now = Utc::now();
-    let lifetime =
-        chrono::TimeDelta::from_std(STREAM_LIFETIME).unwrap_or(chrono::TimeDelta::hours(1));
+    let now = SystemTime::now();
+    let lifetime = STREAM_LIFETIME;
     let deadline = [Some(now + lifetime), document_expires, standing.expires_at]
         .into_iter()
         .flatten()
@@ -1382,7 +1380,7 @@ fn subscribe_response(
 fn hint_document(
     grant: &Grant,
     topic: Topic,
-    at: DateTime<Utc>,
+    at: SystemTime,
     count: Option<u64>,
     token: &str,
 ) -> Option<Value> {
@@ -1490,7 +1488,7 @@ struct Stream {
     state: AppState,
     grant: Grant,
     /// Topics with a change not yet hinted, and the latest change time.
-    pending: HashMap<Topic, DateTime<Utc>>,
+    pending: HashMap<Topic, SystemTime>,
     /// When each topic was last hinted.
     last_sent: HashMap<Topic, tokio::time::Instant>,
     /// Re-check standing before the next byte.
@@ -1527,16 +1525,14 @@ async fn run(state: AppState, mut grant: Grant, tx: mpsc::Sender<Bytes>) {
 /// The instant just after `at`, when the state it names has changed. Further
 /// off than the longest stream lives is as good as never: the stream ends
 /// first, and the next one looks again.
-fn wake_instant(at: DateTime<Utc>) -> tokio::time::Instant {
-    let left = (at - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+fn wake_instant(at: SystemTime) -> tokio::time::Instant {
+    let left = clock::since(at, SystemTime::now());
     tokio::time::Instant::now() + left.min(STREAM_LIFETIME) + Duration::from_secs(1)
 }
 
 impl Stream {
     fn deadline_instant(&self) -> tokio::time::Instant {
-        let left = (self.grant.deadline - Utc::now())
-            .to_std()
-            .unwrap_or(Duration::ZERO);
+        let left = clock::since(self.grant.deadline, SystemTime::now());
         tokio::time::Instant::now() + left
     }
 
@@ -1582,7 +1578,7 @@ impl Stream {
                     Ok(change) => self.absorb(change),
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // Missed some: every topic may have moved.
-                        let now = Utc::now();
+                        let now = SystemTime::now();
                         for t in self.grant.topics.clone() {
                             self.pending.insert(t, now);
                         }
@@ -1611,7 +1607,7 @@ impl Stream {
                         .filter(|(_, w)| **w <= instant)
                         .map(|(t, _)| *t)
                         .collect();
-                    let now = Utc::now();
+                    let now = SystemTime::now();
                     for topic in due {
                         self.wakes.remove(&topic);
                         let at = self.pending.entry(topic).or_insert(now);
@@ -1663,7 +1659,7 @@ impl Stream {
             return Err(Ended::StandingShrank);
         }
         if let Some(until) = standing.expires_at {
-            if until <= Utc::now() {
+            if until <= SystemTime::now() {
                 return Err(Ended::Deadline);
             }
             // The entry or delegation now lapses sooner than when the stream
@@ -1755,7 +1751,7 @@ impl Stream {
     async fn hint(
         &self,
         topic: Topic,
-        at: DateTime<Utc>,
+        at: SystemTime,
         count: Option<u64>,
         token: &str,
     ) -> Option<Bytes> {

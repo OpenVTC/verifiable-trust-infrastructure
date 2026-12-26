@@ -512,6 +512,7 @@ impl std::fmt::Debug for IssueSealingKey {
     }
 }
 
+#[cfg(feature = "sealed-transfer")] // only the presign client uses it
 /// One part of a presign batch: `base` (a serialised `issue/0.3` payload) asking
 /// for `ops` only. `uploadId` is kept only when one of `ops` needs it — a batch
 /// names it exactly when an operation acts on an existing multipart upload
@@ -528,6 +529,7 @@ fn presign_part(base: &serde_json::Value, ops: &[serde_json::Value]) -> serde_js
     part
 }
 
+#[cfg(feature = "sealed-transfer")] // only the presign client uses it
 /// Whether a serialised `PresignRequest` acts on an existing multipart upload,
 /// and so needs the batch's `uploadId` (`issue/0.3` Conformance item 4).
 fn presign_op_needs_upload_id(op: &serde_json::Value) -> bool {
@@ -759,13 +761,16 @@ pub fn open_external_credential(
 
 #[cfg(test)]
 mod tests {
-    use super::{presign_part, presign_split_at};
+    #[cfg(feature = "sealed-transfer")]
+    use super::presign_part;
+    use super::presign_split_at;
     use serde_json::json;
 
     /// `issue/0.3` Conformance item 4 and consumer item 5: a part keeps the
     /// batch's `uploadId` only when one of its operations needs it. Splitting
     /// the checks-and-completion batch of consumer item 4 must not leave a lone
     /// `head` carrying it, which the VTA would refuse `invalidBatch`.
+    #[cfg(feature = "sealed-transfer")] // `presign_part` is the presign client's
     #[test]
     fn a_part_without_a_multipart_operation_leaves_the_upload_id_out() {
         let base = json!({

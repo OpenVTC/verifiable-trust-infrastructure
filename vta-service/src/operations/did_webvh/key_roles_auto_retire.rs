@@ -198,7 +198,7 @@ pub async fn auto_retire_due(
     deps: &AppendDeps<'_>,
 ) -> Result<Vec<(String, AutoRetired)>, AppError> {
     let stores = DidStores::from_state(state);
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let mut due = Vec::new();
     for (key, raw) in deps.keys_ks.prefix_iter_raw(SCHEDULE_PREFIX).await? {
         match serde_json::from_slice::<KeySchedule>(&raw) {
@@ -455,8 +455,7 @@ async fn auto_retire_one(
     if matches!(outcome.outcome, AutoRetired::Refused { .. }) {
         let still_due = match schedule(deps.keys_ks, &s.key_id).await {
             Ok(Some(row)) => {
-                row.rotation_id == s.rotation_id
-                    && row.auto_retire_due(chrono::Utc::now().timestamp())
+                row.rotation_id == s.rotation_id && row.auto_retire_due(crate::clock::now_secs())
             }
             Ok(None) => false,
             Err(_) => true,
@@ -533,7 +532,7 @@ async fn attempt(
             );
         }
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let resume = match read_plans(&found, initiator, &digest, &head_version, None, now) {
         Ok(r) => r,
         Err(wait) => return wait,
@@ -581,7 +580,7 @@ async fn attempt(
             );
         }
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     if let Err(wait) = read_plans(
         &found,
         initiator,
@@ -737,7 +736,7 @@ pub(crate) async fn report(
 ) {
     let class = class.as_str();
     let actor = s.initiated_by.as_deref().unwrap_or("unknown");
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let key = s.key_id.as_str();
     if !matches!(outcome, AutoRetired::Deferred(_)) {
         not_deferred(key);

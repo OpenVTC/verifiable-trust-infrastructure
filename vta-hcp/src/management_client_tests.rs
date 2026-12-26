@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
 use serde_json::json;
+use std::time::{Duration, SystemTime};
 
 use crate::ctx::{ManagementAuthority, RequestOrigin, Transport, Vid};
 use crate::error::HcpError;
@@ -41,7 +41,7 @@ fn req(action: Action, did: &str) -> SetRequest {
 }
 
 /// The default removal delay (trust-tasks-tf #1506).
-const DELAY: Duration = Duration::hours(24);
+const DELAY: Duration = Duration::from_hours(24);
 
 async fn apply(
     h: &Harness,
@@ -50,7 +50,7 @@ async fn apply(
     candidates: &[&str],
     req: SetRequest,
 ) -> Result<SetOutcome, HcpError> {
-    apply_at(h, issuer, configured, candidates, req, Utc::now()).await
+    apply_at(h, issuer, configured, candidates, req, crate::clock::now()).await
 }
 
 /// [`apply`] on the test clock: the request is received at `now`.
@@ -60,7 +60,7 @@ async fn apply_at(
     configured: Option<&str>,
     candidates: &[&str],
     req: SetRequest,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<SetOutcome, HcpError> {
     let o = origin(issuer);
     let ctx = h.ctx(&o, now);
@@ -85,7 +85,7 @@ async fn stored(h: &Harness) -> ManagementClientRecord {
 
 /// The sweep's pass at `now`, with `candidates` the admins unrestricted in
 /// scope then.
-async fn due(h: &Harness, candidates: &[&str], now: chrono::DateTime<Utc>) -> DueOutcome {
+async fn due(h: &Harness, candidates: &[&str], now: SystemTime) -> DueOutcome {
     due_configured(h, None, candidates, now).await
 }
 
@@ -94,7 +94,7 @@ async fn due_configured(
     h: &Harness,
     configured: Option<&str>,
     candidates: &[&str],
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> DueOutcome {
     management_client::apply_due(
         &h.stores,
@@ -443,7 +443,7 @@ async fn primary_rules() {
 #[tokio::test]
 async fn members_given_with_the_wrong_action_are_malformed() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     for bad in [
         req(Action::Add, OTHER).replacing(false),
         req(Action::Set, OTHER).compromised(None),
@@ -453,7 +453,7 @@ async fn members_given_with_the_wrong_action_are_malformed() {
             r
         },
         req(Action::Remove, OTHER)
-            .compromised(Some(now + Duration::hours(1)))
+            .compromised(Some(now + Duration::from_hours(1)))
             .issued_at(Some(now)),
     ] {
         assert!(
@@ -472,7 +472,7 @@ async fn members_given_with_the_wrong_action_are_malformed() {
 #[tokio::test]
 async fn compromise_marks_move_only_earlier_and_reach_removed_keys() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
         .unwrap();
@@ -497,8 +497,8 @@ async fn compromise_marks_move_only_earlier_and_reach_removed_keys() {
             .unwrap()
             .compromised_since
     };
-    let later = from + Duration::seconds(1);
-    let t1 = t0 + Duration::hours(1);
+    let later = from + Duration::from_secs(1);
+    let t1 = t0 + Duration::from_hours(1);
     let marked = apply_at(
         &h,
         OTHER,
@@ -521,7 +521,7 @@ async fn compromise_marks_move_only_earlier_and_reach_removed_keys() {
         OTHER,
         None,
         &ALL,
-        req(Action::Remove, THIRD).compromised(Some(from - Duration::days(1))),
+        req(Action::Remove, THIRD).compromised(Some(from - Duration::from_hours(24))),
         t2,
     )
     .await
@@ -556,7 +556,7 @@ async fn compromise_marks_move_only_earlier_and_reach_removed_keys() {
     ));
 }
 
-fn person_entry(key: &str, at: chrono::DateTime<Utc>) -> EntryRecord {
+fn person_entry(key: &str, at: SystemTime) -> EntryRecord {
     let write = serde_json::from_value(json!({
         "schema": "https://hcp.example/spec/entry/2.0",
         "subject": { "id": "urn:x:subject" },
@@ -582,20 +582,20 @@ fn person_entry(key: &str, at: chrono::DateTime<Utc>) -> EntryRecord {
 #[tokio::test]
 async fn provenance_follows_the_key_history() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
         .unwrap();
     apply_at(&h, OTHER, None, &ALL, req(Action::Add, THIRD), t0)
         .await
         .unwrap();
-    let written = t0 + Duration::minutes(1);
+    let written = t0 + Duration::from_mins(1);
     apply_at(&h, OTHER, None, &ALL, req(Action::Remove, THIRD), written)
         .await
         .unwrap();
     // While the removal is pending THIRD is still listed and writes for the
     // person.
-    let during = written + Duration::hours(1);
+    let during = written + Duration::from_hours(1);
     assert!(!withheld_by_compromise(
         &stored(&h).await.history,
         &person_entry(THIRD, during)
@@ -612,7 +612,7 @@ async fn provenance_follows_the_key_history() {
         .find(|p| p.did.as_str() == THIRD)
         .unwrap()
         .from;
-    let asked = written + DELAY + Duration::hours(1);
+    let asked = written + DELAY + Duration::from_hours(1);
     apply_at(
         &h,
         OTHER,
@@ -638,7 +638,7 @@ async fn provenance_follows_the_key_history() {
     // A write before any stored period (config or sole admin) counts.
     assert!(!withheld_by_compromise(
         &history,
-        &person_entry(THIRD, from - Duration::days(1))
+        &person_entry(THIRD, from - Duration::from_hours(24))
     ));
     // A client's write is not the person's: never withheld for a mark.
     let mut client = entry.clone();
@@ -651,7 +651,7 @@ async fn provenance_follows_the_key_history() {
     let confirm = |with: Option<&str>| ConfirmationRecord {
         disposition: Disposition::Confirmed,
         confirmed_by: "urn:person".into(),
-        confirmed_at: Utc::now(),
+        confirmed_at: crate::clock::now(),
         confirmed_with: with.map(Vid::new),
     };
     let mut settled = entry.clone();
@@ -733,7 +733,7 @@ fn the_response_names_previous_and_removed_only_when_set() {
         keys: ManagementClientRecord::first(
             Vid::new(ADMIN),
             Vid::new(ADMIN),
-            Utc::now(),
+            crate::clock::now(),
             json!({}),
         )
         .keys,
@@ -771,7 +771,7 @@ fn the_response_names_previous_and_removed_only_when_set() {
 #[tokio::test]
 async fn removing_another_key_waits_the_delay_and_any_listed_key_cancels() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
         .unwrap();
@@ -811,12 +811,12 @@ async fn removing_another_key_waits_the_delay_and_any_listed_key_cancels() {
         Err(HcpError::ManagementClientNoPendingRemoval)
     ));
 
-    let t1 = t0 + Duration::hours(2);
+    let t1 = t0 + Duration::from_hours(2);
     apply_at(&h, OTHER, None, &ALL, req(Action::Remove, THIRD), t1)
         .await
         .unwrap();
     assert_eq!(
-        due(&h, &ALL, t1 + DELAY - Duration::seconds(1)).await,
+        due(&h, &ALL, t1 + DELAY - Duration::from_secs(1)).await,
         DueOutcome::default()
     );
     assert_eq!(stored(&h).await.keys.len(), 2, "never applied early");
@@ -838,7 +838,7 @@ async fn removing_another_key_waits_the_delay_and_any_listed_key_cancels() {
 #[tokio::test]
 async fn a_due_removal_whose_audit_row_fails_is_not_applied() {
     let mut h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
         .unwrap();
@@ -885,7 +885,7 @@ impl vta_audit::AuditSink for Outcomes {
 #[tokio::test]
 async fn racing_sweeps_audit_a_due_removal_once() {
     let mut h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
         .unwrap();
@@ -928,7 +928,7 @@ async fn racing_sweeps_audit_a_due_removal_once() {
 #[tokio::test]
 async fn self_removal_is_immediate_and_pending_removals_lapse() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
         .unwrap();
@@ -973,7 +973,7 @@ async fn self_removal_is_immediate_and_pending_removals_lapse() {
 #[tokio::test]
 async fn a_mark_survives_its_target_leaving_and_a_plain_removal_does_not() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
         .unwrap();
@@ -1020,7 +1020,7 @@ async fn a_mark_survives_its_target_leaving_and_a_plain_removal_does_not() {
 #[tokio::test]
 async fn pending_removals_are_bounded() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     let many: Vec<String> = (0..MAX_KEYS + 2)
         .map(|i| format!("did:key:z6MkP{i}"))
         .collect();
@@ -1084,7 +1084,7 @@ async fn pending_removals_are_bounded() {
 #[tokio::test]
 async fn with_no_stored_list_only_the_sole_admin_acts_on_pending_removals() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     assert_eq!(due(&h, &[ADMIN], t0).await, DueOutcome::default());
     apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
@@ -1135,7 +1135,7 @@ async fn with_no_stored_list_only_the_sole_admin_acts_on_pending_removals() {
 
 /// Two keys listed (OTHER primary, THIRD), and OTHER's removal of THIRD
 /// pending from `t0`.
-async fn removal_pending(h: &Harness, t0: chrono::DateTime<Utc>) {
+async fn removal_pending(h: &Harness, t0: SystemTime) {
     apply_at(h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
         .unwrap();
@@ -1153,7 +1153,7 @@ async fn removal_pending(h: &Harness, t0: chrono::DateTime<Utc>) {
 #[tokio::test]
 async fn under_config_a_due_removal_is_held_not_applied_and_still_reported() {
     let mut h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     removal_pending(&h, t0).await;
     // A former key, so `formerKeys` has something to report.
     apply_at(&h, OTHER, None, &ALL, req(Action::Add, ADMIN), t0)
@@ -1193,8 +1193,8 @@ async fn under_config_a_due_removal_is_held_not_applied_and_still_reported() {
     assert_eq!(former[0]["did"], ADMIN, "{former}");
 }
 
-fn at(t: chrono::DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn at(t: SystemTime) -> String {
+    crate::clock::secs(t)
 }
 
 /// Once the configuration no longer names one, a held removal waits a fresh
@@ -1202,7 +1202,7 @@ fn at(t: chrono::DateTime<Utc>) -> String {
 #[tokio::test]
 async fn after_config_a_held_removal_waits_a_fresh_delay_then_applies() {
     let mut h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     removal_pending(&h, t0).await;
     due_configured(&h, Some(ADMIN), &ALL, t0 + DELAY).await;
     let sink = Arc::new(Outcomes::default());
@@ -1218,7 +1218,7 @@ async fn after_config_a_held_removal_waits_a_fresh_delay_then_applies() {
     assert_eq!(record.pending[0].held_since, None);
 
     assert_eq!(
-        due(&h, &ALL, t1 + DELAY - Duration::seconds(1)).await,
+        due(&h, &ALL, t1 + DELAY - Duration::from_secs(1)).await,
         DueOutcome::default()
     );
     assert_eq!(stored(&h).await.keys.len(), 2, "never applied early");
@@ -1241,7 +1241,7 @@ fn listed_dids(record: &ManagementClientRecord) -> Vec<&str> {
 #[tokio::test]
 async fn after_config_a_listed_key_cancels_a_released_removal() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     removal_pending(&h, t0).await;
     due_configured(&h, Some(ADMIN), &ALL, t0 + DELAY).await;
     let t1 = t0 + DELAY * 2;
@@ -1252,7 +1252,7 @@ async fn after_config_a_listed_key_cancels_a_released_removal() {
         None,
         &ALL,
         req(Action::CancelRemoval, THIRD),
-        t1 + Duration::hours(1),
+        t1 + Duration::from_hours(1),
     )
     .await
     .unwrap();
@@ -1266,7 +1266,7 @@ async fn after_config_a_listed_key_cancels_a_released_removal() {
 #[tokio::test]
 async fn under_config_the_key_history_still_decides_provenance() {
     let h = Harness::new();
-    let t0 = Utc::now() - Duration::days(10);
+    let t0 = crate::clock::now() - Duration::from_hours(240);
     apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
         .unwrap();
@@ -1290,9 +1290,9 @@ async fn under_config_the_key_history_still_decides_provenance() {
         .unwrap();
     assert_eq!(r.source, Source::Config);
     let history = management_client::key_history(&h.stores).await.unwrap();
-    let entry = person_entry(THIRD, t0 + Duration::hours(1));
+    let entry = person_entry(THIRD, t0 + Duration::from_hours(1));
     assert!(withheld_by_compromise(&history, &entry));
-    let sound = person_entry(OTHER, t0 + Duration::hours(1));
+    let sound = person_entry(OTHER, t0 + Duration::from_hours(1));
     assert!(!withheld_by_compromise(&history, &sound));
 }
 
@@ -1302,7 +1302,7 @@ async fn under_config_the_key_history_still_decides_provenance() {
 #[tokio::test]
 async fn under_none_remove_primary_and_cancel_removal_are_not_listed() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     for action in [Action::Remove, Action::Primary, Action::CancelRemoval] {
         let refused = apply_at(&h, ADMIN, None, &ALL, req(action, OTHER), t0).await;
         assert!(
@@ -1336,7 +1336,7 @@ async fn due_events(
     h: &Harness,
     configured: Option<&str>,
     candidates: &[&str],
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Vec<RemovalEvent> {
     management_client::apply_due_with_events(
         &h.stores,
@@ -1360,7 +1360,7 @@ fn told(e: &RemovalEvent) -> Vec<&str> {
 #[tokio::test]
 async fn a_requested_and_a_cancelled_removal_are_each_one_event_to_the_keys_and_target() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
         .await
         .unwrap();
@@ -1389,7 +1389,7 @@ async fn a_requested_and_a_cancelled_removal_are_each_one_event_to_the_keys_and_
         "the notice does not carry the list"
     );
 
-    let t1 = t0 + Duration::hours(1);
+    let t1 = t0 + Duration::from_hours(1);
     let cancelled = apply_at(&h, THIRD, None, &ALL, req(Action::CancelRemoval, THIRD), t1)
         .await
         .unwrap();
@@ -1416,7 +1416,7 @@ async fn a_requested_and_a_cancelled_removal_are_each_one_event_to_the_keys_and_
 #[tokio::test]
 async fn a_replacement_cancels_and_a_requester_leaving_lapses() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     removal_pending(&h, t0).await;
     apply_at(&h, OTHER, None, &ALL, req(Action::Add, ADMIN), t0)
         .await
@@ -1438,7 +1438,7 @@ async fn a_replacement_cancels_and_a_requester_leaving_lapses() {
         .await
         .unwrap();
     due(&h, &ALL, t0 + DELAY).await;
-    let t1 = t0 + DELAY + Duration::hours(1);
+    let t1 = t0 + DELAY + Duration::from_hours(1);
     apply_at(
         &h,
         THIRD,
@@ -1474,7 +1474,7 @@ async fn a_replacement_cancels_and_a_requester_leaving_lapses() {
 #[tokio::test]
 async fn held_resumed_and_applied_are_each_one_event() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     removal_pending(&h, t0).await;
     let held = due_events(&h, Some(ADMIN), &ALL, t0 + DELAY).await;
     let [e] = held.as_slice() else {
@@ -1515,7 +1515,7 @@ async fn held_resumed_and_applied_are_each_one_event() {
 #[tokio::test]
 async fn a_lapse_names_its_reason() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     removal_pending(&h, t0).await;
     let lapsed = due_events(&h, None, &[ADMIN, THIRD], t0 + DELAY).await;
     let [e] = lapsed.as_slice() else {
@@ -1544,8 +1544,8 @@ async fn a_lapse_names_its_reason() {
 #[tokio::test]
 async fn a_removal_notice_delivery_is_settled_only_by_its_recipient() {
     let h = Harness::new();
-    let t0 = Utc::now();
-    let gives_up = t0 + Duration::hours(24);
+    let t0 = crate::clock::now();
+    let gives_up = t0 + Duration::from_hours(24);
     let d = RemovalNoticeDelivery::pending(
         "urn:uuid:n".into(),
         "urn:uuid:t".into(),
@@ -1560,11 +1560,11 @@ async fn a_removal_notice_delivery_is_settled_only_by_its_recipient() {
         unsent(t0).await.unwrap().is_empty(),
         "not while still queueing"
     );
-    let again = unsent(t0 + Duration::minutes(5)).await.unwrap();
+    let again = unsent(t0 + Duration::from_mins(5)).await.unwrap();
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].payload["noticeId"], "urn:uuid:n");
     assert!(
-        management_client::unsent_removal_notices(&h.stores, t0 + Duration::minutes(5), |t| {
+        management_client::unsent_removal_notices(&h.stores, t0 + Duration::from_mins(5), |t| {
             t == "urn:uuid:t"
         })
         .await
@@ -1615,13 +1615,16 @@ async fn a_removal_notice_delivery_is_settled_only_by_its_recipient() {
         .unwrap();
     assert_eq!(row.state, RemovalNoticeState::Acknowledged);
     assert!(
-        unsent(t0 + Duration::minutes(5)).await.unwrap().is_empty(),
+        unsent(t0 + Duration::from_mins(5))
+            .await
+            .unwrap()
+            .is_empty(),
         "not once acknowledged"
     );
 
     let sweep = |now| management_client::sweep_removal_notices(&h.stores, now);
     assert_eq!(sweep(gives_up).await.unwrap(), 0, "kept an hour past");
-    assert_eq!(sweep(gives_up + Duration::hours(1)).await.unwrap(), 1);
+    assert_eq!(sweep(gives_up + Duration::from_hours(1)).await.unwrap(), 1);
     assert!(
         h.stores
             .removal_notice("urn:uuid:t")

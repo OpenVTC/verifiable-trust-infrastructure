@@ -63,7 +63,6 @@
 //! its code — and a stored preview `did.keys.preview`. No key material is in
 //! any response, plan or audit row.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::plan::{
@@ -77,8 +76,9 @@ use vta_key_roles::retire::{
 use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleKeyRequest};
 use vta_key_roles::rotate::{KeySchedule, ScheduleSide, role_keys};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
+use super::holder_guard::{self, Break, Family};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, read_head, refuse_in_flight,
@@ -152,6 +152,22 @@ pub enum KeyRoleRetireError {
 impl From<AppError> for KeyRoleRetireError {
     fn from(e: AppError) -> Self {
         Self::App(e)
+    }
+}
+
+/// A held-key refusal as the request's version takes it: the declared code
+/// with its `details` on a `vta/dids/_shared/0.6` §22 version, the conflict
+/// before it (`holder_guard`).
+impl From<holder_guard::CheckError> for KeyRoleRetireError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
     }
 }
 
@@ -235,12 +251,13 @@ fn refuse_mlkem1024(key: &str, key_type: KeyType) -> Result<(), KeyRoleRetireErr
 }
 
 /// Whether a retirement may name an ML-KEM key: one sent as
-/// `vta/dids/keys/retire/1.3`, whose `_shared` 0.4 can, or one the VTA makes
+/// `vta/dids/keys/retire/1.3` or 1.5, whose `_shared` 0.4 and 0.6 can, or one the VTA makes
 /// itself at the end of an `autoRetire` overlap ([`Mode::Scheduled`]), which
 /// has no wire to name it on.
 fn names_ml_kem(type_uri: &str, mode: Mode) -> bool {
     matches!(mode, Mode::Scheduled)
         || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3
+        || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5
 }
 
 /// What a refusal to retire a key of the VTA's own identity says, on the wire
@@ -388,7 +405,7 @@ async fn require_due(
             "the rotation ended meanwhile".into(),
         ));
     }
-    let due = row.auto_retire_due(Utc::now().timestamp())
+    let due = row.auto_retire_due(crate::clock::now_secs())
         && row.did == did
         && row.initiated_by.as_deref() == Some(auth.did.as_str());
     if !due {
@@ -586,7 +603,7 @@ async fn judge(
     head: &IdentityHead,
     key: PublishedRoleKey,
 ) -> Result<Target, KeyRoleRetireError> {
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let schedule = schedule(deps.keys_ks, &key.verification_method).await?;
     let retirement = decide(schedule.as_ref(), request.rotation_id, now)?;
     if let (
@@ -800,6 +817,33 @@ async fn retire(
     if is_own_identity(deps, did, &log_did).await? {
         return Err(KeyRoleRetireError::OwnIdentity);
     }
+    // A retirement removes the key from the document at once; a holder
+    // outside this VTA still decrypting with it, or signing as it, is stranded
+    // (VTI-KEY-233, VTI-KEY-231; `holder_guard`). Asked by request only: an
+    // apply resuming its own signed entry finishes what was checked (R2.1),
+    // and the end of a rotation's overlap (`Mode::Scheduled`) is the
+    // rotation's, approved with it.
+    if mode == Mode::ByRequest && resuming.is_none() && holder_guard::holder_may_hold(role) {
+        holder_guard::check(
+            deps.guard_stores(),
+            Family::Dids,
+            &auth.did,
+            did,
+            &log_did,
+            type_uri,
+            raw,
+            Break::Planned {
+                what: format!(
+                    "retiring `{}` removes it from the document now",
+                    key.verification_method
+                ),
+                safe: "Retire it only once the holder has loaded its successor (restart the \
+                       holder, or re-deliver its keys with `vta contexts reprovision`)."
+                    .into(),
+            },
+        )
+        .await?;
+    }
     if level != KeyAssuranceLevel::RoleSeparated {
         // Level 3 keys are generated under a role-key KEK this VTA does not
         // have, and its update successor with them; it changes level-2
@@ -862,9 +906,7 @@ async fn retire(
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 fn digest(request: &Request<'_>) -> Result<String, KeyRoleRetireError> {
@@ -883,12 +925,18 @@ fn digest(request: &Request<'_>) -> Result<String, KeyRoleRetireError> {
 /// and its path at `keys/create`, and that is all the response claims. The
 /// divergence is recorded in the specification's Appendix F (VTI-KEY-120 –
 /// VTI-KEY-127, "a derived key cannot be destroyed").
+///
+/// `held_until`: the key is a `messaging` key a holder of record holds, whose
+/// decryption hold the change recorded (VTI-KEY-236; 1.5 *Conformance* item
+/// 4): reported `retiring`, not `retired`, with its `holdUntil` as its
+/// `retireAfter`, as `keys/list` states it.
 fn retired_view(
     key: &PublishedRoleKey,
     level: KeyAssuranceLevel,
     protection: &'static str,
     removed_in: Option<&str>,
     rotation_id: Option<&str>,
+    held_until: Option<i64>,
 ) -> Value {
     let export = ExportPolicy::of(key.role, level);
     let mut custody = json!({
@@ -901,7 +949,7 @@ fn retired_view(
     let mut view = json!({
         "role": key.role,
         "keyType": key.key_type,
-        "state": "retired",
+        "state": if held_until.is_some() { "retiring" } else { "retired" },
         "publicKeyMultibase": key.public_key_multibase,
         "verificationMethod": key.verification_method,
         "relationships": [],
@@ -912,6 +960,9 @@ fn retired_view(
     }
     if let Some(r) = rotation_id {
         view["rotationId"] = json!(r);
+    }
+    if let Some(until) = held_until {
+        view["retireAfter"] = json!(rfc3339(until));
     }
     view["custody"] = custody;
     view
@@ -981,7 +1032,7 @@ async fn preview(
         .ok_or_else(|| AppError::Internal("no update successor was minted".into()))?;
     let commitment = commitment_of(&successor.public_key_multibase)?;
 
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let preview_id = new_preview_id();
     let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
     let protection = derived_protection(deps.config);
@@ -1034,7 +1085,7 @@ async fn preview(
             "warnings": warnings,
         },
         "keys": [
-            retired_view(key, level, protection, None, rotation_id),
+            retired_view(key, level, protection, None, rotation_id, None),
             role_key_view(did, successor, level, false, &commitment, protection)?,
         ],
     });
@@ -1174,12 +1225,25 @@ async fn apply(
     let protection = derived_protection(deps.config);
     let key = &target.key;
     let rotation_id = target.schedule.as_ref().map(|s| s.rotation_id.clone());
+    // A held `messaging` key is `retiring` until its recorded `holdUntil`
+    // (1.5 *Conformance* item 4, VTI-KEY-236), read back from what the
+    // activation recorded.
+    let held_until = match crate::operations::dids::role_keys::decryption_hold(
+        deps.keys_ks,
+        &key.verification_method,
+    )
+    .await
+    {
+        Ok(Some(h)) if h.stands_at(crate::clock::now_secs()) => Some(h.hold_until),
+        _ => None,
+    };
     let mut keys = vec![retired_view(
         key,
         level,
         protection,
         Some(version),
         rotation_id.as_deref(),
+        held_until,
     )];
     let mut response = json!({
         "did": request.did,
@@ -1190,7 +1254,7 @@ async fn apply(
     if let (Some(s), Retirement::Completes | Retirement::Aborts { .. }) =
         (&target.schedule, target.retirement)
     {
-        let now = Utc::now().timestamp();
+        let now = crate::clock::now_secs();
         let (predecessor, successor) = match s.side {
             ScheduleSide::Predecessor => (key.verification_method.clone(), s.counterpart.clone()),
             _ => (s.counterpart.clone(), key.verification_method.clone()),

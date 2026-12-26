@@ -416,7 +416,7 @@ mod tests {
             },
         });
         let log = serde_json::to_string(&log_line).unwrap();
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let record = vta_sdk::webvh::WebvhDidRecord {
             did: vta_did.into(),
             server_id: "test-server".into(),
@@ -427,8 +427,8 @@ mod tests {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         webvh_store::store_did(&webvh_ks, &record).await.unwrap();
         webvh_store::store_did_log(&webvh_ks, vta_did, &log)

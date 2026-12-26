@@ -2,7 +2,119 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.62.0...vta-support-v0.63.0) — 2026-12-16
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.69.0...vta-support-v0.70.0) — 2026-12-26
+
+
+### Added
+
+- **acl**: A context's creator record is a dependant of its creating entry (VTI-CTX-029, VTI-ACL-074 – 079) ([#3518](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3518))
+
+A context created under `context-create` now records its creator by entry
+  id, in the ACL keyspace (`acl-ctx-creator:<context>`, `vti_common::acl::
+  CreatorRecord`), bound to the context's base path. Kept beside the entries,
+  it is transferred or suspended in the same batch that removes its creator
+  (VTI-ACL-075), with its departure event (VTI-ACL-079).
+
+  - The creator check (`is_provisioner_of`) asks for the caller's stored entry
+    by entry id, an unsuspended record bound to the context as stored, and a
+    standing entry that still holds `context-create`. A rotation keeps the
+    creator; a re-enrolled subject is not it; a departed creator is the creator
+    of nothing even before its record is rewritten.
+  - A departure lists the record as a `creatorRecord` dependant, transfers it
+    to an adopter whose act scope covers the context's parent
+    (`could_adopt_creator_record`), and suspends it otherwise.
+  - `acl/suspended/list/0.1` discloses a suspended record to administrators
+    covering the context; `acl/suspended/re-establish/0.1` re-establishes it;
+    the sweep withdraws it after the review period.
+  - Creation claims the context row, then writes the record bound to the
+    creator's row as read; deletion removes the record, then the context. A
+    gap between the two writes leaves a context with no creator, never a
+    creator who should not be one.
+  - Legacy `ctx_provisioner:` rows (creator by DID) are migrated at boot:
+    bound to the entry under that DID only where it existed before the
+    context, recorded suspended otherwise. Until migrated they confer nothing.
+    `store_new_provisioned_context` and `context_provisioner` are deprecated.
+
+
+
+### Fixed
+
+- **vta-service**: Refuse a non-admin's primary-DID change and a key copied across contexts ([#3485](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3485))
+
+Two holes in DID creation, both found reviewing #3476.
+
+  A context's primary DID is set only by an administrator (VTI-CTX-028).
+  `webvh/dids/create` defaulted `setPrimary` to true and checked only the
+  node-identity case, so any `key-mint` holder could repoint the primary DID of
+  any context it reached; `did:webs` create honoured an explicit `setPrimary`
+  the same way. Both now call `require_primary_authority` (administrator within
+  act scope) before anything is minted; a refusal is audited as
+  `context.primary_did_denied` with `security_alert` and names the fix
+  (`--no-primary`, then `pnm contexts update-did`). The creator's `did:key`
+  path through `vta/contexts/update-did` is unchanged.
+
+  A key is recorded again only in its own context (custody rule 9,
+  `check_key_of_context` / `require_key_of_context`). A caller-named
+  `signingKeyId` / `kaKeyId` must belong to the target context and, if derived,
+  lie on a path that context owns (the deepest base strictly above it); it is
+  also held to the entry's `allowed_keys` (`require_key_nameable`). Release and
+  export (`release_key_secret`) apply the same owner test to every derived
+  record, closing a child's key copied into its parent, which rule 6 passed.
+  The owner test reads contexts through a strict listing that refuses, audited,
+  when any context row is unreadable; a release lists contexts once.
+
+
+
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.68.0...vta-support-v0.69.0) — 2026-12-23
+
+
+## [0.68.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.67.0...vta-support-v0.68.0) — 2026-12-20
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.65.0...vta-support-v0.67.0) — 2026-12-18
+
+
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.64.0...vta-support-v0.65.0) — 2026-12-17
+
+
+### Added
+
+- **vta-service**: Provision-integration mints key-role templates at level 2 ([#3378](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3378))
+
+provision-integration accepts a schemaVersion 3 key-role template and
+  mints a level-2 did:webvh integration through the VTA's own key-role
+  creation (preview, claim, publish, commit). Authority is unchanged: an
+  admin of the target context.
+
+  The operator's out-of-band context grant stands as the step-up (decision
+  D5, VTI-KEY-180 SHOULD) only when the caller is the holder the signed
+  request names: a ProvisioningGrant made by ProvisioningGrant::for_holder,
+  constructible only in provision-integration. A relayed request, by a
+  super-admin or a context admin, is refused before anything is minted, as
+  is a key-role template through the offline `vta bootstrap
+  provision-integration`.
+
+  The creation is recorded (dids_plans, provision:<holder>\0<nonce>) before
+  its claim, so a resubmission of the same signed request resumes it -
+  claims, re-publishes, commits or returns the committed identity - and
+  never mints twice (R2.1). The record goes when the bundle is sealed; a
+  spent nonce is refused before the mint. A failure between commit and
+  seal is audited.
+
+  The bundle is a new additive SealedPayloadV1 variant,
+  template_bootstrap_key_roles, carrying only the operational and
+  messaging keys (ML-KEM-1024 when the template has one), sealed at the
+  version the request names. It never carries an attestation key, the
+  update key or its successor (VTI-VTA-033, VTI-KEY-110/111/115); the
+  producer and both openers check it (check_deliverable), and the bootstrap
+  printers run the check before printing. The readback checks the published
+  publicKeyMultibase against the key. The vta-sdk opener and the VTC setup
+  accept it; the VTC default template is not switched. Level-1 templates
+  are untouched.
+
+
+
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.62.0...vta-support-v0.64.0) — 2026-12-16
 
 
 ## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.61.0...vta-support-v0.62.0) — 2026-12-15

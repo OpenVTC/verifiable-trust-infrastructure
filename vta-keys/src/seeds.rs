@@ -86,7 +86,7 @@ fn archive_aad(seed_id: u32) -> Vec<u8> {
 
 /// Encrypt retired generation `seed_id`'s bytes under a KEK derived from
 /// `active_seed`. Returns `nonce ‖ ciphertext`.
-fn encrypt_archived_seed(
+pub(crate) fn encrypt_archived_seed(
     active_seed: &[u8],
     salt: &[u8],
     seed_id: u32,
@@ -206,6 +206,36 @@ pub async fn list_seed_records(
     Ok(records)
 }
 
+/// A retired seed generation whose archive does not decrypt under the active seed — stale
+/// after an interrupted seed rotation. Deterministic: no retry decrypts it until the archive
+/// is reconciled (a restart), so a caller tells it from a store or seed-store read that
+/// failed by downcasting the error [`load_seed_bytes`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecryptableSeedGeneration {
+    seed_id: u32,
+}
+
+impl UndecryptableSeedGeneration {
+    /// The generation that does not decrypt.
+    pub fn seed_id(&self) -> u32 {
+        self.seed_id
+    }
+}
+
+impl std::fmt::Display for UndecryptableSeedGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "retired seed generation {} could not be decrypted — its archive is stale (an \
+             interrupted seed rotation?). Restart the VTA to reconcile the seed archive, then \
+             retry.",
+            self.seed_id
+        )
+    }
+}
+
+impl std::error::Error for UndecryptableSeedGeneration {}
+
 /// Load the BIP-32 master seed for a given generation.
 ///
 /// Resolution (P0.7b — archives are encrypted, see [`SeedRecord`]):
@@ -257,12 +287,9 @@ pub async fn load_seed_bytes(
         if effective_id == active_id {
             return Ok(active_seed);
         }
-        return Err(format!(
-            "retired seed generation {effective_id} could not be decrypted — its \
-             archive is stale (an interrupted seed rotation?). Restart the VTA to \
-             reconcile the seed archive, then retry."
-        )
-        .into());
+        return Err(Box::new(UndecryptableSeedGeneration {
+            seed_id: effective_id,
+        }));
     }
 
     if let Some(ref hex_str) = record.seed_hex {
@@ -833,6 +860,12 @@ mod tests {
         assert!(
             err.to_string().contains("reconcile"),
             "error should hint at reconciliation: {err}"
+        );
+        // Typed, so a caller can tell it from a read that failed.
+        assert_eq!(
+            err.downcast_ref::<UndecryptableSeedGeneration>()
+                .map(UndecryptableSeedGeneration::seed_id),
+            Some(0)
         );
     }
 }

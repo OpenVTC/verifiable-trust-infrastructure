@@ -306,7 +306,7 @@ async fn write_model(
     validate(&model.rules, &model.approver_sets)
         .map_err(|e| format!("the resulting rules are invalid: {e}"))?;
 
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let created_at = existing.map(|p| p.created_at.as_str()).unwrap_or(&now);
     let version = existing.map(|p| p.version.saturating_add(1)).unwrap_or(1);
     let row = declarative_row(model, version, &now, created_at);

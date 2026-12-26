@@ -47,7 +47,7 @@ pub fn listing_vsc(
         subject.to_string(),
         LISTS_V1,
         object,
-        crate::time::to_dtg(valid_from),
+        valid_from,
         None,
     )?
     .with_id(new_credential_id())
@@ -75,8 +75,8 @@ pub fn membership_offer(
         network.to_string(),
         IssuerScope::Public,
         subject.to_string(),
-        crate::time::to_dtg(valid_from),
-        valid_until.map(crate::time::to_dtg),
+        valid_from,
+        valid_until,
         false,
     )
     .with_id(new_credential_id())
@@ -125,14 +125,16 @@ pub mod member {
                 })
                 .transpose()?,
         };
-        Ok(DTGCredential::new_member_vmc_for(
-            offer,
-            member,
-            issuer_scope,
-            crate::time::to_dtg(valid_from),
-            valid_until.map(crate::time::to_dtg),
-        )?
-        .with_id(new_credential_id()))
+        Ok(
+            DTGCredential::new_member_vmc_for(
+                offer,
+                member,
+                issuer_scope,
+                valid_from,
+                valid_until,
+            )?
+            .with_id(new_credential_id()),
+        )
     }
 
     /// The (unsigned) repudiation of `target` (a listing VSC, or a membership grant to
@@ -163,7 +165,7 @@ pub mod member {
             network.to_string(),
             REPUDIATES_V1,
             StatementObject::DigestMultibase(digest),
-            crate::time::to_dtg(valid_from),
+            valid_from,
             None,
         )?
         .with_id(new_credential_id()))

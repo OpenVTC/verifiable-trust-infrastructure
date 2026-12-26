@@ -63,17 +63,15 @@ use crate::error::VtaError;
 /// The grant a setup DID needs, scoped to the context it provisions into — never
 /// an unscoped `--role admin`, which would make it an unrestricted admin.
 ///
-/// A flow that mints (`rolls_over`) rolls the setup DID over to a long-term
-/// admin the VTA mints, so the grant is the canonical time-boxed one-time
-/// hand-off (VTI-ACL-054): without the marker, the rollover is refused
-/// (VTI-ACL-053). A flow that mints nothing keeps the setup DID as the admin,
+/// A flow that mints (`rolls_over`) rotates the setup DID's entry onto a
+/// long-term admin the VTA mints, so the grant is a bootstrap entry with a
+/// claim deadline (`--claim-by`, VTI-CLT-014): without one, the rotation is
+/// refused (VTI-ACL-053). A flow that mints nothing keeps the setup DID as the admin,
 /// so its grant is a scoped one with no expiry.
 pub(super) fn grant_hint(setup_did: &str, ask: &ProvisionAsk, rolls_over: bool) -> String {
     let context = &ask.context;
     let mut hint = if rolls_over {
-        format!(
-            "pnm acl create --did {setup_did} --role admin --contexts {context} --expires 1h --handoff"
-        )
+        format!("pnm acl create --did {setup_did} --role admin --contexts {context} --claim-by 1h")
     } else {
         format!("pnm acl create --did {setup_did} --role admin --contexts {context}")
     };
@@ -141,13 +139,30 @@ pub(super) async fn verify_authorization(
         // the operator who has run `pnm acl create` already will have run it
         // for one of those against the other.
         Err(VtaError::Forbidden(detail)) => {
+            // A level-2 VTA provisions only for a super-admin (VTI-VTA-009):
+            // the scoped grant could never pass there, so name the one that
+            // does, and why.
+            let rolls_over = required_task.is_some();
+            let (hint, why) =
+                if super::grant::vta_provisioning_needs_super_admin(vta_did).await == Some(true) {
+                    (
+                        super::grant::super_admin_grant_command(setup_did, rolls_over, ask.holder),
+                        format!(
+                            " Why no --contexts: {}. {} {}",
+                            super::grant::SUPER_ADMIN_GRANT_WHY,
+                            super::grant::SUPER_ADMIN_GRANT_RISK,
+                            super::grant::LEVEL_ONE_ALTERNATIVE
+                        ),
+                    )
+                } else {
+                    (grant_hint(setup_did, ask, rolls_over), String::new())
+                };
             // Plain text, no markdown: this string is rendered verbatim into a
             // terminal checklist row, where `**that**` is four stray asterisks.
             let msg = format!(
-                "{setup_did} is not authorized on {vta_did}. Run `{}` against that VTA \
+                "{setup_did} is not authorized on {vta_did}. Run `{hint}` against that VTA \
                  — an ACL grant is per-VTA and one made on a different VTA does not \
-                 carry — and confirm {vta_did} is the VTA you meant. ({detail})",
-                grant_hint(setup_did, ask, required_task.is_some())
+                 carry — and confirm {vta_did} is the VTA you meant.{why} ({detail})"
             ) + &note;
             let _ = tx.send(VtaEvent::CheckDone(
                 DiagCheck::VerifyAuthorization,
@@ -292,6 +307,7 @@ mod tests {
                 private_key_multibase: secret,
                 vta_did: "did:key:zAgent".into(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             "token".into(),
         )
@@ -384,17 +400,17 @@ mod grant_hint_tests {
     use super::ProvisionAsk;
     use super::grant_hint;
 
-    /// A flow that rolls over is told the scoped, time-boxed hand-off grant
-    /// (VTI-ACL-054); one that does not, a scoped permanent one. Neither is
+    /// A flow that rolls over is told the scoped bootstrap grant with a claim
+    /// deadline (VTI-CLT-014); one that does not, a scoped permanent one. Neither is
     /// ever told an unscoped `--role admin`, which would be an unrestricted
     /// admin.
     #[test]
-    fn the_grant_hint_is_scoped_and_carries_the_handoff_when_it_rolls_over() {
+    fn the_grant_hint_is_scoped_and_carries_the_claim_window_when_it_rolls_over() {
         let ask = ProvisionAsk::vta_admin_rotated("vtc");
         let rolling = grant_hint("did:key:zSetup", &ask, true);
         assert_eq!(
             rolling,
-            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --expires 1h --handoff"
+            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --claim-by 1h"
         );
         let staying = grant_hint("did:key:zSetup", &ask, false);
         assert_eq!(
@@ -411,8 +427,8 @@ mod grant_hint_tests {
         let ask = ProvisionAsk::vta_admin_rotated("vtc").as_holder();
         assert_eq!(
             grant_hint("did:key:zSetup", &ask, true),
-            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --expires 1h \
-             --handoff --capabilities persona-holder"
+            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --claim-by 1h \
+             --capabilities persona-holder"
         );
         assert_eq!(
             grant_hint("did:key:zSetup", &ask, false),

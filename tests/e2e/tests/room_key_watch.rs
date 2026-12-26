@@ -250,7 +250,7 @@ impl World {
         let mut doc: TrustTask<Value> = serde_json::from_value(json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": type_uri,
-            "issuedAt": chrono::Utc::now().to_rfc3339(),
+            "issuedAt": vta_sdk::tt_time::rfc3339_offset(std::time::SystemTime::now()).unwrap(),
             "issuer": self.wallet_did,
             "recipient": self.mock.vta_did(),
             "payload": payload,
@@ -317,7 +317,7 @@ impl World {
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": vti_rooms::wire::ROOMS_RECORDS_PUT_V5_TYPE,
             "recipient": self.host_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "roomId": self.room, "key": key, "cleartext": { "body": key } },
         });
         let acted = self

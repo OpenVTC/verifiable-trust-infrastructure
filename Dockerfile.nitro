@@ -187,6 +187,7 @@ COPY vti-specs-vta/ vti-specs-vta/
 COPY vti-specs-vtc/ vti-specs-vtc/
 COPY vti-specs-vtn/ vti-specs-vtn/
 COPY vti-trust-task-server/ vti-trust-task-server/
+COPY vti-oidc-provider/ vti-oidc-provider/
 COPY vti-oob-server/ vti-oob-server/
 COPY vti-passkey/ vti-passkey/
 COPY vti-vetting-pcs/ vti-vetting-pcs/

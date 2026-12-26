@@ -177,7 +177,7 @@ fn ambient(deps: &WebsDeps<'_>, params: &CreateDidWebsParams, ctx: &ContextRecor
     if let Some(did) = &ctx.did {
         vars.insert_string("CONTEXT_DID", did.clone());
     }
-    vars.insert_string("NOW", chrono::Utc::now().to_rfc3339());
+    vars.insert_string("NOW", vta_sdk::tt_time::now_rfc3339_offset());
     vars
 }
 

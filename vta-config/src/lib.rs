@@ -1526,6 +1526,22 @@ pub struct TeeConfig {
     pub bootstrap_claim_did: Option<String>,
 }
 
+#[cfg(feature = "tee")]
+impl TeeConfig {
+    /// The configured claim identifier (VTI-ACL-059): the one Ed25519 `did:key`
+    /// whose signed Mode B claim the node honours, once, to write its first
+    /// administrator as a bootstrap entry. `bootstrap_claim_did`, or else
+    /// `[tee.kms] admin_did`, which names the same thing — the operator's
+    /// first administrator, fixed in attested configuration — and is no longer
+    /// written as a standing entry at boot (VTI-ACL-001). `validate` refuses a
+    /// config that sets both to different DIDs.
+    pub fn configured_claim_did(&self) -> Option<&str> {
+        self.bootstrap_claim_did
+            .as_deref()
+            .or_else(|| self.kms.as_ref().and_then(|k| k.admin_did.as_deref()))
+    }
+}
+
 /// KMS configuration for TEE secret bootstrap.
 #[cfg(feature = "tee")]
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1546,6 +1562,26 @@ pub struct TeeKmsConfig {
     /// Ignored if `vta_did` is already set in config or the store.
     #[serde(default)]
     pub vta_did_template: Option<String>,
+    /// The key assurance level of the `did:webvh` minted from
+    /// [`vta_did_template`](Self::vta_did_template) on first boot
+    /// (VTI-KEY-196). **Default: 1**, by the decision of 2026-12-17 (which
+    /// reverses the level-2 default of 2026-12-16 until peers ship vta-sdk
+    /// 0.112.0 or later and the VTC runs against a level-2 VTA): the
+    /// single-key layout `vta_tee::did_autogen` mints, which every peer
+    /// verifies. `2` opts in to the `vta-key-roles` layout (attestation
+    /// Ed25519 + ML-DSA-44, operational Ed25519, messaging X25519 plus
+    /// ML-KEM-1024 when DIDComm is on, a level-2 update key with
+    /// pre-rotation), minted by
+    /// `vta_service::tee_webvh::maybe_generate_key_role_vta_did`, whose proof
+    /// sets peers and the mediator verify only with vta-sdk 0.112.0 or later;
+    /// no other value is accepted.
+    ///
+    /// Read only on the boot that mints the identity; a stored identity keeps
+    /// its level (raise a level-1 one with `vta/dids/upgrade/1.3`). Not
+    /// overlay-settable: an untrusted parent must not be able to lower the
+    /// level a fleet enclave mints (`tenant-config-allowlist.md` §3.3).
+    #[serde(default = "default_tee_key_assurance_level")]
+    pub key_assurance_level: u8,
     /// Mint a key-role `did:webs` as this VTA's identity on first boot instead
     /// of a `did:webvh` (alpha; VTI-KEY-001, design note did-webs-in-the-vta
     /// §4, S8). The enclave derives the identity from its bootstrapped seed —
@@ -1559,21 +1595,21 @@ pub struct TeeKmsConfig {
     /// Not overlay-settable: a fleet tenant overlay cannot ask for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vta_did_webs: Option<TeeWebsIdentityConfig>,
-    /// Context ID used for the auto-bootstrapped admin (default: "default").
-    ///
-    /// On first boot, the VTA auto-creates this context and grants the
-    /// admin_did super-admin access.
+    /// Context ID the first boot creates for the administrator (default:
+    /// "default").
     #[serde(default = "default_admin_context_id")]
     pub admin_context_id: String,
-    /// DID to grant super-admin access on first boot.
+    /// The first administrator's **claim identifier** (VTI-ACL-059): an
+    /// Ed25519 `did:key` the operator holds, fixed here before the EIF is
+    /// built, so it is part of the attested configuration.
     ///
-    /// The operator generates a `did:key` locally (e.g., via `pnm setup`),
-    /// sets it here before building the EIF, and connects to the VTA using
-    /// the corresponding private key after boot. The private key never
-    /// touches the TEE or the parent instance.
-    ///
-    /// If not set, the VTA auto-generates a random `did:key` and stores
-    /// the credential in the bootstrap keyspace (retrievable via REST).
+    /// It is not written as an entry at boot — configuration confers no
+    /// standing (VTI-ACL-001). Its holder claims the node once with
+    /// `pnm bootstrap connect --claim-did <did>` (`POST /bootstrap/request`):
+    /// the node writes it as a bootstrap entry with a claim deadline, and the
+    /// client rotates that entry onto a long-term key it mints (VTI-CLT-014,
+    /// VTI-CLT-025). The same as `tee.bootstrap_claim_did`, which takes
+    /// precedence; setting both to different DIDs is refused.
     #[serde(default)]
     pub admin_did: Option<String>,
     /// Allow falling back to non-attested KMS calls when the attested path
@@ -1662,6 +1698,13 @@ pub struct TeeKmsConfig {
     /// is no channel for the parent to set it.
     #[serde(default)]
     pub allow_unanchored: bool,
+}
+
+/// [`TeeKmsConfig::key_assurance_level`]'s default: a new enclave VTA is
+/// key assurance level 1 (the decision of 2026-12-17); level 2 is opt-in.
+#[cfg(feature = "tee")]
+fn default_tee_key_assurance_level() -> u8 {
+    1
 }
 
 /// The `did:webs` a TEE VTA mints as its identity on first boot
@@ -2153,6 +2196,9 @@ impl AppConfig {
             // Non-KMS mode: apply all env var overrides (existing behavior)
             Self::apply_env_overrides(&mut config)?;
         }
+        // Fail fast: a posture this build cannot serve is an operator error
+        // here, not a VTA that boots and refuses its own operator.
+        config.crypto.check_posture()?;
 
         Ok(config)
     }
@@ -2541,6 +2587,27 @@ impl AppConfig {
                  printed by `pnm bootstrap claim-did create`"
             ));
         }
+        // `[tee.kms] admin_did` is a configured claim identifier too
+        // (VTI-ACL-059): the same check, and no second, different one.
+        #[cfg(feature = "tee")]
+        if let Some(did) = self.tee.kms.as_ref().and_then(|k| k.admin_did.as_deref()) {
+            if affinidi_crypto::did_key::did_key_to_ed25519_pub(did).is_err() {
+                errors.push(format!(
+                    "tee.kms.admin_did is not an Ed25519 did:key: {did} — it is the first \
+                     administrator's claim identifier (VTI-ACL-059); use the DID printed by \
+                     `pnm bootstrap claim-did create`"
+                ));
+            }
+            if let Some(claim) = self.tee.bootstrap_claim_did.as_deref()
+                && claim != did
+            {
+                errors.push(format!(
+                    "tee.kms.admin_did ({did}) and tee.bootstrap_claim_did ({claim}) name \
+                     different claim identifiers; a node honours one claim only \
+                     (VTI-ACL-059) — set one of them"
+                ));
+            }
+        }
 
         if !errors.is_empty() {
             return Err(AppError::Config(format!(
@@ -2663,6 +2730,47 @@ mod validate_tests {
         cfg("[tee]\nbootstrap_claim_did = \"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK\"\n")
             .validate()
             .expect("an Ed25519 did:key is accepted");
+    }
+
+    /// VTI-ACL-059: `[tee.kms] admin_did` is a configured claim identifier —
+    /// an Ed25519 `did:key`, read as the claim DID when `bootstrap_claim_did`
+    /// is unset, and never a second, different one.
+    #[cfg(feature = "tee")]
+    #[test]
+    fn vti_acl_059_kms_admin_did_is_the_configured_claim_identifier() {
+        const DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        const OTHER: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        let kms = |admin: &str| {
+            format!(
+                "[tee.kms]\nregion = \"eu-west-1\"\nkey_arn = \"arn:aws:kms:eu-west-1:0:key/x\"\n\
+                 admin_did = \"{admin}\"\n"
+            )
+        };
+        let only_kms = cfg(&kms(DID));
+        only_kms.validate().expect("an Ed25519 did:key is accepted");
+        assert_eq!(only_kms.tee.configured_claim_did(), Some(DID));
+
+        let err = cfg(&kms("did:web:example.com"))
+            .validate()
+            .expect_err("a non-did:key admin_did is refused");
+        assert!(format!("{err:?}").contains("tee.kms.admin_did"), "{err:?}");
+
+        let both_same = cfg(&format!(
+            "[tee]\nbootstrap_claim_did = \"{DID}\"\n{}",
+            kms(DID)
+        ));
+        both_same
+            .validate()
+            .expect("the same DID twice is one identifier");
+        let both_differ = cfg(&format!(
+            "[tee]\nbootstrap_claim_did = \"{OTHER}\"\n{}",
+            kms(DID)
+        ));
+        let err = both_differ
+            .validate()
+            .expect_err("two identifiers are refused");
+        assert!(format!("{err:?}").contains("one claim only"), "{err:?}");
+        assert_eq!(both_differ.tee.configured_claim_did(), Some(OTHER));
     }
 
     #[test]
@@ -3038,6 +3146,22 @@ mod validate_tests {
         std::fs::write(&path, contents).expect("write config");
         let config = AppConfig::load(Some(path)).expect("load config");
         (config, dir)
+    }
+
+    /// `[crypto] posture = "pq"` is refused when the file is loaded while
+    /// `PQ_POSTURE_AVAILABLE` is off, naming `hybrid`.
+    #[test]
+    fn a_pq_posture_is_refused_at_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[crypto]\nposture = \"pq\"\n").expect("write config");
+        let loaded = AppConfig::load(Some(path));
+        if vti_common::config::PQ_POSTURE_AVAILABLE {
+            assert!(loaded.is_ok());
+        } else {
+            let err = loaded.expect_err("refused").to_string();
+            assert!(err.contains("posture = \"hybrid\""), "{err}");
+        }
     }
 
     /// The hardened / KMS boot writes the JWT signing key into memory only

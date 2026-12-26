@@ -15,9 +15,10 @@
 //!   and it names a cast this engine built (by its board leaf hash), and an inclusion proof is
 //!   checked against a head the community kept (VTI-VOT-053).
 //! - **Nothing pairs the member with the cast in the clear.** The documents signed as the member
-//!   are dropped once the ticket is held; what names a cast (its board leaf hash, its receipt) is
-//!   wrapped like the ticket. Once voting closes the ticket is discarded, and
-//!   [`RECEIPT_RETENTION`] later everything else ([`sweep`]; CONVENTIONS §5 item 3).
+//!   are dropped once the ticket is held; what names a cast (its board leaf hash, its receipt,
+//!   the evidence of a head that omits it) is wrapped like the ticket. Once voting closes the
+//!   ticket is discarded, and [`RECEIPT_RETENTION`] later everything else ([`sweep`];
+//!   CONVENTIONS §5 item 3).
 //!
 //! Records (`pcs_engine` keyspace, beside the vetter and applicant records):
 //!
@@ -25,12 +26,12 @@
 //! |---|---|
 //! | `voter:<digest(context, community, election)>` | [`VoterRecord`] — public |
 //! | `secret:voter:…` | the wrapped [`VoterState`]: blinding state, ticket |
-//! | `secret:voter-casts:…` | the wrapped [`VoterCasts`]: the casts' leaf hashes, receipts |
+//! | `secret:voter-casts:…` | the wrapped [`VoterCasts`]: the casts' leaf hashes, receipts, evidence of omissions |
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
 use vti_specs::voting::{ballot::cast::v0_1 as cast, election::register::v0_4 as register};
 use vti_voting::{
@@ -62,7 +63,15 @@ const HEAD_TYPE: &str = "https://trusttasks.org/spec/voting/board/head/0.1#respo
 
 /// How long after voting closes a voter's casts and receipts are kept, so the member can still
 /// check their cast against the board the result is counted from. Then the record goes.
-pub const RECEIPT_RETENTION: chrono::TimeDelta = chrono::TimeDelta::days(30);
+pub const RECEIPT_RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
+
+/// How many omissions are kept for one cast; past it the oldest goes. Each is evidence on its own,
+/// and a client that checks against head after head must not grow the record without end.
+pub(crate) const MAX_OMISSIONS_PER_CAST: usize = 8;
+
+/// The largest checkpoint and inclusion kept as evidence, in canonical bytes: far above a signed
+/// head and a 64-hash path, whatever suite signed it.
+const MAX_OMISSION_BYTES: usize = 64 * 1024;
 
 /// A voter engine's public record: one per (context, community, election).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,7 +84,8 @@ pub struct VoterRecord {
     pub manifest_digest: String,
     pub voting_key: String,
     pub ballot_box: String,
-    pub voting_closes: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub voting_closes: SystemTime,
     pub suite: String,
     /// The derivation path of this election's voter key, under the context's base.
     pub path: String,
@@ -92,7 +102,8 @@ pub struct VoterRecord {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub ticket_documents: std::collections::BTreeMap<String, Value>,
     pub ticket_held: bool,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 /// The wrapped state: as secret as the key. Discarded once voting closes.
@@ -129,6 +140,21 @@ struct VoterCasts {
     /// Receipts as received, kept whole: each carries a bearer token for a private board.
     #[serde(default)]
     receipts: Vec<Value>,
+    /// The evidence behind every `notIncluded` answer (`vta/pcs/voter/receipt/0.1`, VTI-VOT-053),
+    /// oldest first, at most [`MAX_OMISSIONS_PER_CAST`] a cast.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    omissions: Vec<Omission>,
+}
+
+/// A head the ballot box signed that does not show a cast it gave a receipt for.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Omission {
+    /// The cast's board leaf hash: what its receipts name as `entryHash`.
+    entry_hash: String,
+    /// The signed head, whole, exactly as received.
+    checkpoint: Value,
+    inclusion: Value,
 }
 
 /// Written by hand: a derived `Debug` would print the receipts' bearer tokens.
@@ -137,6 +163,7 @@ impl std::fmt::Debug for VoterCasts {
         f.debug_struct("VoterCasts")
             .field("leaves", &self.leaves.len())
             .field("receipts", &self.receipts.len())
+            .field("omissions", &self.omissions.len())
             .finish()
     }
 }
@@ -389,7 +416,7 @@ impl<'a> MembershipPresenter<'a> {
             auth,
             credential_id,
             member,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .map_err(|e| match e {
@@ -418,7 +445,7 @@ impl<'a> MembershipPresenter<'a> {
             community,
             nonce,
             purpose,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .map(|p| p.presentation)
@@ -435,14 +462,14 @@ impl<'a> MembershipPresenter<'a> {
 async fn ticket_document(
     signer: &dyn TicketSigner,
     community: &str,
-    voting_closes: DateTime<Utc>,
+    voting_closes: SystemTime,
     answer: &Value,
     version: TicketVersion,
     presenter: Option<&MembershipPresenter<'_>>,
 ) -> Result<Value> {
-    let now = Utc::now();
-    let expires = (now + chrono::Duration::hours(1)).min(voting_closes);
-    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = crate::clock::now();
+    let expires = (now + std::time::Duration::from_secs(3600)).min(voting_closes);
+    let stamp = |t: SystemTime| crate::clock::rfc3339_secs(t);
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let mut doc = json!({
         "id": id,
@@ -484,8 +511,8 @@ pub async fn sign_read(
     presenter: Option<&MembershipPresenter<'_>>,
 ) -> Result<Value> {
     let signer = PersonaTicketSigner::for_member(state, auth, member).await?;
-    let now = Utc::now();
-    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = crate::clock::now();
+    let stamp = |t: SystemTime| crate::clock::rfc3339_secs(t);
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let mut doc = json!({
         "id": id,
@@ -493,7 +520,7 @@ pub async fn sign_read(
         "issuer": member,
         "recipient": community,
         "issuedAt": stamp(now),
-        "expiresAt": stamp(now + chrono::Duration::hours(1)),
+        "expiresAt": stamp(now + std::time::Duration::from_secs(3600)),
         "payload": payload,
     });
     if let Some(p) = presenter {
@@ -605,9 +632,7 @@ pub async fn register(
         manifest_digest: digest_text.clone(),
         voting_key,
         ballot_box: manifest.ballot_box.as_str().to_string(),
-        voting_closes: chrono::DateTime::<chrono::Utc>::from(
-            manifest.voting_closes_at.system_time(),
-        ),
+        voting_closes: manifest.voting_closes_at.system_time(),
         suite: SUITE.to_string(),
         path,
         seed_id,
@@ -615,7 +640,7 @@ pub async fn register(
         request: request.clone(),
         ticket_held: false,
         ticket_documents: Default::default(),
-        created_at: Utc::now(),
+        created_at: crate::clock::now(),
     };
     store_secret_json(
         &super::pcs::PcsDeps::of(state),
@@ -728,7 +753,7 @@ pub async fn vote(
     published: &Value,
     manifest_value: &Value,
     ballot_value: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value> {
     let (params, voting_key) = voting_params(community, published)?;
     let manifest: register::Manifest = serde_json::from_value(manifest_value.clone())
@@ -755,8 +780,8 @@ pub async fn vote(
             "a sealed or tallied-encrypted election is cast with vta/pcs/vote-encrypted",
         ));
     }
-    if now < chrono::DateTime::<chrono::Utc>::from(manifest.voting_opens_at.system_time())
-        || now >= chrono::DateTime::<chrono::Utc>::from(manifest.voting_closes_at.system_time())
+    if now < manifest.voting_opens_at.system_time()
+        || now >= manifest.voting_closes_at.system_time()
     {
         return Err(PcsError::NotOpen);
     }
@@ -822,7 +847,7 @@ pub async fn vote_encrypted(
     manifest_value: &Value,
     ceremony: &Value,
     ballot_value: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value> {
     let (params, voting_key) = voting_params(community, published)?;
     let manifest: register::Manifest = serde_json::from_value(manifest_value.clone())
@@ -856,8 +881,8 @@ pub async fn vote_encrypted(
         return Err(PcsError::ManifestMismatch);
     }
     rules::check_ballot(&manifest, &digest, &ballot).map_err(rule)?;
-    if now < chrono::DateTime::<chrono::Utc>::from(manifest.voting_opens_at.system_time())
-        || now >= chrono::DateTime::<chrono::Utc>::from(manifest.voting_closes_at.system_time())
+    if now < manifest.voting_opens_at.system_time()
+        || now >= manifest.voting_closes_at.system_time()
     {
         return Err(PcsError::NotOpen);
     }
@@ -896,7 +921,7 @@ pub async fn vote_encrypted(
         th,
         election.trustee_context(),
         &proven,
-        now >= chrono::DateTime::<chrono::Utc>::from(manifest.voting_opens_at.system_time()),
+        now >= manifest.voting_opens_at.system_time(),
     )
     .map_err(PcsError::ElectionKeyInvalid)?;
     let ek = c
@@ -927,7 +952,7 @@ async fn sign_as_one_time_key(
     rec: &VoterRecord,
     type_uri: &str,
     cast: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value> {
     let mut seed = Zeroizing::new([0u8; 32]);
     vti_voting::rand::RngCore::fill_bytes(&mut vti_voting::rand::rngs::OsRng, &mut *seed);
@@ -948,8 +973,8 @@ async fn sign_as_one_time_key(
         "type": type_uri,
         "issuer": did,
         "recipient": rec.ballot_box,
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "expiresAt": rec.voting_closes.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::clock::rfc3339_secs(now),
+        "expiresAt": crate::clock::rfc3339_secs(rec.voting_closes),
         "payload": { "community": rec.community, "electionId": rec.election_id, "cast": cast },
     });
     let mut typed: TrustTask<Value> =
@@ -972,8 +997,52 @@ async fn proven_issuer(state: &AppState, doc: &Value) -> std::result::Result<Str
     Ok(signer)
 }
 
+/// Keep the head and proof that made a `notIncluded` answer, with the receipts of the cast they
+/// omit (`vta/pcs/voter/receipt/0.1`: evidence against the ballot box, VTI-VOT-053). The same
+/// evidence is kept once, and no more than [`MAX_OMISSIONS_PER_CAST`] for one cast.
+async fn keep_omission(
+    state: &AppState,
+    key: &str,
+    seed_id: u32,
+    omission: Omission,
+) -> Result<()> {
+    let size = serde_json_canonicalizer::to_vec(&json!([omission.checkpoint, omission.inclusion]))
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .len();
+    if size > MAX_OMISSION_BYTES {
+        return Err(PcsError::EvidenceInvalid(
+            "the checkpoint is larger than any board head".into(),
+        ));
+    }
+    let _guard = write_lock().await;
+    let mut casts = load_casts(state, key, seed_id).await?;
+    if !casts.leaves.contains(&omission.entry_hash) {
+        // Swept since the receipt was kept: write nothing back.
+        return Err(PcsError::NotFound);
+    }
+    if casts.omissions.contains(&omission) {
+        return Ok(());
+    }
+    let of_cast = |o: &Omission| o.entry_hash == omission.entry_hash;
+    while casts.omissions.iter().filter(|o| of_cast(o)).count() >= MAX_OMISSIONS_PER_CAST {
+        let Some(oldest) = casts.omissions.iter().position(of_cast) else {
+            break;
+        };
+        casts.omissions.remove(oldest);
+    }
+    casts.omissions.push(omission);
+    store_secret_json(
+        &super::pcs::PcsDeps::of(state),
+        &casts_key(key),
+        VOTER_CASTS_TYPE,
+        seed_id,
+        &casts,
+    )
+    .await
+}
+
 /// `vta/pcs/voter/receipt`: keep a receipt, and say whether a head the community kept includes
-/// it.
+/// it — keeping the head and proof as well when they do not.
 #[allow(clippy::too_many_arguments)]
 pub async fn receipt(
     state: &AppState,
@@ -985,7 +1054,11 @@ pub async fn receipt(
     inclusion: Option<&Value>,
 ) -> Result<Value> {
     let key = voter_key(context_id, community, election_id);
-    let rec = record(state, &key).await?.ok_or(PcsError::NotFound)?;
+    // Item 3: an election a ticket was accepted for, though the ticket itself goes at close.
+    let rec = record(state, &key)
+        .await?
+        .filter(|r| r.ticket_held)
+        .ok_or(PcsError::NotFound)?;
 
     // The receipt: the ballot box's signed answer to a cast this engine built.
     if !matches!(
@@ -1056,10 +1129,18 @@ pub async fn receipt(
     if head["electionId"].as_str() != Some(election_id) {
         return Err(evidence("the checkpoint is for another election"));
     }
-    let tree_size = head["treeSize"].as_u64().unwrap_or_default();
+    let tree_size = head["treeSize"]
+        .as_u64()
+        .ok_or_else(|| evidence("the head's tree size cannot be read"))?;
+    let omission = || Omission {
+        entry_hash: entry_hash.clone(),
+        checkpoint: checkpoint.clone(),
+        inclusion: inclusion.clone(),
+    };
     // Consumer item 7.2 before 7.3: a head too small to hold the cast omits it, whatever path
     // came with it — the ballot box answers no inclusion read for a leaf past the head.
     if leaf_index >= tree_size {
+        keep_omission(state, &key, rec.seed_id, omission()).await?;
         return Ok(json!({
             "electionId": election_id,
             "status": "notIncluded",
@@ -1084,13 +1165,45 @@ pub async fn receipt(
         })
         .unwrap_or(Some(Vec::new()))
         .ok_or_else(|| evidence("the audit path cannot be read"))?;
-    let included =
-        board::verify_inclusion(leaf_index as usize, tree_size as usize, &leaf, &path, &root);
+    let (index, size) = usize::try_from(leaf_index)
+        .ok()
+        .zip(usize::try_from(tree_size).ok())
+        .ok_or_else(|| evidence("the head is larger than any board"))?;
+    // Item 7.3: a path of another length proves nothing about this leaf, so it cannot say the
+    // ballot box omitted it.
+    if board::inclusion_path_len(index, size) != Some(path.len()) {
+        return Err(evidence(
+            "the audit path has the wrong length for this leaf and head",
+        ));
+    }
+    let included = board::verify_inclusion(index, size, &leaf, &path, &root);
+    if !included {
+        keep_omission(state, &key, rec.seed_id, omission()).await?;
+    }
     Ok(json!({
         "electionId": election_id,
         "status": if included { "included" } else { "notIncluded" },
         "leafIndex": leaf_index,
     }))
+}
+
+/// The omissions kept for an election: `(entryHash, checkpoint, inclusion)`, oldest first.
+#[cfg(test)]
+pub(crate) async fn kept_omissions(
+    state: &AppState,
+    context_id: &str,
+    community: &str,
+    election_id: &str,
+) -> Vec<(String, Value, Value)> {
+    let key = voter_key(context_id, community, election_id);
+    let rec = record(state, &key).await.unwrap().unwrap();
+    load_casts(state, &key, rec.seed_id)
+        .await
+        .unwrap()
+        .omissions
+        .into_iter()
+        .map(|o| (o.entry_hash, o.checkpoint, o.inclusion))
+        .collect()
 }
 
 /// `vta/pcs/voter/receipts/list`: the ballot box recorded at registration and every receipt kept
@@ -1120,7 +1233,7 @@ pub async fn receipts(
 ///
 /// Deleting needs no seed, so the storage thread runs this. Nothing is audited: a row naming the
 /// election would be the pairing VTI-VOT-100 forbids.
-pub async fn sweep(ks: &vti_common::store::KeyspaceHandle, now: DateTime<Utc>) -> Result<usize> {
+pub async fn sweep(ks: &vti_common::store::KeyspaceHandle, now: SystemTime) -> Result<usize> {
     let _guard = write_lock().await;
     let mut removed = 0;
     for (key, value) in ks.prefix_iter_raw("voter:").await? {

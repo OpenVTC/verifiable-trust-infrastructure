@@ -23,6 +23,8 @@ const UPGRADE_1_3: &str = "https://trusttasks.org/spec/vta/dids/upgrade/1.3";
 const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
 const ADD: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.3";
 const LIST: &str = "https://trusttasks.org/spec/vta/dids/keys/list/1.1";
+const DIDS_GET: &str = "https://trusttasks.org/spec/vta/dids/get/0.2";
+const DIDS_LIST: &str = "https://trusttasks.org/spec/vta/dids/list/0.1";
 const CONTEXT: &str = "vtc-example";
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
 
@@ -58,7 +60,7 @@ fn doc_with(caller: &str, type_uri: &str, payload: Value) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller,
         "recipient": "did:web:vta.example",
         "payload": payload,
@@ -94,7 +96,11 @@ fn answer_doc(sk: &SigningKey, payload: Value) -> TrustTask<Value> {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
     doc
 }
 
@@ -340,6 +346,37 @@ impl H {
         body(&out)["payload"].clone()
     }
 
+    /// The `level` `vta/dids/get/0.2` and `vta/dids/list/0.1` report for
+    /// `did`, which must agree.
+    async fn summary_level(&self, caller: &Caller, did: &str) -> Value {
+        let get = body(
+            &super::super::dids::handle_get(
+                &self.state,
+                &caller.auth,
+                doc_with(&caller.auth.did, DIDS_GET, json!({ "did": did })),
+            )
+            .await,
+        );
+        let level = get["payload"]["did"]["level"].clone();
+        assert!(level.is_u64(), "{get:#}");
+        let list = body(
+            &super::super::dids::handle_list(
+                &self.state,
+                &caller.auth,
+                doc_with(&caller.auth.did, DIDS_LIST, json!({ "contextId": CONTEXT })),
+            )
+            .await,
+        );
+        let listed = list["payload"]["dids"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{list:#}"))
+            .iter()
+            .find(|s| s["did"] == did)
+            .unwrap_or_else(|| panic!("{did} not listed: {list:#}"));
+        assert_eq!(listed["level"], level, "get and list disagree");
+        level
+    }
+
     async fn audit_text(&self) -> String {
         self.state
             .audit_ks
@@ -379,6 +416,7 @@ async fn raises_to_level_2(pre_rotation: u32) {
     let did = h.level_one(pre_rotation).await;
     let before = h.document(&did).await;
     assert!(vta_key_roles::is_single_key_identity(&before), "{before:#}");
+    assert_eq!(h.summary_level(&sa, &did).await, 1);
 
     let payload = json!({ "did": did, "toLevel": 2, "previousKeys": "retire" });
     let mut dry = payload.clone();
@@ -440,6 +478,10 @@ async fn raises_to_level_2(pre_rotation: u32) {
     }
     let listing = h.list(&sa, &did).await;
     assert_eq!(listing["assuranceLevel"], 2, "{listing:#}");
+    // The identity's summary reports the level its published document now
+    // declares (VTI-KEY-194, VTI-KEY-197), as `keys/list` does — never the
+    // level it was created at.
+    assert_eq!(h.summary_level(&sa, &did).await, 2);
 
     // The change authority is a bound level-2 key now: the next change signs.
     h.add(
@@ -462,6 +504,79 @@ async fn a_single_key_identity_is_raised_to_level_2_vti_key_147() {
 #[tokio::test]
 async fn a_raise_without_pre_rotation_switches_it_on() {
     raises_to_level_2(0).await;
+}
+
+/// `pnm did-mgmt dids upgrade`'s inline step-up, end to end at 1.3: the dry
+/// run pnm shows, the apply's hold as `NextStep` reads it, a `boundTo` the
+/// client recomputes from the previewed plan
+/// (`vta_key_roles::plan::step_up_binding`), and an approve-response built as
+/// `VtaClient::approve_step_up` builds it — `{subject, challenge, decision}`,
+/// signed by the SDK's signer (`assertionMethod` for the type) — is recorded,
+/// after which the same apply lands.
+#[tokio::test]
+async fn an_inline_approval_signed_as_the_sdk_signs_it_applies_the_raise() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one(1).await;
+    let payload = json!({ "did": did, "toLevel": 2, "previousKeys": "keep" });
+
+    let mut dry = payload.clone();
+    dry["dryRun"] = json!(true);
+    let b = h.call(&sa, UPGRADE_1_3, dry).await;
+    let preview_id = b["payload"]["preview"]["previewId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a preview: {b}"))
+        .to_string();
+
+    let mut apply = payload;
+    apply["previewId"] = json!(preview_id);
+    let held = h.call(&sa, UPGRADE_1_3, apply.clone()).await;
+    let step = vta_sdk::next_step::NextStep::from_document(&held, UPGRADE_1_3)
+        .unwrap_or_else(|| panic!("a next step: {held}"));
+    assert!(step.holds_for_approval_of(UPGRADE_1_3), "{held}");
+    let ask = step.approve_request.expect("the approve-request hint");
+    assert_eq!(ask["subject"], sa.auth.did.as_str());
+    assert!(
+        ask["accepts"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "didSigned")),
+        "{ask}"
+    );
+    let challenge = ask["challenge"].as_str().unwrap();
+    assert_eq!(
+        ask["boundTo"].as_str(),
+        Some(
+            vta_key_roles::plan::step_up_binding(UPGRADE_1_3, &preview_id, challenge)
+                .unwrap()
+                .as_str()
+        ),
+        "the client's binding check agrees with the VTA's"
+    );
+
+    // The caller's key, as a did:key private multibase (`ed25519-priv`).
+    let mut seed = vec![0x80, 0x26];
+    seed.extend_from_slice(&sa.sk.to_bytes());
+    let signed = vta_sdk::trust_task_sign::build_signed(
+        APPROVE_RESPONSE,
+        json!({ "subject": ask["subject"], "challenge": challenge, "decision": "approved" }),
+        &sa.auth.did,
+        &multibase::encode(Base::Base58Btc, &seed),
+        "did:web:vta.example",
+    )
+    .await
+    .unwrap();
+    let doc: TrustTask<Value> = serde_json::from_str(&signed).unwrap();
+    let out = super::super::step_up::handle_approve_response(&h.state, &sa.auth, doc).await;
+    assert_eq!(
+        body(&out)["payload"]["status"],
+        "recorded",
+        "{}",
+        body(&out)
+    );
+
+    let b = h.call(&sa, UPGRADE_1_3, apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    assert_eq!(b["payload"]["assuranceLevel"], 2, "{b}");
 }
 
 /// `keep`: the single key stays in `authentication`, listed under
@@ -538,6 +653,76 @@ async fn keep_binds_the_single_key_as_the_operational_key() {
     assert!(key["custody"]["keyId"].is_string(), "{listing:#}");
 }
 
+/// A `keep` raise at `vta/dids/upgrade/1.3` (the live case): the summary
+/// reports level 2 from the published document, with the role keys as its
+/// signing and key agreement keys; and the level-1 webvh tasks, which read the
+/// same document, refuse it (CONVENTIONS §3.1) — no gate reads a level kept
+/// beside the record, so none can treat the raised identity as level 1.
+#[tokio::test]
+async fn a_raised_identity_reports_level_2_and_leaves_the_level_one_line() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one(1).await;
+    assert_eq!(h.summary_level(&sa, &did).await, 1);
+    let tasks = [
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+    ];
+    let level_one_task = |uri: &'static str| {
+        let did = did.clone();
+        let h = &h;
+        async move {
+            let doc = doc_with(&sa_did(), uri, json!({ "did": did }));
+            let out = if uri == vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0 {
+                crate::trust_tasks::webvh::handle_dids_rotate_keys(
+                    &h.state,
+                    &Caller::super_admin().auth,
+                    doc,
+                )
+                .await
+            } else {
+                crate::trust_tasks::webvh::handle_dids_update(
+                    &h.state,
+                    &Caller::super_admin().auth,
+                    doc,
+                )
+                .await
+            };
+            code(&body(&out))
+        }
+    };
+    for uri in tasks {
+        assert_ne!(level_one_task(uri).await, "unsupportedVersion", "{uri}");
+    }
+
+    let mut payload = json!({ "did": did, "toLevel": 2, "previousKeys": "keep" });
+    let preview = h.call(&sa, UPGRADE_1_3, payload.clone()).await;
+    payload["previewId"] = preview["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = h.call(&sa, UPGRADE_1_3, payload.clone()).await;
+    h.approve(&sa, &held).await;
+    let applied = h.call(&sa, UPGRADE_1_3, payload).await;
+    assert_eq!(applied["payload"]["outcome"], "applied", "{applied}");
+
+    assert_eq!(h.summary_level(&sa, &did).await, 2);
+    let get = crate::operations::dids::get(
+        crate::operations::dids::DidStores::from_state(&h.state),
+        &sa.auth,
+        &did,
+    )
+    .await
+    .unwrap()
+    .expect("held");
+    assert_eq!(get.level, Ok(2));
+    assert!(get.signing_key_id.is_some(), "{get:?}");
+    for uri in tasks {
+        assert_eq!(level_one_task(uri).await, "unsupportedVersion", "{uri}");
+    }
+}
+
+fn sa_did() -> String {
+    Caller::super_admin().auth.did
+}
+
 /// `revoke`: the replaced keys stay in `verificationMethod` with `revoked`
 /// set to `compromisedSince` (CONVENTIONS §9.1); a compromise time after the
 /// request is `compromiseTimeInFuture` (VTI-KEY-121).
@@ -547,8 +732,7 @@ async fn revoke_marks_the_replaced_keys_revoked() {
     let sa = Caller::super_admin();
     let did = h.level_one(1).await;
 
-    let future = (chrono::Utc::now() + chrono::Duration::days(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let future = crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(1));
     let b = h
         .call(
             &sa,
@@ -733,7 +917,7 @@ async fn an_ineligible_method_is_method_not_eligible() {
     let sa = Caller::super_admin();
     let mb = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
     let did = format!("did:key:{mb}");
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let record = vta_sdk::keys::KeyRecord {
         owner: None,
         owner_handle: None,
@@ -748,8 +932,8 @@ async fn an_ineligible_method_is_method_not_eligible() {
         exportable: None,
         origin: vta_sdk::keys::KeyOrigin::Derived,
         purpose: None,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     h.state
         .keys_ks
@@ -1010,11 +1194,11 @@ async fn the_raise_signs_once_through_the_chokepoint() {
 async fn claimed_upgrade_plan(h: &H, did: &str) -> String {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
-    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
     let head = read_head(&h.state.webvh_ks, did).await.unwrap().unwrap();
     let caller = Caller::super_admin().auth.did;
     let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     let plan = plans
         .preview(
             PlanDraft {
@@ -1078,7 +1262,7 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
     use vta_sdk::keys::{KeyRecord, KeyStatus};
-    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 
     let h = H::new().await;
     let did = h.level_one(1).await;
@@ -1098,7 +1282,7 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     // An approved compromise raise, claimed, admitted, marked — and stopped.
     let caller = Caller::super_admin().auth.did;
     let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     let plan = plans
         .preview(
             PlanDraft {
@@ -1163,7 +1347,7 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     let config = h.state.config.read().await.clone();
     let resolver = h.state.did_resolver.as_ref().unwrap();
     let deps = AppendDeps::from_app_state(&h.state, &config, resolver);
-    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let later = || affinidi_time::unix_seconds(crate::clock::now()) + 86_400;
     let r = reconcile_one(&deps, &preview_id, &later).await.unwrap();
     assert!(matches!(r, Some(Reconciled::SetAside)), "{r:?}");
     let swept = crate::operations::dids::plans::sweep(
@@ -2108,6 +2292,223 @@ async fn an_ml_kem_1024_previous_key_is_raised_at_1_3_only() {
     );
 }
 
+/// A v2 template `name` — an Ed25519 signing key and an X25519
+/// key-agreement key, with an ML-KEM-1024 one under the slot `pq-ka` when
+/// `ml_kem` — whose DIDComm service accepts `didcomm/v2;env=pq-hybrid`, as
+/// the mediator's DID did before its raise (2026-12-20).
+async fn store_pq_hybrid_template(h: &H, name: &str, ml_kem: bool) {
+    let mut keys = json!({
+        "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+        "ka": { "purpose": "keyAgreement", "algorithms": ["x25519"] },
+    });
+    let mut methods = vec![
+        json!({ "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+                "publicKeyMultibase": "{SIGNING_KEY_MB}" }),
+        json!({ "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+                "publicKeyMultibase": "{KA_KEY_MB}" }),
+    ];
+    let mut key_agreement = vec![json!("{DID}#key-1")];
+    if ml_kem {
+        keys["pq-ka"] = json!({ "purpose": "keyAgreement", "algorithms": ["mlkem1024"] });
+        methods.push(json!({ "id": "{DID}#mlkem1024-0", "type": "Multikey",
+                             "controller": "{DID}", "publicKeyMultibase": "{PQ_KA_KEY_MB}" }));
+        key_agreement.push(json!("{DID}#mlkem1024-0"));
+    }
+    let template: vta_sdk::did_templates::DidTemplate = serde_json::from_value(json!({
+        "schemaVersion": 2,
+        "name": name,
+        "kind": "integration",
+        "keys": keys,
+        "document": {
+            "id": "{DID}",
+            "verificationMethod": methods,
+            "authentication": ["{DID}#key-0"],
+            "assertionMethod": ["{DID}#key-0"],
+            "keyAgreement": key_agreement,
+            "service": [{
+                "id": "{DID}#didcomm",
+                "type": "DIDCommMessaging",
+                "serviceEndpoint": [{
+                    "uri": "https://mediator.example",
+                    "accept": ["didcomm/v2", vta_sdk::did_templates::PQ_HYBRID_ACCEPT],
+                }],
+            }],
+        },
+    }))
+    .unwrap();
+    vta_support::did_templates::store_global_template(
+        &h.state.did_templates_ks,
+        &vta_sdk::did_templates::DidTemplateRecord {
+            template,
+            scope: vta_sdk::did_templates::Scope::Global,
+            created_at: 0,
+            updated_at: 0,
+            created_by: "test".into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+const MLKEM1024: vta_sdk::specs::vta::dids::create::v1_5::KeyType =
+    vta_sdk::specs::vta::dids::create::v1_5::KeyType::Mlkem1024;
+
+/// Whether `doc` lists `didcomm/v2;env=pq-hybrid` in any service's `accept`.
+fn advertises_pq_hybrid(doc: &Value) -> bool {
+    doc.to_string()
+        .contains(vta_sdk::did_templates::PQ_HYBRID_ACCEPT)
+}
+
+/// The `publicKeyMultibase` of every live ML-KEM-1024 `messaging` key of `doc`
+/// that `keyAgreement` lists.
+fn ml_kem_messaging_keys(doc: &Value) -> Vec<String> {
+    let messaging = role_ids(doc, "messaging");
+    let key_agreement: Vec<&str> = doc["keyAgreement"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    doc["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|vm| vm.get("revoked").is_none())
+        .filter(|vm| {
+            vm["id"]
+                .as_str()
+                .is_some_and(|id| messaging.contains(&id) && key_agreement.contains(&id))
+        })
+        .filter_map(|vm| vm["publicKeyMultibase"].as_str())
+        .filter(|pk| vta_key_roles::key_type_of_multikey(pk) == Some(MLKEM1024))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Preview `payload` at 1.3, check the previewed document, then hold, approve
+/// and apply it; the preview's document and the applied response.
+async fn raise_1_3(h: &H, payload: Value) -> (Value, Value) {
+    let sa = Caller::super_admin();
+    let b = h.call(&sa, UPGRADE_1_3, payload.clone()).await;
+    let preview = b["payload"]["expects"][0]["hint"]["preview"].clone();
+    assert!(preview["document"].is_object(), "{b}");
+    let mut apply = payload;
+    apply["previewId"] = preview["previewId"].clone();
+    let held = h.call(&sa, UPGRADE_1_3, apply.clone()).await;
+    h.approve(&sa, &held).await;
+    let b = h.call(&sa, UPGRADE_1_3, apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    (preview["document"].clone(), b["payload"].clone())
+}
+
+/// The staging mediator's raise (2026-12-20), under each `previousKeys`: a
+/// level-1 identity with an ML-KEM-1024 key-agreement key and a DIDComm
+/// service accepting `didcomm/v2;env=pq-hybrid` keeps a usable ML-KEM-1024
+/// `messaging` key at level 2, so the advertisement it keeps is served
+/// (CONVENTIONS §14 item 8; design note did-key-change-lifecycle). Under
+/// `retire` and `keep` the key the holder already has is carried across; under
+/// `revoke` it is revoked with the rest and a fresh one is minted and handed to
+/// the holder with the other new role keys.
+#[tokio::test]
+async fn a_raise_keeps_the_ml_kem_1024_key_its_pq_hybrid_advertisement_needs() {
+    for previous in ["retire", "keep", "revoke"] {
+        let h = H::new().await;
+        store_pq_hybrid_template(&h, "pq-hybrid", true).await;
+        let did = h.level_one_from(1, Some("pq-hybrid")).await;
+        let before = h.document(&did).await;
+        assert!(
+            vta_key_roles::posture::reaches_pq_hybrid(&before),
+            "{before:#}"
+        );
+        let old: Vec<String> = before["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|vm| vm["publicKeyMultibase"].as_str())
+            .filter(|pk| vta_key_roles::key_type_of_multikey(pk) == Some(MLKEM1024))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(old.len(), 1, "{before:#}");
+
+        let mut payload = json!({ "did": did, "toLevel": 2, "previousKeys": previous });
+        if previous == "revoke" {
+            payload["compromisedSince"] = json!("2026-01-01T00:00:00Z");
+        }
+        let (previewed, applied) = raise_1_3(&h, payload).await;
+        let after = h.document(&did).await;
+        for doc in [&previewed, &after] {
+            assert!(advertises_pq_hybrid(doc), "{previous}: {doc:#}");
+            assert!(
+                vta_key_roles::posture::reaches_pq_hybrid(doc),
+                "{previous}: pq-hybrid advertised with no ML-KEM-1024 key: {doc:#}"
+            );
+        }
+        let now = ml_kem_messaging_keys(&after);
+        assert_eq!(now.len(), 1, "{previous}: {after:#}");
+        if previous == "revoke" {
+            assert_ne!(now, old, "a compromise raise mints a fresh key");
+            assert!(
+                after["verificationMethod"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|vm| vm["publicKeyMultibase"] == old[0].as_str()
+                        && vm.get("revoked").is_some()),
+                "the old ML-KEM-1024 key is listed revoked: {after:#}"
+            );
+        } else {
+            assert_eq!(now, old, "{previous}: the held key is carried across");
+        }
+        // The key reaches the holder as every new role key does: named in the
+        // applied response's keys, in `messaging`, backed by an active record.
+        let named = applied["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["publicKeyMultibase"] == now[0].as_str())
+            .unwrap_or_else(|| panic!("{previous}: not in the response: {applied:#}"))
+            .clone();
+        assert_eq!(named["role"], "messaging", "{named}");
+        let record = crate::operations::keys::find_key_by_public_multibase_in_context(
+            &h.state.keys_ks,
+            &now[0],
+            CONTEXT,
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("{previous}: no record of the ML-KEM-1024 key"));
+        assert_eq!(
+            record.status,
+            vta_sdk::keys::KeyStatus::Active,
+            "{previous}"
+        );
+    }
+}
+
+/// A level-1 document already advertising `didcomm/v2;env=pq-hybrid` with no
+/// ML-KEM-1024 key behind it is raised without the advertisement: no raise
+/// publishes a profile its keys cannot serve (CONVENTIONS §14 item 8).
+#[tokio::test]
+async fn a_raise_drops_a_pq_hybrid_advertisement_with_no_ml_kem_key() {
+    let h = H::new().await;
+    store_pq_hybrid_template(&h, "pq-hybrid-no-kem", false).await;
+    let did = h.level_one_from(1, Some("pq-hybrid-no-kem")).await;
+    let before = h.document(&did).await;
+    assert!(advertises_pq_hybrid(&before), "{before:#}");
+
+    let (previewed, _) = raise_1_3(
+        &h,
+        json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+    )
+    .await;
+    let after = h.document(&did).await;
+    for doc in [&previewed, &after] {
+        assert!(!advertises_pq_hybrid(doc), "{doc:#}");
+        assert!(
+            doc.to_string().contains("\"didcomm/v2\""),
+            "plain DIDComm stays: {doc:#}"
+        );
+    }
+}
+
 /// A v2 template `pq-ka`: an Ed25519 signing key, an X25519 key-agreement key
 /// and an ML-KEM-1024 one under the slot `pq-ka` (`{PQ_KA_KEY_MB}`).
 async fn store_pq_ka_template(h: &H) {
@@ -2463,7 +2864,8 @@ mod own_identity {
 
         // Switched in process: replies are signed by the new operational key.
         assert!(!own::own_raise_in_flight(&did));
-        assert!(!crate::operations::own_key_switch::any_switch_owed());
+        // This identity's, not any: other tests in the process owe switches.
+        assert!(!crate::operations::own_key_switch::switch_owed(&did));
         let new_auth = auth_id(&did, &doc);
         assert_eq!(reply_signer(&h).await, new_auth);
         assert_eq!(
@@ -2502,6 +2904,673 @@ mod own_identity {
         let b = body(&out);
         let proofs = proof_sets(&b);
         assert_eq!(proofs, vec![2], "{b}");
+    }
+
+    /// A `did-self-issued` vault entry acting as `did`, naming `key`.
+    fn self_issued_entry(did: &str, key: &str) -> vti_common::vault::StoredVaultEntry {
+        use vti_common::vault::{
+            SecretKind, SiteTarget, StoredVaultEntry, VaultEntry, VaultSecret, VaultStatus,
+        };
+        let stamp = "2026-01-01T00:00:00Z".to_string();
+        StoredVaultEntry {
+            entry: VaultEntry {
+                id: "own-identity-entry".into(),
+                context_id: CONTEXT.into(),
+                targets: vec![SiteTarget::WebOrigin {
+                    origin: "https://rp.example".into(),
+                }],
+                label: "vta".into(),
+                secret_kind: SecretKind::DidSelfIssued,
+                tags: Vec::new(),
+                notes: None,
+                favicon: None,
+                selectors: Vec::new(),
+                custom_field_names: Vec::new(),
+                attachments: Vec::new(),
+                expires_at: None,
+                breached_at: None,
+                password_changed_at: None,
+                created_at: stamp.clone(),
+                created_by: None,
+                updated_at: stamp,
+                updated_by: None,
+                last_used_at: None,
+                version: 1,
+                principal_did: Some(did.into()),
+                status: VaultStatus::Active,
+                archived_at: None,
+                deleted_at: None,
+                grace_until: None,
+            },
+            secret: VaultSecret::DidSelfIssued {
+                did: did.into(),
+                signing_key_id: key.into(),
+                secure_notes: None,
+            },
+        }
+    }
+
+    /// `vault/sign-trust-task`'s signature as `entry` of a document of
+    /// `type_uri`.
+    async fn vault_signs_type(
+        h: &H,
+        entry: &vti_common::vault::StoredVaultEntry,
+        did: &str,
+        type_uri: &str,
+    ) -> Result<
+        crate::operations::vault::sign_trust_task::SignedEnvelope,
+        crate::operations::vault::sign_trust_task::SignTrustTaskError,
+    > {
+        let envelope = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": type_uri,
+            "issuer": did,
+            "recipient": "did:web:rp.example",
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
+            "payload": {},
+        });
+        crate::operations::vault::sign_trust_task::sign_envelope(
+            &h.state.keys_ks,
+            &h.state.imported_ks,
+            &h.state.contexts_ks,
+            &h.state.audit_sink,
+            &h.state.key_engine,
+            crate::operations::persona::PersonaStores::from_state(&h.state),
+            &entry.entry.context_id,
+            &entry.secret,
+            &envelope,
+        )
+        .await
+    }
+
+    const AUTHENTICATE: &str = "https://trusttasks.org/spec/auth/authenticate/0.3";
+    const OOB_GRANT: &str = "https://trusttasks.org/spec/auth/oob/grant/0.4";
+
+    /// The proof's verification method and purpose of a signed envelope.
+    fn proof_of(
+        r: Result<
+            crate::operations::vault::sign_trust_task::SignedEnvelope,
+            crate::operations::vault::sign_trust_task::SignTrustTaskError,
+        >,
+    ) -> Result<(String, String), String> {
+        use crate::operations::vault::sign_trust_task::SignTrustTaskError as E;
+        let signed = r.map_err(|e| match e {
+            E::App(e) => format!("app: {e:?}"),
+            E::AssertionMethodNeedsAttestationKey { .. } => "attestation key".to_string(),
+            _ => "refused".to_string(),
+        })?;
+        let proof = &signed.signed["proof"];
+        Ok((
+            proof["verificationMethod"].as_str().unwrap().to_string(),
+            proof["proofPurpose"].as_str().unwrap().to_string(),
+        ))
+    }
+
+    /// `vault/sign-trust-task`'s signature as `entry` of an operational
+    /// document: the proof's verification method and purpose.
+    async fn vault_signs(
+        h: &H,
+        entry: &vti_common::vault::StoredVaultEntry,
+        did: &str,
+    ) -> Result<(String, String), String> {
+        proof_of(vault_signs_type(h, entry, did, AUTHENTICATE).await)
+    }
+
+    /// How many audit rows name `action` with `outcome`.
+    async fn rows(h: &H, action: &str, outcome: &str) -> usize {
+        h.state
+            .audit_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<Value>(v).ok())
+            .filter(|r| {
+                let d = &r["event"]["data"];
+                d["action"] == action && d["outcome"] == outcome
+            })
+            .count()
+    }
+
+    /// `vault/proxy-login`'s SIOP id_token as `entry`: its header's `kid`.
+    async fn vault_logs_in(
+        h: &H,
+        entry: &vti_common::vault::StoredVaultEntry,
+        did: &str,
+    ) -> Result<String, crate::error::AppError> {
+        let vti_common::vault::VaultSecret::DidSelfIssued { signing_key_id, .. } = &entry.secret
+        else {
+            unreachable!()
+        };
+        let token = crate::operations::vault::entry_siop_id_token(
+            crate::operations::persona::PersonaStores::from_state(&h.state),
+            &h.state.imported_ks,
+            &h.state.contexts_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            Some("did:key:z6MkCaller"),
+            &entry.entry.context_id,
+            did,
+            signing_key_id,
+            "https://rp.example",
+            Some("n-1"),
+            60,
+        )
+        .await?;
+        use base64::Engine as _;
+        let header = token.split('.').next().unwrap();
+        let header: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(header)
+                .unwrap(),
+        )
+        .unwrap();
+        Ok(header["kid"].as_str().unwrap().to_string())
+    }
+
+    /// VTI-KEY-125 / VTI-KEY-147 / VTI-KEY-081 / VTI-KEY-082: a vault entry
+    /// acting as this VTA's own identity, written while it was at level 1 and
+    /// naming `#key-0`, signs after the raise with the identity's new
+    /// `operational` key — `vault/sign-trust-task`'s envelope proof and
+    /// `vault/proxy-login`'s SIOP id_token alike — while `#key-0`, named
+    /// directly, is still refused.
+    #[tokio::test]
+    async fn a_vault_entry_follows_the_raise_of_the_identity_it_acts_as() {
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let old = format!("{did}#key-0");
+        let entry = self_issued_entry(&did, &old);
+        assert_eq!(
+            vault_signs(&h, &entry, &did).await.unwrap(),
+            (old.clone(), "authentication".to_string())
+        );
+        assert_eq!(vault_logs_in(&h, &entry, &did).await.unwrap(), old);
+
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        let operational = h
+            .state
+            .own_keys
+            .snapshot()
+            .signing
+            .clone()
+            .expect("the operational key");
+        assert_ne!(operational, old);
+        let doc = h.document(&did).await;
+        assert!(
+            role_ids(&doc, "operational")
+                .iter()
+                .any(|id| *id == operational || format!("{did}{id}") == operational),
+            "{operational} is not an operational key: {doc}"
+        );
+
+        assert_eq!(
+            vault_signs(&h, &entry, &did).await.unwrap(),
+            (operational.clone(), "authentication".to_string())
+        );
+        assert_eq!(vault_logs_in(&h, &entry, &did).await.unwrap(), operational);
+
+        // The retired key itself is still used for nothing.
+        let Err(err) = crate::operations::vault::load_entry_signer(
+            &h.state.keys_ks,
+            &h.state.imported_ks,
+            &h.state.contexts_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            &old,
+            CONTEXT,
+            crate::operations::vault::EntrySigningPurpose::SignTrustTask,
+        )
+        .await
+        else {
+            panic!("the retired key must be refused");
+        };
+        assert!(
+            matches!(&err, crate::error::AppError::Forbidden(m) if m.contains("retired or revoked")),
+            "{err:?}"
+        );
+    }
+
+    /// VTI-KEY-081 / VTI-VTA-009: `auth/oob/grant` is signed for
+    /// `assertionMethod`. At level 1 the entry's one key signs it; once the
+    /// identity is raised, `assertionMethod` lists only `attestation` keys,
+    /// which a vault entry never signs with, so the grant is refused up front
+    /// with a typed answer — no custody alert, no key loaded.
+    #[tokio::test]
+    async fn an_oob_grant_as_a_level_two_identity_is_refused_without_an_alert() {
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let old = format!("{did}#key-0");
+        let entry = self_issued_entry(&did, &old);
+        assert_eq!(
+            proof_of(vault_signs_type(&h, &entry, &did, OOB_GRANT).await).unwrap(),
+            (old.clone(), "assertionMethod".to_string())
+        );
+
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        let refused_before = rows(
+            &h,
+            crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
+            "denied",
+        )
+        .await;
+        assert_eq!(
+            proof_of(vault_signs_type(&h, &entry, &did, OOB_GRANT).await),
+            Err("attestation key".to_string())
+        );
+        assert_eq!(
+            rows(
+                &h,
+                crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
+                "denied"
+            )
+            .await,
+            refused_before,
+            "the typed refusal raises no key-role alert"
+        );
+        // The identify step, an operational document, still signs.
+        assert_eq!(
+            vault_signs(&h, &entry, &did).await.unwrap().1,
+            "authentication"
+        );
+    }
+
+    /// The level-2 wallet sign-in end to end on `vault/sign-trust-task/0.4`
+    /// (VTI-KEY-089, item 7a): a device with a UV key; a persona entry as an
+    /// identity raised to level 2. `grant/0.4` (`assertionMethod`) is refused
+    /// as `assertionMethodVersion` without spending its approval; `grant/0.5`
+    /// approved by the UV key is signed with the `operational` key for
+    /// `authentication`, and verifies as a sign-in host verifies a carried
+    /// grant (`vti_trust_task_server::verify::verify_received_approval_proof`:
+    /// VTI-KEY-022 against the published document, and VTI-KEY-101's
+    /// operational-only approver method).
+    #[tokio::test]
+    async fn a_level_two_sign_in_grant_0_5_is_signed_on_user_verification_and_verifies() {
+        use affinidi_data_integrity::{DataIntegrityProof as Dip, SignOptions};
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vti_common::vault::{SiteTarget, put_stored_vault_entry};
+
+        const VTC: &str = "did:web:vtc.example";
+        const SIGN_TT_0_4: &str = "https://trusttasks.org/spec/vault/sign-trust-task/0.4";
+
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let mut entry = self_issued_entry(&did, &format!("{did}#key-0"));
+        entry.entry.targets = vec![SiteTarget::Did { did: VTC.into() }];
+        put_stored_vault_entry(&h.state.vault_ks, &entry)
+            .await
+            .unwrap();
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+
+        // The wallet: an enrolled device whose UV key is an Ed25519 key
+        // sealed under its PRF passkey.
+        let device_sk = SigningKey::from_bytes(&[0x91; 32]);
+        let device = did_key(&device_sk).0;
+        let uv_probe = Secret::generate_ed25519(None, Some(&[0x92; 32]));
+        let uv_mb = uv_probe.get_public_keymultibase().unwrap();
+        let uv_did = format!("did:key:{uv_mb}");
+        let uv_secret =
+            Secret::generate_ed25519(Some(&format!("{uv_did}#{uv_mb}")), Some(&[0x92; 32]));
+        let mut acl = crate::acl::AclEntry::new(&device, Role::Admin, "test");
+        acl.allowed_contexts = vec![CONTEXT.into()];
+        acl.device = Some(vti_common::acl::DeviceBinding {
+            device_id: "wallet".into(),
+            display_name: "wallet".into(),
+            platform: None,
+            registered_at: "2026-12-01T00:00:00Z".into(),
+            last_seen_at: None,
+            disabled_at: None,
+            wiped_at: None,
+            hpke_public_key: None,
+            wake: None,
+            uv_key: Some(vti_common::acl::UvKey {
+                enrolment: serde_json::from_value(json!({
+                    "kind": "prfSealedKey",
+                    "did": uv_did,
+                    "hardwareBacked": false,
+                    "biometricGated": false,
+                }))
+                .unwrap(),
+                enrolled_at: "2026-12-01T00:00:00Z".into(),
+            }),
+        });
+        crate::acl::store_acl_entry(&h.state.acl_ks, &acl)
+            .await
+            .unwrap();
+        let auth = auth_as(&device, Role::Admin, &[CONTEXT]);
+        let vta_did = h.state.config.read().await.vta_did.clone().unwrap();
+
+        let grant = |type_uri: &str| {
+            let mut payload = json!({
+                "requestId": "q1w2e3r4t5y6u7i8o9p0aA",
+                "decision": "approve",
+                "purpose": "login",
+                "sessionKey": did_key(&SigningKey::from_bytes(&[0x0b; 32])).0,
+                "approverKey": did_key(&SigningKey::from_bytes(&[0x0a; 32])).0,
+                "origin": "https://portal.vtc.example",
+                "contextDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR",
+                "sessionEndsAt": vta_sdk::tt_time::stamp_secs(
+                    affinidi_time::now() + std::time::Duration::from_secs(3600),
+                ),
+            });
+            if type_uri.ends_with("/0.3") {
+                payload.as_object_mut().unwrap().remove("purpose");
+            }
+            json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": type_uri,
+                "issuer": did,
+                "recipient": VTC,
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                "payload": payload,
+            })
+        };
+        let decision = |type_uri: &'static str, purpose: &'static str, envelope: &Value| {
+            let digest = crate::operations::vault::oob_sign_in::grant_digest(envelope).unwrap();
+            let unsigned = json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": type_uri,
+                "issuer": uv_did,
+                "recipient": vta_did,
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                "payload": { "challenge": digest, "payloadDigest": digest, "decision": "approve" },
+            });
+            let uv_secret = uv_secret.clone();
+            async move {
+                let proof = Dip::sign(
+                    &unsigned,
+                    &uv_secret,
+                    SignOptions::new().with_proof_purpose(purpose),
+                )
+                .await
+                .unwrap();
+                let mut signed = unsigned;
+                signed["proof"] = serde_json::to_value(proof).unwrap();
+                signed
+            }
+        };
+        let sign = |payload: Value| async {
+            body(
+                &crate::trust_tasks::vault::handle_sign_trust_task_v0_4(
+                    &h.state,
+                    &auth,
+                    doc_with(&device, SIGN_TT_0_4, payload),
+                )
+                .await,
+            )
+        };
+
+        // grant/0.4, signed for assertionMethod, as a level-2 identity:
+        // `assertionMethodVersion`, and its approval is not spent.
+        let g4 = grant(OOB_GRANT);
+        let d4 = decision(
+            "https://trusttasks.org/spec/task-consent/decision/0.2",
+            "assertionMethod",
+            &g4,
+        )
+        .await;
+        let b = sign(json!({
+            "entryId": entry.entry.id,
+            "unsignedEnvelope": g4,
+            "ext": { "org.openvtc.uv-consent": { "decision": d4 } },
+        }))
+        .await;
+        assert_eq!(
+            b.pointer("/payload/details/reason").and_then(Value::as_str),
+            Some("assertionMethodVersion"),
+            "{b}"
+        );
+        assert!(!b.to_string().contains("signedEnvelope"), "{b}");
+
+        // grant/0.5 without user verification: refused.
+        let g5 = grant("https://trusttasks.org/spec/auth/oob/grant/0.5");
+        let b = sign(json!({ "entryId": entry.entry.id, "unsignedEnvelope": g5 })).await;
+        assert_eq!(
+            b.pointer("/payload/details/reason").and_then(Value::as_str),
+            Some("userVerificationRequired"),
+            "{b}"
+        );
+
+        // With the UV key's decision/0.3 over exactly this grant: signed with
+        // the operational key, for authentication.
+        let d5 = decision(
+            "https://trusttasks.org/spec/task-consent/decision/0.3",
+            "authentication",
+            &g5,
+        )
+        .await;
+        let b = sign(json!({
+            "entryId": entry.entry.id,
+            "unsignedEnvelope": g5,
+            "userVerification": d5,
+        }))
+        .await;
+        let signed = b["payload"]["signedEnvelope"].clone();
+        assert_eq!(signed["proof"]["proofPurpose"], "authentication", "{b}");
+        let doc = h.document(&did).await;
+        let vm = signed["proof"]["verificationMethod"].as_str().unwrap();
+        assert_eq!(vm, auth_id(&did, &doc), "the operational key signed it");
+
+        // As the sign-in host verifies the carried grant.
+        let mut resolver = h.state.did_resolver.clone().unwrap();
+        resolver
+            .add_did_document(&did, serde_json::from_value(doc.clone()).unwrap())
+            .await;
+        let signer = vti_trust_task_server::verify::verify_received_approval_proof(
+            &vta_sdk::trust_task_proof::TrustTaskVmResolver::new(resolver),
+            &signed,
+            "https://trusttasks.org/spec/auth/oob/grant/0.5",
+        )
+        .await
+        .expect("the grant verifies as a level-2 approver's");
+        assert_eq!(signer, did);
+
+        // A request that loses the spend to a concurrent one carrying the
+        // same decision is withheld its signature (R2.1).
+        let g6 = grant("https://trusttasks.org/spec/auth/oob/grant/0.5");
+        let d6 = decision(
+            "https://trusttasks.org/spec/task-consent/decision/0.3",
+            "authentication",
+            &g6,
+        )
+        .await;
+        let b = crate::trust_tasks::vault::LOSE_UV_SPEND_RACE
+            .scope(
+                true,
+                sign(json!({
+                    "entryId": entry.entry.id,
+                    "unsignedEnvelope": g6,
+                    "userVerification": d6,
+                })),
+            )
+            .await;
+        assert_eq!(
+            b.pointer("/payload/details/reason").and_then(Value::as_str),
+            Some("userVerificationSpent"),
+            "{b}"
+        );
+        assert!(!b.to_string().contains("signedEnvelope"), "{b}");
+
+        // Single use: the decision cannot sign again.
+        let b = sign(json!({
+            "entryId": entry.entry.id,
+            "unsignedEnvelope": g5,
+            "userVerification": d5,
+        }))
+        .await;
+        assert_eq!(
+            b.pointer("/payload/details/reason").and_then(Value::as_str),
+            Some("userVerificationSpent"),
+            "{b}"
+        );
+    }
+
+    /// VTI-KEY-161 / VTI-KEY-125: a VTA whose DID is its log's `did:scid`. An
+    /// entry acting as the `did:scid` and naming the log DID's `#key-0`
+    /// record signs, at level 1 and after the raise, with the key its
+    /// document lists — named under the `did:scid`, the proof's method and
+    /// the SIOP `kid` alike.
+    #[tokio::test]
+    async fn a_vault_entry_as_a_did_scid_follows_its_raise() {
+        let h = H::new().await;
+        let (did, scid) = own_level_one_as(&h, true, None, true).await;
+        let entry = self_issued_entry(&scid, &format!("{did}#key-0"));
+        assert_eq!(
+            vault_signs(&h, &entry, &scid).await.unwrap(),
+            (format!("{scid}#key-0"), "authentication".to_string())
+        );
+        assert_eq!(
+            vault_logs_in(&h, &entry, &scid).await.unwrap(),
+            format!("{scid}#key-0")
+        );
+
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": scid, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        let doc = h.document(&did).await;
+        let fragment = auth_id(&did, &doc)
+            .rsplit_once('#')
+            .map(|(_, f)| f.to_string())
+            .unwrap();
+        let method = format!("{scid}#{fragment}");
+        assert_eq!(
+            vault_signs(&h, &entry, &scid).await.unwrap(),
+            (method.clone(), "authentication".to_string())
+        );
+        assert_eq!(vault_logs_in(&h, &entry, &scid).await.unwrap(), method);
+        assert!(
+            h.audit_text()
+                .await
+                .contains(crate::operations::vault::ENTRY_KEY_FOLLOWED_ACTION),
+            "the replaced key is audited"
+        );
+    }
+
+    /// Custody rule 7 holds through the resolution: an entry in another
+    /// context acting as this VTA's own DID, or as another tenant's
+    /// did:webvh, is refused by both doors, each refusal audited as a
+    /// custody violation.
+    #[tokio::test]
+    async fn a_vault_entry_in_another_context_is_refused_its_identitys_key() {
+        let h = H::new().await;
+        crate::contexts::create_context(&h.state.contexts_ks, "tenant-b", "B")
+            .await
+            .unwrap();
+        let own_did = own_level_one(&h, true, None).await;
+        let tenant_did = h.level_one(0).await;
+        let violation = crate::operations::key_custody::CUSTODY_VIOLATION_ACTION;
+        for did in [own_did, tenant_did] {
+            let mut entry = self_issued_entry(&did, &format!("{did}#key-0"));
+            entry.entry.context_id = "tenant-b".into();
+
+            let before = rows(&h, violation, "denied").await;
+            let refused = vault_signs(&h, &entry, &did).await;
+            assert!(
+                refused.as_ref().is_err_and(|e| e.contains("Forbidden")),
+                "{did}: {refused:?}"
+            );
+            assert_eq!(rows(&h, violation, "denied").await, before + 1, "{did}");
+
+            let err = vault_logs_in(&h, &entry, &did).await.unwrap_err();
+            assert!(
+                matches!(err, crate::error::AppError::Forbidden(_)),
+                "{did}: {err:?}"
+            );
+            assert_eq!(rows(&h, violation, "denied").await, before + 2, "{did}");
+        }
+    }
+
+    /// VTI-KEY-125: a raise of the VTA's own identity ends the mediator
+    /// session its request arrived on, and its answer is not dropped. Sent on
+    /// that session's transport — as the TSP inbound handler sends it — it
+    /// is held; the next session delivers it once, to the caller, as
+    /// dispatched: signed by the new operational key, the key of the version
+    /// the caller resolves, never by a retired one.
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn the_answer_to_an_own_raise_over_messaging_reaches_the_caller_on_the_next_session() {
+        use crate::messaging::service::{TspReplySent, send_tsp_reply_or_hold};
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let bridge = h.state.didcomm_bridge.clone();
+        let (transport, _) = crate::messaging::tsp_transport::tests::offline_transport().await;
+        let first = bridge.begin_session();
+        let session = transport.clone().ending_with(Some(first.clone()));
+
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        assert!(
+            first.is_cancelled(),
+            "the raise ended the session it arrived on"
+        );
+
+        // The reply, signed as the messaging path signs it, sent on the
+        // session the request arrived on: held, not dropped.
+        let reply = crate::trust_tasks::sign_response(
+            &h.state,
+            crate::trust_tasks::TrustTaskOutcome {
+                status: axum::http::StatusCode::OK,
+                body: serde_json::to_vec(&b).unwrap(),
+                restart: false,
+            },
+        )
+        .await;
+        let operator = "did:key:z6MkOperatorOperatorOperatorOperatorOperator";
+        let sent = send_tsp_reply_or_hold(&session, bridge.held_replies(), operator, &reply.body)
+            .await
+            .expect("held, not failed");
+        assert_eq!(sent, TspReplySent::Held);
+        assert_eq!(bridge.held_replies().len(), 1);
+
+        // The next session delivers it, once.
+        let second = bridge.begin_session();
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = delivered.clone();
+        let n = crate::held_replies::deliver(
+            bridge.held_replies(),
+            || !second.is_cancelled(),
+            move |to, body| {
+                seen.lock().unwrap().push((to, body));
+                async { Ok(()) }
+            },
+            |_, _| async { panic!("the answer was a TSP reply") },
+        )
+        .await;
+        assert_eq!(n, 1);
+        assert!(bridge.held_replies().is_empty());
+        let delivered = delivered.lock().unwrap().clone();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, operator);
+        assert_eq!(delivered[0].1, reply.body, "the reply as dispatched");
+        let doc: Value = serde_json::from_slice(&delivered[0].1).unwrap();
+        assert_eq!(doc["payload"]["outcome"], "applied", "{doc}");
+        let new_auth = auth_id(&did, &h.document(&did).await);
+        assert_eq!(
+            doc["proof"]["verificationMethod"].as_str(),
+            Some(new_auth.as_str()),
+            "signed by the key the published version lists: {doc}"
+        );
     }
 
     /// The length of every `proof` array in `v`.
@@ -2581,6 +3650,52 @@ mod own_identity {
             ],
         )
         .await;
+    }
+
+    /// Under `revoke` the VTA's own ML-KEM-1024 key is not carried: it is
+    /// revoked with the other level-1 keys, and a fresh one is minted into
+    /// `messaging`, so the document never lists a revoked key as in use.
+    #[tokio::test]
+    async fn the_own_ml_kem_1024_key_is_replaced_under_revoke() {
+        let h = H::new().await;
+        store_pq_ka_template(&h).await;
+        let did = own_level_one(&h, false, Some("pq-ka")).await;
+        let before = h.document(&did).await;
+        let old_id = format!("{did}#key-2");
+        let old = before["verificationMethod"][2]["publicKeyMultibase"].clone();
+        let ml_kem_1024 = record(&h, &old_id).await.expect("recorded").key_type;
+
+        let (preview, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "revoke",
+                    "compromisedSince": "2026-01-01T00:00:00Z" }),
+        )
+        .await;
+        let notes = &preview["ext"][own_raise::PREVIEW_EXT]["document"];
+        assert!(notes.as_str().unwrap().contains("replaced"), "{preview}");
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+
+        let doc = h.document(&did).await;
+        let mut fresh = Vec::new();
+        for id in role_ids(&doc, "messaging") {
+            let r = record(&h, id).await.expect("a messaging key's record");
+            if r.key_type == ml_kem_1024 {
+                fresh.push((id.to_string(), r));
+            }
+        }
+        assert_eq!(fresh.len(), 1, "one new ML-KEM-1024 key: {doc}");
+        let (id, r) = &fresh[0];
+        assert_eq!(r.status, KeyStatus::Active);
+        assert_ne!(json!(r.public_key), old, "the old key is not reused");
+
+        let shared = (**h.state.secrets_resolver.as_ref().unwrap()).clone();
+        assert!(shared.get_secret(id).await.is_some(), "{id} is not held");
+        assert!(
+            record(&h, &old_id)
+                .await
+                .is_none_or(|r| r.status != KeyStatus::Active)
+        );
+        refused_everywhere(&h, &[format!("{did}#key-0"), old_id]).await;
     }
 
     /// A did:scid VTA is raised as a did:webvh one is: its log's raise is
@@ -3006,7 +4121,7 @@ mod own_identity {
                 keys_ks: &h.state.keys_ks,
                 audit: &h.state.audit_sink,
             };
-            let later = chrono::Utc::now().timestamp() + 100_000;
+            let later = affinidi_time::unix_seconds(crate::clock::now()) + 100_000;
 
             // No read of the host yet: refused, the marks kept.
             let refused = discard(&stores, &preview_id, "test", "test", later, false).await;

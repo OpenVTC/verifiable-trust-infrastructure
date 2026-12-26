@@ -2,7 +2,7 @@
 //! CONVENTIONS §9.1, §10.2).
 
 use serde_json::{Value, json};
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use super::*;
 use crate::rotate::KeySchedule;

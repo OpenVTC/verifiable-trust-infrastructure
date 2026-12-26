@@ -79,7 +79,7 @@ pub async fn verify_profile_authority(
 
     let mut refusals = Vec::new();
     for action in NAMING_ACTIONS {
-        match verify_chain(&chain, room_id, room_id, action, author, issued_at.into()) {
+        match verify_chain(&chain, room_id, room_id, action, author, issued_at) {
             Ok(_) => {
                 return Ok(ProfileAuthority {
                     action,
@@ -139,8 +139,8 @@ mod tests {
             subject.into(),
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
-            from.into(),
-            until.into(),
+            from,
+            until,
         )
         .expect("a VAC")
         .with_id(format!(

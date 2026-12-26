@@ -35,10 +35,11 @@
 //!
 //! Nothing reports to the originator whom a notification was relayed to (VTI-NTF-043).
 
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vta_sdk::notifications::{MAX_RELAYS, VerifiedDelivery, identity, relay_disclosure};
 use vta_sdk::trust_tasks::TASK_NOTIFICATIONS_RELAY_0_1;
 
@@ -101,7 +102,8 @@ impl Selection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayDecision {
-    pub decided_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub decided_at: SystemTime,
     pub decided_by: String,
     pub recipients: Selection,
     /// How many parties the decision added. Never who they are.
@@ -126,8 +128,10 @@ pub struct ReceivedNotification {
     pub relayable: bool,
     pub withdrawn: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_until: Option<DateTime<Utc>>,
-    pub received_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub valid_until: Option<SystemTime>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub received_at: SystemTime,
     /// The delivering document, exactly as received: what a relay carries.
     pub document: Value,
     /// The relay decisions made, oldest first.
@@ -137,13 +141,14 @@ pub struct ReceivedNotification {
     #[serde(default)]
     pub relayed_to: Vec<RelayedTo>,
     /// When the record, and with it the relay record, is discarded.
-    pub keep_until: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub keep_until: SystemTime,
 }
 
 impl ReceivedNotification {
     /// Withdrawn, or past its `validUntil`: nothing to tell members of.
     #[must_use]
-    pub fn is_lapsed(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_lapsed(&self, now: SystemTime) -> bool {
         self.withdrawn || self.valid_until.is_some_and(|u| u <= now)
     }
 
@@ -152,7 +157,7 @@ impl ReceivedNotification {
     /// relays so that this community's own makes at most [`MAX_RELAYS`] (VTI-NTF-041), and it
     /// has not lapsed.
     #[must_use]
-    pub fn may_relay(&self, now: DateTime<Utc>) -> bool {
+    pub fn may_relay(&self, now: SystemTime) -> bool {
         self.chain_admits_relay() && !self.is_lapsed(now)
     }
 
@@ -183,8 +188,8 @@ impl ReceivedNotification {
 
     /// The record as `ReceivedNotification` (`vtc/notifications/_shared/0.1`).
     #[must_use]
-    pub fn to_wire(&self, now: DateTime<Utc>) -> Value {
-        let at = |t: &DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    pub fn to_wire(&self, now: SystemTime) -> Value {
+        let at = |t: &SystemTime| clock::secs(*t);
         let mut v = json!({
             "recordId": self.record_id,
             "originator": self.originator,
@@ -269,7 +274,7 @@ impl ListFilter {
             .to_string()
     }
 
-    fn admits(&self, rec: &ReceivedNotification, now: DateTime<Utc>) -> bool {
+    fn admits(&self, rec: &ReceivedNotification, now: SystemTime) -> bool {
         self.kind.as_deref().is_none_or(|k| rec.kind == k)
             && self
                 .held_by
@@ -282,7 +287,8 @@ impl ListFilter {
 #[derive(Serialize, Deserialize)]
 struct Cursor {
     f: String,
-    t: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    t: SystemTime,
     r: String,
 }
 
@@ -310,7 +316,7 @@ pub async fn list_page(
     filter: &ListFilter,
     cursor: Option<&str>,
     limit: Option<usize>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(Vec<ReceivedNotification>, Option<String>), ListError> {
     use base64::Engine;
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -367,10 +373,10 @@ pub async fn get(
 /// The stated policy (VTI-NTF-034): whether `party` stands in a relationship with this
 /// community — a live ACL entry here, a relationship credential in force with the community's
 /// DID, or a network the community is itself a member of by its own record.
-async fn has_standing(state: &AppState, party: &str, now: DateTime<Utc>) -> Result<bool, AppError> {
+async fn has_standing(state: &AppState, party: &str, now: SystemTime) -> Result<bool, AppError> {
     let party = identity(party);
     if let Some(entry) = crate::acl::storage::get_acl_entry(&state.acl_ks, &party).await?
-        && !entry.is_expired(u64::try_from(now.timestamp()).unwrap_or(0))
+        && !entry.is_expired(u64::try_from(clock::unix_secs(now)).unwrap_or(0))
     {
         return Ok(true);
     }
@@ -416,15 +422,12 @@ pub enum Disposition {
 pub async fn receive(
     state: &AppState,
     delivery: &VerifiedDelivery,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Disposition, AppError> {
     let n = delivery.notification();
     // The notification's `validUntil` as an instant, whatever offset it was
     // written in; the record keeps it as one.
-    let valid_until = n
-        .valid_until
-        .as_ref()
-        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
+    let valid_until = n.valid_until.as_ref().map(|t| t.system_time());
     if valid_until.is_some_and(|u| u <= now) {
         return Ok(Disposition::Lapsed);
     }
@@ -441,7 +444,7 @@ pub async fn receive(
         n.status,
         vti_specs::notifications::notify::v0_1::Status::Withdrawn
     );
-    let keep_until = valid_until.unwrap_or(now + chrono::Duration::days(RELAY_RECORD_DAYS));
+    let keep_until = valid_until.unwrap_or(now + clock::days(RELAY_RECORD_DAYS));
 
     let _guard = WRITE_LOCK.lock().await;
     if let Some(record_id) = ks.get::<String>(dkey.clone()).await?
@@ -592,7 +595,7 @@ pub async fn relay(
     decided_by: &str,
     selection: &Selection,
     disclosure_acknowledged: bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<RelayOutcome, RelayError> {
     let (mut rec, added) = {
         let _guard = WRITE_LOCK.lock().await;
@@ -704,7 +707,7 @@ async fn audit_decision(
 async fn queue_pending(
     state: &AppState,
     rec: &mut ReceivedNotification,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
     let deliver_by = super::deliver_by(
         Some(rec.keep_until),
@@ -763,7 +766,7 @@ async fn queue_pending(
 ///
 /// # Errors
 /// A store failure listing the records; one record's failure is logged and the pass goes on.
-pub async fn settle(state: &AppState, now: DateTime<Utc>) -> Result<(), AppError> {
+pub async fn settle(state: &AppState, now: SystemTime) -> Result<(), AppError> {
     for mut rec in list(state).await? {
         if rec.keep_until <= now {
             let _guard = WRITE_LOCK.lock().await;
@@ -797,7 +800,7 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if let Err(e) = settle(&state, Utc::now()).await {
+            if let Err(e) = settle(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "notification pass failed; it runs again within the minute");
             }
             tokio::select! {
@@ -836,7 +839,7 @@ mod tests {
             "type": type_uri,
             "issuer": from.did,
             "recipient": to,
-            "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": clock::secs(SystemTime::now()),
             "payload": payload,
         }))
         .unwrap();
@@ -863,8 +866,7 @@ mod tests {
             "audience": held_by,
             "status": status,
             "relayable": relayable,
-            "validUntil": (Utc::now() + chrono::Duration::days(7))
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "validUntil": clock::secs(SystemTime::now() + clock::days(7)),
         }})
     }
 
@@ -889,7 +891,7 @@ mod tests {
         )
         .await
         .expect("verifies");
-        receive(state, &delivery, Utc::now()).await.unwrap()
+        receive(state, &delivery, SystemTime::now()).await.unwrap()
     }
 
     /// VTI-NTF-030: the community holds a notification only from a party with standing here,
@@ -973,7 +975,7 @@ mod tests {
             "did:key:admin",
             &Selection::AllMembers,
             false,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         {
@@ -998,7 +1000,7 @@ mod tests {
             "did:key:admin",
             &Selection::AllMembers,
             true,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await;
         let rec = get(&tv.state, &record_id).await.unwrap().unwrap();
@@ -1030,7 +1032,7 @@ mod tests {
                 "did:key:admin",
                 &Selection::AllMembers,
                 true,
-                Utc::now()
+                SystemTime::now()
             )
             .await,
             Err(RelayError::NotRelayable)
@@ -1045,7 +1047,7 @@ mod tests {
             .await
             .unwrap();
         let m: crate::members::Member = serde_json::from_value(json!({
-            "did": p.did, "joinedAt": Utc::now().to_rfc3339(),
+            "did": p.did, "joinedAt": clock::rfc3339_offset(SystemTime::now()),
         }))
         .unwrap();
         crate::members::storage::store_member(&state.members_ks, &m)
@@ -1061,7 +1063,7 @@ mod tests {
             "did:key:admin",
             &selection,
             true,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("relayed")
@@ -1116,7 +1118,7 @@ mod tests {
         };
         let rec = get(&tv.state, &record_id).await.unwrap().unwrap();
         assert_eq!(rec.relayed_by.len(), 3);
-        assert!(rec.may_relay(Utc::now()));
+        assert!(rec.may_relay(SystemTime::now()));
         decide(&tv.state, &record_id, Selection::AllMembers).await;
 
         admit_acl(&tv.state, &hops[3].did).await;
@@ -1125,7 +1127,7 @@ mod tests {
             panic!("held");
         };
         let rec = get(&tv.state, &record_id).await.unwrap().unwrap();
-        assert!(!rec.may_relay(Utc::now()));
+        assert!(!rec.may_relay(SystemTime::now()));
         assert!(matches!(
             relay(
                 &tv.state,
@@ -1133,7 +1135,7 @@ mod tests {
                 "did:key:admin",
                 &Selection::AllMembers,
                 true,
-                Utc::now()
+                SystemTime::now()
             )
             .await,
             Err(RelayError::NotRelayable)
@@ -1221,7 +1223,7 @@ mod tests {
                     group_id: "grp_none".into()
                 },
                 true,
-                Utc::now()
+                SystemTime::now()
             )
             .await,
             Err(RelayError::GroupUnknown)
@@ -1242,7 +1244,7 @@ mod tests {
                 "url": "https://network.example",
                 "state": if acknowledged { "acknowledged" } else { "repudiated" },
                 "listing": {},
-                "updatedAt": Utc::now().to_rfc3339(),
+                "updatedAt": clock::rfc3339_offset(SystemTime::now()),
             }))
             .unwrap();
             tv.state

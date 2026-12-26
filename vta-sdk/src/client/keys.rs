@@ -57,7 +57,7 @@ impl VtaClient {
     /// again at a version it serves, not a retry of work that may have
     /// happened; and an earlier response is the current one less the new enum
     /// values, so it decodes into the same type.
-    async fn rpc_tt_newest<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn rpc_tt_newest<T: serde::de::DeserializeOwned>(
         &self,
         versions: &[&str],
         body: serde_json::Value,
@@ -545,34 +545,26 @@ impl VtaClient {
         // whole.
         serde_json::from_value::<SignDocumentPayload>(body.clone())
             .map_err(|e| VtaError::Validation(format!("keys/sign-document request: {e}")))?;
-        // `keys/sign-document/0.5` admits a signer DID of up to 4,096
-        // characters, 0.4 also signs with an ML-DSA-44 or -65 key
-        // (`mldsa44-jcs-2024`, `mldsa65-jcs-2024`), 0.3 with an ML-DSA-87 one
-        // (`mldsa87-jcs-2024`); the request is the same at each, so a VTA that
-        // predates a version is asked the one before it. An earlier version's
-        // response is a 0.5 one too: each only narrows what 0.5 admits.
-        let response: crate::protocols::key_management::sign_document::SignDocumentResponse =
-            match self
-                .rpc_tt(trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5, body.clone(), 30)
-                .await
-            {
-                Err(VtaError::UnsupportedTaskType { .. }) => match self
-                    .rpc_tt(trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4, body.clone(), 30)
-                    .await
-                {
-                    Err(VtaError::UnsupportedTaskType { .. }) => {
-                        self.rpc_tt_or_earlier(
-                            trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
-                            trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2,
-                            body,
-                            30,
-                        )
-                        .await?
-                    }
-                    other => other?,
-                },
-                other => other?,
-            };
+        // `keys/sign-document/0.6` admits a signer DID of up to 8,192
+        // characters (trust-tasks-tf #1648), 0.5 of up to 4,096, 0.4 also signs
+        // with an ML-DSA-44 or -65 key (`mldsa44-jcs-2024`,
+        // `mldsa65-jcs-2024`), 0.3 with an ML-DSA-87 one (`mldsa87-jcs-2024`);
+        // the request is the same at each, so a VTA that predates a version is
+        // asked the one before it. An earlier version's response is a 0.6 one
+        // too: each only narrows what 0.6 admits.
+        let response: crate::protocols::key_management::sign_document::SignDocumentResponse = self
+            .rpc_tt_newest(
+                &[
+                    trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6,
+                    trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5,
+                    trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4,
+                    trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+                    trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2,
+                ],
+                body,
+                30,
+            )
+            .await?;
         check_document_proof_base(&response)?;
         Ok(response)
     }

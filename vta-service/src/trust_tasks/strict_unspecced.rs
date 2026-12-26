@@ -214,7 +214,7 @@ mod tests {
             "type": uri,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .expect("envelope deserialises");
@@ -268,7 +268,7 @@ mod tests {
                 "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
                 "type": uri,
                 "issuer": crate::test_support::test_admin_did().0,
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "payload": payload,
             }))
             .expect("envelope deserialises");

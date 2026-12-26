@@ -9,7 +9,7 @@ use vta_key_roles::key_use::KeyUse;
 use super::*;
 use crate::error::AppError;
 use crate::operations::key_custody::key_out_of_force;
-use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 
 const RETIRE: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.2";
 const RETIRE_1_1: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.1";
@@ -158,8 +158,11 @@ async fn conventions_10_2_retiring_the_predecessor_completes_a_rotation_after_th
     );
 
     let switch = rfc3339_secs(&rotation["activatesAt"]);
-    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
-        .await;
+    h.advance(
+        &rotation_id,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) + 1,
+    )
+    .await;
     let (_, applied) = retire(&h, &sa, payload).await;
     let r = &applied["rotation"];
     assert_eq!(r["state"], "completed", "{applied:#}");
@@ -258,7 +261,7 @@ async fn a_retirement_leaving_a_role_with_no_key_in_use_is_would_empty_role() {
     let switch = rfc3339_secs(&rotation["activatesAt"]);
     h.advance(
         rotation["rotationId"].as_str().unwrap(),
-        switch - chrono::Utc::now().timestamp() + 1,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) + 1,
     )
     .await;
     let b = dry(&h, &sa, json!({ "did": did, "verificationMethod": new })).await;
@@ -290,7 +293,7 @@ async fn an_abort_applied_after_the_switch_is_refused_and_publishes_nothing() {
     let switch = rfc3339_secs(&rotation["activatesAt"]);
     h.advance(
         rotation["rotationId"].as_str().unwrap(),
-        switch - chrono::Utc::now().timestamp() + 1,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) + 1,
     )
     .await;
     let b = call_retire(&h, &sa, RETIRE, apply).await;
@@ -560,7 +563,7 @@ pub(super) async fn lapse_lease(h: &H, apply: &Value) {
     let preview_id = apply["previewId"].as_str().unwrap();
     let mut lapsed = h.plans().get(preview_id).await.unwrap().unwrap();
     lapsed.state = vta_key_roles::plan::PlanState::Applying {
-        since: chrono::Utc::now().timestamp() - 600,
+        since: affinidi_time::unix_seconds(crate::clock::now()) - 600,
     };
     h.state
         .dids_plans_ks
@@ -582,7 +585,7 @@ async fn an_abort_resumed_after_the_switch_gives_the_role_back_its_predecessor()
     let did = create_hosted(&h, &sa).await;
     let (old, new, rotation_id, switch, apply) = abort_left_unconfirmed(&h, &host, &sa, &did).await;
     // Time passes beyond the switch, the pending retirement with it.
-    let secs = switch - chrono::Utc::now().timestamp() + 1;
+    let secs = switch - affinidi_time::unix_seconds(crate::clock::now()) + 1;
     h.advance(&rotation_id, secs).await;
     age_marks(&h, secs).await;
     lapse_lease(&h, &apply).await;
@@ -621,8 +624,11 @@ async fn an_abort_marked_after_the_switch_never_brings_the_predecessor_back() {
     let did = create_hosted(&h, &sa).await;
     let (old, new, rotation_id, switch, apply) = abort_left_unconfirmed(&h, &host, &sa, &did).await;
     // The switch is brought into the past; the mark keeps its time.
-    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
-        .await;
+    h.advance(
+        &rotation_id,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) + 1,
+    )
+    .await;
     lapse_lease(&h, &apply).await;
 
     let b = call_retire(&h, &sa, RETIRE, apply).await;
@@ -652,7 +658,7 @@ async fn an_abort_too_near_the_switch_is_refused() {
     let switch = rfc3339_secs(&rotation["activatesAt"]);
     h.advance(
         rotation["rotationId"].as_str().unwrap(),
-        switch - chrono::Utc::now().timestamp() - ABORT_BEFORE_SWITCH_SECS / 2,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) - ABORT_BEFORE_SWITCH_SECS / 2,
     )
     .await;
     let b = dry(&h, &sa, json!({ "did": did, "verificationMethod": new })).await;
@@ -767,7 +773,7 @@ async fn an_abort_previewed_early_and_applied_inside_the_margin_is_refused() {
     let rotation_id = rotation["rotationId"].as_str().unwrap();
     let new = rotation["successors"][0].as_str().unwrap().to_string();
     let switch = rfc3339_secs(&rotation["activatesAt"]);
-    assert!(switch - chrono::Utc::now().timestamp() > ABORT_BEFORE_SWITCH_SECS);
+    assert!(switch - affinidi_time::unix_seconds(crate::clock::now()) > ABORT_BEFORE_SWITCH_SECS);
     let payload = json!({ "did": did, "verificationMethod": new });
     let held = call_retire(&h, &sa, RETIRE, payload.clone()).await;
     let mut apply = payload;
@@ -778,7 +784,7 @@ async fn an_abort_previewed_early_and_applied_inside_the_margin_is_refused() {
     // The switch is now half the margin away.
     h.advance(
         rotation_id,
-        switch - chrono::Utc::now().timestamp() - ABORT_BEFORE_SWITCH_SECS / 2,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) - ABORT_BEFORE_SWITCH_SECS / 2,
     )
     .await;
     let b = call_retire(&h, &sa, RETIRE, apply).await;
@@ -828,7 +834,7 @@ async fn a_late_abort_is_refused_at_the_mark() {
     // Judged well before the switch; marked inside the margin.
     h.advance(
         rotation_id,
-        switch - chrono::Utc::now().timestamp() - ABORT_BEFORE_SWITCH_SECS / 2,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) - ABORT_BEFORE_SWITCH_SECS / 2,
     )
     .await;
     let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did, false)
@@ -923,7 +929,7 @@ async fn rotated_past_overlap(
     let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
     h.advance(
         &rotation_id,
-        overlap_until - chrono::Utc::now().timestamp() + 1,
+        overlap_until - affinidi_time::unix_seconds(crate::clock::now()) + 1,
     )
     .await;
     (old, new, rotation_id)
@@ -956,8 +962,11 @@ async fn vti_key_125_auto_retire_retires_the_predecessor_at_overlap_until() {
     let rotation_id = rotation["rotationId"].as_str().unwrap().to_string();
     let new = rotation["successors"][0].as_str().unwrap().to_string();
     let switch = rfc3339_secs(&rotation["activatesAt"]);
-    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
-        .await;
+    h.advance(
+        &rotation_id,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) + 1,
+    )
+    .await;
     assert!(auto_retire_pass(&h).await.is_empty(), "inside the overlap");
     let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
     h.advance(&rotation_id, overlap_until - switch).await;
@@ -1240,7 +1249,7 @@ async fn an_unconfirmed_auto_retire_is_finished_by_the_reconciler() {
         .pop()
         .expect("the scheduled retirement's plan holds its entry");
     assert!(plan.holds_signed_entry());
-    let later = || chrono::Utc::now().timestamp() + 3_600;
+    let later = || affinidi_time::unix_seconds(crate::clock::now()) + 3_600;
     {
         let config = h.state.config.read().await;
         let deps =
@@ -1293,7 +1302,7 @@ async fn an_abort_refused_at_the_mark_hands_its_plan_back_and_lifts_old_marks() 
     let mark = RetirementMark {
         preview_id: preview_id.clone(),
         did: did.clone(),
-        marked_at: Some(chrono::Utc::now().timestamp() - 600),
+        marked_at: Some(affinidi_time::unix_seconds(crate::clock::now()) - 600),
         also: Vec::new(),
     };
     h.state
@@ -1309,7 +1318,8 @@ async fn an_abort_refused_at_the_mark_hands_its_plan_back_and_lifts_old_marks() 
 
     // The resumed apply is judged well before the switch and marks inside
     // the margin.
-    let skew = switch - chrono::Utc::now().timestamp() - ABORT_BEFORE_SWITCH_SECS / 2;
+    let skew =
+        switch - affinidi_time::unix_seconds(crate::clock::now()) - ABORT_BEFORE_SWITCH_SECS / 2;
     MARK_CLOCK_SKEW
         .lock()
         .unwrap()
@@ -1846,7 +1856,7 @@ async fn a_raise_whose_marks_cannot_be_cleared_is_set_aside_and_fails_closed() {
             &RetirementMark {
                 preview_id: preview_id.clone(),
                 did: log_did,
-                marked_at: Some(chrono::Utc::now().timestamp()),
+                marked_at: Some(affinidi_time::unix_seconds(crate::clock::now())),
                 also: Vec::new(),
             },
         )
@@ -1957,8 +1967,11 @@ async fn an_ml_kem_rotation_kept_with_auto_retire_false_is_completed_by_retire_1
     let rotation = &rotated["rotation"];
     let rotation_id = rotation["rotationId"].as_str().unwrap().to_string();
     let switch = rfc3339_secs(&rotation["activatesAt"]);
-    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
-        .await;
+    h.advance(
+        &rotation_id,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) + 1,
+    )
+    .await;
     let (_, applied) = h
         .through(
             &sa,
@@ -1991,7 +2004,7 @@ async fn auto_retire_retires_an_ml_kem_predecessor() {
     let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
     h.advance(
         &rotation_id,
-        overlap_until - chrono::Utc::now().timestamp() + 1,
+        overlap_until - affinidi_time::unix_seconds(crate::clock::now()) + 1,
     )
     .await;
     let done = auto_retire_pass(&h).await;
@@ -2043,7 +2056,7 @@ async fn step_10f_retiring_the_predecessor_closes_the_rotations_record() {
     let sa = Caller::super_admin();
     let (did, _) = h.create(&sa).await;
     let old = role_ids(&h.head(&did).await.document, "attestation")[0].clone();
-    let before = chrono::Utc::now().timestamp();
+    let before = affinidi_time::unix_seconds(crate::clock::now());
     let (_, rotated) = h
         .rotate(
             &sa,
@@ -2067,15 +2080,18 @@ async fn step_10f_retiring_the_predecessor_closes_the_rotations_record() {
     );
     assert!(
         rec.started_at.unwrap() >= before - 1
-            && rec.started_at.unwrap() <= chrono::Utc::now().timestamp()
+            && rec.started_at.unwrap() <= affinidi_time::unix_seconds(crate::clock::now())
     );
     assert_eq!(rec.switch_at, rfc3339_secs(&rotation["activatesAt"]));
     assert_eq!(rec.initiated_by.as_deref(), Some(sa.auth.did.as_str()));
     assert!(rec.ended.is_none(), "open while it runs");
 
     let switch = rfc3339_secs(&rotation["activatesAt"]);
-    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
-        .await;
+    h.advance(
+        &rotation_id,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) + 1,
+    )
+    .await;
     let (_, applied) = retire(
         &h,
         &sa,
@@ -2260,4 +2276,124 @@ async fn step_10f_the_rotation_record_is_in_the_backup() {
         .find(|(k, _)| b64.decode(k).unwrap() == row.as_bytes())
         .expect("the record is exported");
     assert_eq!(b64.decode(&carried.1).unwrap(), stored.to_vec());
+}
+
+// ── The decryption hold (VTI-KEY-236; retire 1.5 Conformance item 4) ────
+
+/// `vta/dids/keys/retire/1.5` *Conformance* item 4, VTI-KEY-236: a
+/// `messaging` key a holder of record holds is reported `retiring`, not
+/// `retired`, by the retirement that removes it, and by `keys/list` until its
+/// recorded `holdUntil` (stated as its `retireAfter`) — then `retired`.
+#[tokio::test]
+async fn vti_key_236_a_held_messaging_key_is_reported_retiring_until_hold_until() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    // A second X25519 `messaging` key, so the role keeps one.
+    let (hr, sr) = (&h, &sa);
+    let (_, added) = h
+        .through(
+            &sa,
+            json!({ "did": did, "role": "messaging", "keyType": "x25519" }),
+            |p| async move {
+                let (h, sa) = (hr, sr);
+                body(
+                    &crate::trust_tasks::dids_keys_add::handle_keys_add(
+                        &h.state,
+                        &sa.auth,
+                        doc_with(&sa.auth.did, ADD_1_4, p),
+                    )
+                    .await,
+                )
+            },
+        )
+        .await;
+    let key = added["keys"][0]["verificationMethod"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{added}"))
+        .to_string();
+    // A holder of record of the identity, before the change is published.
+    h.state
+        .acl_ks
+        .insert(
+            format!(
+                "{}entry-holder\0{did}",
+                vti_common::acl::SECRETS_HOLDER_PREFIX
+            ),
+            &vti_common::acl::SecretsHolder::new("entry-holder", "did:key:z6MkHolder", did.clone()),
+        )
+        .await
+        .unwrap();
+    let (_, applied) = h
+        .through(
+            &sa,
+            json!({ "did": did, "verificationMethod": key, "acknowledgeHolderBreak": true }),
+            |p| {
+                call_retire(
+                    &h,
+                    &sa,
+                    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+                    p,
+                )
+            },
+        )
+        .await;
+    assert_eq!(applied["keys"][0]["state"], "retiring", "{applied}");
+    assert!(!role_ids(&h.head(&did).await.document, "messaging").contains(&key));
+    let hold = crate::operations::dids::role_keys::decryption_hold(&h.state.keys_ks, &key)
+        .await
+        .unwrap()
+        .expect("the hold is recorded");
+    assert_eq!(hold.holders, vec!["entry-holder".to_string()]);
+    assert_eq!(
+        applied["keys"][0]["retireAfter"],
+        crate::clock::unix_rfc3339_secs(hold.hold_until),
+        "{applied}"
+    );
+
+    let listed_key = |listed: &Value| {
+        listed["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r["keys"].as_array().unwrap().iter())
+            .find(|k| k["verificationMethod"] == key.as_str())
+            .cloned()
+            .unwrap_or_else(|| panic!("{key} is listed: {listed}"))
+    };
+    let list = || async {
+        body(
+            &crate::trust_tasks::dids_keys::handle_keys_list(
+                &h.state,
+                &sa.auth,
+                doc_with(
+                    &sa.auth.did,
+                    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1,
+                    json!({ "did": did, "includeEnded": true }),
+                ),
+            )
+            .await,
+        )["payload"]
+            .clone()
+    };
+    let listed = listed_key(&list().await);
+    assert_eq!(listed["state"], "retiring", "{listed}");
+    assert_eq!(
+        listed["retireAfter"],
+        crate::clock::unix_rfc3339_secs(hold.hold_until),
+        "{listed}"
+    );
+
+    // Past `holdUntil` the key is `retired` again.
+    let mut ended = hold.clone();
+    ended.hold_until = crate::clock::now_secs() - 1;
+    h.state
+        .keys_ks
+        .insert(
+            format!("{}{key}", crate::operations::dids::role_keys::HOLD_PREFIX),
+            &ended,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed_key(&list().await)["state"], "retired");
 }

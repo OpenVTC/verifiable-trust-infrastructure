@@ -61,6 +61,17 @@ impl std::fmt::Debug for KeyEngine {
     }
 }
 
+/// A seed generation that did not load, as an [`AppError`]: a generation whose archive does
+/// not decrypt ([`UndecryptableSeedGeneration`](crate::seeds::UndecryptableSeedGeneration))
+/// is a key derivation error — deterministic, no retry ends it — and anything else (a store
+/// or seed-store read) is internal.
+pub(crate) fn seed_load_error(e: Box<dyn std::error::Error>) -> AppError {
+    match e.downcast_ref::<crate::seeds::UndecryptableSeedGeneration>() {
+        Some(u) => key_derivation_error(u.to_string()),
+        None => AppError::Internal(format!("{e}")),
+    }
+}
+
 impl KeyEngine {
     /// The engine over `seeds`, the node's seed store.
     pub fn new(seeds: Arc<dyn SeedStore>) -> Self {
@@ -152,7 +163,7 @@ impl KeyEngine {
     ) -> Result<Zeroizing<Vec<u8>>, AppError> {
         self.load_seed(keys_ks, Some(seed_id))
             .await
-            .map_err(internal)
+            .map_err(seed_load_error)
     }
 
     /// Wrap an imported key's secret under the active seed's KEK and store it.
@@ -232,6 +243,9 @@ impl KeyEngine {
             KeyType::MlDsa65 => mb(root.derive_ml_dsa_65(path)?.get_public_keymultibase()),
             KeyType::MlDsa87 => mb(root.derive_ml_dsa_87(path)?.get_public_keymultibase()),
             KeyType::MlKem1024 => mb(root.derive_ml_kem_1024(path)?.get_public_keymultibase()),
+            KeyType::MlKem768X25519 => {
+                mb(root.derive_mlkem768_x25519(path)?.get_public_keymultibase())
+            }
             // `KeyType` is `#[non_exhaustive]`: refuse rather than mint a key
             // of some other algorithm wearing this label.
             other => Err(AppError::Validation(format!(

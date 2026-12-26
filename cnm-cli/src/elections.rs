@@ -19,13 +19,13 @@
 //! profile's own key. Members take tickets and vote through their own VTA, never through here.
 
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Duration, DurationRound, Utc};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use trust_tasks_rs::validate::ValidatedPayload;
 use vta_cli_common::render::{
-    BOLD, DIM, GREEN, RESET, YELLOW, bin_name, is_json_output, print_json,
+    BOLD, DIM, GREEN, RED, RESET, YELLOW, bin_name, is_json_output, print_json,
 };
 use vta_sdk::session::TransportChoice;
 use vtc_client::VtcError;
@@ -118,19 +118,35 @@ pub enum ManifestCommands {
 
 /// A starting manifest: one yes/no question, tickets from `now`, voting for a week from a day
 /// after the next whole hour.
+const HOUR: i64 = 3_600;
+const DAY: i64 = 86_400;
+
 pub fn starter_manifest(
     community: &str,
     ballot_box: &str,
     id: Option<&str>,
     title: Option<&str>,
     member_of: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Value {
-    let rfc3339 = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let next_hour = now.duration_trunc(Duration::hours(1)).unwrap_or(now) + Duration::hours(1);
-    let opens = next_hour + Duration::days(1);
+    // UTC, to whole seconds, as chrono's `to_rfc3339_opts(Secs, true)`; a
+    // clock RFC 3339 cannot write shows its `Debug` form, which the schema
+    // check then refuses.
+    let rfc3339 =
+        |t: SystemTime| vta_sdk::tt_time::rfc3339_secs(t).unwrap_or_else(|_| format!("{t:?}"));
+    // The next whole hour after `now` (chrono's `duration_trunc` to the hour,
+    // plus one), then a day of registration before voting opens.
+    let secs = affinidi_time::unix_seconds(now);
+    let next_hour = secs
+        .saturating_sub(secs.rem_euclid(HOUR))
+        .saturating_add(HOUR);
+    let opens = affinidi_time::from_unix_seconds(next_hour.saturating_add(DAY)).unwrap_or(now);
+    let closes = opens
+        .checked_add(Duration::from_secs(7 * DAY as u64))
+        .unwrap_or(opens);
+    let day = vta_sdk::tt_time::utc_date(now).unwrap_or_else(|_| format!("{now:?}"));
     let mut m = json!({
-        "electionId": id.map_or_else(|| format!("poll-{}", now.format("%Y-%m-%d")), str::to_string),
+        "electionId": id.map_or_else(|| format!("poll-{day}"), str::to_string),
         "community": community,
         "questions": [{
             "key": "q1",
@@ -145,7 +161,7 @@ pub fn starter_manifest(
         "roll": { "rule": "members" },
         "registrationOpensAt": rfc3339(now),
         "votingOpensAt": rfc3339(opens),
-        "votingClosesAt": rfc3339(opens + Duration::days(7)),
+        "votingClosesAt": rfc3339(closes),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [] },
         "ballotBox": ballot_box,
@@ -206,12 +222,11 @@ pub fn low_text_release(manifest: &Value) -> Option<String> {
 pub fn check_manifest_offline(
     manifest: &Value,
     community: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, String> {
     create::Payload::validate_value(&json!({ "manifest": manifest }))
         .map_err(|e| format!("out of schema (vtc/elections/create/0.5): {e}"))?;
-    let m = vti_voting::rules::check_new_manifest(manifest, std::time::SystemTime::from(now))
-        .map_err(|e| e.to_string())?;
+    let m = vti_voting::rules::check_new_manifest(manifest, now).map_err(|e| e.to_string())?;
     if m.community.as_str() != community {
         return Err(format!(
             "community is {}, not this community ({community}): a community creates only its own \
@@ -242,7 +257,7 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
                 id.as_deref(),
                 title.as_deref(),
                 member_of.as_deref(),
-                Utc::now(),
+                affinidi_time::now(),
             );
             let text = format!("{}\n", serde_json::to_string_pretty(&m)?);
             let Some(path) = out else {
@@ -273,7 +288,7 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
         }
         ManifestCommands::Check { manifest } => {
             let m = read_json(&manifest)?;
-            let outcome = check_manifest_offline(&m, community, Utc::now());
+            let outcome = check_manifest_offline(&m, community, affinidi_time::now());
             if is_json_output() {
                 print_json(&match &outcome {
                     Ok(digest) => json!({ "ok": true, "manifestDigest": digest }),
@@ -429,8 +444,14 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
             }
             for e in &all {
                 let title = e.title.as_ref().map(|t| t.to_string()).unwrap_or_default();
+                // To an elections manager only (list/0.6 item 7).
+                let attention = e
+                    .ballot_box_attention
+                    .as_ref()
+                    .map(|r| format!("  {RED}ballot box: {r}{RESET}"))
+                    .unwrap_or_default();
                 println!(
-                    "{BOLD}{}{RESET}  {}  {} → {}{}  {DIM}{title}{RESET}",
+                    "{BOLD}{}{RESET}  {}  {} → {}{}{attention}  {DIM}{title}{RESET}",
                     e.election_id.as_str(),
                     e.state,
                     e.voting_opens_at,
@@ -531,6 +552,10 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
                 "  checkpoints  {}",
                 v["checkpoints"].as_array().map_or(0, Vec::len)
             );
+            // To an elections manager only (show/0.7 items 9 – 10, VTI-VOT-051).
+            if let Some(b) = v.get("ballotBox") {
+                print_ballot_box(b);
+            }
             if v.get("certified").is_some() {
                 println!(
                     "  {GREEN}certified{RESET} {}",
@@ -681,6 +706,56 @@ fn refusal(
     format!("the VTC refused {}: {text}", vtc.client_did).into()
 }
 
+/// What the community has heard from an election's ballot box (`vtc/elections/show/0.7`
+/// `ballotBox`), and what an administrator might do when it needs one.
+fn print_ballot_box(b: &Value) {
+    let at = |k: &str| b[k].as_str().map(str::to_string);
+    match at("lastAnsweredAt") {
+        Some(t) => println!("  box answered {t}"),
+        None => println!("  box answered {DIM}never{RESET}"),
+    }
+    if let Some(since) = at("failingSince") {
+        println!(
+            "  {YELLOW}unanswered{RESET}   since {since}, {} request(s){}",
+            b["failures"].as_u64().unwrap_or_default(),
+            at("lastError")
+                .map(|e| format!(" — {e}"))
+                .unwrap_or_default()
+        );
+    }
+    if let Some(since) = at("electionUnknownSince") {
+        println!("  {RED}box lost it{RESET}  answers electionUnknown since {since}");
+    }
+    if let Some(t) = at("probedAt") {
+        println!("  box probed   {t}");
+    }
+    let Some(a) = b.get("attention") else {
+        return;
+    };
+    let reason = a["reason"].as_str().unwrap_or_default();
+    println!("  {RED}needs an administrator{RESET}: {reason}");
+    let hint = match reason {
+        "registrationRefused" => format!(
+            "the ballot box refused the registration ({}{}); fix its configuration for this \
+             community, then approve the action item to deliver it again",
+            a["code"].as_str().unwrap_or_default(),
+            a["message"]
+                .as_str()
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default()
+        ),
+        "electionUnknown" => "the ballot box no longer holds this election and it cannot be \
+             registered again without forking the board the community checkpointed; restore \
+             the ballot box's journal, then approve the action item"
+            .into(),
+        _ => "check the ballot box is running with its configuration and reachable through its \
+              mediator; approve the action item to ask it again now"
+            .into(),
+    };
+    println!("    {DIM}{hint}{RESET}");
+    println!("    {DIM}cnm actions list{RESET}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,8 +779,8 @@ mod tests {
     const COMMUNITY: &str = "did:webvh:QmCommunity:community.example";
     const BOX: &str = "did:webvh:QmBallots:votes.example.net";
 
-    fn now() -> DateTime<Utc> {
-        "2027-03-04T10:20:30Z".parse().unwrap()
+    fn now() -> SystemTime {
+        affinidi_time::parse_rfc3339("2027-03-04T10:20:30Z").unwrap()
     }
 
     #[test]
@@ -779,7 +854,7 @@ mod tests {
             "{e}"
         );
 
-        let later = now() + Duration::days(30);
+        let later = now() + Duration::from_secs(30 * 86_400);
         let e = check_manifest_offline(&m, COMMUNITY, later).unwrap_err();
         assert!(e.contains("votingClosesAt is already past"), "{e}");
 

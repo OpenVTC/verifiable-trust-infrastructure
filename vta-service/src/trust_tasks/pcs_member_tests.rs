@@ -51,7 +51,7 @@ fn code(out: &TrustTaskOutcome) -> String {
 }
 
 fn period() -> String {
-    chrono::Utc::now().format("%Y-%m").to_string()
+    crate::clock::utc_layout(crate::clock::now(), "%Y-%m")
 }
 
 /// What `vtc/events/classes/show` answers, from the community's own key.
@@ -61,8 +61,7 @@ fn params(issuer: &ClassIssuer) -> Value {
         "verificationKey": issuer.verification_key(&[format!("member/{}", period())]).unwrap(),
         "deployment": format!("{COMMUNITY}#events-pcs"),
         "period": period(),
-        "periodEndsAt": (chrono::Utc::now() + chrono::Duration::days(20))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "periodEndsAt": crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(20)),
         "classes": [format!("member/{}", period())],
         "floor": 10,
     })
@@ -765,8 +764,7 @@ fn form(issuer: &ClassIssuer, mode: &str) -> Value {
                         "scale": 5 }],
         "mode": mode,
         "state": "open",
-        "closesAt": (chrono::Utc::now() + chrono::Duration::days(10))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "closesAt": crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(10)),
     });
     if mode == "anonymous" {
         f["anonymity"] = json!({

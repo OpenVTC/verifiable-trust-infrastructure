@@ -1,8 +1,8 @@
 //! The H1 acceptance tests for `hcp/grants/{read-own,relinquish}` and
 //! `hcp/shares/report`, on the harness in `tests.rs`.
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::VtaHcp;
 use crate::check::{Demand, verify_grant};
@@ -23,7 +23,7 @@ async fn rows(h: &Harness, kind: HcpEventKind, outcome: EventOutcome) -> Vec<Ind
 }
 
 /// A grant on `thread` for `access`, as the agent.
-async fn issue_with(h: &Harness, thread: &str, access: Value, now: DateTime<Utc>) -> IssuedGrant {
+async fn issue_with(h: &Harness, thread: &str, access: Value, now: SystemTime) -> IssuedGrant {
     let origin = agent_origin(thread);
     let payload: grants_request::Payload =
         serde_json::from_value(json!({ "access": access })).unwrap();
@@ -44,11 +44,7 @@ async fn issue_with(h: &Harness, thread: &str, access: Value, now: DateTime<Utc>
     }
 }
 
-async fn read_own(
-    h: &Harness,
-    issued: &IssuedGrant,
-    now: DateTime<Utc>,
-) -> Result<Value, HcpError> {
+async fn read_own(h: &Harness, issued: &IssuedGrant, now: SystemTime) -> Result<Value, HcpError> {
     let origin = agent_origin("t-o");
     let ctx = h.ctx(&origin, now);
     let grant = verify_grant(&ctx, &issued.token, &Demand::grant_only()).await?;
@@ -61,7 +57,7 @@ async fn relinquish(
     h: &Harness,
     issued: &IssuedGrant,
     grant_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), HcpError> {
     let origin = agent_origin("t-x");
     let ctx = h.ctx(&origin, now);
@@ -80,7 +76,7 @@ async fn report(
     issued: &IssuedGrant,
     refs: &[String],
     domain: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), HcpError> {
     let origin = agent_origin("t-s");
     let ctx = h.ctx(&origin, now);
@@ -103,7 +99,7 @@ async fn report(
 #[tokio::test]
 async fn hcp_5_2_6_a_client_reads_its_own_grant_with_its_directives() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-1", now).await;
     let r = read_own(&h, &issued, now).await.unwrap();
     assert_eq!(r["grant"]["grantId"], issued.grant.grant_id.to_string());
@@ -119,7 +115,7 @@ async fn hcp_5_2_6_a_client_reads_its_own_grant_with_its_directives() {
 #[tokio::test]
 async fn hcp_5_2_7_a_client_relinquishes_its_own_grant_and_its_token_ends() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-1", now).await;
     let own = issued.grant.grant_id.to_string();
     relinquish(&h, &issued, &own, now).await.unwrap();
@@ -145,7 +141,7 @@ async fn hcp_5_2_7_a_client_relinquishes_its_own_grant_and_its_token_ends() {
 #[tokio::test]
 async fn hcp_5_2_7_another_grant_id_is_permission_denied() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-1", now).await;
     let other = issue(&h, "t-2", now).await;
     let err = relinquish(&h, &issued, &other.grant.grant_id.to_string(), now)
@@ -187,7 +183,7 @@ fn sharing_access(domains: Value) -> Value {
 #[tokio::test]
 async fn hcp_5_2_8_an_allowed_share_is_recorded_and_answered() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let entry = person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let issued = issue_with(
         &h,
@@ -226,7 +222,7 @@ async fn hcp_5_2_8_an_allowed_share_is_recorded_and_answered() {
 #[tokio::test]
 async fn hcp_5_2_8_a_share_the_grant_did_not_allow_is_recorded_then_refused() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     // No onward sharing at all.
     let plain = issue(&h, "t-1", now).await;

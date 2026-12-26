@@ -11,8 +11,8 @@
 //! build verifies hidden proofs, so the refusal path compiles one way. A build without the
 //! feature never constructs one.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_sdk::protocols::join_requests as jr;
 use vta_sdk::protocols::trust_task_reject_reasons as reasons;
 
@@ -41,7 +41,7 @@ pub enum ChallengeRefusal {
     /// The challenge's window had closed.
     Expired {
         /// When it stopped being accepted — the `expiresAt` the community answered with.
-        expired_at: DateTime<Utc>,
+        expired_at: SystemTime,
     },
     /// The proof is bound to a challenge other than the one the community holds for this
     /// applicant — most often an older one, replaced when the applicant asked again.
@@ -107,7 +107,7 @@ impl ChallengeRefusal {
     pub fn details(&self) -> Option<Value> {
         match self {
             Self::Expired { expired_at } => Some(json!({
-                "expiredAt": expired_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                "expiredAt": vti_rooms::clock::rfc3339_secs(*expired_at),
             })),
             _ => None,
         }
@@ -133,7 +133,7 @@ impl std::fmt::Display for ChallengeRefusal {
             Self::Expired { expired_at } => write!(
                 f,
                 "the hidden-vetting challenge this proof is bound to expired at {}; {ASK_AGAIN}",
-                expired_at.to_rfc3339_opts(SecondsFormat::Secs, true)
+                vti_rooms::clock::rfc3339_secs(*expired_at)
             ),
             Self::Mismatch => write!(
                 f,
@@ -164,7 +164,7 @@ mod tests {
             ChallengeRefusal::NotIssued,
             ChallengeRefusal::AlreadyUsed,
             ChallengeRefusal::Expired {
-                expired_at: "2026-09-23T10:15:01Z".parse().unwrap(),
+                expired_at: vti_rooms::clock::parse_rfc3339("2026-09-23T10:15:01Z").unwrap(),
             },
             ChallengeRefusal::Mismatch,
         ]

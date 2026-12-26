@@ -163,7 +163,7 @@ fn prompt_failed(e: PromptError) -> AppError {
 }
 
 /// The terminal, through `dialoguer`.
-struct TerminalPrompter;
+pub(crate) struct TerminalPrompter;
 
 impl SetupPrompter for TerminalPrompter {
     fn text(

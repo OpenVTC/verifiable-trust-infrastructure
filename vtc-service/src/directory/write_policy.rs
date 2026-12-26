@@ -6,9 +6,9 @@
 //! only narrows is never refused. The policy can refuse; it cannot change the
 //! card.
 
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::model::Card;
@@ -19,7 +19,7 @@ const DECISION_QUERY: &str = "data.vtc.directory_write.decision";
 /// The write being judged.
 pub struct WriteFacts<'a> {
     pub operation: &'static str,
-    pub now: DateTime<Utc>,
+    pub now: SystemTime,
     pub actor_did: &'a str,
     pub actor_role: Option<&'a str>,
     pub actor_directory_admin: bool,
@@ -57,7 +57,7 @@ struct DecisionWith {
 pub fn judge(policy: &CompiledPolicy, facts: &WriteFacts<'_>) -> Result<Option<Refusal>, AppError> {
     let input = json!({
         "operation": facts.operation,
-        "now": facts.now,
+        "now": crate::clock::rfc3339(facts.now),
         "actor": {
             "did": facts.actor_did,
             "role": facts.actor_role,
@@ -121,7 +121,7 @@ mod tests {
     fn facts(card: &Card) -> WriteFacts<'_> {
         WriteFacts {
             operation: "update",
-            now: Utc::now(),
+            now: SystemTime::now(),
             actor_did: "did:example:carol",
             actor_role: Some("member"),
             actor_directory_admin: false,
@@ -138,7 +138,12 @@ mod tests {
             uuid::Uuid::nil(),
         )
         .unwrap();
-        let c = fresh("did:example:carol", &Settings::default(), None, Utc::now());
+        let c = fresh(
+            "did:example:carol",
+            &Settings::default(),
+            None,
+            SystemTime::now(),
+        );
         assert_eq!(judge(&p, &facts(&c)).unwrap(), None);
     }
 
@@ -155,7 +160,12 @@ decision := {"effect": "deny", "with": {"code": "taken", "field": "nickname", "r
             uuid::Uuid::nil(),
         )
         .unwrap();
-        let mut c = fresh("did:example:carol", &Settings::default(), None, Utc::now());
+        let mut c = fresh(
+            "did:example:carol",
+            &Settings::default(),
+            None,
+            SystemTime::now(),
+        );
         c.values.insert("nickname".into(), json!("Ana"));
         assert_eq!(
             judge(&p, &facts(&c)).unwrap(),
@@ -173,7 +183,12 @@ decision := {"effect": "deny", "with": {"code": "taken", "field": "nickname", "r
             uuid::Uuid::nil(),
         )
         .unwrap();
-        let c = fresh("did:example:carol", &Settings::default(), None, Utc::now());
+        let c = fresh(
+            "did:example:carol",
+            &Settings::default(),
+            None,
+            SystemTime::now(),
+        );
         assert!(judge(&p, &facts(&c)).unwrap().is_some());
     }
 }

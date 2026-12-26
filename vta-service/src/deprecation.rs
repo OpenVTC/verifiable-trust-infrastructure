@@ -337,7 +337,7 @@ mod superseded_task_tests {
         let mut body = serde_json::to_vec(&serde_json::json!({
             "id": "urn:uuid:1",
             "type": "https://trusttasks.org/spec/device/list/0.3#response",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "devices": [] },
         }))
         .unwrap();
@@ -361,7 +361,7 @@ mod superseded_task_tests {
         let original = serde_json::json!({
             "id": "urn:uuid:1",
             "type": "https://trusttasks.org/spec/device/list/0.3#response",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
             "proof": { "type": "DataIntegrityProof" },
         });
@@ -387,7 +387,7 @@ mod superseded_task_tests {
         let mut body = serde_json::to_vec(&serde_json::json!({
             "id": "urn:uuid:1",
             "type": "x",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         }))
         .unwrap();

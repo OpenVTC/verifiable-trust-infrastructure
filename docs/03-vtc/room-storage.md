@@ -81,10 +81,11 @@ Turning a mode off later keeps the configs that use it: each reports its credent
 
 On the config's page in the console, **Set the credential** (or **Replace the
 credential**) takes an S3 access-key pair, or the service-account key file exactly as
-Google issued it, and a reason. The browser seals it to the community's DID before
-anything is sent: HPKE to the X25519 derivation of the community's Ed25519 signing key,
-which the page asks of the community itself (`vtc/storage/credentials/recipient/0.1`)
-because a browser cannot resolve and verify every DID method — a `did:webs`, or a
+Google issued it, and a reason. The browser seals it to the community before anything
+is sent, to the key the page asks of the community itself
+(`vtc/storage/credentials/recipient/0.4`): the post-quantum sealed transfer v3 to its
+ML-KEM-1024 key, or — from a community that offers none — v1 to the X25519 derivation
+of its Ed25519 signing key. It asks rather than resolves because a browser cannot resolve and verify every DID method — a `did:webs`, or a
 `did:webvh` on a DID host. The community answers only with the key its DID document
 publishes, so a rotation not yet published there is refused rather than sealed past.
 The page forgets the key the moment it is sealed. If the browser cannot seal — that
@@ -98,7 +99,9 @@ key for the post-quantum sealed transfer v3). Both KEM keys are derived from the
 community's signing seed, so they change only when it does. A community whose
 verification method is longer than 1,200 characters answers only at 0.3 and 0.4 and
 refuses 0.1 and 0.2, naming 0.3. `cnm` asks 0.4 first, then 0.3, then 0.2, and seals to
-the newest key the answer carries: v3, else v2, else v1. The console still seals v1.
+the newest key the answer carries: v3, else v2, else v1. The console asks 0.4 and seals
+v3, else v1 (it does not implement v2); an `mlKem1024Key` that fails FIPS 203's checks is
+refused, never a reason to seal v1 instead.
 
 ### The sealed-transfer floor
 

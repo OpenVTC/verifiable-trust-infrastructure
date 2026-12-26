@@ -10,8 +10,8 @@
 //! within the interval while its issuer answers; one that cannot be fetched
 //! ages out and the entries resting on it are withheld until it can.
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 use crate::ctx::HcpCtx;
 use crate::error::HcpError;
@@ -26,11 +26,10 @@ use crate::vc_evidence::{
 /// changing before leaving it to the next pass.
 const CAS_ATTEMPTS: usize = 4;
 
-/// The policy's `credential_status_interval`, as a chrono duration.
+/// The policy's `credential_status_interval`.
 #[must_use]
 pub fn status_interval(ctx: &HcpCtx<'_>) -> Duration {
-    Duration::from_std(ctx.policy().credential_status_interval())
-        .unwrap_or_else(|_| Duration::hours(1))
+    ctx.policy().credential_status_interval()
 }
 
 /// Whether `entry` may be disclosed to a Context Client at `now` as far as
@@ -38,7 +37,7 @@ pub fn status_interval(ctx: &HcpCtx<'_>) -> Duration {
 /// credential with a `credentialStatus`, or every list that credential names
 /// is cached, no older than the interval, and clear. Reads the cache only.
 #[must_use]
-pub fn disclosable(ctx: &HcpCtx<'_>, entry: &EntryRecord, now: DateTime<Utc>) -> bool {
+pub fn disclosable(ctx: &HcpCtx<'_>, entry: &EntryRecord, now: SystemTime) -> bool {
     let Ok(write) = serde_json::to_value(&entry.write) else {
         return false;
     };

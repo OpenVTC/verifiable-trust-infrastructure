@@ -31,10 +31,11 @@
 //! is the configured one times the replica count. That is a property to size
 //! the limit against, not a bug to work around here.
 
+use crate::clock;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use tokio::sync::Mutex;
@@ -70,14 +71,14 @@ pub struct PublishRateLimiter {
 /// live window.
 #[derive(Default)]
 struct Windows {
-    hits: HashMap<[u8; 32], Vec<DateTime<Utc>>>,
+    hits: HashMap<[u8; 32], Vec<SystemTime>>,
     sweep_at: usize,
     #[cfg(test)]
     sweeps: usize,
 }
 
 impl std::ops::Deref for Windows {
-    type Target = HashMap<[u8; 32], Vec<DateTime<Utc>>>;
+    type Target = HashMap<[u8; 32], Vec<SystemTime>>;
     fn deref(&self) -> &Self::Target {
         &self.hits
     }
@@ -122,8 +123,8 @@ impl PublishRateLimiter {
     /// — a refused request must not extend the window it was refused by, or a
     /// member at the limit could be held there indefinitely by their own
     /// retries.
-    pub async fn check_and_record(&self, did: &str, now: DateTime<Utc>) -> Result<(), u64> {
-        let cutoff = now - Duration::seconds(WINDOW_SECS);
+    pub async fn check_and_record(&self, did: &str, now: SystemTime) -> Result<(), u64> {
+        let cutoff = now - clock::seconds(WINDOW_SECS);
         let k = self.hash(did);
         let mut windows = self.inner.lock().await;
 
@@ -154,11 +155,11 @@ impl PublishRateLimiter {
 ///
 /// A hit at `t` stops counting once `now >= t + WINDOW_SECS`; rounding down
 /// would name a moment at which the retry is still refused.
-fn retry_after_secs(hits: &[DateTime<Utc>], now: DateTime<Utc>) -> u64 {
+fn retry_after_secs(hits: &[SystemTime], now: SystemTime) -> u64 {
     let Some(oldest) = hits.iter().min() else {
         return 1;
     };
-    let wait_ms = (*oldest + Duration::seconds(WINDOW_SECS) - now).num_milliseconds();
+    let wait_ms = clock::millis_between(*oldest + clock::seconds(WINDOW_SECS), now);
     let secs = u64::try_from(wait_ms).unwrap_or(0).div_ceil(1000);
     secs.max(1)
 }
@@ -166,6 +167,7 @@ fn retry_after_secs(hits: &[DateTime<Utc>], now: DateTime<Utc>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn limiter() -> PublishRateLimiter {
         PublishRateLimiter::new([7u8; 32])
@@ -174,7 +176,7 @@ mod tests {
     #[tokio::test]
     async fn allows_up_to_the_limit_then_refuses() {
         let l = limiter();
-        let now = Utc::now();
+        let now = SystemTime::now();
         for i in 0..MAX_PER_WINDOW {
             assert!(
                 l.check_and_record("did:key:zA", now).await.is_ok(),
@@ -189,7 +191,7 @@ mod tests {
     #[tokio::test]
     async fn one_member_at_the_limit_does_not_block_another() {
         let l = limiter();
-        let now = Utc::now();
+        let now = SystemTime::now();
         for _ in 0..MAX_PER_WINDOW {
             let _ = l.check_and_record("did:key:zA", now).await;
         }
@@ -200,12 +202,12 @@ mod tests {
     #[tokio::test]
     async fn the_window_slides() {
         let l = limiter();
-        let start = Utc::now();
+        let start = SystemTime::now();
         for _ in 0..MAX_PER_WINDOW {
             let _ = l.check_and_record("did:key:zA", start).await;
         }
         assert!(l.check_and_record("did:key:zA", start).await.is_err());
-        let later = start + Duration::seconds(WINDOW_SECS + 1);
+        let later = start + clock::seconds(WINDOW_SECS + 1);
         assert!(l.check_and_record("did:key:zA", later).await.is_ok());
     }
 
@@ -214,20 +216,20 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_does_not_extend_the_window() {
         let l = limiter();
-        let start = Utc::now();
+        let start = SystemTime::now();
         for _ in 0..MAX_PER_WINDOW {
             let _ = l.check_and_record("did:key:zA", start).await;
         }
         // Retry throughout the window; none of these should be recorded.
         for s in 1..WINDOW_SECS {
             assert!(
-                l.check_and_record("did:key:zA", start + Duration::seconds(s))
+                l.check_and_record("did:key:zA", start + clock::seconds(s))
                     .await
                     .is_err()
             );
         }
         // One second past the original burst, the allowance is back.
-        let after = start + Duration::seconds(WINDOW_SECS + 1);
+        let after = start + clock::seconds(WINDOW_SECS + 1);
         assert!(l.check_and_record("did:key:zA", after).await.is_ok());
     }
 
@@ -237,7 +239,7 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_names_when_the_allowance_returns() {
         let l = limiter();
-        let start = Utc::now();
+        let start = SystemTime::now();
         for _ in 0..MAX_PER_WINDOW {
             let _ = l.check_and_record("did:key:zA", start).await;
         }
@@ -245,15 +247,15 @@ mod tests {
             l.check_and_record("did:key:zA", start).await,
             Err(WINDOW_SECS as u64)
         );
-        let mid = start + Duration::milliseconds(20_500);
+        let mid = start + Duration::from_millis(20_500);
         assert_eq!(
             l.check_and_record("did:key:zA", mid).await,
             Err(WINDOW_SECS as u64 - 20)
         );
-        let nearly = start + Duration::milliseconds(WINDOW_SECS * 1000 - 500);
+        let nearly = start + Duration::from_millis(WINDOW_SECS as u64 * 1000 - 500);
         assert_eq!(l.check_and_record("did:key:zA", nearly).await, Err(1));
         // At the named moment the oldest publication has left the window.
-        let at_edge = start + Duration::seconds(WINDOW_SECS);
+        let at_edge = start + clock::seconds(WINDOW_SECS);
         assert!(l.check_and_record("did:key:zA", at_edge).await.is_ok());
     }
 
@@ -264,7 +266,7 @@ mod tests {
     #[tokio::test]
     async fn a_flood_of_distinct_signers_does_not_rescan_on_every_call() {
         let l = limiter();
-        let now = Utc::now();
+        let now = SystemTime::now();
         for i in 0..20_000 {
             l.check_and_record(&format!("did:key:z{i}"), now)
                 .await
@@ -274,7 +276,7 @@ mod tests {
         assert!(sweeps <= 6, "{sweeps} sweeps for 20000 live signers");
 
         // Past the window, the next sweep drops them all.
-        let later = now + Duration::seconds(WINDOW_SECS + 1);
+        let later = now + clock::seconds(WINDOW_SECS + 1);
         let mut i = 0;
         while l.inner.lock().await.sweeps == sweeps {
             l.check_and_record(&format!("did:key:zNew{i}"), later)
@@ -293,7 +295,9 @@ mod tests {
     #[tokio::test]
     async fn keys_are_hashed_not_stored_plain() {
         let l = limiter();
-        let _ = l.check_and_record("did:key:zAlice", Utc::now()).await;
+        let _ = l
+            .check_and_record("did:key:zAlice", SystemTime::now())
+            .await;
         let map = l.inner.lock().await;
         let k = map.keys().next().expect("one entry");
         assert_ne!(&k[..], b"did:key:zAlice".as_slice());

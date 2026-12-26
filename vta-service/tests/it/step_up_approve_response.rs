@@ -128,7 +128,7 @@ async fn did_signed_approve_response_elevates_session_to_aal2() {
     let doc_json = json!({
         "id": "approve-resp-itest-1",
         "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": {
@@ -153,7 +153,11 @@ async fn did_signed_approve_response_elevates_session_to_aal2() {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
 
     // 5. POST it.
     let req = Request::builder()
@@ -289,7 +293,7 @@ async fn explicit_did_signed_approve_response_elevates_session_to_aal2() {
     let doc_json = json!({
         "id": "approve-resp-itest-0-2",
         "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": {
@@ -315,7 +319,11 @@ async fn explicit_did_signed_approve_response_elevates_session_to_aal2() {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
 
     let req = Request::builder()
         .method("POST")
@@ -403,7 +411,7 @@ async fn trust_task_acl_mutation_requires_step_up() {
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": "acl-create-itest-1",
         "type": "https://trusttasks.org/spec/acl/grant/0.3",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": ctx.vta_did,
         "payload": {
@@ -525,7 +533,7 @@ async fn v0_2_minted_request_completes_with_a_0_7_response() {
     let mut gated_doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": "acl-create-roundtrip-1",
         "type": "https://trusttasks.org/spec/acl/grant/0.3",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": ctx.vta_did,
         "payload": {
@@ -582,7 +590,7 @@ async fn v0_2_minted_request_completes_with_a_0_7_response() {
     let doc_json = json!({
         "id": "approve-resp-roundtrip-1",
         "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": ctx.vta_did,
         "payload": {
@@ -608,7 +616,11 @@ async fn v0_2_minted_request_completes_with_a_0_7_response() {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
 
     let req = Request::builder()
         .method("POST")
@@ -729,7 +741,7 @@ async fn delegated_approve_response_elevates_the_subjects_session() {
     let doc_json = json!({
         "id": "approve-resp-delegated-1",
         "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": approver_did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": {
@@ -754,7 +766,11 @@ async fn delegated_approve_response_elevates_the_subjects_session() {
         Base::Base58Btc,
         approver_sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
 
     let req = Request::builder()
         .method("POST")
@@ -875,7 +891,7 @@ async fn unauthorized_approver_cannot_elevate() {
     let doc_json = json!({
         "id": "approve-resp-rogue-1",
         "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": rogue_did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": {
@@ -900,7 +916,11 @@ async fn unauthorized_approver_cannot_elevate() {
         Base::Base58Btc,
         rogue_sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
 
     let req = Request::builder()
         .method("POST")

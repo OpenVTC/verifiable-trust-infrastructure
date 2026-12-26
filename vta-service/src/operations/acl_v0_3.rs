@@ -39,8 +39,8 @@
 //!
 //! A resource qualifier is refused, with one exception: `sign-attestation`
 //! qualified by the DID of one identity (Appendix C.2, VTI-ACL-035), which an
-//! `application` entry holds as an [`AttestationGrant`] and no other role may
-//! hold at all ([`attestation_grants_to_write`]).
+//! `initiator` or `application` entry holds as an [`AttestationGrant`] and no
+//! other role may hold at all (VTI-ACL-111, [`attestation_grants_to_write`]).
 //!
 //! Because role and act scope are independent in 0.2 (§4 rule 3), nothing
 //! here computes one from the other: `acl/change-role/0.3` carries the act
@@ -49,8 +49,8 @@
 //! would otherwise make it a super-administrator, exactly the inference 0.2
 //! exists to remove.
 
-use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vta_sdk::protocols::acl_management::entry::StepUp;
 use vta_sdk::protocols::acl_management::entry::{
     RoomScope, RoomsInExt, presentation_lifetime_from_ext, presentation_lifetime_into_ext,
@@ -121,14 +121,19 @@ impl From<AppError> for V03Error {
 
 // ─── reading the stored entry out as 0.2 ─────────────────────────────────
 
-fn to_rfc3339(epoch: u64) -> Option<DateTime<Utc>> {
-    i64::try_from(epoch)
-        .ok()
-        .and_then(|s| Utc.timestamp_opt(s, 0).single())
+/// A stored epoch count as an instant. One past what RFC 3339 can state reads as the latest
+/// instant it can, never as absent: an absent `expiresAt` would read as no expiry.
+fn to_rfc3339(epoch: u64) -> Option<SystemTime> {
+    Some(
+        i64::try_from(epoch)
+            .ok()
+            .and_then(crate::clock::from_unix_secs)
+            .map_or_else(latest_rfc3339, |t| t.min(latest_rfc3339())),
+    )
 }
 
-fn to_epoch(ts: impl Into<DateTime<Utc>>) -> u64 {
-    u64::try_from(ts.into().timestamp()).unwrap_or(0)
+fn to_epoch(ts: SystemTime) -> u64 {
+    u64::try_from(crate::clock::unix_secs(ts)).unwrap_or(0)
 }
 
 fn cap_name(c: Capability) -> String {
@@ -244,7 +249,7 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
         out.approve_capabilities = Some(ApproveCapabilityScope::Ceiling);
     }
     out.label = e.label.clone();
-    out.created_at = to_rfc3339(e.created_at).map(std::time::SystemTime::from);
+    out.created_at = to_rfc3339(e.created_at);
     out.created_by = Some(e.created_by.clone());
     // `created_by` is the granter (VTI-ACL-053 bounds every write by it);
     // a bootstrap row's creator is not a DID and is no delegator.
@@ -252,20 +257,31 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
         .created_by
         .starts_with("did:")
         .then(|| e.created_by.clone());
-    out.expires_at = e
-        .expires_at
-        .and_then(to_rfc3339)
-        .map(std::time::SystemTime::from);
+    out.expires_at = e.expires_at.and_then(to_rfc3339);
+    // The requirement is stated as stored, so an operator reads back what
+    // gates the subject (`trust_tasks::entry_step_up`) — a `delegated` one
+    // included, which is how an entry this VTA refuses is found and cleared.
     let step_up = StepUp {
         approver: e.step_up_approver.clone().filter(|a| !a.is_empty()),
-        require: None,
+        require: v1::step_up_require_to_wire(e.step_up_require),
     };
-    out.step_up = step_up.approver.is_some().then_some(step_up);
-    if e.handoff.is_some() {
-        out.ext = vta_sdk::protocols::acl_management::entry::handoff_into_ext(None, true);
-    }
+    out.step_up = (step_up.approver.is_some() || step_up.require.is_some()).then_some(step_up);
+    out.ext =
+        vta_sdk::protocols::acl_management::entry::claim_by_into_ext(out.ext.take(), e.claim_by);
     out.ext = rooms_into_ext(out.ext.take(), stored_rooms(e).as_ref());
     out.ext = presentation_lifetime_into_ext(out.ext.take(), e.presentation_lifetime_secs);
+    // A grant with no writing entry is never honoured (VTI-ACL-112); the pinned
+    // AclEntry has no member for a grant's standing, so it is marked in `ext`.
+    let unbound: Vec<String> = e
+        .attestation_grants
+        .iter()
+        .filter(|g| g.writer_entry.is_none())
+        .map(|g| g.did.clone())
+        .collect();
+    out.ext = vta_sdk::protocols::acl_management::entry::unbound_attestation_grants_into_ext(
+        out.ext.take(),
+        &unbound,
+    );
     out
 }
 
@@ -282,20 +298,19 @@ fn stored_rooms(e: &AclEntry) -> Option<RoomScope> {
                 let until = e.presentation_room_until(r).map(|t| {
                     i64::try_from(t)
                         .ok()
-                        .and_then(|t| Utc.timestamp_opt(t, 0).single())
-                        .map_or(latest_rfc3339(), |t| t.min(latest_rfc3339()))
+                        .and_then(crate::clock::from_unix_secs)
+                        .map_or_else(latest_rfc3339, |t| t.min(latest_rfc3339()))
                 });
-                (r.clone(), until.map(std::time::SystemTime::from))
+                (r.clone(), until)
             })
             .collect()
     })
 }
 
 /// The latest instant RFC 3339 can state (a four-digit year).
-fn latest_rfc3339() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59)
-        .single()
-        .expect("a valid date")
+fn latest_rfc3339() -> SystemTime {
+    // 9999-12-31T23:59:59Z
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_799)
 }
 
 /// The end times a wire room scope names, as the store keeps them.
@@ -303,14 +318,7 @@ fn room_until(rooms: &RoomsInExt) -> std::collections::BTreeMap<String, u64> {
     match rooms {
         RoomsInExt::Only(rooms) => rooms
             .iter()
-            .filter_map(|(r, until)| {
-                until.map(|t| {
-                    (
-                        r.clone(),
-                        to_epoch(chrono::DateTime::<chrono::Utc>::from(t)),
-                    )
-                })
-            })
+            .filter_map(|(r, until)| until.map(|t| (r.clone(), to_epoch(t))))
             .collect(),
         RoomsInExt::Absent | RoomsInExt::Clear => std::collections::BTreeMap::new(),
     }
@@ -450,11 +458,12 @@ fn capabilities_and_attestation(
 /// The DIDs `grants`' qualified `sign-attestation` grants name, once each.
 ///
 /// A qualifier is accepted on `sign-attestation` alone, and only on an
-/// `application` entry: Appendix C.2 puts the capability in `application`'s
-/// ceiling only by a grant qualified by one identity's DID, and in no other
-/// role's but `administrator`'s, which implies it — so a qualified grant to any
-/// other role is outside its ceiling (VTI-ACL-031). Every other qualifier is
-/// refused, as before: the VTA's other capabilities name no resource.
+/// `initiator` or `application` entry: Appendix C.2 puts the capability in
+/// those roles' ceilings only by a grant qualified by one identity's DID, and in
+/// no other role's but `administrator`'s, which implies it — so a qualified
+/// grant to `reader`, `monitor` or `administrator` is outside its ceiling
+/// (VTI-ACL-031, VTI-ACL-111). Every other qualifier is refused, as before: the
+/// VTA's other capabilities name no resource.
 fn qualified_attestation(role: &Role, grants: &[CapabilityGrant]) -> Result<Vec<String>, V03Error> {
     let sign_attestation = cap_name(Capability::SignAttestation);
     let mut dids: Vec<String> = Vec::new();
@@ -469,7 +478,7 @@ fn qualified_attestation(role: &Role, grants: &[CapabilityGrant]) -> Result<Vec<
                 g.capability
             )));
         }
-        if *role != Role::Application || g.additive {
+        if !crate::operations::attestation_grants::role_admits_grant(role) || g.additive {
             return Err(V03Error::CapabilityOutsideCeiling {
                 role: role.to_string(),
                 caps: vec![format!("{}@{resource}", g.capability)],
@@ -508,6 +517,33 @@ pub struct AttestationGrantWriter<'a> {
 }
 
 impl<'a> AttestationGrantWriter<'a> {
+    /// Whether the writing party `auth`, whose stored entry is `me`, holds
+    /// `sign-attestation` for `did` now (VTI-ACL-112): the VTA's own identity
+    /// by unrestricted act authority; any other identity only when this VTA
+    /// holds it in a context `auth` reaches, which `me` must reach as an
+    /// administrator holding the capability.
+    pub(crate) async fn party_holds(
+        &self,
+        auth: &AuthClaims,
+        me: &AclEntry,
+        did: &str,
+    ) -> Result<bool, AppError> {
+        use crate::operations::attestation_grants::holds_sign_attestation;
+        let now = crate::auth::session::now_epoch();
+        if self.own_dids.iter().any(|o| o == did) {
+            return Ok(holds_sign_attestation(me, true, None, now));
+        }
+        let Some(summary) = crate::operations::dids::get(self.stores, auth, did).await? else {
+            return Ok(false);
+        };
+        Ok(holds_sign_attestation(
+            me,
+            false,
+            summary.context_id.as_deref(),
+            now,
+        ))
+    }
+
     /// From the running service.
     pub async fn from_state(state: &'a crate::server::AppState) -> Self {
         let vta_did = state.config.read().await.vta_did.clone();
@@ -519,26 +555,28 @@ impl<'a> AttestationGrantWriter<'a> {
 }
 
 /// The `sign-attestation` grants an entry holds after a write naming `dids`
-/// (Appendix C.2; `vta/dids/attest/0.1` *Authorization*).
+/// (Appendix C.2, VTI-ACL-112; `vta/dids/attest/0.1` *Authorization*).
 ///
-/// A grant the entry already holds for the same DID is kept as written, with
-/// its writer: stating it again writes nothing new. Each new one is judged
-/// against its writer, `auth`:
+/// A grant the entry already holds for the same DID is **unchanged** and kept
+/// as written, with its writer; whether the party making this write may keep it
+/// is judged on the resulting entry when it is written
+/// (`attestation_grants::require_rewriter_holds_every_grant`, VTI-ACL-053). A
+/// grant for a DID the entry did not hold is **stated anew** and takes this
+/// party's stored entry as its writer, which must hold `sign-attestation` for
+/// the identity ([`AttestationGrantWriter::party_holds`], the test each use
+/// re-applies):
 ///
-/// - **The VTA's own identity**: only a writer whose stored entry is an
-///   unrestricted administrator holding `sign-attestation` itself writes it
-///   (`did_attest::may_confer_own_identity`, the rule each use re-applies). A
-///   context administrator, whose role implies the capability only within its
-///   scope, cannot hand the VTA's seal to an `application` entry of its own
-///   making, which VTI-ACL-037 alone would not stop; a super-admin narrowed past
-///   the capability cannot confer it; and a writer with no stored entry is
-///   refused, since its grant could never be honoured.
-/// - **Any other identity**: it must be one this VTA holds and the writer
-///   reaches, and the writer must itself hold `sign-attestation` for it (an
-///   administrator whose act scope reaches the identity's context), so the
-///   grant is no wider than the granter's own (VTI-ACL-037). An identity the
-///   writer cannot see is refused alike, whether or not the VTA holds it.
+/// - **The VTA's own identity**: only an unrestricted administrator holding the
+///   capability. A context administrator, whose role implies it only within its
+///   scope, cannot hand the VTA's seal to an entry of its own making, which
+///   VTI-ACL-037 alone would not stop.
+/// - **Any other identity**: it must be one this VTA holds in a context the
+///   writer reaches as an administrator holding the capability, so the grant is
+///   no wider than the granter's own (VTI-ACL-037). An identity the writer
+///   cannot see is refused alike, whether or not the VTA holds it.
 ///
+/// A party with no stored entry (a configured administrator, the local CLI) is
+/// refused: its grant would have no writing entry and could never be honoured.
 /// With no `writer` (a path that does not take them), any grant is refused.
 pub async fn attestation_grants_to_write(
     writer: Option<&AttestationGrantWriter<'_>>,
@@ -557,52 +595,41 @@ pub async fn attestation_grants_to_write(
                 .into(),
         ));
     };
-    let me = get_acl_entry(acl_ks, &auth.did).await?;
-    // The rule every use re-applies to the grant's writer, read from the same
-    // stored entry: a grant this accepts is one the door honours (L1 of the
-    // #3337 review). A writer with no stored entry (a configured super-admin)
-    // is refused here rather than handed a grant that would never count.
-    let may_confer_own = me.as_ref().is_some_and(|me| {
-        crate::operations::did_attest::may_confer_own_identity(
-            me,
-            crate::auth::session::now_epoch(),
-        )
-    });
+    let me = get_acl_entry(acl_ks, &auth.did)
+        .await?
+        .filter(|me| me.entry_id.is_some());
     let mut out = Vec::with_capacity(dids.len());
     for did in dids {
         if let Some(kept) = existing.and_then(|e| e.attestation_grant_for(did)) {
             out.push(kept.clone());
             continue;
         }
-        if writer.own_dids.iter().any(|o| o == did) {
-            if !may_confer_own {
-                return Err(V03Error::App(AppError::Forbidden(format!(
+        let own = writer.own_dids.iter().any(|o| o == did);
+        let Some(me) = me.as_ref() else {
+            return Err(V03Error::App(AppError::Forbidden(format!(
+                "a sign-attestation grant for {did} is bounded by the stored entry that writes it, \
+                 and {} has none, so the grant could never be honoured (VTI-ACL-112); ask a \
+                 stored administrator who holds sign-attestation for it to write it",
+                auth.did
+            ))));
+        };
+        if !writer.party_holds(auth, me, did).await? {
+            return Err(V03Error::App(AppError::Forbidden(if own {
+                format!(
                     "a sign-attestation grant for this VTA's own identity ({did}) is written only \
                      by a stored administrator entry with unrestricted act authority that itself \
-                     holds sign-attestation (Appendix C.2, VTI-ACL-037); ask such a super-admin \
-                     to write it"
-                ))));
-            }
-        } else {
-            let reached = crate::operations::dids::get(writer.stores, auth, did)
-                .await?
-                .is_some();
-            let holds = match &me {
-                Some(me) => {
-                    me.role == Role::Admin
-                        && crate::acl::entry_has_capability(me, Capability::SignAttestation)
-                }
-                None => auth.role == Role::Admin,
-            };
-            if !reached || !holds {
-                return Err(V03Error::App(AppError::Forbidden(format!(
+                     holds sign-attestation (Appendix C.2, VTI-ACL-037, VTI-ACL-112); ask such a \
+                     super-admin to write it"
+                )
+            } else {
+                format!(
                     "a sign-attestation grant for {did} must name an identity this VTA holds in a \
                      context you administer, and be no wider than your own authority \
-                     (VTI-ACL-037, Appendix C.2)"
-                ))));
-            }
+                     (VTI-ACL-037, VTI-ACL-112, Appendix C.2)"
+                )
+            })));
         }
-        out.push(AttestationGrant::new(did.clone(), auth.did.clone()));
+        out.push(AttestationGrant::written_by_entry(did.clone(), me));
     }
     Ok(out)
 }
@@ -687,11 +714,13 @@ fn capabilities(role: &Role, scope: &CapabilityScope) -> Result<Vec<Capability>,
     Ok(caps)
 }
 
-fn step_up_require(s: Option<&str>) -> Result<Option<String>, V03Error> {
-    // The per-entry override is retired (see `parse_step_up_require`); a value
-    // is refused rather than stored and consulted by nothing.
+/// Validate a wire `stepUp.require` before anything is read or written:
+/// `self` and `none` pass, `delegated`/`delegated-any` and anything else are
+/// refused (see `parse_step_up_require`). The value itself is handed on as
+/// written and parsed again where it is stored.
+fn step_up_require(s: Option<&str>) -> Result<(), V03Error> {
     v1::parse_step_up_require(s)?;
-    Ok(None)
+    Ok(())
 }
 
 // ─── acl/grant/0.3 ───────────────────────────────────────────────────────
@@ -715,7 +744,21 @@ pub async fn grant(
     let (capabilities, attestation_dids) =
         capabilities_and_attestation(&role, &entry.capabilities)?;
     let approve_scope = approve_scope(entry.approve.as_ref(), entry.approve_capabilities.as_ref())?;
-    let handoff = vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
+    // The one-time hand-off marker is withdrawn (VTI-ACL-054 – 058). A grant
+    // still asking for one is refused, not quietly written without it: the
+    // writer meant a short bootstrap window, which is now `claimBy`.
+    if vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
+        .map_err(|r| V03Error::App(AppError::Validation(r)))?
+    {
+        return Err(V03Error::App(AppError::Validation(format!(
+            "the one-time hand-off (`{}`) is withdrawn (VTI-ACL-054 – 058): give the entry a \
+             bootstrap claim deadline instead (`{}`, VTI-CLT-014) — e.g. `pnm acl create \
+             --claim-by 1h` — and have its client rotate it with acl/swap-key",
+            vta_sdk::protocols::acl_management::entry::HANDOFF_EXT_MEMBER,
+            vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER,
+        ))));
+    }
+    let claim_by = vta_sdk::protocols::acl_management::entry::claim_by_from_ext(entry.ext.as_ref())
         .map_err(|r| V03Error::App(AppError::Validation(r)))?;
     let rooms =
         rooms_from_ext(entry.ext.as_ref()).map_err(|r| V03Error::App(AppError::Validation(r)))?;
@@ -735,10 +778,12 @@ pub async fn grant(
                 entry.subject, existing.role
             ))));
         }
-        if handoff {
+        // `claimBy` is set once, by the writer, when the entry is created;
+        // only `acl/swap-key` clears it (acl/_shared/0.5 CONVENTIONS §14).
+        if claim_by.is_some() {
             return Err(V03Error::App(AppError::Conflict(format!(
-                "{} already has an entry; a hand-off marker is set only when an entry is created \
-                 (VTI-ACL-054)",
+                "{} already has an entry; a claim deadline (claimBy) is set only when an entry \
+                 is created (VTI-CLT-014)",
                 entry.subject
             ))));
         }
@@ -760,11 +805,10 @@ pub async fn grant(
             approve_capabilities: entry.approve_capabilities.clone(),
             keys: Some(entry.keys.clone()),
             label: entry.label.clone().map(Some),
-            expires_at: (entry.expires_at != held.expires_at)
-                .then_some(entry.expires_at.map(chrono::DateTime::<chrono::Utc>::from)),
+            expires_at: (entry.expires_at != held.expires_at).then_some(entry.expires_at),
             step_up: entry.step_up.as_ref().map(|s| StepUpReplacement {
                 approver: s.approver.clone().map(Some),
-                require: None,
+                require: s.require.clone().map(Some),
             }),
             purposes: (purposes != existing.purposes).then_some(purposes),
             reason: None,
@@ -790,7 +834,7 @@ pub async fn grant(
             allowed_contexts,
             expires_at: entry.expires_at.map(to_epoch),
             step_up_approver: step_up.approver,
-            step_up_require: None,
+            step_up_require: step_up.require,
             approve_scope,
             allowed_keys: entry
                 .keys
@@ -800,97 +844,10 @@ pub async fn grant(
             presentation_rooms: rooms.room_ids(),
             presentation_lifetime_secs: presentation_lifetime.flatten(),
             capabilities,
-            handoff,
+            claim_by,
             purposes,
         },
         channel,
-    )
-    .await?;
-    Ok(serde_json::json!({ "entry": render_stored(acl_ks, &stored.did).await? }))
-}
-
-/// `acl/grant/0.3` carrying the hand-off rollover flag →
-/// [`v1::exercise_handoff`]. The successor carries only subject, role, label,
-/// act and capabilities; everything else is refused rather than dropped, and
-/// `keys` must be `all` because the successor inherits the marked entry's key
-/// filter.
-#[allow(clippy::too_many_arguments)]
-pub async fn rollover(
-    acl_ks: &KeyspaceHandle,
-    audit: &vta_audit::SharedAuditSink,
-    keys_ks: &KeyspaceHandle,
-    contexts_ks: &KeyspaceHandle,
-    auth: &AuthClaims,
-    entry: WireEntry,
-    purposes: PurposeScope,
-    channel: &str,
-) -> Result<Value, V03Error> {
-    let role = parse_role(&entry.role)?;
-    // The successor holds the marked entry's purposes, as it holds its key
-    // filter; a request stating others is refused rather than reinterpreted.
-    let marked = get_acl_entry(acl_ks, &auth.did).await?;
-    if let Some(marked) = &marked
-        && marked.purposes != purposes
-    {
-        return Err(V03Error::App(AppError::Validation(format!(
-            "a hand-off successor holds the marked entry's purposes ({}); state those",
-            marked.purposes
-        ))));
-    }
-    if !entry.subject.starts_with("did:") {
-        return Err(V03Error::App(AppError::Validation(format!(
-            "a hand-off successor must be a DID, found {}",
-            entry.subject
-        ))));
-    }
-    if entry.expires_at.is_some() {
-        return Err(V03Error::App(AppError::Validation(
-            "a hand-off successor takes the expiry the granter recorded with the marker \
-             (VTI-ACL-055); omit `expiresAt`"
-                .into(),
-        )));
-    }
-    let approves = !matches!(entry.approve, None | Some(AuthorityScope::None))
-        && !matches!(
-            entry.approve_capabilities,
-            None | Some(ApproveCapabilityScope::None)
-        );
-    if entry.step_up.is_some() || approves || entry.keys != KeyScope::All {
-        return Err(V03Error::App(AppError::Validation(
-            "a hand-off successor carries the marked entry's key filter and no step-up or \
-             approve authority of its own; omit `stepUp` and `approve`, and state \
-             keys {\"scope\":\"all\"}"
-                .into(),
-        )));
-    }
-    if vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
-        .map_err(|r| V03Error::App(AppError::Validation(r)))?
-    {
-        return Err(V03Error::App(AppError::Forbidden(
-            "a hand-off successor cannot itself be marked as a hand-off (VTI-ACL-054)".into(),
-        )));
-    }
-    let allowed_contexts = act_contexts(&role, &entry.act)?;
-    // A successor carries the marked entry's authority and writes none of its
-    // own, so no sign-attestation grant either.
-    let (capabilities, attestation_dids) =
-        capabilities_and_attestation(&role, &entry.capabilities)?;
-    attestation_grants_to_write(None, acl_ks, auth, &attestation_dids, None).await?;
-    let stored = v1::exercise_handoff(
-        acl_ks,
-        audit,
-        keys_ks,
-        contexts_ks,
-        auth,
-        v1::HandOffSuccessor {
-            did: entry.subject.clone(),
-            role,
-            label: entry.label.clone(),
-            allowed_contexts,
-            capabilities,
-        },
-        channel,
-        None,
     )
     .await?;
     Ok(serde_json::json!({ "entry": render_stored(acl_ks, &stored.did).await? }))
@@ -973,9 +930,11 @@ pub async fn show(
     channel: &str,
 ) -> Result<Value, V03Error> {
     auth.require_manage()?;
+    // A suspended entry is answered as one that does not exist: AclEntry 0.3
+    // cannot say why it confers nothing (`acl/_shared/0.5` CONVENTIONS §16).
     let entry = get_acl_entry(acl_ks, subject)
         .await?
-        .filter(|e| is_acl_entry_auditable(auth, e));
+        .filter(|e| is_acl_entry_auditable(auth, e) && !e.is_suspended());
     tracing::info!(channel, did = %subject, found = entry.is_some(), "ACL entry shown");
     Ok(serde_json::json!({ "entry": entry.as_ref().map(render_json) }))
 }
@@ -1026,9 +985,21 @@ impl ListQuery {
     }
 }
 
-/// What a cursor binds: the caller and every filter (list item 5).
-fn list_binding(auth: &AuthClaims, q: &ListQuery) -> Vec<u8> {
-    serde_json::json!({
+/// Which `acl/list` version a listing answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListVersion {
+    /// `acl/list/0.4`, AclEntry 0.3: a suspended entry is not listed
+    /// (`acl/_shared/0.5` CONVENTIONS §16).
+    V0_4,
+    /// `acl/list/0.7`, AclEntry 0.6: every entry, a suspended one with its
+    /// `suspension` under its own cause, `removed` included.
+    V0_7,
+}
+
+/// What a cursor binds: the caller and every filter (list item 5), and for
+/// 0.7 the version, so that neither version resumes the other's listing.
+fn list_binding(auth: &AuthClaims, q: &ListQuery, version: ListVersion) -> Vec<u8> {
+    let mut binding = serde_json::json!({
         "caller": auth.did,
         "role": q.role,
         "context": q.context,
@@ -1036,9 +1007,11 @@ fn list_binding(auth: &AuthClaims, q: &ListQuery) -> Vec<u8> {
         "resource": q.resource,
         "direction": q.direction.map(|d| d.as_str()),
         "subjectPrefix": q.subject_prefix,
-    })
-    .to_string()
-    .into_bytes()
+    });
+    if version == ListVersion::V0_7 {
+        binding["version"] = serde_json::json!("0.7");
+    }
+    binding.to_string().into_bytes()
 }
 
 /// `acl/list/0.4`.
@@ -1047,6 +1020,18 @@ pub async fn list(
     auth: &AuthClaims,
     q: &ListQuery,
     channel: &str,
+) -> Result<Value, V03Error> {
+    list_as(acl_ks, auth, q, channel, ListVersion::V0_4).await
+}
+
+/// `acl/list/0.4` or `0.7`: the same filters and paging, answered in the
+/// version's AclEntry.
+pub async fn list_as(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    q: &ListQuery,
+    channel: &str,
+    version: ListVersion,
 ) -> Result<Value, V03Error> {
     auth.require_manage()?;
     // List item 2: a hierarchical filter needs a direction, and a direction
@@ -1083,7 +1068,7 @@ pub async fn list(
     let cursor_key = vti_common::pagination::CursorKey::new(acl_ks.clone())
         .get()
         .await?;
-    let binding = list_binding(auth, q);
+    let binding = list_binding(auth, q, version);
     let resume_after = match q.cursor.as_deref() {
         Some(wire) => Some(
             vti_common::pagination::Cursor::decode_bound(wire, &cursor_key, &binding)?.last_key,
@@ -1095,6 +1080,12 @@ pub async fn list(
         .await?
         .into_iter()
         .filter(|e| is_acl_entry_auditable(auth, e))
+        // AclEntry 0.3 cannot say why a suspended entry confers nothing, so it
+        // is not rendered to a 0.3 client as though it were in force
+        // (`acl/_shared/0.5` CONVENTIONS §16): `acl/suspended/list/0.1` and
+        // `acl/show/0.5` show it. `acl/list/0.7` lists it with its
+        // suspension.
+        .filter(|e| version == ListVersion::V0_7 || !e.is_suspended())
         .filter(|e| match &role {
             None => true,
             Some(None) => false,
@@ -1150,9 +1141,17 @@ pub async fn list(
         more,
         "ACL listed"
     );
-    let mut body = serde_json::json!({
-        "entries": matching.iter().map(render_json).collect::<Vec<_>>(),
-    });
+    let entries: Vec<Value> = match version {
+        ListVersion::V0_4 => matching.iter().map(render_json).collect(),
+        ListVersion::V0_7 => {
+            let subjects = super::acl_departure::subjects_by_entry_id(acl_ks).await?;
+            matching
+                .iter()
+                .map(|e| super::acl_departure::render_v0_5(e, &subjects))
+                .collect()
+        }
+    };
+    let mut body = serde_json::json!({ "entries": entries });
     if let Some(c) = next_cursor {
         body["nextCursor"] = Value::String(c);
     }
@@ -1173,7 +1172,7 @@ pub struct UpdateBody {
     pub approve_capabilities: Option<ApproveCapabilityScope>,
     pub keys: Option<KeyScope>,
     pub label: Option<Option<String>>,
-    pub expires_at: Option<Option<DateTime<Utc>>>,
+    pub expires_at: Option<Option<SystemTime>>,
     pub step_up: Option<StepUpReplacement>,
     /// Replace the purposes wholesale (`acl/update/0.3`).
     pub purposes: Option<PurposeScope>,
@@ -1190,6 +1189,26 @@ impl UpdateBody {
     /// Read the amendment out of a payload the dispatcher has already held to
     /// the published schema.
     pub fn from_payload(p: &Value) -> Result<Self, V03Error> {
+        // `claimBy` is set once, by the writer, at creation; no update sets,
+        // moves or clears it — only `acl/swap-key` does (acl/_shared/0.5
+        // CONVENTIONS §14 item 1). Named, even to clear it, is refused rather
+        // than ignored, so the caller learns that it cannot.
+        if p.get("ext")
+            .and_then(|e| e.get(vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER))
+            .is_some()
+        {
+            return Err(V03Error::App(AppError::Validation(format!(
+                "`{}` is set only when an entry is created; an update cannot set, move or clear \
+                 it — the subject clears it by rotating with acl/swap-key (VTI-CLT-014, \
+                 VTI-CLT-029)",
+                vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER
+            ))));
+        }
+        /// `expiresAt` as chrono's serde read it: an RFC 3339 string, or `null`.
+        #[derive(serde::Deserialize)]
+        #[serde(transparent)]
+        struct Instant(#[serde(with = "affinidi_time::serde_rfc3339_option")] Option<SystemTime>);
+
         fn member<T: serde::de::DeserializeOwned>(
             p: &Value,
             k: &str,
@@ -1213,7 +1232,7 @@ impl UpdateBody {
             approve_capabilities: member(p, "approveCapabilities")?,
             keys: member(p, "keys")?,
             label: member::<Option<String>>(p, "label")?,
-            expires_at: member::<Option<DateTime<Utc>>>(p, "expiresAt")?,
+            expires_at: member::<Instant>(p, "expiresAt")?.map(|Instant(at)| at),
             step_up: member(p, "stepUp")?,
             purposes: member(p, "purposes")?,
             reason: member(p, "reason")?,
@@ -1294,7 +1313,11 @@ pub async fn update(
         label: body.label.clone().map(|l| l.unwrap_or_default()),
         allowed_contexts,
         step_up_approver: step_up.approver.map(|a| a.unwrap_or_default()),
-        step_up_require: None,
+        // `stepUp.require`: absent leaves it, `null` (or `none`) clears it,
+        // `self` sets it (`trust_tasks::entry_step_up` enforces it); a
+        // delegated mode was refused above. The clear is how an administrator
+        // removes a `delegated` requirement this VTA refuses to satisfy.
+        step_up_require: step_up.require.map(Option::unwrap_or_default),
         approve_scope: approve,
         expires_at: body.expires_at.and_then(|e| e.map(to_epoch)),
         clear_expiry: matches!(body.expires_at, Some(None)),
@@ -1314,7 +1337,17 @@ pub async fn update(
         presentation_lifetime_secs: body.presentation_lifetime,
     };
     let did = body.subject.clone();
-    v1::update_from_params(acl_ks, audit, contexts_ks, auth, &did, params, channel).await?;
+    v1::update_from_params(
+        acl_ks,
+        audit,
+        contexts_ks,
+        auth,
+        &did,
+        params,
+        attestation,
+        channel,
+    )
+    .await?;
     Ok(serde_json::json!({ "entry": render_stored(acl_ks, &did).await? }))
 }
 
@@ -1332,6 +1365,7 @@ pub async fn change_role(
     from_role: &str,
     to_role: &str,
     reason: Option<&str>,
+    attestation: Option<&AttestationGrantWriter<'_>>,
     channel: &str,
 ) -> Result<Value, V03Error> {
     let from = parse_role(from_role)?;
@@ -1362,7 +1396,15 @@ pub async fn change_role(
         }
     }
     v1::change_role_by_subject(
-        acl_ks, audit, auth, subject, from_role, to_role, reason, channel,
+        acl_ks,
+        audit,
+        auth,
+        subject,
+        from_role,
+        to_role,
+        reason,
+        attestation,
+        channel,
     )
     .await?;
     Ok(serde_json::json!({ "entry": render_stored(acl_ks, subject).await? }))
@@ -1409,7 +1451,7 @@ pub async fn revoke(
             // scope (the symmetric difference), so a caller cannot narrow an
             // entry out of a context it does not administer.
             let did = subject.to_string();
-            v1::update_from_params(
+            v1::revoke_from_params(
                 acl_ks,
                 audit,
                 contexts_ks,
@@ -1451,14 +1493,8 @@ mod tests {
         ]
         .into();
         let rooms = stored_rooms(&e).unwrap();
-        assert_eq!(
-            rooms["did:key:zA"],
-            Some(std::time::SystemTime::from(latest_rfc3339()))
-        );
-        assert_eq!(
-            rooms["did:key:zB"],
-            (Utc.timestamp_opt(1_000, 0).single()).map(std::time::SystemTime::from)
-        );
+        assert_eq!(rooms["did:key:zA"], Some(latest_rfc3339()));
+        assert_eq!(rooms["did:key:zB"], crate::clock::from_unix_secs(1_000));
         let ext = rooms_into_ext(None, Some(&rooms)).unwrap();
         assert_eq!(
             ext["org.openvtc.rooms"][0]["until"],
@@ -1602,22 +1638,43 @@ mod tests {
         CapabilityGrant::qualified("sign-attestation", did)
     }
 
-    /// Appendix C.2, VTI-ACL-031, VTI-ACL-035: `sign-attestation` reaches an
-    /// `application` entry only by a grant qualified by one identity's DID;
-    /// the qualified grant is held beside the role's own capabilities, and is
-    /// refused on any other role, flagged additive, on another capability or
-    /// naming anything but a plain DID.
+    /// Appendix C.2, VTI-ACL-031, VTI-ACL-035, VTI-ACL-111: `sign-attestation`
+    /// reaches an `initiator` or `application` entry only by a grant qualified
+    /// by one identity's DID; the qualified grant is held beside the role's own
+    /// capabilities, and is refused on `admin`, `reader` and `monitor`, flagged
+    /// additive, on another capability or naming anything but a plain DID.
     #[test]
-    fn c2_a_sign_attestation_grant_is_qualified_and_on_application_only() {
+    fn vti_acl_111_a_sign_attestation_grant_is_qualified_and_on_initiator_or_application() {
         let listed = |gs: Vec<CapabilityGrant>| CapabilityScope::Listed { grants: gs };
         let did = "did:webvh:QmIssuer:issuer.example";
-        let (caps, dids) = capabilities_and_attestation(
-            &Role::Application,
-            &listed(vec![CapabilityGrant::new("sign", false), qualified(did)]),
+        for role in [Role::Application, Role::Initiator] {
+            let (caps, dids) = capabilities_and_attestation(
+                &role,
+                &listed(vec![CapabilityGrant::new("sign", false), qualified(did)]),
+            )
+            .unwrap_or_else(|e| panic!("a qualified grant on an {role} entry: {e:?}"));
+            assert_eq!(caps, vec![Capability::Sign]);
+            assert_eq!(dids, vec![did.to_string()]);
+        }
+        // An initiator keeps the room powers beside its grant.
+        let (caps, _) = capabilities_and_attestation(
+            &Role::Initiator,
+            &listed(vec![
+                CapabilityGrant::new("key-mint", false),
+                CapabilityGrant::new("credential-write", false),
+                CapabilityGrant::new("vault-write", false),
+                qualified(did),
+            ]),
         )
-        .expect("a qualified grant on an application entry");
-        assert_eq!(caps, vec![Capability::Sign]);
-        assert_eq!(dids, vec![did.to_string()]);
+        .expect("room powers and a grant on one initiator entry");
+        assert_eq!(
+            caps,
+            vec![
+                Capability::KeyMint,
+                Capability::CredentialWrite,
+                Capability::VaultWrite
+            ]
+        );
 
         // Unqualified: outside application's ceiling.
         assert!(matches!(
@@ -1631,7 +1688,7 @@ mod tests {
             Err(V03Error::CapabilityOutsideCeiling { .. })
         ));
         // Another role.
-        for role in [Role::Admin, Role::Reader, Role::Initiator] {
+        for role in [Role::Admin, Role::Reader, Role::Monitor] {
             assert!(
                 matches!(
                     capabilities_and_attestation(
@@ -1739,8 +1796,8 @@ mod tests {
         ));
     }
 
-    /// Appendix C.2, VTI-ACL-037: the write applies the rule every use
-    /// re-applies (`did_attest::may_confer_own_identity`). A super-admin
+    /// Appendix C.2, VTI-ACL-037, VTI-ACL-112: the write applies the rule every
+    /// use re-applies (`attestation_grants::holds_sign_attestation`). A super-admin
     /// narrowed past `sign-attestation` cannot confer it, and a configured
     /// super-admin with no stored entry is refused rather than handed a grant
     /// the door would never honour.
@@ -1803,6 +1860,1168 @@ mod tests {
             .await,
             Err(V03Error::App(AppError::Forbidden(_)))
         ));
+    }
+
+    /// A grantee entry holding a grant for the VTA's own identity, written by
+    /// the test super-admin, and a context administrator of the grantee's two
+    /// contexts, which holds sign-attestation by its role there but not for
+    /// the VTA's own identity.
+    async fn grantee_fixture(
+        state: &crate::server::AppState,
+        own: &str,
+        role: Role,
+    ) -> (AclEntry, AuthClaims, AuthClaims) {
+        let root = crate::test_support::super_admin_claims();
+        let root_entry = get_acl_entry(&state.acl_ks, &root.did)
+            .await
+            .unwrap()
+            .unwrap();
+        let scoped = AuthClaims {
+            did: "did:key:z6MkScopedAdmin".into(),
+            allowed_contexts: vec!["ctx".into(), "ctx2".into()],
+            ..crate::test_support::super_admin_claims()
+        };
+        crate::test_support::seed_acl_entry(
+            &state.acl_ks,
+            &scoped.did,
+            Role::Admin,
+            scoped.allowed_contexts.clone(),
+        )
+        .await;
+        let mut grantee = AclEntry::new("did:key:z6MkGrantee", role, &root.did)
+            .with_contexts(vec!["ctx".into(), "ctx2".into()]);
+        grantee.attestation_grants = vec![AttestationGrant::written_by_entry(own, &root_entry)];
+        crate::acl::store_acl_entry(&state.acl_ks, &grantee)
+            .await
+            .unwrap();
+        (grantee, root, scoped)
+    }
+
+    async fn stored(state: &crate::server::AppState, did: &str) -> AclEntry {
+        get_acl_entry(&state.acl_ks, did).await.unwrap().unwrap()
+    }
+
+    /// VTI-ACL-111, Appendix C.2: a change of role between `initiator` and
+    /// `application` keeps the grant, unchanged and with its writer; a change
+    /// to `reader`, `monitor` or `admin` that keeps one is refused; one that
+    /// changes the role and removes the grants in the same write passes.
+    #[tokio::test]
+    async fn vti_acl_111_a_change_of_role_keeps_or_refuses_the_grant() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example".to_string();
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.clone()],
+        };
+        let (grantee, root, _) = grantee_fixture(&state, &own, Role::Initiator).await;
+        let audit = state.audit_sink.clone();
+
+        for (from, to) in [("initiator", "application"), ("application", "initiator")] {
+            change_role(
+                &state.acl_ks,
+                &audit,
+                &root,
+                &grantee.did,
+                from,
+                to,
+                None,
+                Some(&writer),
+                "test",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{from} -> {to}: {e:?}"));
+            assert_eq!(
+                stored(&state, &grantee.did).await.attestation_grants,
+                grantee.attestation_grants,
+                "{from} -> {to} keeps the grant with its writer"
+            );
+        }
+        for to in ["reader", "monitor", "admin"] {
+            let refused = change_role(
+                &state.acl_ks,
+                &audit,
+                &root,
+                &grantee.did,
+                "initiator",
+                to,
+                None,
+                Some(&writer),
+                "test",
+            )
+            .await;
+            assert!(refused.is_err(), "initiator -> {to} keeping a grant");
+            assert_eq!(stored(&state, &grantee.did).await.role, Role::Initiator);
+        }
+        // The role changed and the grants removed in one write.
+        v1::update_from_params(
+            &state.acl_ks,
+            &audit,
+            &state.contexts_ks,
+            &root,
+            &grantee.did,
+            UpdateAclParams {
+                role: Some(Role::Reader),
+                attestation_grants: Some(Vec::new()),
+                ..UpdateAclParams::unchanged()
+            },
+            Some(&writer),
+            "test",
+        )
+        .await
+        .expect("a role change that removes the grants");
+        let now = stored(&state, &grantee.did).await;
+        assert_eq!(now.role, Role::Reader);
+        assert!(now.attestation_grants.is_empty());
+    }
+
+    /// VTI-ACL-053, VTI-ACL-112: a write of the grantee's entry by a party
+    /// that does not hold sign-attestation for every identity its grants name
+    /// is refused — a relabel and a change of role alike — while a write that
+    /// only removes the grant, a revocation narrowing its act scope and the
+    /// removal of the entry are not.
+    #[tokio::test]
+    async fn vti_acl_112_a_third_party_rewrite_needs_the_capability() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example".to_string();
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.clone()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, &own, Role::Application).await;
+        let audit = state.audit_sink.clone();
+        let relabel = |auth: AuthClaims| {
+            let state = &state;
+            let audit = audit.clone();
+            let writer = &writer;
+            let did = grantee.did.clone();
+            async move {
+                v1::update_from_params(
+                    &state.acl_ks,
+                    &audit,
+                    &state.contexts_ks,
+                    &auth,
+                    &did,
+                    UpdateAclParams {
+                        label: Some("relabelled".into()),
+                        ..UpdateAclParams::unchanged()
+                    },
+                    Some(writer),
+                    "test",
+                )
+                .await
+            }
+        };
+
+        assert!(matches!(
+            relabel(scoped.clone()).await,
+            Err(AppError::Forbidden(m)) if m.contains("VTI-ACL-112")
+        ));
+        assert!(matches!(
+            change_role(
+                &state.acl_ks,
+                &audit,
+                &scoped,
+                &grantee.did,
+                "application",
+                "initiator",
+                None,
+                Some(&writer),
+                "test",
+            )
+            .await,
+            Err(V03Error::App(AppError::Forbidden(m))) if m.contains("VTI-ACL-112")
+        ));
+        // Without a writer to judge by, refused alike.
+        assert!(
+            v1::update_from_params(
+                &state.acl_ks,
+                &audit,
+                &state.contexts_ks,
+                &root,
+                &grantee.did,
+                UpdateAclParams {
+                    label: Some("x".into()),
+                    ..UpdateAclParams::unchanged()
+                },
+                None,
+                "test",
+            )
+            .await
+            .is_err()
+        );
+        // A party holding the capability may make it; the grant is unchanged
+        // and keeps its writer.
+        relabel(root.clone())
+            .await
+            .expect("the super-admin holds it");
+        assert_eq!(
+            stored(&state, &grantee.did).await.attestation_grants,
+            grantee.attestation_grants
+        );
+
+        // A revocation narrowing the act scope is never refused for the grant.
+        revoke(
+            &state.acl_ks,
+            &audit,
+            &state.contexts_ks,
+            &scoped,
+            &grantee.did,
+            Revocation::Act {
+                act: AuthorityScope::Contexts {
+                    contexts: vec!["ctx".into()],
+                },
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect("a revocation");
+        let narrowed = stored(&state, &grantee.did).await;
+        assert_eq!(narrowed.allowed_contexts, vec!["ctx".to_string()]);
+        assert_eq!(narrowed.attestation_grants, grantee.attestation_grants);
+
+        // A write that only removes the grant.
+        v1::update_from_params(
+            &state.acl_ks,
+            &audit,
+            &state.contexts_ks,
+            &scoped,
+            &grantee.did,
+            UpdateAclParams {
+                attestation_grants: Some(Vec::new()),
+                ..UpdateAclParams::unchanged()
+            },
+            Some(&writer),
+            "test",
+        )
+        .await
+        .expect("removing the grant");
+        assert!(
+            stored(&state, &grantee.did)
+                .await
+                .attestation_grants
+                .is_empty()
+        );
+
+        // The entry's removal, its grant restored first.
+        crate::acl::store_acl_entry(&state.acl_ks, &grantee)
+            .await
+            .unwrap();
+        revoke(
+            &state.acl_ks,
+            &audit,
+            &state.contexts_ks,
+            &scoped,
+            &grantee.did,
+            Revocation::Entry,
+            None,
+            "test",
+        )
+        .await
+        .expect("removing the entry");
+        assert!(
+            get_acl_entry(&state.acl_ks, &grantee.did)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// VTI-ACL-112: a grant stated anew takes the writing party's entry as its
+    /// writer; one the entry already holds is unchanged and keeps its writer,
+    /// whoever states it.
+    #[tokio::test]
+    async fn vti_acl_112_a_grant_stated_anew_takes_the_writing_party() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example".to_string();
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.clone()],
+        };
+        let (grantee, root, _) = grantee_fixture(&state, &own, Role::Initiator).await;
+        let second = AuthClaims {
+            did: "did:key:z6MkSecondRoot".into(),
+            ..crate::test_support::super_admin_claims()
+        };
+        crate::test_support::seed_acl_entry(&state.acl_ks, &second.did, Role::Admin, vec![]).await;
+        let second_entry = stored(&state, &second.did).await;
+        let root_entry = stored(&state, &root.did).await;
+
+        let kept = attestation_grants_to_write(
+            Some(&writer),
+            &state.acl_ks,
+            &second,
+            std::slice::from_ref(&own),
+            Some(&grantee),
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept[0].writer_entry, root_entry.entry_id);
+
+        let anew = attestation_grants_to_write(
+            Some(&writer),
+            &state.acl_ks,
+            &second,
+            std::slice::from_ref(&own),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(anew[0].writer_entry, second_entry.entry_id);
+        assert_eq!(anew[0].granted_by, second.did);
+    }
+
+    /// VTI-ACL-112: a grant with no writing entry is marked in `ext`, beside the
+    /// `sign-attestation@<did>` the pinned AclEntry still lists it as, so a
+    /// reader can tell it is never honoured; a grant with a writer is not.
+    #[test]
+    fn vti_acl_112_a_grant_with_no_writer_is_marked_when_rendered() {
+        let writer = AclEntry::new("did:key:zWriter", Role::Admin, "did:key:zSetup");
+        let mut e = AclEntry::new("did:key:zApp", Role::Initiator, "did:key:zSetup")
+            .with_contexts(vec!["ctx".into()]);
+        e.attestation_grants = vec![
+            AttestationGrant::written_by_entry("did:webvh:Qm:bound.example", &writer),
+            AttestationGrant::new("did:webvh:Qm:unbound.example", "did:key:zOffline"),
+        ];
+        let wire = serde_json::to_value(render(&e)).unwrap();
+        let read = vta_sdk::client::AclEntryResponse::try_from(wire).unwrap();
+        assert_eq!(read.attestation_grants().len(), 2);
+        assert_eq!(
+            read.unbound_attestation_grants(),
+            vec!["did:webvh:Qm:unbound.example".to_string()]
+        );
+    }
+
+    /// The grantee of `grantee_fixture`, re-stored with `grants`, each written
+    /// by a super-admin entry that is then removed, so every one is dead.
+    async fn dead_grants(state: &crate::server::AppState, grantee: &AclEntry, dids: &[&str]) {
+        let gone = AclEntry::new("did:key:z6MkGoneWriter", Role::Admin, "did:key:zSetup");
+        let mut row = stored(state, &grantee.did).await;
+        row.attestation_grants = dids
+            .iter()
+            .map(|d| AttestationGrant::written_by_entry(*d, &gone))
+            .collect();
+        crate::acl::store_acl_entry(&state.acl_ks, &row)
+            .await
+            .unwrap();
+    }
+
+    async fn write_grants(
+        state: &crate::server::AppState,
+        writer: &AttestationGrantWriter<'_>,
+        auth: &AuthClaims,
+        subject: &str,
+        dids: &[&str],
+    ) -> Result<AclEntry, AppError> {
+        let row = stored(state, subject).await;
+        let grants = dids
+            .iter()
+            .map(|d| {
+                row.attestation_grant_for(d)
+                    .cloned()
+                    .unwrap_or_else(|| AttestationGrant::new(*d, auth.did.clone()))
+            })
+            .collect();
+        v1::update_from_params(
+            &state.acl_ks,
+            &state.audit_sink,
+            &state.contexts_ks,
+            auth,
+            subject,
+            UpdateAclParams {
+                attestation_grants: Some(grants),
+                ..UpdateAclParams::unchanged()
+            },
+            Some(writer),
+            "test",
+        )
+        .await?;
+        Ok(stored(state, subject).await)
+    }
+
+    /// VTI-ACL-112: a grant that is not honoured never blocks a write that
+    /// changes the grants. Removing one while another dead one is kept lands,
+    /// and so does removing the other; re-adding the first beside a dead one
+    /// lands with the writing party as its writer; adding a new grant beside a
+    /// dead one is judged by the rewriter check alone. Only a write that
+    /// restates exactly the grants and changes nothing else is refused.
+    #[tokio::test]
+    async fn vti_acl_112_a_dead_grant_never_blocks_a_change_of_the_grants() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let (a, b, c) = (
+            "did:webvh:QmA:a.example",
+            "did:webvh:QmB:b.example",
+            "did:webvh:QmC:c.example",
+        );
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![a.into(), b.into(), c.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, a, Role::Initiator).await;
+        let root_entry = stored(&state, &root.did).await;
+
+        // Both dead: the no-op restatement is refused, naming the fix.
+        dead_grants(&state, &grantee, &[a, b]).await;
+        let err = write_grants(&state, &writer, &root, &grantee.did, &[a, b])
+            .await
+            .expect_err("a silent restatement");
+        assert!(
+            err.to_string().contains("--remove-attestation-grant"),
+            "{err}"
+        );
+
+        // Remove A while dead B is kept, then remove B.
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[b])
+            .await
+            .expect("removing A beside a dead B");
+        assert_eq!(row.attestation_grants.len(), 1);
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[])
+            .await
+            .expect("removing B");
+        assert!(row.attestation_grants.is_empty());
+
+        // Re-add A after its removal while dead B remains.
+        dead_grants(&state, &grantee, &[b]).await;
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[a, b])
+            .await
+            .expect("re-adding A beside a dead B");
+        let a_grant = row.attestation_grant_for(a).unwrap();
+        assert_eq!(a_grant.writer_entry, root_entry.entry_id);
+        assert_eq!(a_grant.granted_by, root.did);
+
+        // C beside a dead B: the rewriter check alone. A super-admin holds
+        // both identities and writes it; a scoped administrator, who holds
+        // neither own identity, is refused by that check, not as a restatement.
+        dead_grants(&state, &grantee, &[b]).await;
+        let err = write_grants(&state, &writer, &scoped, &grantee.did, &[b, c])
+            .await
+            .expect_err("a scoped administrator does not hold C or B");
+        assert!(err.to_string().contains("by another party"), "{err}");
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[b, c])
+            .await
+            .expect("adding C beside a dead B");
+        assert_eq!(
+            row.attestation_grant_for(c).unwrap().writer_entry,
+            root_entry.entry_id
+        );
+    }
+
+    /// VTI-ACL-112: a grant for an identity the caller cannot see is judged
+    /// unknown (`None`), never dead, so it never decides a refusal as dead. A
+    /// scoped administrator's no-op over such a grant is refused by the
+    /// rewriter check (it does not hold the capability for it), not as a
+    /// silent restatement.
+    #[tokio::test]
+    async fn vti_acl_112_an_unseen_identity_reads_as_unknown_not_dead() {
+        use crate::operations::attestation_grants::grant_is_honoured;
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let unseen = "did:webvh:QmUnseen:unseen.example";
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+
+        let live = stored(&state, &grantee.did).await.attestation_grants[0].clone();
+        assert_eq!(
+            grant_is_honoured(&state.acl_ks, &writer, &root, &live)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        dead_grants(&state, &grantee, &[own, unseen]).await;
+        let row = stored(&state, &grantee.did).await;
+        let dead_own = row.attestation_grant_for(own).unwrap();
+        let dead_unseen = row.attestation_grant_for(unseen).unwrap();
+        assert_eq!(
+            grant_is_honoured(&state.acl_ks, &writer, &root, dead_own)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            grant_is_honoured(&state.acl_ks, &writer, &scoped, dead_unseen)
+                .await
+                .unwrap(),
+            None,
+            "unseen is unknown, not dead"
+        );
+
+        dead_grants(&state, &grantee, &[unseen]).await;
+        let err = write_grants(&state, &writer, &scoped, &grantee.did, &[unseen])
+            .await
+            .expect_err("the scoped administrator does not hold the unseen identity");
+        let message = err.to_string();
+        assert!(message.contains("by another party"), "{message}");
+        assert!(!message.contains("already carries"), "{message}");
+    }
+
+    /// VTI-ACL-112: a no-op restatement is a rewrite, not a removal. A party
+    /// that does not hold the capability for a grant it restates is refused;
+    /// one that holds it passes while the grant is honoured.
+    #[tokio::test]
+    async fn vti_acl_112_a_no_op_restatement_is_judged_as_a_rewrite() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+        let err = write_grants(&state, &writer, &scoped, &grantee.did, &[own])
+            .await
+            .expect_err("a scoped administrator does not hold the own identity");
+        assert!(err.to_string().contains("by another party"), "{err}");
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[own])
+            .await
+            .expect("a super-admin restates an honoured grant");
+        assert_eq!(row.attestation_grants, grantee.attestation_grants);
+    }
+
+    /// VTI-ACL-112: a scoped administrator's removal is never refused, even of
+    /// a grant for an identity it cannot see beside a dead one.
+    #[tokio::test]
+    async fn vti_acl_112_a_scoped_administrators_removal_is_not_refused() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let unseen = "did:webvh:QmUnseen:unseen.example";
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into()],
+        };
+        let (grantee, _root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+        dead_grants(&state, &grantee, &[own, unseen]).await;
+        let row = write_grants(&state, &writer, &scoped, &grantee.did, &[own])
+            .await
+            .expect("removing the unseen grant");
+        assert_eq!(row.attestation_grants.len(), 1);
+        let row = write_grants(&state, &writer, &scoped, &grantee.did, &[])
+            .await
+            .expect("removing the dead own grant");
+        assert!(row.attestation_grants.is_empty());
+    }
+
+    /// A `MakeWriter` that keeps every log line written, for the tests that
+    /// count a warning.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl CapturedLog {
+        fn count(&self, needle: &str) -> usize {
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .matches(needle)
+                .count()
+        }
+    }
+
+    const KEPT_DEAD: &str = "write keeps a sign-attestation grant that is not honoured";
+
+    /// A hook that runs `f` on `subject`'s stored row once, the first time
+    /// the window between a write's read and its compare-and-swap opens.
+    fn change_row_once(
+        state: &crate::server::AppState,
+        subject: &str,
+        f: fn(&mut AclEntry),
+    ) -> v1::write_hook::Hook {
+        let ks = state.acl_ks.clone();
+        let subject = subject.to_string();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::sync::Arc::new(move || {
+            let run = !fired.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let (ks, subject) = (ks.clone(), subject.clone());
+            Box::pin(async move {
+                if run {
+                    let mut row = get_acl_entry(&ks, &subject).await.unwrap().unwrap();
+                    f(&mut row);
+                    crate::acl::store_acl_entry(&ks, &row).await.unwrap();
+                }
+            })
+        })
+    }
+
+    /// VTI-ACL-112: a grant a write keeps that is not honoured is reported
+    /// once the write lands, once — not once per compare-and-swap attempt —
+    /// and never by a write the rewriter check refuses. The report never
+    /// refuses.
+    #[tokio::test]
+    async fn vti_acl_112_a_kept_dead_grant_is_reported_once_and_only_when_the_write_lands() {
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(log.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // With one subscriber alive, `tracing` takes a callsite's interest from
+        // the thread that reaches it first: a parallel test with no subscriber
+        // would switch the warning off for this one too. A second keeps
+        // `tracing` asking every live subscriber instead.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let (a, b, c) = (
+            "did:webvh:QmA:a.example",
+            "did:webvh:QmB:b.example",
+            "did:webvh:QmC:c.example",
+        );
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![a.into(), b.into(), c.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, a, Role::Initiator).await;
+
+        // Refused by the rewriter check (the scoped administrator holds
+        // neither own identity): the dead B it would keep is not reported.
+        dead_grants(&state, &grantee, &[b]).await;
+        write_grants(&state, &writer, &scoped, &grantee.did, &[b, c])
+            .await
+            .expect_err("a scoped administrator does not hold C or B");
+        assert_eq!(log.count(KEPT_DEAD), 0, "a refused write keeps nothing");
+
+        // Removing A beside a dead B lands after losing one race: the kept B
+        // is reported once.
+        dead_grants(&state, &grantee, &[a, b]).await;
+        let row = stored(&state, &grantee.did).await;
+        let kept = vec![row.attestation_grant_for(b).cloned().unwrap()];
+        v1::write_hook::BEFORE_WRITE
+            .scope(
+                change_row_once(&state, &grantee.did, |r| r.label = Some("raced".into())),
+                v1::update_from_params(
+                    &state.acl_ks,
+                    &state.audit_sink,
+                    &state.contexts_ks,
+                    &root,
+                    &grantee.did,
+                    UpdateAclParams {
+                        attestation_grants: Some(kept),
+                        ..UpdateAclParams::unchanged()
+                    },
+                    Some(&writer),
+                    "test",
+                ),
+            )
+            .await
+            .expect("a removal is never refused");
+        let row = stored(&state, &grantee.did).await;
+        assert_eq!(row.label.as_deref(), Some("raced"), "the write was retried");
+        assert_eq!(row.attestation_grants.len(), 1);
+        assert_eq!(log.count(KEPT_DEAD), 1, "reported once, not per attempt");
+        assert_eq!(
+            log.count("--remove-attestation-grant did:webvh:QmB:b.example"),
+            1
+        );
+    }
+
+    /// VTI-ACL-112: a removal prepared from a read that still carried the
+    /// grant, landing after a concurrent write removed it, reaches the server
+    /// as a no-op restatement. Its refusal says that the write changes no
+    /// grant and there is nothing to remove, and that the caller lacks the
+    /// capability for the grant it restates — not to remove a grant it did.
+    #[tokio::test]
+    async fn vti_acl_112_a_no_op_refusal_says_it_changes_no_grant() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let other = "did:webvh:QmOther:other.example";
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into(), other.into()],
+        };
+        let (grantee, _root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+        let mut row = stored(&state, &grantee.did).await;
+        row.attestation_grants
+            .push(AttestationGrant::new(other, "did:key:zSetup"));
+        crate::acl::store_acl_entry(&state.acl_ks, &row)
+            .await
+            .unwrap();
+
+        // `--remove-attestation-grant other`, as the CLI prepares it.
+        let remaining = vec![row.attestation_grant_for(own).cloned().unwrap()];
+        let err = v1::write_hook::BEFORE_WRITE
+            .scope(
+                change_row_once(&state, &grantee.did, |r| {
+                    r.attestation_grants
+                        .retain(|g| g.did == "did:webvh:QmOwn:vta.example")
+                }),
+                v1::update_from_params(
+                    &state.acl_ks,
+                    &state.audit_sink,
+                    &state.contexts_ks,
+                    &scoped,
+                    &grantee.did,
+                    UpdateAclParams {
+                        attestation_grants: Some(remaining),
+                        ..UpdateAclParams::unchanged()
+                    },
+                    Some(&writer),
+                    "test",
+                ),
+            )
+            .await
+            .expect_err("the retry restates a grant the scoped administrator does not hold");
+        let message = err.to_string();
+        assert!(
+            message.contains("changes no sign-attestation grant"),
+            "{message}"
+        );
+        assert!(message.contains("nothing to remove"), "{message}");
+        assert!(
+            message.contains(&format!("do not hold sign-attestation for {own}")),
+            "{message}"
+        );
+        assert!(
+            !message.contains("Remove the grant in this write"),
+            "{message}"
+        );
+
+        // A write that changes something else keeps the rewrite refusal.
+        let err = v1::update_from_params(
+            &state.acl_ks,
+            &state.audit_sink,
+            &state.contexts_ks,
+            &scoped,
+            &grantee.did,
+            UpdateAclParams {
+                label: Some("relabelled".into()),
+                ..UpdateAclParams::unchanged()
+            },
+            Some(&writer),
+            "test",
+        )
+        .await
+        .expect_err("a relabel is a rewrite the scoped administrator cannot make");
+        let message = err.to_string();
+        assert!(
+            message.contains("Remove the grant in this write"),
+            "{message}"
+        );
+        assert!(!message.contains("nothing to remove"), "{message}");
+    }
+
+    /// Records `did` as a `did:webvh` identity in context `elsewhere`, which
+    /// `grantee_fixture`'s scoped administrator does not reach.
+    async fn seed_elsewhere(state: &crate::server::AppState, did: &str) {
+        let now = crate::clock::now();
+        crate::webvh_store::store_did(
+            &state.webvh_ks,
+            &vta_sdk::webvh::WebvhDidRecord {
+                did: did.into(),
+                server_id: "serverless".into(),
+                mnemonic: String::new(),
+                scid: did.split(':').nth(2).unwrap_or_default().into(),
+                context_id: "elsewhere".into(),
+                portable: true,
+                log_entry_count: 1,
+                pre_rotation_count: 0,
+                next_fragment_id: 2,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// VTI-ACL-112: a scoped administrator's refusals never tell a gone
+    /// identity from an existing one it cannot see — on the no-op path, where
+    /// it is told only that an administrator who can see the identity can
+    /// check the grant, and on the silent-restatement path. A super-admin is
+    /// told a grant stated anew for a gone identity is to be left out, and a
+    /// DID of a method this build has no engine for is never read as gone.
+    #[tokio::test]
+    async fn vti_acl_112_gone_and_unseen_read_alike_to_a_scoped_caller() {
+        use crate::operations::attestation_grants::{IdentitySight, identity_sight};
+        use vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED as MARKER;
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let gone = "did:webvh:QmGone:gone.example";
+        let elsewhere = "did:webvh:QmElsewhere:elsewhere.example";
+        seed_elsewhere(&state, elsewhere).await;
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+        let root_entry = stored(&state, &root.did).await;
+        let store = |grants: Vec<AttestationGrant>| {
+            let state = &state;
+            let subject = grantee.did.clone();
+            async move {
+                let mut row = stored(state, &subject).await;
+                row.attestation_grants = grants;
+                crate::acl::store_acl_entry(&state.acl_ks, &row)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // The no-op path: the restated grant's standing is unknown to the
+        // scoped caller, whichever identity it names.
+        let mut no_op = Vec::new();
+        for did in [gone, elsewhere] {
+            store(vec![AttestationGrant::written_by_entry(did, &root_entry)]).await;
+            let message = write_grants(&state, &writer, &scoped, &grantee.did, &[did])
+                .await
+                .expect_err("the scoped administrator does not hold the identity")
+                .to_string();
+            assert!(
+                message.contains("changes no sign-attestation grant"),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("an administrator who can see {did} can check")),
+                "{message}"
+            );
+            assert!(message.contains(MARKER), "{message}");
+            no_op.push(message.replace(did, "X"));
+        }
+        assert_eq!(no_op[0], no_op[1]);
+
+        // The silent-restatement path: a dead own grant beside each.
+        let mut silent = Vec::new();
+        for did in [gone, elsewhere] {
+            dead_grants(&state, &grantee, &[own, did]).await;
+            let message = write_grants(&state, &writer, &scoped, &grantee.did, &[own, did])
+                .await
+                .expect_err("restating a dead grant")
+                .to_string();
+            assert!(message.contains("already carries"), "{message}");
+            assert!(message.contains(MARKER), "{message}");
+            silent.push(message.replace(did, "X"));
+        }
+        assert_eq!(silent[0], silent[1]);
+        for message in no_op.iter().chain(&silent) {
+            assert!(!message.contains("does not hold (its record"), "{message}");
+        }
+
+        // A super-admin stating a grant anew for a gone identity is told to
+        // leave it out: the entry carries none to remove.
+        store(vec![AttestationGrant::written_by_entry(own, &root_entry)]).await;
+        let message = write_grants(&state, &writer, &root, &grantee.did, &[own, gone])
+            .await
+            .expect_err("no one holds sign-attestation for a gone identity")
+            .to_string();
+        assert!(message.contains("Leave it out of this write"), "{message}");
+        assert!(!message.contains("--remove-attestation-grant"), "{message}");
+        assert!(message.contains(MARKER), "{message}");
+
+        // No engine for the method in this build: unknown, never gone.
+        assert_eq!(
+            identity_sight(&writer, &root, "did:web:example.com")
+                .await
+                .unwrap(),
+            IdentitySight::Unseen
+        );
+    }
+
+    /// VTI-ACL-112: a grant for an identity the VTA no longer holds can be
+    /// kept by no one. A super-admin is told the identity is gone and given
+    /// the removal, which is never refused — not sent to an administrator who
+    /// cannot exist. A scoped administrator is told nothing that tells a gone
+    /// identity from one it cannot see.
+    #[tokio::test]
+    async fn vti_acl_112_a_grant_for_a_gone_identity_is_advised_removed() {
+        use crate::operations::attestation_grants::{
+            IdentitySight, grant_is_honoured, identity_sight,
+        };
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let gone = "did:webvh:QmGone:gone.example";
+        let elsewhere = "did:webvh:QmElsewhere:elsewhere.example";
+        seed_elsewhere(&state, elsewhere).await;
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+        let root_entry = stored(&state, &root.did).await;
+
+        // What each caller is told of the two identities.
+        assert_eq!(
+            identity_sight(&writer, &root, gone).await.unwrap(),
+            IdentitySight::Gone
+        );
+        assert_eq!(
+            identity_sight(&writer, &root, elsewhere).await.unwrap(),
+            IdentitySight::Seen(Some("elsewhere".into()))
+        );
+        for did in [gone, elsewhere] {
+            assert_eq!(
+                identity_sight(&writer, &scoped, did).await.unwrap(),
+                IdentitySight::Unseen,
+                "{did}: a scoped caller cannot tell gone from unseen"
+            );
+        }
+
+        // The grantee carries a live grant for each, written by the
+        // super-admin.
+        let mut row = stored(&state, &grantee.did).await;
+        row.attestation_grants = vec![AttestationGrant::written_by_entry(gone, &root_entry)];
+        crate::acl::store_acl_entry(&state.acl_ks, &row)
+            .await
+            .unwrap();
+        let grant = row.attestation_grants[0].clone();
+        assert_eq!(
+            grant_is_honoured(&state.acl_ks, &writer, &root, &grant)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            grant_is_honoured(&state.acl_ks, &writer, &scoped, &grant)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let relabel = |auth: AuthClaims| {
+            let state = &state;
+            let writer = &writer;
+            let subject = grantee.did.clone();
+            async move {
+                v1::update_from_params(
+                    &state.acl_ks,
+                    &state.audit_sink,
+                    &state.contexts_ks,
+                    &auth,
+                    &subject,
+                    UpdateAclParams {
+                        label: Some("relabelled".into()),
+                        ..UpdateAclParams::unchanged()
+                    },
+                    Some(writer),
+                    "test",
+                )
+                .await
+                .expect_err("no one holds sign-attestation for a gone identity")
+                .to_string()
+            }
+        };
+        let remove = format!(
+            "pnm acl update {} --remove-attestation-grant {gone}",
+            grantee.did
+        );
+
+        // A super-admin's rewrite, and its no-op restatement: told the
+        // identity is gone, and how to remove the grant.
+        for message in [
+            relabel(root.clone()).await,
+            write_grants(&state, &writer, &root, &grantee.did, &[gone])
+                .await
+                .expect_err("restating a gone identity's grant")
+                .to_string(),
+        ] {
+            assert!(message.contains("does not hold"), "{message}");
+            assert!(message.contains(&remove), "{message}");
+            assert!(!message.contains("ask an administrator"), "{message}");
+        }
+
+        // A scoped administrator: the same refusal it gets for an identity it
+        // cannot see, with nothing about the identity's existence.
+        let gone_message = relabel(scoped.clone()).await;
+        row.attestation_grants = vec![AttestationGrant::written_by_entry(elsewhere, &root_entry)];
+        crate::acl::store_acl_entry(&state.acl_ks, &row)
+            .await
+            .unwrap();
+        let unseen_message = relabel(scoped.clone()).await;
+        assert_eq!(
+            gone_message.replace(gone, "X"),
+            unseen_message.replace(elsewhere, "X")
+        );
+        assert!(!gone_message.contains("does not hold"), "{gone_message}");
+        assert!(!gone_message.contains("deleted"), "{gone_message}");
+
+        // The advised removal is never refused.
+        row.attestation_grants = vec![grant];
+        crate::acl::store_acl_entry(&state.acl_ks, &row)
+            .await
+            .unwrap();
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[])
+            .await
+            .expect("a removal is never refused");
+        assert!(row.attestation_grants.is_empty());
+    }
+
+    /// VTI-ACL-112: an update's grants are reconciled against the row each
+    /// attempt reads. A grant removed concurrently, between the read the
+    /// request was prepared from and the write, is stated anew by the retry —
+    /// with the writing party as its writer — never put back with the writer
+    /// the removed one had.
+    #[tokio::test]
+    async fn vti_acl_112_a_retry_after_a_concurrent_removal_states_the_grant_anew() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example".to_string();
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.clone()],
+        };
+        let (grantee, root, _) = grantee_fixture(&state, &own, Role::Initiator).await;
+        let root_entry = stored(&state, &root.did).await;
+        let second = AuthClaims {
+            did: "did:key:z6MkSecondRoot".into(),
+            ..crate::test_support::super_admin_claims()
+        };
+        crate::test_support::seed_acl_entry(&state.acl_ks, &second.did, Role::Admin, vec![]).await;
+        let second_entry = stored(&state, &second.did).await;
+
+        // Prepared from the row as it stands: the grant is kept, root's.
+        let kept = attestation_grants_to_write(
+            Some(&writer),
+            &state.acl_ks,
+            &second,
+            std::slice::from_ref(&own),
+            Some(&grantee),
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept[0].writer_entry, root_entry.entry_id);
+
+        // Removed by another write before this one lands.
+        let ks = state.acl_ks.clone();
+        let subject = grantee.did.clone();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook: v1::write_hook::Hook = std::sync::Arc::new(move || {
+            let run = !fired.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let (ks, subject) = (ks.clone(), subject.clone());
+            Box::pin(async move {
+                if run {
+                    let mut row = get_acl_entry(&ks, &subject).await.unwrap().unwrap();
+                    row.attestation_grants.clear();
+                    crate::acl::store_acl_entry(&ks, &row).await.unwrap();
+                }
+            })
+        });
+        v1::write_hook::BEFORE_WRITE
+            .scope(
+                hook,
+                v1::update_from_params(
+                    &state.acl_ks,
+                    &state.audit_sink,
+                    &state.contexts_ks,
+                    &second,
+                    &grantee.did,
+                    UpdateAclParams {
+                        label: Some("relabelled".into()),
+                        attestation_grants: Some(kept),
+                        ..UpdateAclParams::unchanged()
+                    },
+                    Some(&writer),
+                    "test",
+                ),
+            )
+            .await
+            .expect("the retry lands");
+        let written = stored(&state, &grantee.did).await;
+        assert_eq!(written.label.as_deref(), Some("relabelled"));
+        assert_eq!(written.attestation_grants.len(), 1);
+        assert_eq!(
+            written.attestation_grants[0].writer_entry, second_entry.entry_id,
+            "stated anew, the grant takes the writing party, not the removed grant's writer"
+        );
+        assert_eq!(written.attestation_grants[0].granted_by, second.did);
+    }
+
+    /// VTI-ACL-053, VTI-ACL-073: an `initiator` entry that holds a grant of
+    /// its own may create entries, but never writes a `sign-attestation` grant
+    /// — not for the identity its own grant names, not for any other. Only an
+    /// administrator writes one, which is stricter than Appendix C.2.
+    #[tokio::test]
+    async fn vti_acl_112_an_initiator_never_passes_its_grant_on() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example".to_string();
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.clone()],
+        };
+        let (grantee, _root, _) = grantee_fixture(&state, &own, Role::Initiator).await;
+        let initiator = AuthClaims {
+            did: grantee.did.clone(),
+            role: Role::Initiator,
+            allowed_contexts: grantee.allowed_contexts.clone(),
+            ..Default::default()
+        };
+        for did in [own.clone(), "did:webvh:QmOther:other.example".to_string()] {
+            let err = attestation_grants_to_write(
+                Some(&writer),
+                &state.acl_ks,
+                &initiator,
+                std::slice::from_ref(&did),
+                None,
+            )
+            .await
+            .expect_err("an initiator writes no grant");
+            assert!(
+                matches!(err, V03Error::App(AppError::Forbidden(_))),
+                "{did}: {err:?}"
+            );
+        }
+    }
+
+    /// VTI-ACL-112: an entry renewed after it expired is a new writer, so the
+    /// grants the expired entry wrote never revive.
+    #[tokio::test]
+    async fn vti_acl_112_an_entry_renewed_after_expiry_is_a_new_writer() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let root = crate::test_support::super_admin_claims();
+        let lapsed = AclEntry::new("did:key:z6MkLapsed", Role::Admin, &root.did)
+            .with_contexts(vec!["ctx".into()])
+            .with_expires_at(Some(1));
+        crate::acl::store_acl_entry(&state.acl_ks, &lapsed)
+            .await
+            .unwrap();
+        v1::update_from_params(
+            &state.acl_ks,
+            &state.audit_sink,
+            &state.contexts_ks,
+            &root,
+            &lapsed.did,
+            UpdateAclParams {
+                clear_expiry: true,
+                ..UpdateAclParams::unchanged()
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect("renewed");
+        let renewed = stored(&state, &lapsed.did).await;
+        assert!(renewed.entry_id.is_some());
+        assert_ne!(renewed.entry_id, lapsed.entry_id);
+
+        // A live entry keeps its id across an update.
+        v1::update_from_params(
+            &state.acl_ks,
+            &state.audit_sink,
+            &state.contexts_ks,
+            &root,
+            &lapsed.did,
+            UpdateAclParams {
+                label: Some("still the same entry".into()),
+                ..UpdateAclParams::unchanged()
+            },
+            None,
+            "test",
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored(&state, &lapsed.did).await.entry_id, renewed.entry_id);
     }
 
     #[test]

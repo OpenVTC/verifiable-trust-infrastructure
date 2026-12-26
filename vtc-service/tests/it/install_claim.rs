@@ -24,10 +24,11 @@
 //! from — `AppError::ServiceError` has no dedicated arm in that taxonomy).
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{Duration as ChronoDuration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -140,7 +141,7 @@ async fn mint_token_and_record_with_secret(
         ttl_seconds,
     )
     .expect("mint install token");
-    let exp = Utc::now() + ChronoDuration::seconds(ttl_seconds as i64);
+    let exp = SystemTime::now() + clock::seconds(ttl_seconds as i64);
     fix.install_store
         .record_issued_passkey(
             &minted.jti,
@@ -169,7 +170,7 @@ async fn post_doc(fix: &Fixture, type_uri: &str, payload: Value) -> (StatusCode,
     let doc = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "recipient": fix.recipient,
         "issuer": "did:key:z6MkAnonymousInstallCaller",
         "payload": payload,
@@ -562,7 +563,7 @@ async fn a_token_that_names_a_did_is_not_a_passkey_invitation() {
             &minted.jti,
             minted.cnonce_bytes,
             *minted.ephemeral_signing_key,
-            Utc::now() + ChronoDuration::seconds(600),
+            SystemTime::now() + clock::seconds(600),
             None,
             Some("did:key:z6MkAdmin".into()),
         )

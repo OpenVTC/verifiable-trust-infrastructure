@@ -70,8 +70,8 @@
 //! applied revocation alerted (`security_alert`) once, and a stored preview
 //! `did.keys.preview`. No key material is in any response, plan or audit row.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::RoleKey;
 use vta_key_roles::plan::{
@@ -87,8 +87,9 @@ use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleKeyRequest};
 use vta_key_roles::rotate::{KeySchedule, ScheduleSide, role_keys};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::KeyRecord;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
+use super::holder_guard::{self, Break, Family};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, ChangePurpose, EntryChange,
     IdentityHead, commitment_of, committed_update_key, read_head, refuse_in_flight_for,
@@ -153,6 +154,22 @@ pub enum KeyRoleRevokeError {
 impl From<AppError> for KeyRoleRevokeError {
     fn from(e: AppError) -> Self {
         Self::App(e)
+    }
+}
+
+/// A held-key refusal as the request's version takes it: the declared code
+/// with its `details` on a `vta/dids/_shared/0.6` §22 version, the conflict
+/// before it (`holder_guard`).
+impl From<holder_guard::CheckError> for KeyRoleRevokeError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
     }
 }
 
@@ -257,7 +274,7 @@ pub async fn revoke_key_role_key(
     stores: DidStores<'_>,
     auth: &AuthClaims,
     type_uri: &str,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
     raw: &Value,
 ) -> Result<KeyRoleRevoke, KeyRoleRevokeError> {
     let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
@@ -385,7 +402,7 @@ struct Request<'a> {
     verification_method: Option<&'a str>,
     scope: Option<Scope>,
     replacement: Option<Option<KeyType>>,
-    compromised_since: DateTime<Utc>,
+    compromised_since: SystemTime,
     dry_run: bool,
     preview_id: Option<&'a str>,
     expected_version_id: Option<&'a str>,
@@ -400,9 +417,8 @@ fn read_request<'a>(
     let role =
         serde_json::from_value::<IdentityKeyRole>(raw.get("role").cloned().unwrap_or_default())
             .map_err(|e| AppError::Validation(format!("role: {e}")))?;
-    let compromised_since = DateTime::parse_from_rfc3339(s("compromisedSince").unwrap_or_default())
-        .map_err(|e| AppError::Validation(format!("compromisedSince: {e}")))?
-        .with_timezone(&Utc);
+    let compromised_since = affinidi_time::parse_rfc3339(s("compromisedSince").unwrap_or_default())
+        .map_err(|e| AppError::Validation(format!("compromisedSince: {e}")))?;
     let scope = match s("scope") {
         None => None,
         Some(v) => {
@@ -487,7 +503,7 @@ async fn revoke(
     stores: DidStores<'_>,
     auth: &AuthClaims,
     type_uri: &str,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
     did: &str,
     raw: &Value,
     seen: &mut Seen,
@@ -518,8 +534,8 @@ async fn revoke(
     )?;
     // §9.2, *Conformance* item 2: never later than the request.
     check_compromise_time(
-        std::time::SystemTime::from(request.compromised_since),
-        std::time::SystemTime::from(issued_at.unwrap_or_else(Utc::now)),
+        request.compromised_since,
+        issued_at.unwrap_or_else(crate::clock::now),
     )?;
     vta_key_roles::require_eligible(summary.method)?;
     if !matches!(summary.method, "webvh" | "scid:vh") {
@@ -565,8 +581,10 @@ async fn revoke(
              vta/dids/keys/revoke/1.2",
         ));
     }
-    // 1.3 speaks `_shared` 0.4 and names an ML-KEM key; 1.1 and 1.2 do not.
-    let names_ml_kem = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3;
+    // 1.3 and 1.5 speak `_shared` 0.4 / 0.6 and name an ML-KEM key; 1.1 and
+    // 1.2 do not.
+    let names_ml_kem = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
+        || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5;
     if !names_ml_kem && let Some(Some(replacement)) = request.replacement {
         refuse_mlkem1024("the replacement", replacement)?;
     }
@@ -671,6 +689,48 @@ async fn revoke(
             ));
         }
     }
+    // A held DID's holder signs and decrypts with the revoked key: a role
+    // left with no other key of its type in force strands it until it
+    // reloads, which online is the last-key case — refused with no override
+    // (VTI-KEY-230); offline only. One that leaves another is never blocked
+    // (VTI-KEY-182) but on the transport DID (VTI-KEY-231). A revocation of
+    // update keys (`scope: key`) touches no key the holder holds. Checked at
+    // the preview and the apply; an apply resuming its own signed entry
+    // finishes what was checked (R2.1).
+    if resuming.is_none()
+        && let Target::Key {
+            key,
+            schedule,
+            retire,
+            ..
+        } = &target
+        && holder_guard::holder_may_hold(key.role)
+    {
+        let left = remaining_of_type(deps, &head, key, schedule.as_ref(), retire.as_ref()).await?;
+        let what = format!(
+            "revoking `{}` leaves its `{}` role {} other {} key",
+            key.verification_method,
+            key.role,
+            if left == 0 { "no" } else { "an" },
+            key.key_type
+        );
+        let brk = if left == 0 {
+            Break::LastKey { what }
+        } else {
+            Break::Revocation { what }
+        };
+        holder_guard::check(
+            deps.guard_stores(),
+            Family::Dids,
+            &auth.did,
+            did,
+            &log_did,
+            type_uri,
+            raw,
+            brk,
+        )
+        .await?;
+    }
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         return apply(
             deps, auth, &request, &head, preview_id, level, &target, seen,
@@ -767,7 +827,7 @@ async fn judge(
             ),
         ));
     }
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let schedule = schedule(deps.keys_ks, &key.verification_method)
         .await?
         .filter(|s| s.did == head.record.did);
@@ -883,6 +943,42 @@ async fn target_of_plan(
     })
 }
 
+/// How many of the revoked key's role keys of its own type stay in force
+/// after the change — the keys a holder outside this VTA could still use.
+/// The replacement is never counted: the holder does not hold it. The key's
+/// rotation counterpart that leaves with the change is not counted either,
+/// as in [`judge`].
+async fn remaining_of_type(
+    deps: &AppendDeps<'_>,
+    head: &IdentityHead,
+    key: &PublishedRoleKey,
+    schedule: Option<&KeySchedule>,
+    retire: Option<&PublishedRoleKey>,
+) -> Result<usize, AppError> {
+    let leaving = match schedule {
+        Some(s) if s.side == ScheduleSide::Successor => Some(s.counterpart.as_str()),
+        _ => retire.map(|r| r.verification_method.as_str()),
+    };
+    let mut left = 0;
+    for other in role_keys(&head.document, key.role)
+        .map_err(|e| AppError::Internal(format!("the identity's `{}` keys: {e}", key.role)))?
+    {
+        if other.verification_method == key.verification_method
+            || Some(other.verification_method.as_str()) == leaving
+            || other.key_type != key.key_type
+        {
+            continue;
+        }
+        if key_out_of_force(deps.keys_ks, &other.verification_method)
+            .await
+            .is_none()
+        {
+            left += 1;
+        }
+    }
+    Ok(left)
+}
+
 /// The `publicKeyMultibase` of each key `target` revokes: never the staged
 /// successor it only retires.
 fn revoked_pks(target: &Target) -> Vec<String> {
@@ -905,9 +1001,7 @@ fn foreign_list(records: &[KeyRecord]) -> String {
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 fn digest(request: &Request<'_>) -> Result<String, KeyRoleRevokeError> {
@@ -925,7 +1019,7 @@ fn revoked_view(
     key_type: KeyType,
     public_key_multibase: &str,
     verification_method: Option<&str>,
-    compromised_since: DateTime<Utc>,
+    compromised_since: SystemTime,
     level: KeyAssuranceLevel,
     protection: &'static str,
 ) -> Value {
@@ -935,7 +1029,7 @@ fn revoked_view(
         "keyType": key_type,
         "state": "revoked",
         "publicKeyMultibase": public_key_multibase,
-        "compromisedSince": compromised_since.to_rfc3339_opts(SecondsFormat::Secs, true),
+        "compromisedSince": crate::clock::rfc3339_secs(compromised_since),
         "relationships": [],
         "custody": {
             "exportable": false,
@@ -1133,7 +1227,7 @@ async fn preview(
             let document = revoke_key(
                 &head.document,
                 &key.verification_method,
-                std::time::SystemTime::from(compromised),
+                compromised,
                 retire.as_ref().map(|r| r.verification_method.as_str()),
                 added,
             )?;
@@ -1239,7 +1333,7 @@ async fn preview(
         warnings.push("selfPublish");
     }
 
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let preview_id = new_preview_id();
     let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
     let response = json!({
@@ -1332,7 +1426,7 @@ async fn preview(
                 })
                 .collect::<Vec<_>>()
                 .join(","),
-            compromised.to_rfc3339_opts(SecondsFormat::Secs, true),
+            crate::clock::rfc3339_secs(compromised),
             replace,
             committed.public_key,
             foreign_list(&also_revoked),
@@ -1390,7 +1484,7 @@ async fn apply(
             // run never asked for one does not block them (#3279 re-review,
             // R6).
             PlanStore::new(deps.plans_ks)
-                .mark_step_up_held(&plan.preview_id, Utc::now().timestamp())
+                .mark_step_up_held(&plan.preview_id, crate::clock::now_secs())
                 .await?;
             return Ok(KeyRoleRevoke::AwaitingStepUp(plan));
         }
@@ -1454,7 +1548,7 @@ async fn apply(
                     "state": "aborted",
                     "startedInVersionId": s.started_in_version_id,
                     "endedInVersionId": version,
-                    "endedAt": rfc3339(Utc::now().timestamp()),
+                    "endedAt": rfc3339(crate::clock::now_secs()),
                     "cacheHorizonAt": rfc3339(s.cache_horizon_at),
                     "activatesAt": rfc3339(s.switch_at),
                     "overlapUntil": rfc3339(s.overlap_until),

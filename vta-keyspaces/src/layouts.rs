@@ -80,6 +80,25 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"retire_pending:",
             segments: &[Segment::hidden_rest()],
         },
+        // `role_hold:<key id>`: a removed `messaging` key's decryption hold
+        // (VTI-KEY-236, CONVENTIONS §8) — its `holdUntil` and the holders of
+        // record it may go to, recorded by the activation that retires its
+        // record, beside that record so a restore brings both back. Read by
+        // exact key.
+        Family {
+            name: "role_hold",
+            head: b"role_hold:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `role_hold_holders:<preview id>`: a plan's holders of record and
+        // validity period, snapshot before its entry is published, from which
+        // its activation records the decryption holds above (VTI-KEY-236
+        // item 1). Read by exact key; scanned whole by the plan sweep.
+        Family {
+            name: "hold_holders",
+            head: b"role_hold_holders:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `rotation_record:<did>|<rotation id>`: a planned rotation's durable
         // record (key-roles plan, step 10f), written at its activation and
         // closed by the entry that ends it — history, beside the schedules, so
@@ -105,6 +124,15 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "retired_material",
             head: b"retired_material:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `room_retiring:{did,key,ns,scid}:<…>` → the room: a retiring mark
+        // (`rooms/owner/retire/0.1`, VTI-VTA-021). The room's keys are out of
+        // force from the retirement's first write, for every use but the
+        // retirement's own. Read by exact key; never removed.
+        Family {
+            name: "room_retiring",
+            head: b"room_retiring:",
             segments: &[Segment::hidden_rest()],
         },
         // `owner_did:<did>` → handle and `owner_handle:<handle>` → DID: the
@@ -180,6 +208,13 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "tee_carve",
             head: b"tee:bootstrap-carveout-closed",
+            segments: &[],
+        },
+        // The first-boot admin enrolment's audit event, queued until the
+        // server's audit sink records it (`vta_tee::admin_bootstrap`).
+        Family {
+            name: "tee_boot_audit",
+            head: b"tee:boot-audit-pending",
             segments: &[],
         },
         // Legacy: migrated away at boot.
@@ -281,6 +316,50 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"acl-revoked:",
             segments: &[Segment::hidden_rest()],
         },
+        // `acl-secrets-holder:<entryId>\0<DID>`: a holder of record of the
+        // DID, by the entry that took delivery under `context-secrets-release`
+        // (VTI-CTX-035, VTI-KEY-227). Beside the entries so that every entry
+        // write removes an entry's rows in its own batch (VTI-CTX-032); scanned
+        // by entry, and whole for the guard and the backstop.
+        Family {
+            name: "acl_holder",
+            head: b"acl-secrets-holder:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
+        // `acl-holder-gen:<entryId>`: changed by every holder-of-record row a
+        // delivery writes, and required as read by an entry write removing
+        // the entry's rows, so the two cannot interleave (VTI-CTX-032).
+        Family {
+            name: "acl_holder_gen",
+            head: b"acl-holder-gen:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `acl-csr-removal:<uuid>`: a removal of `context-secrets-release`,
+        // written by the entry write that made it and deleted once the node
+        // has audited it (VTI-CTX-032). Scanned whole.
+        Family {
+            name: "acl_csr_removal",
+            head: b"acl-csr-removal:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `acl-departure:<uuid>`: a transfer, suspension, re-establishment or
+        // withdrawal of a departed entry's dependant, written in the batch
+        // that made it and deleted once the node has audited it
+        // (VTI-ACL-079). Scanned whole.
+        Family {
+            name: "acl_departure",
+            head: b"acl-departure:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `acl-ctx-creator:<context id>`: which entry created a context under
+        // `context-create` (VTI-CTX-029). Beside the entries so that a
+        // departure transfers or suspends it in its own batch (VTI-ACL-075);
+        // scanned whole for an entry's dependants.
+        Family {
+            name: "acl_ctx_creator",
+            head: b"acl-ctx-creator:",
+            segments: &[Segment::hidden_rest()],
+        },
         Family {
             name: "sealed",
             head: b"vta:sealed",
@@ -294,6 +373,14 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "uv_pin",
             head: b"uv-pin:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `uv-pin-salt:<hex SHA-256 of the salt>` — the device that enrolled a
+        // PIN salt, so no other enrolment uses it (decision/0.3 consumer
+        // item 7).
+        Family {
+            name: "uv_pin_salt",
+            head: b"uv-pin-salt:",
             segments: &[Segment::hidden_rest()],
         },
         // The list-cursor signing key (`vti_common::pagination::CursorKey`).
@@ -315,6 +402,9 @@ pub const CONTEXTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"ctx:",
             segments: &[Segment::hidden_rest()],
         },
+        // `ctx_provisioner:<context id>` → a DID: the creator record as written
+        // before it named an entry. Read only by the boot migration, which
+        // moves it to the ACL keyspace's `acl-ctx-creator:` and removes it.
         Family {
             name: "ctx_prov",
             head: b"ctx_provisioner:",
@@ -326,6 +416,13 @@ pub const CONTEXTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             name: "ctx_ctr",
             head: b"ctx_counter",
             segments: &[Segment::literal(b"", b':'), Segment::hidden_rest()],
+        },
+        // `ctx-bundle:<DID>`: a context DID's `bundleVersion` and the key state
+        // it was raised for (`vta/contexts/secrets/2.0`).
+        Family {
+            name: "ctx_bundle",
+            head: b"ctx-bundle:",
+            segments: &[Segment::hidden_rest()],
         },
         // `quota:<context id>:<op class>:<UTC day>`, purged by `quota:<context id>:`.
         Family {
@@ -549,11 +646,21 @@ pub const SERVICE_STATE_LAYOUT: KeyspaceLayout = KeyspaceLayout {
 /// [`SEALED_NONCES`]. Visible: the literal head.
 pub const SEALED_NONCES_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: SEALED_NONCES,
-    families: &[Family {
-        name: "nonce",
-        head: b"sealed-nonce:",
-        segments: &[Segment::hidden_rest()],
-    }],
+    families: &[
+        Family {
+            name: "nonce",
+            head: b"sealed-nonce:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `sealing-key:<SHA-256 of the key>`: the document `id` a request's
+        // single-use `sealingKey` was first presented with
+        // (`vta/contexts/secrets/2.0` Conformance items 1 and 9).
+        Family {
+            name: "sealing_key",
+            head: b"sealing-key:",
+            segments: &[Segment::hidden_rest()],
+        },
+    ],
 };
 
 /// [`BACKUP_BUNDLES`]. Visible: the literal heads.
@@ -616,6 +723,15 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "own_raised",
             head: b"own_raised:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `secrets_exported:<DID>`: the DID's private keys were released to
+        // a holder outside this VTA (`vta/contexts/secrets`, an offline
+        // reprovision), first over the channel stored. Evidence for the
+        // held-key guard (VTI-KEY-227, VTI-KEY-233); never removed.
+        Family {
+            name: "secrets_exported",
+            head: b"secrets_exported:",
             segments: &[Segment::hidden_rest()],
         },
     ],
@@ -1010,6 +1126,12 @@ pub const ROOM_GROUPS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"room-tier/",
             segments: &[Segment::hidden_rest()],
         },
+        // `room-retired/<room id>`: a room's retirement record (`rooms/owner/retire/0.1`).
+        Family {
+            name: "retired",
+            head: b"room-retired/",
+            segments: &[Segment::hidden_rest()],
+        },
         // `room-revocation-delivery/<room id>|<host>`.
         Family {
             name: "revoc_dlv",
@@ -1289,6 +1411,13 @@ pub const TASK_CONSENT_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"oob-grant:",
             segments: &[Segment::hidden_rest()],
         },
+        // `uv-decision:<hex SHA-256 of the decision id>` — a user-verification
+        // decision spent on a `vault/sign-trust-task/0.4` signature (item 7a).
+        Family {
+            name: "uv_decision",
+            head: b"uv-decision:",
+            segments: &[Segment::hidden_rest()],
+        },
         Family {
             name: "sk_auth",
             head: b"signing-key-authorization:",
@@ -1560,6 +1689,31 @@ pub const DIDS_PLANS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "raised",
             head: b"raised:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `provision:<holder>\0<request id>`: the creation a key-role
+        // provisioning started (its plan's `previewId` and the identity), so
+        // a resubmission of the same request resumes it
+        // (`did_webvh::key_roles::create_provisioned_identity`).
+        Family {
+            name: "provision",
+            head: b"provision:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `absent:<previewId>`: a creation's host read serving nothing at its
+        // slot, and whether a second read the grace later confirmed it
+        // (`dids::plans::PlanStore::record_absent`).
+        Family {
+            name: "absent",
+            head: b"absent:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `rollover:<holder>\0<request id>`: a key-role provisioning's admin
+        // rollover owed once its answer is recorded
+        // (`provision_integration::rollover`).
+        Family {
+            name: "rollover",
+            head: b"rollover:",
             segments: &[Segment::hidden_rest()],
         },
     ],

@@ -321,10 +321,8 @@ fn ml_kem_1024_key() -> String {
     "A".repeat(2091)
 }
 
-fn dt() -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(TS)
-        .expect("valid ts")
-        .with_timezone(&chrono::Utc)
+fn dt() -> std::time::SystemTime {
+    affinidi_time::parse_rfc3339(TS).expect("valid ts")
 }
 
 /// A live application-state record, with a version deliberately not 1: versions
@@ -414,8 +412,8 @@ fn key_record() -> KeyRecord {
         seed_id: Some(1),
         origin: KeyOrigin::Derived,
         purpose: None,
-        created_at: std::time::SystemTime::from(dt()),
-        updated_at: std::time::SystemTime::from(dt()),
+        created_at: dt(),
+        updated_at: dt(),
     }
 }
 
@@ -441,7 +439,7 @@ fn key_result() -> CreateKeyResultBody {
         status: KeyStatus::Active,
         label: Some("app signing key".into()),
         origin: KeyOrigin::Derived,
-        created_at: std::time::SystemTime::from(dt()),
+        created_at: dt(),
     }
 }
 
@@ -449,11 +447,11 @@ fn key_result() -> CreateKeyResultBody {
 fn acl_entry() -> AclEntry {
     let mut entry = AclEntry::new(SUBJECT.into(), "reader".into(), vec!["ctx-a".into()]);
     entry.label = Some("build agent".into());
-    entry.created_at = Some(std::time::SystemTime::from(dt()));
+    entry.created_at = Some(dt());
     entry.created_by = Some("did:key:z6MkAdmin".into());
-    entry.updated_at = Some(std::time::SystemTime::from(dt()));
+    entry.updated_at = Some(dt());
     entry.updated_by = Some("did:key:z6MkAdmin".into());
-    entry.expires_at = Some(std::time::SystemTime::from(dt()));
+    entry.expires_at = Some(dt());
     entry.step_up = Some(StepUp {
         approver: Some("did:key:z6MkApprover".into()),
         require: Some("delegated".into()),
@@ -491,11 +489,11 @@ fn acl_entry_v0_2() -> v0_2::AclEntry {
     e.approve_capabilities = Some(v0_2::ApproveCapabilityScope::Ceiling);
     e.delegated_by = Some("did:key:z6MkAdmin".into());
     e.label = Some("build agent".into());
-    e.created_at = Some(std::time::SystemTime::from(dt()));
+    e.created_at = Some(dt());
     e.created_by = Some("did:key:z6MkAdmin".into());
-    e.updated_at = Some(std::time::SystemTime::from(dt()));
+    e.updated_at = Some(dt());
     e.updated_by = Some("did:key:z6MkAdmin".into());
-    e.expires_at = Some(std::time::SystemTime::from(dt()));
+    e.expires_at = Some(dt());
     e.step_up = Some(StepUp {
         approver: Some("did:key:z6MkApprover".into()),
         require: Some("delegated".into()),
@@ -621,7 +619,7 @@ fn external_record() -> vta_external::model::AccountRecord {
         public_material: None,
         secret: Some(SecretInfo {
             fingerprint: vta_external::fingerprint::of(&[7; 32], b"secret"),
-            set_at: dt().into(),
+            set_at: dt(),
             seed_id: 0,
         }),
         bindings: vec![Binding {
@@ -634,12 +632,12 @@ fn external_record() -> vta_external::model::AccountRecord {
             max_ttl_seconds: 900,
             rate_per_minute: 60,
             source_cidrs: vec![],
-            granted_at: Some(dt().into()),
+            granted_at: Some(dt()),
         }],
         provider_setup_required: false,
         last_probe: None,
-        created_at: dt().into(),
-        updated_at: dt().into(),
+        created_at: dt(),
+        updated_at: dt(),
     }
 }
 
@@ -876,6 +874,59 @@ fn external_account() -> Value {
     rec.to_wire(&egress)
 }
 
+/// A dependant's outcome as `acl/revoke/0.4` renders it.
+fn departed_outcome(transferred: bool) -> vti_common::acl::DependantOutcome {
+    let entry = suspended_entry();
+    let dependant = vti_common::acl::Dependant::entry(entry.did.clone());
+    let outcome = if transferred {
+        vti_common::acl::Outcome::Transferred
+    } else {
+        vti_common::acl::Outcome::Suspended(entry.suspension.clone().expect("suspended"))
+    };
+    vti_common::acl::DependantOutcome::new(dependant, outcome)
+}
+
+/// A stored entry suspended by its writer's departure.
+fn suspended_entry() -> crate::acl::AclEntry {
+    let mut e = crate::acl::AclEntry::new(
+        "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        crate::acl::Role::Admin,
+        "did:key:z6MkDeparted",
+    )
+    .with_contexts(vec!["ctx-a".into()]);
+    e.suspension = Some(
+        serde_json::from_value(json!({
+            "departed": "did:key:z6MkDeparted",
+            "cause": "adopterIneligible",
+            "suspended_at": 1_780_000_000u64,
+            "withdraw_after": 1_782_592_000u64,
+        }))
+        .expect("a suspension"),
+    );
+    e
+}
+
+/// [`suspended_entry`] as AclEntry 0.5.
+fn suspended_entry_v0_5() -> serde_json::Value {
+    crate::operations::acl_departure::render_v0_5(&suspended_entry(), &Default::default())
+}
+
+/// A stored entry suspended because its writer was removed other than by a
+/// revocation (`removed`, AclEntry 0.6), as AclEntry 0.6.
+fn removed_entry_v0_6() -> serde_json::Value {
+    let mut e = suspended_entry();
+    e.suspension = Some(
+        serde_json::from_value(json!({
+            "departed": "did:key:z6MkDeparted",
+            "cause": "removed",
+            "suspended_at": 1_780_000_000u64,
+            "withdraw_after": 1_782_592_000u64,
+        }))
+        .expect("a suspension"),
+    );
+    crate::operations::acl_departure::render_v0_5(&e, &Default::default())
+}
+
 /// One entry per URI in [`resolved_uris`] — the coverage assertion below
 /// holds the two in lockstep, in both directions.
 ///
@@ -952,6 +1003,19 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_AUTH_REVOKE_SESSION_0_4,
+            checked!(
+                specs::auth::revoke_session::v0_4::Payload,
+                specs::auth::revoke_session::v0_4::Response,
+                // 0.4's one change: a `subject` over 0.3's 4,096 characters.
+                json!({
+                    "subject": pq_client_peer(),
+                    "reason": "access-withdrawn"
+                }),
+                json!({ "revokedCount": 3 })
+            ),
+        ),
+        (
             uris::TASK_AUTH_WHOAMI_0_1,
             checked!(
                 specs::auth::whoami::v0_1::Payload,
@@ -974,6 +1038,22 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::auth::step_up::approve_response::v0_7::Payload,
                 specs::auth::step_up::approve_response::v0_7::Response,
+                json!({
+                    "subject": SUBJECT,
+                    "sessionId": "sess-1",
+                    "challenge": "chal-0123456789abcdef",
+                    "decision": "approved",
+                    "grantedAcr": "aal2",
+                    "evidence": { "kind": "didSigned" },
+                }),
+                json!({ "status": "elevated", "session": session_json() })
+            ),
+        ),
+        (
+            uris::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8,
+            checked!(
+                specs::auth::step_up::approve_response::v0_8::Payload,
+                specs::auth::step_up::approve_response::v0_8::Response,
                 json!({
                     "subject": SUBJECT,
                     "sessionId": "sess-1",
@@ -1109,6 +1189,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ),
+        (
+            uris::TASK_TASK_CONSENT_DECISION_0_3,
+            checked!(
+                specs::task_consent::decision::v0_3::Payload,
+                specs::task_consent::decision::v0_3::Response,
+                json!({
+                    "challenge": "chal-0123456789abcdef",
+                    "payloadDigest": DIGEST_MULTIBASE,
+                    "decision": "approve",
+                    "reason": "looks right",
+                }),
+                json!({
+                    "status": "pending",
+                    "payloadDigest": DIGEST_MULTIBASE,
+                    "approvals": 1,
+                    "needed": 2,
+                })
+            ),
+        ),
         // ─── acl ─────────────────────────────────────────────────
         (
             uris::TASK_ACL_LIST_0_4,
@@ -1135,7 +1234,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::acl::grant::v0_2::Payload,
                 specs::acl::grant::v0_2::Response,
-                v0_2::grant_payload(&acl_entry_v0_2(), Some("onboarding"), false),
+                v0_2::grant_payload(&acl_entry_v0_2(), Some("onboarding")),
                 json!({ "entry": acl_entry_v0_2() })
             ),
         ),
@@ -1172,7 +1271,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         keys: vec!["tenant-key-a".into()],
                     },
                     "label": "renamed",
-                    "expiresAt": dt(),
+                    "expiresAt": TS,
                     "stepUp": v0_2::StepUpReplacement {
                         approver: Some(Some("did:key:z6MkApprover".into())),
                         require: Some(None),
@@ -1209,6 +1308,135 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     Some("offboarding"),
                 ),
                 json!({ "entry": acl_entry_v0_2() })
+            ),
+        ),
+        // ─── when a writer departs (VTI-ACL-074 – 079) ─────────────
+        //
+        // The responses are the ones the handlers render, from a stored
+        // entry suspended by its writer's departure.
+        (
+            uris::TASK_ACL_REVOKE_0_4,
+            checked!(
+                specs::acl::revoke::v0_4::Payload,
+                specs::acl::revoke::v0_4::Response,
+                json!({
+                    "subject": SUBJECT,
+                    "revocation": {
+                        "kind": "entry",
+                        "disposition": {"kind": "adopt", "adopter": "did:key:z6MkAdopter"},
+                    },
+                    "reason": "offboarding",
+                }),
+                json!({
+                    "entry": null,
+                    "adopter": "did:key:z6MkAdopter",
+                    "dependants": [
+                        crate::operations::acl_departure::outcome_json(&departed_outcome(true)),
+                        crate::operations::acl_departure::outcome_json(&departed_outcome(false)),
+                    ],
+                })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SHOW_0_5,
+            checked!(
+                specs::acl::show::v0_5::Payload,
+                specs::acl::show::v0_5::Response,
+                json!({ "subject": SUBJECT }),
+                json!({ "entry": suspended_entry_v0_5() })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SUSPENDED_LIST_0_1,
+            checked!(
+                specs::acl::suspended::list::v0_1::Payload,
+                specs::acl::suspended::list::v0_1::Response,
+                json!({ "departed": "did:key:z6MkDeparted", "kind": "entry", "limit": 10 }),
+                json!({
+                    "dependants": [{
+                        "dependant": {"kind": "entry", "subject": SUBJECT},
+                        "suspension": suspended_entry_v0_5()["suspension"].clone(),
+                        "entry": suspended_entry_v0_5(),
+                    }],
+                    "nextCursor": "abc:10",
+                })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+            checked!(
+                specs::acl::suspended::re_establish::v0_1::Payload,
+                specs::acl::suspended::re_establish::v0_1::Response,
+                json!({
+                    "dependant": {"kind": "entry", "subject": SUBJECT},
+                    "departed": "did:key:z6MkDeparted",
+                    "expectedVersion": 2,
+                    "reason": "re-adopted",
+                }),
+                json!({
+                    "dependant": {"kind": "entry", "subject": SUBJECT},
+                    "adopter": "did:key:z6MkAdopter",
+                    "entry": crate::operations::acl_departure::render_v0_5(
+                        &crate::acl::AclEntry::new(SUBJECT, crate::acl::Role::Admin, "did:key:z6MkAdopter")
+                            .with_contexts(vec!["ctx-a".into()]),
+                        &Default::default(),
+                    ),
+                })
+            ),
+        ),
+        // ─── AclEntry 0.6: a suspension may be `removed` (VTI-ACL-078) ──
+        (
+            uris::TASK_ACL_REVOKE_0_5,
+            checked!(
+                specs::acl::revoke::v0_5::Payload,
+                specs::acl::revoke::v0_5::Response,
+                json!({
+                    "subject": SUBJECT,
+                    "revocation": {"kind": "act", "act": {"scope": "contexts", "contexts": ["ctx-a"]}},
+                    "reason": "narrowed",
+                }),
+                json!({ "entry": removed_entry_v0_6() })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SHOW_0_6,
+            checked!(
+                specs::acl::show::v0_6::Payload,
+                specs::acl::show::v0_6::Response,
+                json!({ "subject": SUBJECT }),
+                json!({ "entry": removed_entry_v0_6() })
+            ),
+        ),
+        (
+            uris::TASK_ACL_LIST_0_7,
+            checked!(
+                specs::acl::list::v0_7::Payload,
+                specs::acl::list::v0_7::Response,
+                json!({
+                    "role": "admin",
+                    "context": "ctx-a",
+                    "direction": "subtree",
+                    "limit": 50,
+                }),
+                json!({
+                    "entries": [removed_entry_v0_6(), suspended_entry_v0_5()],
+                    "nextCursor": "cur-2",
+                })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SUSPENDED_LIST_0_2,
+            checked!(
+                specs::acl::suspended::list::v0_2::Payload,
+                specs::acl::suspended::list::v0_2::Response,
+                json!({ "departed": "did:key:z6MkDeparted", "kind": "entry", "limit": 10 }),
+                json!({
+                    "dependants": [{
+                        "dependant": {"kind": "entry", "subject": SUBJECT},
+                        "suspension": removed_entry_v0_6()["suspension"].clone(),
+                        "entry": removed_entry_v0_6(),
+                    }],
+                })
             ),
         ),
         (
@@ -1458,7 +1686,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 }),
                 to_v(RenameKeyResultBody {
                     key_id: "app-signing-key-2026".into(),
-                    updated_at: std::time::SystemTime::from(dt()),
+                    updated_at: dt(),
                 })
             ),
         ),
@@ -1475,7 +1703,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 to_v(RevokeKeyResultBody {
                     key_id: "app-signing-key".into(),
                     status: KeyStatus::Revoked,
-                    updated_at: std::time::SystemTime::from(dt()),
+                    updated_at: dt(),
                 })
             ),
         ),
@@ -1532,8 +1760,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         exportable: Some(false),
                         origin: vta_sdk::keys::KeyOrigin::Derived,
                         purpose: None,
-                        created_at: std::time::SystemTime::from(dt()),
-                        updated_at: std::time::SystemTime::from(dt()),
+                        created_at: dt(),
+                        updated_at: dt(),
                     },
                 })
             ),
@@ -1814,7 +2042,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 }),
                 to_v(RenameKeyResultBody {
                     key_id: "app-signing-key-2026".into(),
-                    updated_at: std::time::SystemTime::from(dt()),
+                    updated_at: dt(),
                 })
             ),
         ),
@@ -1831,7 +2059,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 to_v(RevokeKeyResultBody {
                     key_id: "app-signing-key".into(),
                     status: KeyStatus::Revoked,
-                    updated_at: std::time::SystemTime::from(dt()),
+                    updated_at: dt(),
                 })
             ),
         ),
@@ -2394,6 +2622,51 @@ fn table() -> Vec<(&'static str, Conformance)> {
             },
         ),
         (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_6,
+            {
+                // 0.6's one change: a signer DID over the 4,096 characters 0.5
+                // admits — a post-quantum `did:peer:2`, its ML-DSA-65 key the
+                // signer.
+                let did = pq_client_peer();
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": did,
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                let proof = vta_signing::di::finish_proof_in(
+                    vta_signing::di::Cryptosuite::MlDsa65Jcs2024,
+                    vta_signing::di::proof_config(
+                        vta_signing::di::Cryptosuite::MlDsa65Jcs2024,
+                        &document,
+                        &format!("{did}#key-2"),
+                        "assertionMethod",
+                        "2026-12-20T09:00:01Z",
+                        None,
+                        None,
+                    ),
+                    &[0xde, 0xad, 0xbe, 0xef],
+                );
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_6::Payload,
+                    specs::keys::sign_document::v0_6::Response,
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa65",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa65",
+                        "signerDid": did,
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
+        ),
+        (
             uris::TASK_KEYS_DERIVE_AND_SIGN_0_1,
             checked!(
                 specs::keys::derive_and_sign::v0_1::Payload,
@@ -2529,8 +2802,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::audit::list::v0_2::Payload,
                 specs::audit::list::v0_2::Response,
                 to_v(ListAuditLogsBody {
-                    from: Some(std::time::SystemTime::from(dt())),
-                    to: Some(std::time::SystemTime::from(dt())),
+                    from: Some(dt()),
+                    to: Some(dt()),
                     action: Some("acl.update".into()),
                     actor: Some(SUBJECT.into()),
                     outcome: Some("success".into()),
@@ -2677,8 +2950,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                             claims: vec!["givenName".into()],
                         }],
                         purpose: "age verification".into(),
-                        created_at: std::time::SystemTime::from(dt()),
-                        expires_at: std::time::SystemTime::from(dt()),
+                        created_at: dt(),
+                        expires_at: dt(),
                     }],
                 })
             ),
@@ -2839,6 +3112,34 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 }),
                 json!({ "signedEnvelope": {
                     "id": "urn:uuid:7c11",
+                    "type": "https://trusttasks.org/spec/messaging/ping/0.2",
+                    "issuer": SUBJECT,
+                    "recipient": "did:web:vta.example",
+                    "issuedAt": TS,
+                    "payload": { "nonce": "n-1" },
+                    "proof": { "type": "DataIntegrityProof" },
+                } })
+            ),
+        ),
+        (
+            uris::TASK_VAULT_SIGN_TRUST_TASK_0_4,
+            checked!(
+                specs::vault::sign_trust_task::v0_4::Payload,
+                specs::vault::sign_trust_task::v0_4::Response,
+                json!({
+                    "entryId": "01HVAULTENTRY",
+                    "unsignedEnvelope": {
+                        "id": "urn:uuid:7c12",
+                        "type": "https://trusttasks.org/spec/messaging/ping/0.2",
+                        "issuer": SUBJECT,
+                        "recipient": "did:web:vta.example",
+                        "issuedAt": TS,
+                        "payload": { "nonce": "n-1" },
+                    },
+                    "userVerification": { "remote": true },
+                }),
+                json!({ "signedEnvelope": {
+                    "id": "urn:uuid:7c12",
                     "type": "https://trusttasks.org/spec/messaging/ping/0.2",
                     "issuer": SUBJECT,
                     "recipient": "did:web:vta.example",
@@ -4776,7 +5077,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     invitee: PEV_INVITEE.into(),
                     revision: 2,
                     state: crate::operations::invited_events::InvitedState::InForce,
-                    received_at: chrono::Utc::now(),
+                    received_at: crate::clock::now(),
                     opened: true,
                     registration: Some("going".into()),
                 }.to_wire()] })
@@ -4864,7 +5165,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     request_id: ft_sample().request_id,
                     invited: PEV_INVITEE.into(),
                     status: "open",
-                    received_at: chrono::Utc::now(),
+                    received_at: crate::clock::now(),
                     answered_by: "agent".into(),
                 }.to_wire()] })
             ),
@@ -6817,6 +7118,30 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_OWNER_RETIRE_0_1,
+            checked!(
+                specs::rooms::owner::retire::v0_1::Payload,
+                specs::rooms::owner::retire::v0_1::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "signingKeyId": "room-northwind-signing",
+                    "hosts": ["did:webvh:example.com:northwind-community"],
+                    "reason": "The deal closed" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "retiredAt": "2026-10-16T09:29:58Z",
+                    "list": { "roomId": "did:webvh:example.com:rooms:northwind",
+                        "sequence": 2, "issuedAt": "2026-10-16T09:29:58Z",
+                        "entries": [{ "kind": "room", "revokedAt": "2026-10-16T09:29:58Z" }],
+                        "proof": { "type": "DataIntegrityProof" } },
+                    "head": { "sequence": 2,
+                        "digest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR" },
+                    "deliveries": [{ "host": "did:webvh:example.com:northwind-community",
+                        "outcome": "unreachable" }],
+                    "deactivation": { "method": "webvh",
+                        "logEntry": "{\"versionId\":\"3-Qm\"}",
+                        "serverless": true, "published": false } })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
             checked!(
                 specs::rooms::owner::group::renew::v0_2::Payload,
@@ -8139,6 +8464,129 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids over vta/dids/_shared/0.5: cryptographic posture ──
+    //
+    // `vta/dids/create/1.5` (1.4 with `posture`) and `vta/dids/posture/set/1.0`,
+    // in the shapes `operations::did_webvh::key_roles` and `key_roles_posture`
+    // build them (CONVENTIONS §21).
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        t.push((
+            uris::TASK_VTA_DIDS_CREATE_1_5,
+            checked!(
+                specs::vta::dids::create::v1_5::Payload,
+                specs::vta::dids::create::v1_5::Response,
+                json!({
+                    "contextId": "vtc-example",
+                    "method": "webvh",
+                    "template": "vta-key-roles",
+                    "templateVars": { "URL": "https://vtc.example" },
+                    "assuranceLevel": 2,
+                    "posture": "hybrid",
+                    "methodParameters": { "serverId": "host-1" },
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                }),
+                json!({
+                    "did": DID,
+                    "outcome": "applied",
+                    "method": "webvh",
+                    "contextId": "vtc-example",
+                    "assuranceLevel": 2,
+                    "newVersionId": "1-QmEntry",
+                    "publication": { "selfPublish": false },
+                    "keys": [{
+                        "role": "messaging",
+                        "keyType": "mlkem1024",
+                        "state": "active",
+                        "publicKeyMultibase": "z2SyKem",
+                        "verificationMethod": format!("{DID}#zQmKem"),
+                        "relationships": ["keyAgreement"],
+                        "publishedInVersionId": "1-QmEntry",
+                    }],
+                })
+            ),
+        ));
+        let request = json!({
+            "did": DID,
+            "posture": "hybrid",
+            "attestationKeyType": "mldsa44",
+            "expectedVersionId": "2-QmEntry",
+            "previewId": "pv_0123456789abcdef0123456789abcdef",
+        });
+        let preview = json!({
+            "did": DID,
+            "posture": "classical",
+            "outcome": "preview",
+            "preview": {
+                "previewId": "pv_0123456789abcdef0123456789abcdef",
+                "method": "webvh",
+                "expiresAt": "2026-12-16T12:00:00Z",
+                "baseVersionId": "2-QmEntry",
+                "assuranceLevel": 2,
+                "changes": [
+                    {
+                        "op": "addKey",
+                        "role": "messaging",
+                        "keyType": "mlkem1024",
+                        "publicKeyMultibase": "z2SyKem",
+                        "verificationMethod": format!("{DID}#zQmKem"),
+                        "relationships": ["keyAgreement"],
+                    },
+                    {
+                        "op": "setServiceAccept",
+                        "role": "messaging",
+                        "service": "#didcomm",
+                        "accept": ["didcomm/v2", "didcomm/v2;env=pq-hybrid"],
+                    },
+                    {
+                        "op": "rotateUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkCommitted",
+                    },
+                    {
+                        "op": "commitUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "commitment": "QmSuccessorHash",
+                    },
+                ],
+                "document": { "id": DID },
+                "updateKeyRotates": true,
+                "warnings": ["noWitnesses", "roleKeysInBackups", "cachedDocumentsSendClassical"],
+            },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "pending",
+                "publicKeyMultibase": "z2SyKem",
+                "verificationMethod": format!("{DID}#zQmKem"),
+                "relationships": ["keyAgreement"],
+            }],
+        });
+        // The applied answer is parsed into the same generated type by the
+        // handler on the way out (`dids_posture_tests`).
+        t.push((
+            uris::TASK_VTA_DIDS_POSTURE_SET_1_0,
+            checked!(
+                specs::vta::dids::posture::set::v1_0::Payload,
+                specs::vta::dids::posture::set::v1_0::Response,
+                request.clone(),
+                preview.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_POSTURE_SET_1_1,
+            checked!(
+                specs::vta::dids::posture::set::v1_1::Payload,
+                specs::vta::dids::posture::set::v1_1::Response,
+                request,
+                preview
+            ),
+        ));
+    }
+
     // ─── vta/dids/keys/rotate/1.1 and 1.2: a role rotated (step 9) ─
     //
     // The applied responses — the `update` authority moved (1.1) and an
@@ -8403,6 +8851,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::keys::retire::v1_3::Payload,
                 specs::vta::dids::keys::retire::v1_3::Response,
+                mlkem_request.clone(),
+                mlkem_applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+            checked!(
+                specs::vta::dids::keys::retire::v1_5::Payload,
+                specs::vta::dids::keys::retire::v1_5::Response,
                 mlkem_request,
                 mlkem_applied
             ),
@@ -8568,6 +9025,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::keys::revoke::v1_3::Payload,
                 specs::vta::dids::keys::revoke::v1_3::Response,
+                mlkem_request.clone(),
+                mlkem_applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_5,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_5::Payload,
+                specs::vta::dids::keys::revoke::v1_5::Response,
                 mlkem_request,
                 mlkem_applied
             ),
@@ -8706,6 +9172,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::upgrade::v1_3::Payload,
                 specs::vta::dids::upgrade::v1_3::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPGRADE_1_5,
+            checked!(
+                specs::vta::dids::upgrade::v1_5::Payload,
+                specs::vta::dids::upgrade::v1_5::Response,
                 request,
                 applied
             ),
@@ -9206,6 +9681,42 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ));
+        t.push((
+            uris::TASK_WEBVH_DIDS_UPDATE_1_5,
+            checked!(
+                specs::vta::webvh::dids::update::v1_5::Payload,
+                specs::vta::webvh::dids::update::v1_5::Response,
+                vta_sdk::client::flatten_with_did(
+                    "did:webvh:scid:vta.example",
+                    &UpdateDidWebvhBody {
+                        xwing_key_agreement: Some(false),
+                        ml_kem_1024_key_agreement: Some(true),
+                        pq_hybrid_didcomm: Some(true),
+                        expected_version_id: Some("1-zPrior".into()),
+                        ..Default::default()
+                    },
+                )
+                .expect("the producer's own shaping succeeds"),
+                to_v(UpdateDidWebvhResultBody {
+                    did: "did:webvh:scid:vta.example".into(),
+                    new_version_id: "2-zVer".into(),
+                    new_scid: "scid".into(),
+                    new_log_entry: "{}".into(),
+                    update_keys_count: 1,
+                    pre_rotation_key_count: 2,
+                    serverless: false,
+                    scid_also_known_as: Some(true),
+                    scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
+                    xwing_key_agreement: Some(false),
+                    xwing_verification_method: None,
+                    ml_kem_1024_key_agreement: Some(true),
+                    ml_kem_1024_verification_method: Some(
+                        "did:webvh:scid:vta.example#mlkem1024-0".into()
+                    ),
+                    pq_hybrid_didcomm: Some(true),
+                })
+            ),
+        ));
     }
 
     // ─── vta/contexts + vta/webvh ────────────────────────────────────
@@ -9554,7 +10065,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             (
                 json!({
                     "sitePeerDid": "did:example:site",
-                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5Fd",
+                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3cE",
                 }),
                 parses::<hcp::grants::fetch_request::v0_1::Payload>,
                 validates::<hcp::grants::fetch_request::v0_1::Payload>,
@@ -9569,7 +10080,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             (
                 json!({
                     "sitePeerDid": hcp_pq_did(),
-                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5Fd",
+                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3cE",
                 }),
                 parses::<hcp::grants::fetch_request::v0_2::Payload>,
                 validates::<hcp::grants::fetch_request::v0_2::Payload>,
@@ -11580,15 +12091,13 @@ fn backup_and_management_witnesses() -> Vec<(&'static str, ReqParts, RespParts)>
 /// with neither.
 fn did_summaries() -> Vec<Value> {
     use crate::operations::dids::DidSummary;
-    let at = chrono::DateTime::parse_from_rfc3339("2026-11-17T10:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let at = affinidi_time::parse_rfc3339("2026-11-17T10:00:00Z").unwrap();
     let base = |did: &str, method: &'static str| DidSummary {
         did: did.into(),
         method,
         context_id: Some("personal".into()),
         class: None,
-        level: 1,
+        level: Ok(1),
         primary: false,
         deactivated: false,
         server_id: None,
@@ -11620,7 +12129,11 @@ fn did_summaries() -> Vec<Value> {
     let mut key = base("did:key:z6Mkhold", "key");
     key.label = Some("holder".into());
     key.signing_key_id = Some("did:key:z6Mkhold#z6Mkhold".into());
-    vec![webvh.to_value(), webs.to_value(), key.to_value()]
+    vec![
+        webvh.to_value().unwrap(),
+        webs.to_value().unwrap(),
+        key.to_value().unwrap(),
+    ]
 }
 
 /// An ML-DSA-87 key's own `did:key`, the longest any key type has (3,552
@@ -11635,6 +12148,12 @@ fn ml_dsa_87_did_key() -> String {
             .to_did_key();
     assert!((2049..=4096).contains(&did.len()), "{}", did.len());
     did
+}
+
+/// A `did:peer:2` over the 4,096 characters the versions before
+/// trust-tasks-tf #1648 admit, within the 8,192 after.
+fn pq_client_peer() -> String {
+    crate::test_support::did_over_4096()
 }
 
 // `vta/dids/{get,resolve}/0.1` are superseded by 0.2 and still served.
@@ -11756,6 +12275,30 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            // 2.0: the keys leave only sealed v3 to the request's single-use
+            // ML-KEM-1024 `sealingKey`.
+            uris::TASK_CONTEXTS_SECRETS_2_0,
+            (
+                json!({
+                    "id": "rooms/host-1",
+                    "sealingKey": vta_sdk::sealed_transfer::generate_mlkem1024_keypair()
+                        .1
+                        .to_multibase(),
+                }),
+                parses::<ctx::secrets::v2_0::Payload>,
+                validates::<ctx::secrets::v2_0::Payload>,
+            ),
+            (
+                json!({
+                    "did": "did:webvh:QmExample:example.com:rooms:host-1",
+                    "bundleVersion": 1,
+                    "bundleDigest": "0".repeat(64),
+                    "sealedSecrets": "-----BEGIN VTA SEALED BUNDLE-----\nAAAA\n-----END VTA SEALED BUNDLE-----\n",
+                }),
+                parses::<ctx::secrets::v2_0::Response>,
+            ),
+        ),
+        (
             uris::TASK_CONTEXTS_PREVIEW_DELETE_2_0,
             (
                 json!({ "id": "personal" }),
@@ -11836,6 +12379,19 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_VTA_DIDS_GET_0_3,
+            (
+                // 0.3's one change: a `did` over 0.2's 4,096 characters.
+                json!({ "did": pq_client_peer() }),
+                parses::<vti_specs::vta::dids::get::v0_3::Payload>,
+                validates::<vti_specs::vta::dids::get::v0_3::Payload>,
+            ),
+            (
+                json!({ "did": did_summaries()[0] }),
+                parses::<vti_specs::vta::dids::get::v0_3::Response>,
+            ),
+        ),
+        (
             uris::TASK_VTA_DIDS_METHODS_LIST_0_1,
             (
                 json!({}),
@@ -11913,6 +12469,23 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_VTA_DIDS_RESOLVE_0_3,
+            (
+                // 0.3's one change: a `did` over 0.2's 4,096 characters.
+                json!({ "did": pq_client_peer() }),
+                parses::<vti_specs::vta::dids::resolve::v0_3::Payload>,
+                validates::<vti_specs::vta::dids::resolve::v0_3::Payload>,
+            ),
+            (
+                json!({
+                    "didDocument": { "id": pq_client_peer() },
+                    "didDocumentMetadata": {},
+                    "didResolutionMetadata": { "contentType": "application/did+json" },
+                }),
+                parses::<vti_specs::vta::dids::resolve::v0_3::Response>,
+            ),
+        ),
+        (
             uris::TASK_WEBVH_DIDS_GET_1_0,
             (
                 json!({ "did": did }),
@@ -11964,6 +12537,19 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 json!({ "did": did, "newVersionId": "2-zVer", "newScid": "QmScid", "newLogEntry": "{}",
                   "updateKeysCount": 1, "preRotationKeyCount": 2, "serverless": false }),
                 parses::<wv::dids::rotate_keys::v1_0::Response>,
+            ),
+        ),
+        (
+            uris::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
+            (
+                json!({ "did": did }),
+                parses::<wv::dids::rotate_keys::v1_1::Payload>,
+                validates::<wv::dids::rotate_keys::v1_1::Payload>,
+            ),
+            (
+                json!({ "did": did, "newVersionId": "2-zVer", "newScid": "QmScid", "newLogEntry": "{}",
+                  "updateKeysCount": 1, "preRotationKeyCount": 2, "serverless": false }),
+                parses::<wv::dids::rotate_keys::v1_1::Response>,
             ),
         ),
         (
@@ -12320,16 +12906,16 @@ fn pev_event(status: &str) -> Value {
                  "when": pev_when(), "placeSummary": "Leeds",
                  "registration": { "mode": "open", "capacity": 6 }, "roster": "visible",
                  "access": { "notes": "Ring the top bell." }, "suggestedReminderMinutes": [1440] }),
-        chrono::Utc::now(),
+        crate::clock::now(),
     );
     e.event_id = PEV_EVENT.into();
     e.status = status.into();
     if status != "draft" {
-        e.published_at = Some(chrono::Utc::now());
+        e.published_at = Some(crate::clock::now());
     }
     if status == "cancelled" {
         e.sequence = 1;
-        e.cancelled_at = Some(chrono::Utc::now());
+        e.cancelled_at = Some(crate::clock::now());
         e.cancel_reason = Some("Snowed in.".into());
     }
     e.to_wire(true)
@@ -12342,7 +12928,7 @@ fn pev_invitation() -> Value {
     let mut i = crate::operations::hosted_invitations::new_invitation(
         &serde_json::from_value(pev_record()).expect("a hosted event"),
         PEV_INVITEE,
-        chrono::Utc::now(),
+        crate::clock::now(),
     );
     i.invitation_id = "inv_Gr4ceDinner000001".into();
     i.to_wire()
@@ -12353,7 +12939,7 @@ fn pev_record() -> Value {
         &json!({ "contextId": "friends", "host": PEV_HOST, "title": "Friday dinner",
                  "when": pev_when(), "registration": { "mode": "open", "capacity": 6 },
                  "roster": "visible" }),
-        chrono::Utc::now(),
+        crate::clock::now(),
     );
     e.event_id = PEV_EVENT.into();
     e.status = "published".into();
@@ -12362,7 +12948,7 @@ fn pev_record() -> Value {
 
 /// A `VtaEventRegistration` as this VTA answers it.
 fn pev_registration() -> Value {
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     crate::operations::hosted_invitations::Registration {
         registration_id: "reg_Gr4ceDinner000001".into(),
         event_id: PEV_EVENT.into(),
@@ -12403,7 +12989,7 @@ fn ft_create_payload() -> Value {
 /// A request with answers given, by the module's own projections.
 fn ft_sample() -> crate::operations::findtime::FindTime {
     use crate::operations::findtime as ft;
-    let mut r = ft::new_request(&ft_create_payload(), chrono::Utc::now());
+    let mut r = ft::new_request(&ft_create_payload(), crate::clock::now());
     let ans = |a: &[(&str, &str)]| {
         Some(
             a.iter()
@@ -12417,7 +13003,7 @@ fn ft_sample() -> crate::operations::findtime::FindTime {
         ans(&[("sat-am", "yes"), ("sun-pm", "no")]),
         "agent",
         None,
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .unwrap();
     ft::take_answer(
@@ -12426,7 +13012,7 @@ fn ft_sample() -> crate::operations::findtime::FindTime {
         ans(&[("sat-am", "ifNeedBe")]),
         "invitee",
         Some("Alan".into()),
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .unwrap();
     r
@@ -12435,7 +13021,7 @@ fn ft_sample() -> crate::operations::findtime::FindTime {
 /// [`ft_sample`], closed on a chosen time with its draft named.
 fn ft_closed() -> crate::operations::findtime::FindTime {
     let mut r = ft_sample();
-    crate::operations::findtime::close(&mut r, Some("sat-am"), chrono::Utc::now());
+    crate::operations::findtime::close(&mut r, Some("sat-am"), crate::clock::now());
     r.event_id = Some(PEV_EVENT.into());
     r
 }
@@ -12447,7 +13033,7 @@ fn ft_setting() -> crate::operations::findtime::Setting {
         enabled: true,
         also_count: vec!["work".into()],
         updated_by: "did:key:z6MkPrincipalClient".into(),
-        updated_at: chrono::Utc::now(),
+        updated_at: crate::clock::now(),
     }
 }
 
@@ -12609,6 +13195,16 @@ fn cal_receipt() -> Value {
 /// Coverage: the witness table and the derived census agree exactly, in both
 /// directions. A sibling stream rebinding a URI onto a published spec lands
 /// here first — that is the point.
+#[test]
+#[allow(deprecated)]
+fn a_removed_suspension_is_not_an_acl_entry_0_5() {
+    // Why the 0.5-era answers omit it rather than render it (CONVENTIONS
+    // §17): their schemas refuse the cause, and no other may stand in.
+    let removed = json!({ "entry": removed_entry_v0_6() });
+    assert!(serde_json::from_value::<specs::acl::show::v0_5::Response>(removed.clone()).is_err());
+    assert!(serde_json::from_value::<specs::acl::show::v0_6::Response>(removed).is_ok());
+}
+
 #[test]
 fn every_published_dispatched_uri_has_a_witness() {
     let expected = resolved_uris();

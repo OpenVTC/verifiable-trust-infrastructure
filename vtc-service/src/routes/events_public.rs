@@ -11,7 +11,7 @@
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
+use std::time::SystemTime;
 
 use crate::community_events::publication;
 use crate::server::AppState;
@@ -51,7 +51,7 @@ fn unavailable() -> Response {
     ),
 )]
 pub async fn public_ics(State(state): State<AppState>) -> Response {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let items = match publication::projection(&state, now).await {
         Ok(i) => i,
         Err(e) => {
@@ -75,7 +75,7 @@ pub async fn public_ics(State(state): State<AppState>) -> Response {
     ),
 )]
 pub async fn public_json_ld(State(state): State<AppState>) -> Response {
-    let items = match publication::projection(&state, Utc::now()).await {
+    let items = match publication::projection(&state, SystemTime::now()).await {
         Ok(i) => i,
         Err(e) => {
             tracing::warn!(error = %e, "could not project the public events");

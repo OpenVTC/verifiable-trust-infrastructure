@@ -1922,7 +1922,7 @@ fn request_sealing_key(
 /// with a classical key a quantum adversary could forge. A `did:key` is one
 /// key, the one that signed, and needs no resolution. A document that cannot
 /// be resolved refuses the request: the check is not skipped.
-async fn require_post_quantum_signer(
+pub(super) async fn require_post_quantum_signer(
     state: &AppState,
     doc: &TrustTask<Value>,
     signer: &str,
@@ -3329,7 +3329,7 @@ mod tests {
             "type": uris::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3,
             "issuer": did,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "context": CTX, "account": "r2-spine",
                          "presign": { "prefix": "rooms/ab/", "objectKey": "blob",
                                       "requests": [{ "operation": "get" }] },

@@ -92,9 +92,7 @@ fn code(out: &TrustTaskOutcome) -> String {
 }
 
 fn start_in(days: i64) -> String {
-    (Utc::now() + chrono::Duration::days(days))
-        .format("%Y-%m-%dT19:00:00")
-        .to_string()
+    crate::clock::utc_layout(crate::clock::in_days(days), "%Y-%m-%dT19:00:00")
 }
 
 /// A published event, with `registration` settings, `roster`, and the access details.
@@ -611,8 +609,7 @@ async fn vti_evt_031_a_closed_event_or_a_closed_window_takes_no_registration() {
     ok(&invite(&f, &id, &[GRACE]).await);
     let out = register(&f, GRACE, json!({ "eventId": id, "status": "going" })).await;
     assert_eq!(code(&out), "vta/events/invitee/register:notOpen");
-    let later =
-        (Utc::now() + chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let later = crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(1));
     let id = published(&f, json!({ "mode": "open", "opensAt": later }), "hidden").await;
     ok(&invite(&f, &id, &[GRACE]).await);
     let out = register(&f, GRACE, json!({ "eventId": id, "status": "going" })).await;
@@ -644,8 +641,7 @@ async fn vti_pev_024_access_and_the_roster_go_only_where_they_may() {
     assert!(!shown["roster"].to_string().contains(GRACE));
     // Not yet released.
     let mut e = event_of(&f, &id).await;
-    let later =
-        (Utc::now() + chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let later = crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(1));
     e.access = Some(json!({ "notes": "Ring the top bell.", "revealAt": later }));
     ev::put(&f.state.calendar_ks, &e).await.unwrap();
     let out = access(&f, GRACE, &id).await;

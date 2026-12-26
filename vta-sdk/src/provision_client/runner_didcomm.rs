@@ -454,8 +454,10 @@ pub(crate) async fn run_didcomm_attempt(
                         DiagCheck::ProvisionIntegration,
                         DiagStatus::Failed(msg.clone()),
                     ));
+                    let fix =
+                        super::grant::provision_refusal_fix_suffix(&err, &setup_did, ask.holder);
                     AttemptOutcome::PostAuthFailure(format!(
-                        "AdminRotation provisioning failed after auth. ({msg})"
+                        "AdminRotation provisioning failed after auth. ({msg}){fix}"
                     ))
                 }
             }
@@ -613,7 +615,10 @@ pub async fn run_provision_flight(
                 DiagCheck::ProvisionIntegration,
                 DiagStatus::Failed(msg.clone()),
             ));
-            let hint = if msg.to_lowercase().contains("forbidden")
+            let fix = super::grant::provision_refusal_fix_suffix(&err, &setup_did, ask.holder);
+            let hint = if !fix.is_empty() {
+                format!("The VTA rejected the provisioning request for setup DID {setup_did}.{fix}")
+            } else if msg.to_lowercase().contains("forbidden")
                 || msg.contains("401")
                 || msg.contains("403")
             {

@@ -5,8 +5,8 @@ use vta_key_roles::plan::{
 };
 use vta_key_roles::role_keys::{KeySlot, PendingMaterial};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
-use vta_sdk::specs::vta::dids::create::v1_4::KeyType;
+use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_5::KeyType;
 
 const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.2";
 const ROTATE: &str = "https://trusttasks.org/spec/vta/dids/keys/rotate/1.1";

@@ -29,8 +29,8 @@ const PAGE: u64 = 200;
 #[derive(Debug, Default, Clone)]
 pub struct HistoryFilter {
     pub actor: Option<String>,
-    pub from: Option<chrono::DateTime<chrono::Utc>>,
-    pub to: Option<chrono::DateTime<chrono::Utc>>,
+    pub from: Option<std::time::SystemTime>,
+    pub to: Option<std::time::SystemTime>,
     /// At most this many rows in all, newest first.
     pub limit: usize,
 }
@@ -47,8 +47,8 @@ pub async fn cmd_memory_history(
         loop {
             let page = client
                 .list_audit_logs(&ListAuditLogsBody {
-                    from: filter.from.map(std::time::SystemTime::from),
-                    to: filter.to.map(std::time::SystemTime::from),
+                    from: filter.from,
+                    to: filter.to,
                     action: Some(action.to_string()),
                     actor: filter.actor.clone(),
                     outcome: None,

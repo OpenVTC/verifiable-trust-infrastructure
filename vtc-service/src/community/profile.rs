@@ -14,9 +14,9 @@
 //! - `language` defaults to `"en"` (BCP 47). No translation
 //!   handling yet — that's a deliberate v2 deferral per spec §18.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -209,7 +209,9 @@ pub struct CommunityProfile {
     /// second place to look.
     #[serde(default)]
     pub personhood: PersonhoodGovernance,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     /// Opaque per-community JSON. Capped at [`MAX_EXTENSIONS_BYTES`]
     /// when serialised. Defaults to `null` when no extension data
     /// is set.
@@ -241,7 +243,7 @@ impl CommunityProfile {
             // A fresh community asserts nothing about personhood. An
             // operator turns these on when their governance says so.
             personhood: PersonhoodGovernance::default(),
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             extensions: Value::Null,
         }
     }

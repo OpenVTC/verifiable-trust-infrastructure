@@ -63,8 +63,7 @@ async fn signed_with(secrets: &[&Secret], purpose: &str) -> serde_json::Value {
         DID.into(),
         dtg_credentials::IssuerScope::Public,
         "did:example:member".into(),
-        // dtg-credentials takes chrono's `DateTime<Utc>`.
-        chrono::DateTime::<chrono::Utc>::from(SystemTime::now() - Duration::from_secs(5)),
+        SystemTime::now() - Duration::from_secs(5),
         None,
         false,
     )

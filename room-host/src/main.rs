@@ -427,7 +427,13 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let resolver = if args.resolve_dids {
         use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
-        let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build()).await?;
+        // Over the SDK's 1,000 bytes: a caller may be a post-quantum did:peer
+        // holding a key for DIDComm and one for TSP. The same bound as the
+        // mediator's.
+        let config = DIDCacheConfigBuilder::default()
+            .with_max_did_size_in_bytes(4_096)
+            .build();
+        let client = DIDCacheClient::new(config).await?;
         vti_common::auth::TrustTaskVmResolver::new(client)
     } else {
         vti_common::auth::TrustTaskVmResolver::did_key_only()

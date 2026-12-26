@@ -298,7 +298,7 @@ pub(super) fn print_live_signal(frame: &str, member: &str, host: &str, vta_did: 
     } else {
         println!(
             "{}  room {} is at version {}",
-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            vta_sdk::tt_time::now_rfc3339_secs(),
             wire_str(&signal.room_id),
             signal.latest_version.get()
         );

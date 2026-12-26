@@ -78,6 +78,7 @@
 
 pub mod audit;
 pub mod check;
+mod clock;
 pub mod context_sources;
 pub mod ctx;
 pub mod cursor;
@@ -244,3 +245,5 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::rules::set::v0_1 as rules_set;
     pub use vti_specs_hcp::hcp::shares::report::v0_1 as shares_report;
 }
+#[cfg(test)]
+mod stored_forms_tests;

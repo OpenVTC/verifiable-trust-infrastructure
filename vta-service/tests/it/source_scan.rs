@@ -7,6 +7,15 @@
 //! sweep in `trust_tasks`) include this file with `#[path]`. Its self-tests
 //! live in `tests/it/source_scan_tests.rs`, so they run once.
 //!
+//! **`authcrypt_only_census.rs`, beside it, includes it by path** (as
+//! `source_scan.rs`), and `vtc-service/tests/it/main.rs` includes that census
+//! by path too.
+//!
+//! **Another crate includes it too:** `vtc-service/tests/it/issuer_census.rs`
+//! reads it by `#[path = "../../../vta-service/tests/it/source_scan.rs"]`.
+//! Moving or renaming this file breaks that crate's test build, which a
+//! `vta-service`-only run does not show: update that path in the same change.
+//!
 //! The copies it replaced each had one of two bugs (#3344 review, S1):
 //! cutting the file at its first `#[cfg(test)]` module *declaration*
 //! (`#[cfg(test)] mod x;`), which left most of a file such as
@@ -242,7 +251,7 @@ fn mod_item_body(item: &str) -> Option<usize> {
 /// The byte length of `text` up to and including the brace that closes the
 /// first `{`, reading braces only outside string, character and comment text.
 /// The whole text if it never closes.
-fn block_len(text: &str) -> usize {
+pub(crate) fn block_len(text: &str) -> usize {
     let b = text.as_bytes();
     let mut depth = 0i32;
     let mut opened = false;
@@ -273,7 +282,7 @@ fn block_len(text: &str) -> usize {
 /// When a comment, string, raw string or character literal starts at `i`,
 /// the offset just past it (the end of the text if it never closes); `None`
 /// when `i` starts none of them. A lifetime is not a literal.
-fn literal_end(text: &str, i: usize) -> Option<usize> {
+pub(crate) fn literal_end(text: &str, i: usize) -> Option<usize> {
     let b = text.as_bytes();
     match b[i] {
         b'/' if b.get(i + 1) == Some(&b'/') => {

@@ -54,10 +54,8 @@ pub async fn cmd_webvh_server_list(client: &VtaClient) -> Result<(), Box<dyn std
     if is_full_display() {
         print_full_list_title("WebVH Servers", resp.servers.len());
         for s in &resp.servers {
-            let created = chrono::DateTime::<chrono::Utc>::from(s.created_at)
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S %:z")
-                .to_string();
+            let created =
+                crate::time_fmt::format_local(s.created_at, crate::time_fmt::Layout::Full);
             let mut fields = vec![("ID", s.id.clone())];
             fields.extend(full_display_pairs(&book, &s.did));
             fields.push(("Created", created));
@@ -77,10 +75,8 @@ pub async fn cmd_webvh_server_list(client: &VtaClient) -> Result<(), Box<dyn std
         .servers
         .iter()
         .map(|s| {
-            let created = chrono::DateTime::<chrono::Utc>::from(s.created_at)
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string();
+            let created =
+                crate::time_fmt::format_local(s.created_at, crate::time_fmt::Layout::Minute);
 
             Row::new(vec![
                 Cell::from(s.id.clone()),
@@ -152,14 +148,21 @@ pub async fn cmd_webvh_server_remove(
     // Every method's DIDs on the server, not only did:webvh: a did:webs slot
     // on it is left behind just the same.
     let dependents: Option<Vec<String>> = client
-        .list_dids(&vta_sdk::client::DidListFilter {
+        .list_dids_report(&vta_sdk::client::DidListFilter {
             server_id: Some(id.to_string()),
             include_deactivated: true,
             ..Default::default()
         })
         .await
         .ok()
-        .map(|r| r.into_iter().map(|d| d.did.to_string()).collect());
+        .map(|r| {
+            // One whose level cannot be read is on the server all the same.
+            r.dids
+                .into_iter()
+                .map(|d| d.did.to_string())
+                .chain(r.unreadable.into_iter().map(|u| u.did))
+                .collect()
+        });
     // Captured before the row goes, so the notice can print the exact
     // command that puts it back.
     let server_did = match dependents.as_deref() {
@@ -570,6 +573,479 @@ pub async fn cmd_webvh_did_xwing_key_remove(
         crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
     }
     Ok(())
+}
+
+/// Printed by `ml-kem-key`, which `dids posture` supersedes for a key-role
+/// identity: the posture sets the whole suite — keys, `accept` lists and the
+/// declaration — in one entry (CONVENTIONS §21).
+pub fn print_ml_kem_key_replacement(did: &str) {
+    eprintln!(
+        "{YELLOW}note:{RESET} for a key-role (level-2) identity, use `pnm did-mgmt dids posture \
+         --did {did} hybrid` (or `classical`): it sets the keys, the DIDComm accept lists and \
+         the posture in one entry. `ml-kem-key` still works for a single-key identity."
+    );
+}
+
+/// The longest `pnm` waits for an apply's approval before it stops asking.
+const POSTURE_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The longest one apply of `dids upgrade` or `dids posture` waits for the
+/// VTA's answer. A change to the VTA's own DID moves it to new keys and ends
+/// its mediator session; the VTA holds its answer until it has reconnected,
+/// which the mediator may hold off for its DID cache's lifetime (five minutes
+/// by default), and the SDK waits six minutes for it. Past this — the SDK's
+/// wait, its reconnect to collect a stranded reply, and a margin — the
+/// command stops rather than hang.
+const APPLY_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(450);
+
+/// Await `apply` — one submission of a DID change — for at most `wait`.
+/// `Ok` with the VTA's answer, or `Err` with what the operator should do when
+/// none came: the change may have been published, so they check before
+/// running the command again.
+async fn await_apply<T>(
+    did: &str,
+    wait: std::time::Duration,
+    apply: impl std::future::Future<Output = Result<T, VtaError>>,
+) -> Result<Result<T, VtaError>, Box<dyn std::error::Error>> {
+    let no_answer = |why: String| -> Box<dyn std::error::Error> {
+        format!(
+            "{why}. The change may have been published: a change to the VTA's own DID moves it \
+             to new keys and reconnects it to its mediator, which can take a few minutes. \
+             Check before running the command again:\n  \
+             pnm health\n  \
+             pnm did-mgmt dids get-log {did}"
+        )
+        .into()
+    };
+    match tokio::time::timeout(wait, apply).await {
+        Err(_) => Err(no_answer(format!(
+            "no answer from the VTA within {} seconds",
+            wait.as_secs()
+        ))),
+        Ok(Err(e)) if e.is_reply_timeout() || matches!(e, VtaError::RepliesNotArriving { .. }) => {
+            Err(no_answer(format!("no answer from the VTA ({e})")))
+        }
+        Ok(answer) => Ok(answer),
+    }
+}
+
+/// How many times one apply answers a step-up before giving up: one is the
+/// norm; more means the VTA keeps asking, and asking the human again and again
+/// would not help.
+const MAX_INLINE_APPROVALS: u32 = 3;
+
+/// The apply loop's state while the VTA holds a DID change for a step-up
+/// (`dids upgrade`, `dids posture`): how long it has waited, what it has
+/// already said, and how often it has approved.
+/// The `vta/dids/posture/set` versions `VtaClient::set_did_posture` sends:
+/// 1.1, or 1.0 to a VTA without it.
+const POSTURE_SET: &[&str] = &[
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1,
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0,
+];
+
+/// The `vta/dids/upgrade` versions `VtaClient::upgrade_did` sends: 1.5, or
+/// 1.3 to a VTA without it.
+const UPGRADE: &[&str] = &[
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5,
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
+];
+
+struct ApprovalHold {
+    started: std::time::Instant,
+    announced: bool,
+    passkey_announced: bool,
+    approvals: u32,
+    /// `--approve`: answer a step-up this client may answer without asking.
+    approve: bool,
+}
+
+impl ApprovalHold {
+    fn new(approve: bool) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            announced: false,
+            passkey_announced: false,
+            approvals: 0,
+            approve,
+        }
+    }
+
+    /// Act on a step-up hold of the request — sent as one of `request_types`,
+    /// the SDK's newest version or, at a VTA without it, the one before — the plan previewed as
+    /// `preview_id`. When the step-up is this client's own to answer with a
+    /// DID-signed approval — its `subject` is this client and it accepts
+    /// `didSigned` — and its `boundTo` names the previewed plan, ask the human
+    /// (or take `--approve`) and send the approval; otherwise wait. `Ok(true)`:
+    /// resubmit the request now or after the wait. `Ok(false)`: the human
+    /// declined; stop, nothing published.
+    async fn on_hold(
+        &mut self,
+        client: &VtaClient,
+        step: &vta_sdk::next_step::NextStep,
+        request_types: &[&str],
+        preview_id: Option<&str>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let me = client.signer_did();
+        if let Some(ask) = &step.approve_request {
+            let subject = ask["subject"].as_str().unwrap_or_default();
+            let did_signed = ask["accepts"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "didSigned"));
+            if me == Some(subject) && did_signed {
+                return self
+                    .approve(client, ask, subject, request_types, preview_id)
+                    .await;
+            }
+            if me == Some(subject) && !self.passkey_announced {
+                eprintln!(
+                    "{YELLOW}{subject} has a passkey{RESET}: this change must be approved with \
+                     it, not from pnm. Approve it with the passkey; pnm resubmits once it is \
+                     approved."
+                );
+                self.passkey_announced = true;
+            } else if me != Some(subject) && !self.passkey_announced {
+                eprintln!("The approval is {subject}'s to give, not this client's.");
+                self.passkey_announced = true;
+            }
+        }
+        if !self.announced {
+            eprintln!(
+                "Held for approval{}. Approve it (step-up) and pnm resubmits; Ctrl-C to stop — \
+                 nothing is published until it is approved.",
+                step.message
+                    .as_deref()
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default()
+            );
+            self.announced = true;
+        }
+        if self.started.elapsed() > POSTURE_APPROVAL_WAIT {
+            return Err(
+                "not approved within ten minutes; nothing was published. Run the \
+                        command again to preview afresh"
+                    .into(),
+            );
+        }
+        let wait = step
+            .retry_after
+            .unwrap_or(std::time::Duration::from_secs(5))
+            .min(std::time::Duration::from_secs(30));
+        tokio::time::sleep(wait).await;
+        Ok(true)
+    }
+
+    /// Show the step-up, ask, and answer it as `subject` (this client).
+    async fn approve(
+        &mut self,
+        client: &VtaClient,
+        ask: &serde_json::Value,
+        subject: &str,
+        request_types: &[&str],
+        preview_id: Option<&str>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        if self.approvals >= MAX_INLINE_APPROVALS {
+            return Err(format!(
+                "the VTA asked for a step-up {} times; nothing more is approved from here. \
+                 Run the command again to preview afresh",
+                self.approvals + 1
+            )
+            .into());
+        }
+        // Approve only the plan that was shown: the step-up's `boundTo` is
+        // the VTA's digest of the request type, the previewed plan and the
+        // challenge (`vta_key_roles::plan::step_up_binding`) — of whichever
+        // of `request_types` the SDK sent.
+        let challenge = ask["challenge"].as_str().unwrap_or_default();
+        let bound_to = ask["boundTo"].as_str();
+        let bound = preview_id.is_some_and(|p| {
+            request_types.iter().any(|t| {
+                vta_key_roles::plan::step_up_binding(t, p, challenge)
+                    .ok()
+                    .is_some_and(|b| Some(b.as_str()) == bound_to)
+            })
+        });
+        if !bound {
+            return Err(
+                "the step-up is not bound to the plan shown above; not approving it. \
+                        Nothing was published"
+                    .into(),
+            );
+        }
+        println!("Step-up approval requested of {subject}:");
+        if let Some(reason) = ask["reason"].as_str() {
+            println!("  {reason}");
+        }
+        if !self.approve {
+            let go = dialoguer::Confirm::new()
+                .with_prompt(format!("Approve this change as {subject}?"))
+                .default(false)
+                .interact()?;
+            if !go {
+                eprintln!(
+                    "Not approved. Nothing was published; the held change lapses on its own."
+                );
+                return Ok(false);
+            }
+        }
+        client.approve_step_up(ask).await?;
+        self.approvals += 1;
+        println!("{GREEN}Approved{RESET} as {subject} (DID-signed). Applying…");
+        Ok(true)
+    }
+}
+
+/// `pnm did-mgmt dids posture`: preview a posture change
+/// (`vta/dids/posture/set/1.0`, `dryRun`), show it, then apply the plan the
+/// apply's own preview holds, resubmitting the same request while the VTA
+/// holds it for its approval and the caller's step-up.
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_did_posture(
+    client: &VtaClient,
+    did: &str,
+    posture: &str,
+    attestation_key_type: Option<String>,
+    reason: Option<String>,
+    acknowledge_holder_break: bool,
+    no_confirm: bool,
+    approve: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bin = crate::render::bin_name();
+    let argv: Vec<String> = std::env::args().collect();
+    let fix = super::did_raise::rerun_acknowledged(&argv, bin, &["posture", "posture-did"])
+        .unwrap_or_else(|| {
+            super::did_raise::PostureArgs {
+                did,
+                posture,
+                attestation_key_type: attestation_key_type.as_deref(),
+                reason: reason.as_deref(),
+            }
+            .acknowledged(bin)
+        });
+    let mut request = vta_sdk::client::PostureRequest::new(did, posture);
+    request.attestation_key_type = attestation_key_type;
+    request.reason = reason;
+    request.acknowledge_holder_break = acknowledge_holder_break;
+    request.dry_run = true;
+    let answer = client
+        .set_did_posture(&request)
+        .await
+        .map_err(|e| suggest_holder_break(e, acknowledge_holder_break, &fix))?;
+    let preview = serde_json::to_value(&answer.preview)?;
+    let changes = preview["changes"].as_array().cloned().unwrap_or_default();
+    if changes.is_empty() {
+        println!("{did} is already {posture}: nothing to change, nothing published.");
+        return Ok(());
+    }
+    // `posture` in a preview is the posture the identity would declare once
+    // the plan applies (`vta/dids/posture/set` Response), never the one it
+    // declares now: show it as the destination.
+    println!("Moving {did} to posture {}:", answer.posture);
+    for c in &changes {
+        let op = c["op"].as_str().unwrap_or("?");
+        let role = c["role"].as_str().unwrap_or("");
+        let detail = c["keyType"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| c["accept"].as_array().map(|a| format!("{a:?}")))
+            .or_else(|| c["cryptoPosture"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        println!("  {CYAN}{op:<22}{RESET} {role:<12} {detail}");
+    }
+    if let Some(warnings) = preview["warnings"].as_array().filter(|w| !w.is_empty()) {
+        for w in warnings {
+            println!(
+                "  {YELLOW}warning:{RESET} {}",
+                w.as_str().unwrap_or_default()
+            );
+        }
+    }
+    println!("  {DIM}This publishes one log entry and ROTATES the DID's update key.{RESET}");
+    if !no_confirm {
+        let go = dialoguer::Confirm::new()
+            .with_prompt("Publish?")
+            .default(false)
+            .interact()?;
+        if !go {
+            eprintln!("Cancelled. Nothing was published.");
+            return Ok(());
+        }
+    }
+    // The plan the preview holds, spent once by this same request (its digest
+    // leaves out `dryRun` and `previewId`, CONVENTIONS §6.1); a change at the
+    // DID since is `previewStale`.
+    request.dry_run = false;
+    request.preview_id = preview["previewId"].as_str().map(str::to_string);
+    let mut hold = ApprovalHold::new(approve);
+    loop {
+        match await_apply(did, APPLY_ANSWER_WAIT, client.set_did_posture(&request)).await? {
+            Ok(applied) => {
+                let version = applied.new_version_id.as_deref().unwrap_or("(unchanged)");
+                let now = applied.posture.to_string();
+                if now == posture {
+                    println!(
+                        "{GREEN}{did} is {now}{RESET} at {version}: the document declares it."
+                    );
+                } else {
+                    // Published, but the suite is not whole (nothing declared,
+                    // so readers take what the document publishes,
+                    // CONVENTIONS §21.1).
+                    println!(
+                        "{GREEN}Published{RESET} at {version}. {did} reads as {now}: the \
+                         {posture} suite is not complete on this VTA, so the document does not \
+                         declare {posture}."
+                    );
+                }
+                return Ok(());
+            }
+            Err(VtaError::NextStep(step))
+                if POSTURE_SET.iter().any(|t| step.holds_for_approval_of(t)) =>
+            {
+                if !hold
+                    .on_hold(client, &step, POSTURE_SET, request.preview_id.as_deref())
+                    .await?
+                {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(suggest_holder_break(e, acknowledge_holder_break, &fix).into()),
+        }
+    }
+}
+
+/// `pnm did-mgmt dids upgrade`: preview a raise of an identity's key
+/// assurance level (`vta/dids/upgrade/1.3`, `dryRun`), show it, then apply the
+/// plan the preview holds, resubmitting the same request while the VTA holds
+/// it for its approval and the caller's step-up — as `dids posture` does.
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_did_upgrade(
+    client: &VtaClient,
+    did: &str,
+    to_level: u8,
+    previous_keys: &str,
+    compromised_since: Option<String>,
+    layout: Vec<vta_sdk::specs::vta::dids::upgrade::v1_5::RoleLayout>,
+    reason: Option<String>,
+    acknowledge_holder_break: bool,
+    no_confirm: bool,
+    approve: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !layout.is_empty() {
+        super::did_raise::check_raise_layout(&layout)?;
+    }
+    let bin = crate::render::bin_name();
+    let argv: Vec<String> = std::env::args().collect();
+    let fix = super::did_raise::rerun_acknowledged(&argv, bin, &["upgrade", "upgrade-did"])
+        .unwrap_or_else(|| {
+            super::did_raise::UpgradeArgs {
+                did,
+                to_level,
+                previous_keys,
+                compromised_since: compromised_since.as_deref(),
+                layout: Some(&layout),
+                reason: reason.as_deref(),
+            }
+            .acknowledged(bin)
+        });
+    let mut request = vta_sdk::client::UpgradeRequest::new(did, to_level, previous_keys);
+    request.compromised_since = compromised_since;
+    request.reason = reason;
+    request.layout = (!layout.is_empty()).then_some(layout);
+    request.acknowledge_holder_break = acknowledge_holder_break;
+    request.dry_run = true;
+    let answer = client
+        .upgrade_did(&request)
+        .await
+        .map_err(|e| suggest_holder_break(e, acknowledge_holder_break, &fix))?;
+    print_upgrade_preview(did, to_level, previous_keys, &answer);
+    if !no_confirm {
+        let go = dialoguer::Confirm::new()
+            .with_prompt("Publish?")
+            .default(false)
+            .interact()?;
+        if !go {
+            eprintln!("Cancelled. Nothing was published.");
+            return Ok(());
+        }
+    }
+    // The plan the preview holds, spent once by this same request (its digest
+    // leaves out `dryRun` and `previewId`, CONVENTIONS §6.1); a change at the
+    // DID since is `previewStale`.
+    request.dry_run = false;
+    request.preview_id = answer["preview"]["previewId"].as_str().map(str::to_string);
+    let mut hold = ApprovalHold::new(approve);
+    loop {
+        match await_apply(did, APPLY_ANSWER_WAIT, client.upgrade_did(&request)).await? {
+            Ok(applied) => {
+                let version = applied["newVersionId"].as_str().unwrap_or("(unchanged)");
+                let level = applied["assuranceLevel"]
+                    .as_u64()
+                    .map_or_else(|| to_level.to_string(), |l| l.to_string());
+                println!(
+                    "{GREEN}{did} is at key assurance level {level}{RESET} at {version}: the \
+                     document declares it."
+                );
+                println!(
+                    "  Next, to set its posture: pnm did-mgmt dids posture --did {did} hybrid"
+                );
+                return Ok(());
+            }
+            Err(VtaError::NextStep(step))
+                if UPGRADE.iter().any(|t| step.holds_for_approval_of(t)) =>
+            {
+                if !hold
+                    .on_hold(client, &step, UPGRADE, request.preview_id.as_deref())
+                    .await?
+                {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(suggest_holder_break(e, acknowledge_holder_break, &fix).into()),
+        }
+    }
+}
+
+/// When `e` is the refusal of a held DID, print what to do: the command again
+/// with `--acknowledge-holder-break` where that overrides it (VTI-KEY-233),
+/// or that nothing does and the safe sequence (VTI-KEY-230, VTI-KEY-231);
+/// then hand `e` back for the usual rendering.
+fn suggest_holder_break(e: VtaError, acknowledged: bool, command: &str) -> VtaError {
+    if let Some(fix) = super::did_raise::holder_break_fix(&e, acknowledged, command) {
+        eprintln!("{YELLOW}{fix}{RESET}");
+    }
+    e
+}
+
+/// The preview lines of `dids upgrade`, from a `vta/dids/upgrade/1.3` answer:
+/// the levels, every change the plan makes (keys minted, kept, retired or
+/// revoked, the update authority moved, the level declared) and its warnings.
+fn print_upgrade_preview(did: &str, to_level: u8, previous_keys: &str, answer: &serde_json::Value) {
+    let preview = &answer["preview"];
+    let from = answer["fromLevel"]
+        .as_u64()
+        .map_or_else(|| "?".to_string(), |l| l.to_string());
+    let to = answer["assuranceLevel"]
+        .as_u64()
+        .map_or_else(|| to_level.to_string(), |l| l.to_string());
+    println!("Key assurance level of {did}: {from} → {to} (previous keys: {previous_keys})");
+    for c in preview["changes"].as_array().into_iter().flatten() {
+        let op = c["op"].as_str().unwrap_or("?");
+        let role = c["role"].as_str().unwrap_or("");
+        let detail = c["keyType"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| c["assuranceLevel"].as_u64().map(|l| format!("level {l}")))
+            .unwrap_or_default();
+        let vm = c["verificationMethod"].as_str().unwrap_or_default();
+        println!("  {CYAN}{op:<26}{RESET} {role:<12} {detail:<10} {DIM}{vm}{RESET}");
+    }
+    for w in preview["warnings"].as_array().into_iter().flatten() {
+        println!(
+            "  {YELLOW}warning:{RESET} {}",
+            w.as_str().unwrap_or_default()
+        );
+    }
+    println!("  {DIM}This publishes one log entry and ROTATES the DID's update key.{RESET}");
 }
 
 /// An `ml-kem-key` refusal with the command that fixes it: the VTA's message
@@ -1092,5 +1568,62 @@ mod tests {
         let text =
             super::ml_kem_refusal_hint(rejected("vta/webvh/dids/update:noChange"), did).to_string();
         assert!(!text.contains("Fix:"), "{text}");
+    }
+
+    /// An apply whose answer never comes — a change to the VTA's own DID
+    /// ended its mediator session — stops after the bound with a message
+    /// that says the change may have been published and how to check, never
+    /// hanging.
+    #[tokio::test(start_paused = true)]
+    async fn an_apply_with_no_answer_stops_and_says_how_to_check() {
+        let did = "did:webvh:QmVta:vta.example";
+        let wait = std::time::Duration::from_secs(450);
+        let started = tokio::time::Instant::now();
+        let err = await_apply(did, wait, std::future::pending::<Result<(), VtaError>>())
+            .await
+            .expect_err("no answer is an error, not a hang");
+        assert!(started.elapsed() >= wait);
+        let text = err.to_string();
+        assert!(
+            text.contains("no answer from the VTA within 450 seconds"),
+            "{text}"
+        );
+        assert!(text.contains("may have been published"), "{text}");
+        assert!(text.contains("pnm health"), "{text}");
+        assert!(
+            text.contains(&format!("pnm did-mgmt dids get-log {did}")),
+            "{text}"
+        );
+    }
+
+    /// A reply timeout from the SDK is told the same way; any other answer,
+    /// a refusal included, is the caller's to read.
+    #[tokio::test]
+    async fn a_reply_timeout_is_told_as_no_answer_and_other_answers_pass_through() {
+        let did = "did:webvh:QmVta:vta.example";
+        let wait = std::time::Duration::from_secs(5);
+        let err = await_apply(did, wait, async {
+            Err::<(), _>(VtaError::RepliesNotArriving {
+                consecutive_timeouts: 3,
+            })
+        })
+        .await
+        .expect_err("a reply timeout is no answer");
+        assert!(err.to_string().contains("pnm health"), "{err}");
+
+        let answer = await_apply(did, wait, async { Ok::<_, VtaError>(7) })
+            .await
+            .expect("an answer");
+        assert_eq!(answer.unwrap(), 7);
+        let refused = await_apply(did, wait, async {
+            Err::<(), _>(VtaError::Rejected {
+                code: "vta/dids:previewStale".into(),
+                message: "the DID changed since the preview".into(),
+                details: None,
+            })
+        })
+        .await
+        .expect("a refusal is an answer");
+        assert!(refused.is_err());
     }
 }

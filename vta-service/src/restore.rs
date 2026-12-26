@@ -156,7 +156,7 @@ pub async fn audit_restore_once(state: &AppState) -> Result<(), AppError> {
         p.source_environment
             .map_or_else(|| "unknown".to_string(), |e| e.to_string()),
         p.target_environment,
-        chrono::DateTime::<chrono::Utc>::from(p.staged_at).to_rfc3339(),
+        crate::clock::rfc3339_offset(p.staged_at),
         if p.internal_keys_lost.is_empty() {
             String::new()
         } else {
@@ -781,7 +781,7 @@ mod tests {
     }
 
     fn external_account(id: &str, secret: bool) -> vta_external::model::AccountRecord {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         vta_external::model::AccountRecord {
             id: id.into(),
             label: id.into(),
@@ -791,15 +791,15 @@ mod tests {
             public_material: None,
             secret: secret.then(|| vta_external::model::SecretInfo {
                 fingerprint: "zQmBeforeTheBackup".into(),
-                set_at: now.into(),
+                set_at: now,
                 seed_id: 0,
             }),
             bindings: Vec::new(),
             // As after a probe that cleared it: the restore must set it again.
             provider_setup_required: false,
             last_probe: None,
-            created_at: now.into(),
-            updated_at: now.into(),
+            created_at: now,
+            updated_at: now,
         }
     }
 
@@ -988,7 +988,7 @@ mod tests {
         // After the backup: a hard delete leaves no row and its marker.
         entries.remove("entry:e-erased").await.unwrap();
         entries
-            .insert("erased:e-erased", &chrono::Utc::now())
+            .insert("erased:e-erased", &crate::clock::now())
             .await
             .unwrap();
 

@@ -14,8 +14,8 @@
 //! show/0.1` (a member reads their own binding) and `.../pcs-binding/reset/0.1` (an administrator
 //! resets it).
 
-use chrono::{Duration, Utc};
 use serde_json::Value as JsonValue;
+use std::time::Duration;
 use trust_tasks_rs::TrustTask;
 use vti_specs::vtc::vetting::pcs_challenge::v0_1 as pcs_challenge_spec;
 use vti_specs::vtc::vetting::vetters::event_mode::v0_1 as event_mode_spec;
@@ -193,10 +193,16 @@ pub async fn handle_pcs_root(
             )))
         })?,
     };
-    let answer: RootCredentialWire =
-        pcs_issue::enrol(state, &community, &config, member_did, &request, Utc::now())
-            .await
-            .map_err(root_error)?;
+    let answer: RootCredentialWire = pcs_issue::enrol(
+        state,
+        &community,
+        &config,
+        member_did,
+        &request,
+        vti_rooms::clock::now(),
+    )
+    .await
+    .map_err(root_error)?;
     to_value(build::<_, pcs_root_spec::Response>(
         pcs_root_spec::Response::builder()
             .label(answer.label)
@@ -233,10 +239,16 @@ pub async fn handle_pcs_tokens(
             })
             .collect(),
     };
-    let served: TokenBatchWire =
-        pcs_issue::drip(state, &community, &config, member_did, &batch, Utc::now())
-            .await
-            .map_err(tokens_error)?;
+    let served: TokenBatchWire = pcs_issue::drip(
+        state,
+        &community,
+        &config,
+        member_did,
+        &batch,
+        vti_rooms::clock::now(),
+    )
+    .await
+    .map_err(tokens_error)?;
     let pre_credentials: Vec<pcs_tokens_spec::ResponsePreCredentialsItem> =
         convert_vec(served.pre_credentials)?;
     to_value(build::<_, pcs_tokens_spec::Response>(
@@ -273,10 +285,10 @@ pub async fn handle_event_mode(
         &event_id,
         &tier,
         (
-            crate::tt_dates::to_naive_date(&payload.window.start_date),
-            crate::tt_dates::to_naive_date(&payload.window.end_date),
+            crate::tt_dates::to_day(&payload.window.start_date),
+            crate::tt_dates::to_day(&payload.window.end_date),
         ),
-        Utc::now(),
+        vti_rooms::clock::now(),
     )
     .await
     .map_err(event_error)?;
@@ -338,7 +350,7 @@ pub async fn handle_pcs_challenge(
     let _payload: pcs_challenge_spec::Payload = parse(doc)?;
     // Refuses with the declared code when there is nothing to challenge for.
     config_for(state).await?;
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let ttl = pcs_challenge::DEFAULT_CHALLENGE_TTL;
     let challenge = pcs_challenge::issue(&state.join_requests_ks, applicant_did, ttl, now)
         .await
@@ -439,7 +451,7 @@ pub async fn handle_binding_reset(
         admin_did,
         payload.reason.as_str(),
         &live,
-        Utc::now(),
+        vti_rooms::clock::now(),
     )
     .await
     .map_err(|e| match e {

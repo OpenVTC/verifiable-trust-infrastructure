@@ -86,6 +86,7 @@ fn test_identity() -> vta_sdk::client::ClientIdentity {
         ),
         vta_did: test_vta_key().0,
         verification_method: None,
+        ml_dsa_65: None,
     }
 }
 
@@ -1131,6 +1132,7 @@ async fn update_acl_patches() {
         allowed_keys: None,
         capabilities: None,
         purposes: None,
+        attestation_grants: None,
     };
     let resp = c.update_acl("did:key:zAdmin", req).await.unwrap();
     assert_eq!(resp.did, "did:key:zAdmin");
@@ -1182,6 +1184,7 @@ async fn update_acl_moves_contexts_by_widening_then_narrowing() {
         allowed_keys: None,
         capabilities: None,
         purposes: None,
+        attestation_grants: None,
     };
     c.update_acl("did:key:zAdmin", req).await.unwrap();
 }
@@ -1770,6 +1773,7 @@ async fn rotate_did_webvh_keys_by_did_sends_the_canonical_task() {
     let body = vta_sdk::protocols::did_management::update::RotateDidWebvhKeysBody {
         pre_rotation_count: Some(2),
         label: Some("scheduled".into()),
+        acknowledge_holder_break: None,
     };
     let r = c
         .rotate_did_webvh_keys_by_did("did:webvh:Qabc:host:slug", body)
@@ -2402,6 +2406,7 @@ async fn shutdown_is_noop_for_rest() {
 
 // ── external/credentials/issue/0.3: splitting a presign batch ───────
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// A stand-in VTA for `external/credentials/issue/0.3` presign batches. It
 /// refuses `invalidBatch` a batch whose `uploadId` no operation needs (as
 /// `vta_external::batch::check_batch` does, Conformance item 4), and
@@ -2419,6 +2424,7 @@ struct PresignVta {
     keys: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 impl wiremock::Respond for PresignVta {
     fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&req.body).unwrap();
@@ -2446,6 +2452,7 @@ impl wiremock::Respond for PresignVta {
     }
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// Mount a [`PresignVta`] and return what it records.
 #[allow(clippy::type_complexity)]
 async fn mount_presign_vta(
@@ -2498,6 +2505,7 @@ async fn mount_presign_vta(
     (asked, keys)
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 fn presign_request(
     upload_id: Option<&str>,
     ops: Vec<Value>,
@@ -2514,6 +2522,7 @@ fn presign_request(
     .expect("a valid issue/0.5 presign payload")
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `issue/0.3` consumer items 4 and 5: the checks-and-completion batch of a
 /// multipart upload, split, sends the trailing `head` without `uploadId` —
 /// carrying it there is `invalidBatch` (Conformance item 4).
@@ -2555,6 +2564,7 @@ async fn a_split_part_with_no_multipart_operation_omits_the_upload_id() {
     }
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `issue/0.3` consumer item 5: `maxOperations` holds for the first part only.
 /// A later part refused `responseTooLarge` again is split again — here in
 /// half, since that refusal names no count — rather than failing the batch.
@@ -2581,6 +2591,7 @@ async fn a_part_refused_again_is_split_again() {
     assert_eq!(sizes, [8, 4, 2, 2, 2, 2]);
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `issue/0.3` consumer item 5: a single operation refused `responseTooLarge`
 /// cannot be split, and asking for it again will not succeed — the refusal is
 /// returned after exactly one request for it.
@@ -2606,6 +2617,7 @@ async fn a_single_operation_too_large_is_not_asked_again() {
 
 // ── external/credentials/issue 0.5, falling back to 0.4, then 0.3 ───────
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `external/credentials/issue/0.5`: a VTA that serves neither 0.5 nor 0.4
 /// refuses each `unsupportedType` before doing anything, and is asked the same
 /// request at 0.3 without `sealingKey`, which 0.3 does not define; its answer
@@ -3024,4 +3036,87 @@ async fn room_list_asks_for_labels_only_when_told() {
     c.room_list(true).await.unwrap();
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked, vec![json!({}), json!({ "includePersonal": true })]);
+}
+
+// ── vta/dids/resolve 0.3, falling back to 0.2, then 0.1 ────────────────────
+
+/// `vta/dids/resolve/0.3` (trust-tasks-tf #1648): a VTA that serves neither
+/// 0.3 nor 0.2 refuses each `unsupportedType`, and is asked the same request at
+/// 0.1, whose answer is read as 0.3's.
+#[tokio::test]
+async fn resolve_did_via_vta_falls_back_to_0_1_at_a_vta_without_0_2() {
+    let server = MockServer::start().await;
+    let _v3 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/vta/dids/resolve/0.3",
+        1,
+    )
+    .await;
+    let _v2 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/vta/dids/resolve/0.2",
+        1,
+    )
+    .await;
+    let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let _v1 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(
+            "https://trusttasks.org/spec/vta/dids/resolve/0.1",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response_typed(
+                    "https://trusttasks.org/spec/vta/dids/resolve/0.1#response",
+                    json!({
+                        "didDocument": { "id": did },
+                        "didDocumentMetadata": {},
+                        "didResolutionMetadata": { "contentType": "application/did+json" },
+                    }),
+                )
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let r = c.resolve_did_via_vta(did, None, None).await.unwrap();
+    assert_eq!(serde_json::to_value(&r).unwrap()["didDocument"]["id"], did);
+}
+
+/// A VTA that serves `vta/dids/resolve/0.3` is asked 0.3 and nothing else.
+#[tokio::test]
+async fn resolve_did_via_vta_asks_0_3_first() {
+    let server = MockServer::start().await;
+    let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let _v3 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(
+            "https://trusttasks.org/spec/vta/dids/resolve/0.3",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response_typed(
+                    "https://trusttasks.org/spec/vta/dids/resolve/0.3#response",
+                    json!({
+                        "didDocument": { "id": did },
+                        "didDocumentMetadata": {},
+                        "didResolutionMetadata": { "contentType": "application/did+json" },
+                    }),
+                )
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let _older = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/vta/dids/resolve/0.2",
+        0,
+    )
+    .await;
+    let c = client(&server).await;
+    c.resolve_did_via_vta(did, None, None).await.unwrap();
 }

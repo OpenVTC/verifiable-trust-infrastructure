@@ -8,9 +8,10 @@
 //! are never deleted: a retired field keeps its row, so its key stays reserved
 //! for ever (VTI-DIR-015).
 
+use crate::clock;
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -400,7 +401,7 @@ fn check_definition(f: &FieldDef) -> Result<(), FieldError> {
 pub async fn define(
     ks: &KeyspaceHandle,
     input: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<FieldDef, FieldError> {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
     let key = s("key").unwrap_or_default().to_string();
@@ -506,7 +507,7 @@ impl FieldChange {
 pub async fn plan_update(
     ks: &KeyspaceHandle,
     payload: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<FieldChange, FieldError> {
     let key = payload
         .get("key")
@@ -589,7 +590,7 @@ pub async fn retire(
     ks: &KeyspaceHandle,
     key: &str,
     retention_days: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<FieldDef, FieldError> {
     let _guard = super::WRITE_LOCK.lock().await;
     let mut f = get(ks, key)
@@ -604,17 +605,14 @@ pub async fn retire(
     }
     f.state = FieldState::Retired;
     f.retired_at = Some(now);
-    f.purge_after = Some(now + Duration::days(i64::from(retention_days)));
+    f.purge_after = Some(now + clock::days(i64::from(retention_days)));
     f.updated_at = Some(now);
     put(ks, &f).await.map_err(|e| invalid(key, e.to_string()))?;
     Ok(f)
 }
 
 /// Retired fields whose purge is due at `now`, not yet purged.
-pub async fn due_for_purge(
-    ks: &KeyspaceHandle,
-    now: DateTime<Utc>,
-) -> Result<Vec<String>, AppError> {
+pub async fn due_for_purge(ks: &KeyspaceHandle, now: SystemTime) -> Result<Vec<String>, AppError> {
     Ok(schema(ks)
         .await?
         .into_iter()
@@ -659,7 +657,7 @@ mod tests {
     #[tokio::test]
     async fn vti_dir_015_a_key_is_never_reused() {
         let ks = ks().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         define(&ks, &input("org.example.employer"), now)
             .await
             .unwrap();
@@ -683,11 +681,11 @@ mod tests {
     async fn base_keys_are_reserved_and_not_retired() {
         let ks = ks().await;
         assert_eq!(
-            define(&ks, &input("employer"), Utc::now()).await,
+            define(&ks, &input("employer"), SystemTime::now()).await,
             Err(FieldError::ReservedKey)
         );
         assert_eq!(
-            retire(&ks, "bio", 30, Utc::now()).await,
+            retire(&ks, "bio", 30, SystemTime::now()).await,
             Err(FieldError::BaseField)
         );
     }
@@ -698,14 +696,14 @@ mod tests {
         let mut i = input("org.example.a");
         i["defaultVisibility"] = json!("public");
         assert_eq!(
-            define(&ks, &i, Utc::now()).await,
+            define(&ks, &i, SystemTime::now()).await,
             Err(FieldError::AboveCeiling)
         );
         // groups and connections are not ordered: neither is within the other.
         i["ceiling"] = json!("connections");
         i["defaultVisibility"] = json!("groups");
         assert_eq!(
-            define(&ks, &i, Utc::now()).await,
+            define(&ks, &i, SystemTime::now()).await,
             Err(FieldError::AboveCeiling)
         );
     }
@@ -716,13 +714,13 @@ mod tests {
         let mut i = input("org.example.a");
         i["constraints"] = json!({ "options": [{ "value": "a", "label": "A" }] });
         assert!(matches!(
-            define(&ks, &i, Utc::now()).await,
+            define(&ks, &i, SystemTime::now()).await,
             Err(FieldError::ValueInvalid { .. })
         ));
         let mut i = input("org.example.b");
         i["facet"] = json!(true);
         assert!(matches!(
-            define(&ks, &i, Utc::now()).await,
+            define(&ks, &i, SystemTime::now()).await,
             Err(FieldError::ValueInvalid { .. })
         ));
         let mut i = input("org.example.c");
@@ -730,20 +728,20 @@ mod tests {
         i["constraints"] = json!({ "claim": { "credentialType": "X", "claimPath": "/a" } });
         assert!(
             matches!(
-                define(&ks, &i, Utc::now()).await,
+                define(&ks, &i, SystemTime::now()).await,
                 Err(FieldError::ValueInvalid { .. })
             ),
             "a claim field must be credential-sourced"
         );
         i["source"] = json!("credential");
         i["searchable"] = json!(false);
-        define(&ks, &i, Utc::now()).await.unwrap();
+        define(&ks, &i, SystemTime::now()).await.unwrap();
     }
 
     #[tokio::test]
     async fn widening_and_narrowing_are_told_apart() {
         let ks = ks().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         let narrow = plan_update(&ks, &json!({ "key": "bio", "ceiling": "members" }), now)
             .await
             .unwrap();
@@ -778,7 +776,7 @@ mod tests {
     #[tokio::test]
     async fn enabled_is_for_base_fields_only() {
         let ks = ks().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         define(&ks, &input("org.example.a"), now).await.unwrap();
         assert!(matches!(
             plan_update(

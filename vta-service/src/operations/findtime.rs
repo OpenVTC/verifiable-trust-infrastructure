@@ -37,9 +37,9 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_sdk::notifications::{FIND_TIME_OPEN_WITH, KIND_FIND_TIME, identity};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -61,8 +61,8 @@ pub const INVITEE_SHOW_TYPE: &str = vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVI
 /// The type an invitee answers a request with (VTI-PEV-062, 063).
 pub const INVITEE_ANSWER_TYPE: &str = vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITEE_ANSWER_0_1;
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    crate::clock::rfc3339_secs(t)
 }
 
 fn new_request_id() -> String {
@@ -162,8 +162,12 @@ pub struct Invitee {
     /// `invitee` or `agent`, once answered (VTI-PEV-054): told to this invitee alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answered_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub answered_at: Option<SystemTime>,
     pub notice: Notice,
 }
 
@@ -210,11 +214,20 @@ pub struct FindTime {
     pub invitees: Vec<Invitee>,
     /// `open` or `closed`.
     pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closes_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closed_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub closes_at: Option<SystemTime>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub closed_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen_slot_id: Option<String>,
     /// The draft event made of the chosen time (VTI-PEV-056).
@@ -510,7 +523,7 @@ pub fn check_new(slots: &[Value], host: &str, invitees: &[String]) -> Result<(),
 
 /// A new request from `create`'s payload, already checked.
 #[must_use]
-pub fn new_request(payload: &Value, now: DateTime<Utc>) -> FindTime {
+pub fn new_request(payload: &Value, now: SystemTime) -> FindTime {
     let s = |k: &str| payload.get(k).and_then(Value::as_str).map(str::to_string);
     let invitees = payload
         .get("invitees")
@@ -543,9 +556,7 @@ pub fn new_request(payload: &Value, now: DateTime<Utc>) -> FindTime {
         voters: s("voters").unwrap_or_else(|| "hostsOnly".into()),
         invitees,
         state: "open".into(),
-        closes_at: s("closesAt")
-            .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
-            .map(|t| t.with_timezone(&Utc)),
+        closes_at: s("closesAt").and_then(|t| crate::clock::parse(&t)),
         created_at: now,
         closed_at: None,
         chosen_slot_id: None,
@@ -579,7 +590,7 @@ pub fn take_answer(
     answers: Option<BTreeMap<String, String>>,
     by: &str,
     display_name: Option<String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AnswerRefusal> {
     if !r.open() {
         return Err(AnswerRefusal::Closed);
@@ -607,7 +618,7 @@ pub fn take_answer(
 
 /// Close `r` (VTI-PEV-056): it takes no further answer, and every invitee's notification is
 /// withdrawn by the next [`settle`].
-pub fn close(r: &mut FindTime, chosen: Option<&str>, now: DateTime<Utc>) {
+pub fn close(r: &mut FindTime, chosen: Option<&str>, now: SystemTime) {
     r.state = "closed".into();
     r.closed_at = Some(now);
     r.chosen_slot_id = chosen.map(str::to_string);
@@ -621,11 +632,7 @@ pub fn close(r: &mut FindTime, chosen: Option<&str>, now: DateTime<Utc>) {
 /// the host goes on to invite can reach it (VTI-PEV-020) — under a `hidden` roster, the most
 /// private setting, which the host may change before publishing.
 #[must_use]
-pub fn draft_of(
-    r: &FindTime,
-    slot: &Value,
-    now: DateTime<Utc>,
-) -> super::hosted_events::HostedEvent {
+pub fn draft_of(r: &FindTime, slot: &Value, now: SystemTime) -> super::hosted_events::HostedEvent {
     let mut payload = json!({
         "contextId": r.context_id,
         "host": r.host,
@@ -643,11 +650,11 @@ pub fn draft_of(
 
 /// Delete a closed request's answers [`ANSWER_RETENTION_DAYS`] after it closed, keeping only the
 /// count of each answer for each time (VTI-PEV-057). `true` when it changed.
-pub fn retain(r: &mut FindTime, now: DateTime<Utc>) -> bool {
+pub fn retain(r: &mut FindTime, now: SystemTime) -> bool {
     let Some(closed) = r.closed_at else {
         return false;
     };
-    if r.kept.is_some() || now < closed + Duration::days(ANSWER_RETENTION_DAYS) {
+    if r.kept.is_some() || now < crate::clock::add_secs(closed, ANSWER_RETENTION_DAYS * 86_400) {
         return false;
     }
     r.kept = Some(r.counts());
@@ -687,7 +694,7 @@ async fn send_revision(state: &AppState, r: &FindTime, i: &Invitee) -> Result<()
         "type": vta_sdk::trust_tasks::TASK_NOTIFICATIONS_NOTIFY_0_1,
         "issuer": r.host,
         "recipient": i.invitee,
-        "issuedAt": stamp(Utc::now()),
+        "issuedAt": stamp(crate::clock::now()),
         "payload": notify_payload(r, i),
     });
     // VTI-NTF-006 / VTI-NTF-021: signed as the host. The authority is an administrator of
@@ -711,7 +718,7 @@ async fn send_revision(state: &AppState, r: &FindTime, i: &Invitee) -> Result<()
 /// # Errors
 /// A store failure.
 pub async fn settle(state: &AppState, ctx: &str, id: &str) -> Result<usize, AppError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let _g = lock().await;
     let Some(mut r) = get(&state.calendar_ks, ctx, id).await? else {
         return Ok(0);
@@ -785,7 +792,8 @@ pub struct Setting {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_count: Vec<String>,
     pub updated_by: String,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 impl Setting {
@@ -870,7 +878,7 @@ pub struct Held {
     pub invited: String,
     /// `open`, or `closed` once the notification was withdrawn.
     pub status: &'static str,
-    pub received_at: DateTime<Utc>,
+    pub received_at: SystemTime,
     /// `none`, `invitee` or `agent`.
     pub answered_by: String,
 }
@@ -1028,7 +1036,7 @@ pub async fn answer(
     display_name: Option<&str>,
     request_key: &str,
 ) -> Result<Value, InvitedError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let key = out_key(ctx, request_key);
     let prior = state.calendar_ks.get::<Outgoing>(key.clone()).await?;
     if let Some(o) = &prior
@@ -1111,7 +1119,7 @@ pub async fn answer(
 pub async fn settle_invitee(
     state: &AppState,
     ctx: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
     let ks = &state.calendar_ks;
     let enabled: BTreeMap<String, Setting> = settings(ks, ctx)
@@ -1253,6 +1261,20 @@ pub async fn settle_invitee(
 mod tests {
     use super::*;
 
+    #[test]
+    fn find_time_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<FindTime>(
+            r#"{"requestId":"ft_1","contextId":"ctx","host":"did:example:h","title":"T","slots":[{"slotId":"s1"}],"voters":"visible","invitees":[{"invitee":"did:example:i","answers":{"s1":"yes"},"answeredBy":"invitee","answeredAt":"{T}","notice":{"notificationId":"ntf-1","revision":1,"withdrawn":false,"sentRevision":0}}],"state":"closed","closesAt":"{T}","createdAt":"{T}","closedAt":"{T}"}"#,
+        );
+    }
+
+    #[test]
+    fn setting_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<Setting>(
+            r#"{"contextId":"ctx","host":"did:example:h","enabled":true,"updatedBy":"did:example:me","updatedAt":"{T}"}"#,
+        );
+    }
+
     fn slot(id: &str, start: &str) -> Value {
         json!({ "slotId": id, "when": {
             "start": start, "timeZone": "Europe/London", "duration": "PT1H" } })
@@ -1267,7 +1289,7 @@ mod tests {
             "slots": [slot("a", "2026-12-05T10:00:00"), slot("b", "2026-12-06T15:00:00")],
             "invitees": ["did:example:bob", "did:example:cy"],
         });
-        new_request(&p, Utc::now())
+        new_request(&p, crate::clock::now())
     }
 
     fn ans(pairs: &[(&str, &str)]) -> Option<BTreeMap<String, String>> {
@@ -1328,7 +1350,7 @@ mod tests {
     #[test]
     fn vti_pev_054_the_invitee_always_wins() {
         let mut r = request("hostsOnly");
-        let now = Utc::now();
+        let now = crate::clock::now();
         take_answer(
             &mut r,
             "did:example:bob",
@@ -1401,7 +1423,7 @@ mod tests {
     /// counts under `hidden`, and never who gave an answer.
     #[test]
     fn vti_pev_055_what_the_host_sees() {
-        let now = Utc::now();
+        let now = crate::clock::now();
         for voters in ["visible", "hostsOnly", "hidden"] {
             let mut r = request(voters);
             take_answer(
@@ -1432,7 +1454,7 @@ mod tests {
     /// answers only under `visible`, by display name, never by an identifier.
     #[test]
     fn vti_pev_053_what_an_invitee_sees() {
-        let now = Utc::now();
+        let now = crate::clock::now();
         for voters in ["visible", "hostsOnly", "hidden"] {
             let mut r = request(voters);
             take_answer(
@@ -1479,7 +1501,7 @@ mod tests {
     /// VTI-PEV-057: a closed request's answers go after the retention period; the counts stay.
     #[test]
     fn vti_pev_057_answers_deleted_counts_kept() {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut r = request("visible");
         take_answer(
             &mut r,
@@ -1493,9 +1515,12 @@ mod tests {
         close(&mut r, Some("a"), now);
         assert!(!retain(
             &mut r,
-            now + Duration::days(ANSWER_RETENTION_DAYS - 1)
+            crate::clock::add_secs(now, (ANSWER_RETENTION_DAYS - 1) * 86_400)
         ));
-        assert!(retain(&mut r, now + Duration::days(ANSWER_RETENTION_DAYS)));
+        assert!(retain(
+            &mut r,
+            crate::clock::add_secs(now, ANSWER_RETENTION_DAYS * 86_400)
+        ));
         assert!(r.invitees.iter().all(|i| i.answers.is_empty()));
         let v = r.host_view();
         assert_eq!(v["tallies"][0]["yes"], 1);
@@ -1515,7 +1540,7 @@ mod tests {
         assert_eq!(n["audience"], "did:example:bob");
         assert!(n.get("validFrom").is_none() && n.get("validUntil").is_none());
         assert!(!n.to_string().contains("Coffee"));
-        close(&mut r, None, Utc::now());
+        close(&mut r, None, crate::clock::now());
         assert!(
             r.invitees
                 .iter()

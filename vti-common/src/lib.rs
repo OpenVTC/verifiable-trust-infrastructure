@@ -11,6 +11,8 @@ pub use trust_tasks_capability_client as capability_client;
 pub mod config;
 pub mod consent;
 pub mod context_path;
+/// Packing an outbound DIDComm message: authcrypt, never sign-then-encrypt.
+pub mod didcomm_pack;
 pub mod error;
 pub mod guards;
 pub mod health;
@@ -18,6 +20,7 @@ pub mod health;
 pub mod host_session;
 pub mod idempotency;
 pub mod identifier;
+pub mod inbound_slot;
 /// Keeping a node's mediator inbox collected: the catch-up watch (with
 /// receive-leg health and bounded socket reconnects), the unprocessable-frame
 /// count, and the per-recipient "not collecting" report. Shared by the VTA and

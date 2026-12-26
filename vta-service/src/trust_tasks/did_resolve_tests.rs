@@ -52,7 +52,7 @@ async fn public_egress() -> Egress {
 }
 
 fn ts(s: &str) -> std::time::SystemTime {
-    chrono::DateTime::parse_from_rfc3339(s).unwrap().into()
+    affinidi_time::parse_rfc3339(s).unwrap()
 }
 
 /// A signed two-entry `did:webvh` log for `localhost:{port}`: version 1 made
@@ -188,7 +188,7 @@ async fn a_method_not_served_or_a_version_of_a_method_without_versions_is_unsupp
             "{did}"
         );
     }
-    let at = Selector::Time(chrono::Utc::now());
+    let at = Selector::Time(crate::clock::now());
     assert_eq!(
         resolve(&eg, DID_KEY, &at).await.unwrap_err(),
         Failure::UnsupportedMethod
@@ -239,7 +239,7 @@ async fn a_did_webvh_resolves_with_its_metadata() {
 async fn version_time_selects_the_version_in_force_at_that_instant() {
     let (_server, did, v1) = serve().await;
     let eg = dev_egress().await;
-    let at = |s: &str| Selector::Time(s.parse().unwrap());
+    let at = |s: &str| Selector::Time(crate::clock::parse(s).unwrap());
 
     let r = resolve(&eg, &did, &at("2026-03-01T00:00:00Z"))
         .await
@@ -494,12 +494,9 @@ async fn a_caller_over_its_rate_is_refused_with_retry_after() {
     let b = body(&out);
     assert_eq!(b["code"], "vta/dids/resolve:rateLimited", "{b}");
     assert_eq!(b["retryable"], true);
-    let after: chrono::DateTime<chrono::Utc> = b["retryAfter"]
-        .as_str()
-        .expect("retryAfter")
-        .parse()
-        .unwrap();
-    assert!(after > chrono::Utc::now());
+    let after: std::time::SystemTime =
+        crate::clock::parse(b["retryAfter"].as_str().expect("retryAfter")).unwrap();
+    assert!(after > crate::clock::now());
 
     // Another caller has its own window.
     let mut other = caller.clone();
@@ -580,7 +577,7 @@ fn ml_dsa_87_did_key() -> String {
             .public_key()
             .to_did_key();
     assert!(
-        (MAX_DID_LEN_0_1 + 1..=MAX_DID_LEN).contains(&did.len()),
+        (MAX_DID_LEN_0_1 + 1..=MAX_DID_LEN_0_2).contains(&did.len()),
         "{}",
         did.len()
     );
@@ -621,23 +618,64 @@ async fn an_ml_dsa_87_did_key_resolves_at_0_2_and_is_refused_at_0_1() {
 }
 
 #[tokio::test]
-async fn at_0_2_a_did_of_4097_characters_is_refused() {
+async fn a_did_one_over_each_versions_bound_is_refused() {
     let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
-    let long = format!(
-        "did:key:z{}",
-        "a".repeat(MAX_DID_LEN - "did:key:z".len() + 1)
+    for (uri, bound) in [
+        (
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2,
+            MAX_DID_LEN_0_2,
+        ),
+        (vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_3, MAX_DID_LEN),
+    ] {
+        let long = format!("did:key:z{}", "a".repeat(bound - "did:key:z".len() + 1));
+        assert_eq!(long.len(), bound + 1);
+        let out = handle_resolve(
+            &state,
+            &crate::test_support::super_admin_claims(),
+            task_at(uri, json!({ "did": long })),
+        )
+        .await;
+        assert_ne!(code(&out), "<success>", "{uri}");
+    }
+}
+
+// ── 0.3: 8,192-character DIDs (trust-tasks-tf #1648) ───────────────────────
+
+/// A post-quantum `did:peer:2` — ML-DSA-87 and ML-DSA-65 keys — is over
+/// 4,096 characters: it resolves at 0.3 and is refused at 0.2 and 0.1.
+#[tokio::test]
+async fn a_pq_client_peer_resolves_at_0_3_and_is_refused_before() {
+    let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+    let did = crate::test_support::did_over_4096();
+    assert!(
+        (MAX_DID_LEN_0_2 + 1..=MAX_DID_LEN).contains(&did.len()),
+        "{}",
+        did.len()
     );
-    assert_eq!(long.len(), MAX_DID_LEN + 1);
+    let claims = crate::test_support::super_admin_claims();
+
     let out = handle_resolve(
         &state,
-        &crate::test_support::super_admin_claims(),
+        &claims,
         task_at(
-            vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2,
-            json!({ "did": long }),
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_3,
+            json!({ "did": did }),
         ),
     )
     .await;
-    assert_ne!(code(&out), "<success>");
+    let b = body(&out);
+    assert_eq!(code(&out), "<success>", "{b}");
+    assert_eq!(b["didDocument"]["id"], did.as_str());
+
+    for older in [
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1,
+    ] {
+        let out = handle_resolve(&state, &claims, task_at(older, json!({ "did": did }))).await;
+        let b = body(&out);
+        assert_ne!(code(&out), "<success>", "{older}: {b}");
+        assert!(b.get("didDocument").is_none());
+    }
 }
 
 /// The `maxLength` of the request's `did`, wherever the pinned schema puts it.
@@ -673,6 +711,10 @@ fn the_did_bounds_are_the_pinned_schemas() {
     );
     assert_eq!(
         did_bound(vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2),
+        Some(MAX_DID_LEN_0_2 as u64)
+    );
+    assert_eq!(
+        did_bound(vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_3),
         Some(MAX_DID_LEN as u64)
     );
 }

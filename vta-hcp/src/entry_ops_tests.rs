@@ -5,8 +5,8 @@
 
 #![allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::StandardCode;
 
 use crate::check::{Demand, verify_grant};
@@ -44,7 +44,7 @@ pub(crate) async fn person_creates(
     h: &Harness,
     value: &str,
     categories: &[&str],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> EntryId {
     let origin = admin_doc();
     let by = ManagementAuthority::from_enrolled_admin(&origin, &Vid::new(ADMIN)).unwrap();
@@ -70,7 +70,7 @@ pub(crate) async fn disclose(
     h: &Harness,
     issued: &IssuedGrant,
     text: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Vec<String> {
     let origin = agent_origin("t-q");
     let ctx = h.ctx(&origin, now);
@@ -94,7 +94,7 @@ async fn get(
     h: &Harness,
     issued: &IssuedGrant,
     body: Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, HcpError> {
     let origin = agent_origin("t-g");
     let ctx = h.ctx(&origin, now);
@@ -112,7 +112,7 @@ async fn revise(
     h: &Harness,
     issued: &IssuedGrant,
     body: Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, HcpError> {
     let origin = agent_origin("t-r");
     let ctx = h.ctx(&origin, now);
@@ -129,7 +129,7 @@ async fn withdraw(
     h: &Harness,
     issued: &IssuedGrant,
     r#ref: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, HcpError> {
     let origin = agent_origin("t-w");
     let ctx = h.ctx(&origin, now);
@@ -169,7 +169,7 @@ async fn last_denied(h: &Harness, kind: HcpEventKind) -> IndexRow {
 }
 
 /// An entry created by the person, disclosed to a fresh grant's client.
-async fn disclosed_entry(h: &Harness, now: DateTime<Utc>) -> (IssuedGrant, EntryId, String) {
+async fn disclosed_entry(h: &Harness, now: SystemTime) -> (IssuedGrant, EntryId, String) {
     let id = person_creates(h, "Prefers a window seat", &["preferences"], now).await;
     let issued = issue(h, "t-1", now).await;
     let refs = disclose(h, &issued, "seat", now).await;
@@ -182,7 +182,7 @@ async fn disclosed_entry(h: &Harness, now: DateTime<Utc>) -> (IssuedGrant, Entry
 #[tokio::test]
 async fn hcp_5_2_2_a_client_gets_an_entry_it_was_disclosed_by_its_ref() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (issued, id, r#ref) = disclosed_entry(&h, now).await;
     let r = get(&h, &issued, json!({ "ref": r#ref }), now)
         .await
@@ -208,7 +208,7 @@ async fn hcp_5_2_2_a_client_gets_an_entry_it_was_disclosed_by_its_ref() {
 #[tokio::test]
 async fn question_6_a_context_client_naming_an_entry_id_is_permission_denied() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (issued, id, r#ref) = disclosed_entry(&h, now).await;
     let err = get(&h, &issued, json!({ "entryId": id.as_str() }), now)
         .await
@@ -241,7 +241,7 @@ async fn question_6_a_context_client_naming_an_entry_id_is_permission_denied() {
 #[tokio::test]
 async fn hcp_5_2_2_a_ref_never_disclosed_under_the_grant_is_permission_denied() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let id = person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let issued = issue(&h, "t-1", now).await;
     // The ref the grant would see, but never given: nothing was queried.
@@ -270,7 +270,7 @@ async fn hcp_5_2_2_a_ref_never_disclosed_under_the_grant_is_permission_denied() 
 #[tokio::test]
 async fn hcp_5_2_2_a_version_the_entry_does_not_have_reads_as_not_authorized() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (issued, _, r#ref) = disclosed_entry(&h, now).await;
     let err = get(&h, &issued, json!({ "ref": r#ref, "version": 7 }), now)
         .await
@@ -287,7 +287,7 @@ async fn hcp_5_2_2_a_version_the_entry_does_not_have_reads_as_not_authorized() {
 #[tokio::test]
 async fn hcp_5_2_4_a_revision_writes_the_next_version_and_keeps_the_prior_one() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (issued, id, r#ref) = disclosed_entry(&h, now).await;
     let r = revise(
         &h,
@@ -334,7 +334,7 @@ async fn hcp_5_2_4_a_revision_writes_the_next_version_and_keeps_the_prior_one() 
 #[tokio::test]
 async fn hcp_5_2_4_a_stale_expected_version_is_a_version_conflict_and_changes_nothing() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (issued, id, r#ref) = disclosed_entry(&h, now).await;
     revise(
         &h,
@@ -362,7 +362,7 @@ async fn hcp_5_2_4_a_stale_expected_version_is_a_version_conflict_and_changes_no
 #[tokio::test]
 async fn hcp_5_2_4_a_grant_without_write_cannot_revise() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (issued, _, r#ref) = disclosed_entry(&h, now).await;
     // An entry in a category the grant does not write: the person's, in
     // `preferences` and `travel`; the grant covers `preferences` only.
@@ -397,7 +397,7 @@ async fn hcp_5_2_4_a_grant_without_write_cannot_revise() {
 #[tokio::test]
 async fn hcp_15_1_a_revision_to_model_inferred_is_refused() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (issued, _, r#ref) = disclosed_entry(&h, now).await;
     let mut body = revision(&r#ref, 1, "Probably prefers aisle seats");
     body["assertion"] = json!({ "declarationType": "model-inferred", "confidence": "medium" });
@@ -410,7 +410,7 @@ async fn hcp_15_1_a_revision_to_model_inferred_is_refused() {
 #[tokio::test]
 async fn hcp_5_2_5_a_withdrawn_entry_is_never_disclosed_again() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (issued, id, r#ref) = disclosed_entry(&h, now).await;
     let r = withdraw(&h, &issued, &r#ref, now).await.unwrap();
     assert_eq!(r["ref"], r#ref.as_str());

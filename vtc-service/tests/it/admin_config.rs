@@ -457,6 +457,7 @@ async fn signer(fix: &Fixture, role: vtc_service::acl::VtcRole) -> Party {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -997,7 +998,10 @@ async fn an_import_with_no_stored_profile_stores_it_and_reports_the_members() {
     assert_eq!(stored.community_did, COMMUNITY_DID);
     assert_eq!(stored.name, "Imported");
     assert_eq!(stored.language, "fr");
-    assert_eq!(stored.created_at.to_rfc3339(), "2026-05-12T00:00:00+00:00");
+    assert_eq!(
+        vtc_service::clock::rfc3339_offset(stored.created_at),
+        "2026-05-12T00:00:00+00:00"
+    );
 }
 
 // ──────────────── single-administrator mode is host-only (VTI-APV-022) ────

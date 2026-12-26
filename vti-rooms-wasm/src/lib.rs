@@ -609,8 +609,8 @@ mod tests {
             room.to_string(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            from.into(),
-            until.map(Into::into),
+            from,
+            until,
         )
         .with_id(id);
         futures_lite::future::block_on(vic.sign(secret, None)).expect("sign the invitation");
@@ -709,8 +709,8 @@ mod tests {
             me.did().to_string(),
             room.clone(),
             vec!["read".into(), "curate".into()],
-            (now - Duration::from_secs(60)).into(),
-            (now + Duration::from_secs(86_400 * 30)).into(),
+            now - Duration::from_secs(60),
+            now + Duration::from_secs(86_400 * 30),
         )
         .expect("mint the room's authority credential")
         .with_id("urn:uuid:vac-1");
@@ -755,7 +755,7 @@ mod tests {
             &room,
             "read",
             me.did(),
-            vti_rooms::clock::now().into(),
+            vti_rooms::clock::now(),
         )
         .expect("the host's own verifier must accept what the browser minted");
 
@@ -768,7 +768,7 @@ mod tests {
                 &room,
                 "curate",
                 me.did(),
-                vti_rooms::clock::now().into()
+                vti_rooms::clock::now()
             )
             .is_err(),
             "a presentation minted for `read` must not authorise `curate`"
@@ -799,8 +799,8 @@ mod tests {
             me.did().to_string(),
             room.clone(),
             vec!["read".into()],
-            (now - Duration::from_secs(60)).into(),
-            (now + Duration::from_secs(86_400 * 30)).into(),
+            now - Duration::from_secs(60),
+            now + Duration::from_secs(86_400 * 30),
         )
         .unwrap()
         .with_id("urn:uuid:vac-3");
@@ -830,7 +830,7 @@ mod tests {
             &room,
             "read",
             me.did(),
-            vti_rooms::clock::now().into(),
+            vti_rooms::clock::now(),
         )
         .unwrap();
 
@@ -847,7 +847,7 @@ mod tests {
             &room,
             "read",
             thief.did(),
-            vti_rooms::clock::now().into(),
+            vti_rooms::clock::now(),
         )
         .unwrap_err();
         assert!(
@@ -876,8 +876,8 @@ mod tests {
             me.did().to_string(),
             room.clone(),
             vec!["read".into()],
-            (now - Duration::from_secs(60)).into(),
-            (now + Duration::from_secs(86_400 * 30)).into(),
+            now - Duration::from_secs(60),
+            now + Duration::from_secs(86_400 * 30),
         )
         .unwrap()
         .with_id("urn:uuid:vac-2");
@@ -926,8 +926,8 @@ mod tests {
             room.clone(),
             dtg_credentials::IssuerScope::Public,
             me.to_string(),
-            now.into(),
-            Some((now + Duration::from_secs(3600)).into()),
+            now,
+            Some(now + Duration::from_secs(3600)),
         )
         .with_id("urn:uuid:now-1");
         futures_lite::future::block_on(vic.sign(&secret, None)).unwrap();
@@ -971,8 +971,8 @@ mod tests {
             room.clone(),
             dtg_credentials::IssuerScope::Public,
             me.to_string(),
-            (now - Duration::from_secs(60)).into(),
-            Some((now + Duration::from_secs(3600)).into()),
+            now - Duration::from_secs(60),
+            Some(now + Duration::from_secs(3600)),
         )
         .with_id("urn:uuid:peer-invite");
         futures_lite::future::block_on(vic.sign(&signing, None)).expect("sign as the room");
@@ -1011,8 +1011,8 @@ mod tests {
             me.to_string(),
             "room".into(),
             vec!["read".into()],
-            now.into(),
-            (now + Duration::from_secs(3600)).into(),
+            now,
+            now + Duration::from_secs(3600),
         )
         .expect("build an authority credential")
         .with_id("urn:uuid:i-2");
@@ -1112,8 +1112,8 @@ mod tests {
             room.to_string(),
             dtg_credentials::IssuerScope::Public,
             me.to_string(),
-            (now - Duration::from_secs(60)).into(),
-            Some((now + Duration::from_secs(3600)).into()),
+            now - Duration::from_secs(60),
+            Some(now + Duration::from_secs(3600)),
         )
         .with_id("urn:uuid:webvh-1");
         futures_lite::future::block_on(vic.sign(&secret, None)).unwrap();

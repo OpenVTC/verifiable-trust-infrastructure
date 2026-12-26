@@ -57,7 +57,10 @@ impl PushReissuer for AppState {
         if purpose == Some("authentication") {
             signer.sign_operational_doc(next).await
         } else {
-            signer.sign_doc(next).await
+            crate::credentials::Issuer::of(self)
+                .await?
+                .resign_pushed(next)
+                .await
         }
     }
 }

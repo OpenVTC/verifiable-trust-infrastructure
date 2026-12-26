@@ -24,7 +24,6 @@ use crate::store::{KeyspaceHandle, ScanOpts};
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use affinidi_secrets_resolver::secrets::Secret;
 use base64::Engine;
-use chrono::Utc;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use tracing::info;
 use vta_sdk::protocols::key_management::{

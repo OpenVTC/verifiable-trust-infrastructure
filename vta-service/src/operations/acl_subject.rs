@@ -7,8 +7,8 @@
 //! second identity's credential — an administrator's, typically, as a
 //! reprovision that offered a registry DID's `#key-0` once did (#3198).
 //!
-//! Every path that writes an entry for a subject — `acl/grant`, the hand-off
-//! rollover, `acl/swap-key`'s new subject, provision-integration's admin grant,
+//! Every path that writes an entry for a subject — `acl/grant`, a claim
+//! rotation, `acl/swap-key`'s new subject, provision-integration's admin grant,
 //! and the offline `vta` surfaces — asks [`refuse_a_did_documents_key`] first.
 //! The question is answered from the key's recorded purpose
 //! ([`vta_sdk::keys::KeyPurpose`]), never from its label or id, so a DID's key
@@ -158,7 +158,7 @@ mod tests {
     }
 
     async fn hold(h: &H, key_id: &str, purpose: Option<KeyPurpose>, status: KeyStatus) {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let record = KeyRecord {
             owner: None,
             owner_handle: None,
@@ -173,8 +173,8 @@ mod tests {
             exportable: None,
             origin: KeyOrigin::Derived,
             purpose,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         h.keys_ks
             .insert(crate::keys::store_key(key_id), &record)

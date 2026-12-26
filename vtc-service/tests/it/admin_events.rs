@@ -28,6 +28,7 @@
 //! - an older subscribe (0.1 – 0.5) is refused `unsupportedVersion`.
 
 use std::time::Duration;
+use std::time::SystemTime;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -76,6 +77,7 @@ fn entry(did: &str, admin: AdminAuthority, expires_at: Option<u64>) -> VtcAclEnt
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     }
 }
@@ -351,7 +353,7 @@ fn operator_write(
         action: "grant".into(),
         dids,
         operator_host: "test-host".into(),
-        invoked_at: chrono::Utc::now(),
+        invoked_at: SystemTime::now(),
         acknowledgers: Some(acknowledgers),
     }
 }
@@ -1203,7 +1205,7 @@ async fn a_community_room_change_is_a_countless_hint_at_0_4_naming_nothing() {
             &room_id,
             &member.did,
             vtc_service::rooms::community::DepartureCause::Left,
-            chrono::Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap();

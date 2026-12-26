@@ -7,6 +7,8 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
+use vtc_service::clock;
 use vti_rooms_dtg::test_support::Party;
 
 use crate::common::signed::{call, party_with_role, post, seed_role};
@@ -288,7 +290,7 @@ async fn activate_policy(fix: &Fixture, purpose: vtc_service::policy::PolicyPurp
     use sha2::{Digest, Sha256};
     use vtc_service::policy::{Policy, set_active_policy_id, store_policy};
     let id = uuid::Uuid::new_v4();
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     store_policy(
         &fix.vtc.state.policies_ks,
         &Policy {
@@ -623,7 +625,7 @@ async fn an_older_update_is_superseded() {
     )
     .unwrap();
     stale.issued_at = Some(vta_sdk::tt_time::stamp(
-        chrono::Utc::now() - chrono::Duration::seconds(60),
+        SystemTime::now() - clock::seconds(60),
     ));
     let key =
         vta_sdk::trust_task_sign::HolderKey::from_did_key(&m.did, &m.secret_multibase).unwrap();
@@ -1068,7 +1070,7 @@ fn anonymous(type_uri: &str, payload: Value) -> Value {
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
         "recipient": TEST_VTC_DID,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "expiresAt": "2099-01-01T00:00:00Z",
         "payload": payload,
     })

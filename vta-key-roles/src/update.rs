@@ -48,7 +48,8 @@ pub const KEY_MEMBERS: [&str; 8] = [
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "the document changes {}: keys change only through the key-role tasks \
-     (vta/dids/keys/*), and the level only through vta/dids/upgrade",
+     (vta/dids/keys/*), the level only through vta/dids/upgrade, and the posture only \
+     through vta/dids/posture/set",
     changed.join(", ")
 )]
 pub struct KeyMembersManaged {
@@ -77,6 +78,11 @@ pub fn check_non_key_change(current: &Value, proposed: &Value) -> Result<(), Key
         .filter(|m| current.get(**m) != proposed.get(**m))
         .map(|m| (*m).to_string())
         .collect();
+    // The declared posture is written only by vta/dids/posture/set, in the
+    // version that holds its full suite (CONVENTIONS §21.1 item 2).
+    if current.get("cryptoPosture") != proposed.get("cryptoPosture") {
+        changed.push("cryptoPosture".to_string());
+    }
     let terms = [
         Value::String(MULTIKEY_CONTEXT.to_string()),
         serde_json::json!({ "keyRoles": key_roles_term() }),

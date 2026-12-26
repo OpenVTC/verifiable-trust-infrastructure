@@ -9,7 +9,6 @@ use crate::operations::persona::test_fixture as personas;
 use crate::test_support::{admin_claims_for_context, did_for_seed, sign_received_as};
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
-use chrono::{Duration, Utc};
 use trust_tasks_rs::TypeUri;
 use vta_sdk::trust_tasks as uris;
 
@@ -50,10 +49,7 @@ fn community() -> String {
 
 /// An entry as a sync of `ctx` would have left it, starting `days` from now.
 async fn put_entry(state: &AppState, ctx: &str, event_id: &str, title: &str, days: i64) {
-    let start = (Utc::now() + Duration::days(days))
-        .naive_utc()
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string();
+    let start = crate::clock::utc_layout(crate::clock::in_days(days), "%Y-%m-%dT%H:%M:%S");
     let e = Entry {
         context_id: ctx.to_string(),
         community: community(),
@@ -67,7 +63,7 @@ async fn put_entry(state: &AppState, ctx: &str, event_id: &str, title: &str, day
             "sequence": 1,
         }),
         registration: json!({ "status": "going" }),
-        read_at: Utc::now(),
+        read_at: crate::clock::now(),
         host_held: false,
         fired_sequence: 0,
         fired: Vec::new(),
@@ -108,7 +104,7 @@ fn code(out: &TrustTaskOutcome) -> String {
 }
 
 fn now_secs() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    vta_sdk::tt_time::now_rfc3339_secs()
 }
 
 /// GET the feed route the way axum would.
@@ -150,7 +146,7 @@ async fn create_feed(state: &AppState, payload: Value) -> TrustTaskOutcome {
 }
 
 fn in_days(days: i64) -> String {
-    (Utc::now() + Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::clock::rfc3339_secs(crate::clock::in_days(days))
 }
 
 // ─── standing (VTI-CAL-001, VTI-CAL-002) ─────────────────────────────────
@@ -712,18 +708,16 @@ async fn list_0_1(state: &AppState, payload: Value) -> Value {
 
 /// A published event the principal hosts, under `host`, starting `days` from now.
 async fn hosted(state: &AppState, host: &str, days: i64) -> String {
-    let start = (Utc::now() + Duration::days(days))
-        .format("%Y-%m-%dT19:00:00")
-        .to_string();
+    let start = crate::clock::utc_layout(crate::clock::in_days(days), "%Y-%m-%dT19:00:00");
     let mut e = crate::operations::hosted_events::draft_from(
         &json!({ "contextId": CTX, "host": host, "title": "Friday dinner",
                  "when": { "start": start, "timeZone": "Etc/UTC", "duration": "PT3H" },
                  "placeSummary": "Leeds", "registration": { "mode": "open" }, "roster": "hidden",
                  "access": { "notes": "Ring the top bell." }, "suggestedReminderMinutes": [60] }),
-        Utc::now(),
+        crate::clock::now(),
     );
     e.status = "published".into();
-    e.published_at = Some(Utc::now());
+    e.published_at = Some(crate::clock::now());
     crate::operations::hosted_events::put(&state.calendar_ks, &e)
         .await
         .unwrap();
@@ -797,7 +791,7 @@ async fn vti_pev_030_an_event_read_from_its_host_is_named_by_the_host() {
 #[tokio::test]
 async fn vti_cal_024_an_action_item_is_shown_at_its_due_date() {
     let (state, _dir, persona) = state().await;
-    let due = (Utc::now() + Duration::days(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let due = crate::clock::rfc3339_secs(crate::clock::in_days(4));
     state
         .calendar_ks
         .insert(
@@ -810,7 +804,7 @@ async fn vti_cal_024_an_action_item_is_shown_at_its_due_date() {
                               "title": "Circulate the minutes", "assignee": "ent_Alice",
                               "status": "open", "dueAt": due,
                               "createdAt": now_secs(), "updatedAt": now_secs() }),
-                read_at: Utc::now(),
+                read_at: crate::clock::now(),
             },
         )
         .await
@@ -831,9 +825,10 @@ async fn vti_cal_024_an_action_item_is_shown_at_its_due_date() {
 
 /// A session the stood-in community answers: `seats` with a capacity, or none.
 fn answered_session(session: &str, event: &str, seats: Option<u32>, mine: bool) -> Value {
-    let start = (Utc::now() + Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let end = (Utc::now() + Duration::days(2) + Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let start = crate::clock::rfc3339_secs(crate::clock::in_days(2));
+    let end = crate::clock::rfc3339_secs(
+        crate::clock::now() + crate::clock::days(2) + std::time::Duration::from_hours(1),
+    );
     let mut s = json!({
         "sessionId": session, "eventId": event, "title": "Hands-on workshop", "track": "Workshops",
         "startsAfterMinutes": 0, "durationMinutes": 60, "startsAt": start, "endsAt": end,
@@ -878,10 +873,7 @@ async fn agenda_remove(state: &AppState, payload: Value) -> TrustTaskOutcome {
 
 /// An event the principal is going to at `community`, as a sync would have left it.
 async fn going_to(state: &AppState, community: &str, identifier: &str, event: &str) {
-    let start = (Utc::now() + Duration::days(2))
-        .naive_utc()
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string();
+    let start = crate::clock::utc_layout(crate::clock::in_days(2), "%Y-%m-%dT%H:%M:%S");
     cal::put_entry(
         &state.calendar_ks,
         &Entry {
@@ -893,7 +885,7 @@ async fn going_to(state: &AppState, community: &str, identifier: &str, event: &s
                            "sequence": 1,
                            "when": { "start": start, "timeZone": "Etc/UTC", "duration": "PT8H" } }),
             registration: json!({ "status": "going" }),
-            read_at: Utc::now(),
+            read_at: crate::clock::now(),
             host_held: false,
             fired_sequence: 0,
             fired: Vec::new(),
@@ -1154,7 +1146,7 @@ async fn vti_cal_083_an_anonymous_events_seat_is_returned_for_the_client_to_send
     let event = "evt_AnonymousSummit00001";
     let session = "ses_AnonWorkshop00000001";
     let issuer = ClassIssuer::derive(&community, &[7; 32]).unwrap();
-    let period = Utc::now().format("%Y-%m").to_string();
+    let period = crate::clock::utc_layout(crate::clock::now(), "%Y-%m");
     let label = format!("member/{period}");
 
     // The principal's events engine holds this period's membership class (VTI-EVT-212).
@@ -1168,8 +1160,7 @@ async fn vti_cal_083_an_anonymous_events_seat_is_returned_for_the_client_to_send
         "verificationKey": issuer.verification_key(std::slice::from_ref(&label)).unwrap(),
         "deployment": format!("{community}#events-pcs"),
         "period": period,
-        "periodEndsAt": (Utc::now() + Duration::days(20))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "periodEndsAt": crate::clock::rfc3339_secs(crate::clock::in_days(20)),
         "classes": [label],
         "floor": 10,
     });
@@ -1281,10 +1272,7 @@ async fn vti_cal_083_an_anonymous_events_seat_is_returned_for_the_client_to_send
 /// What a stood-in community answers `vtc/events/mine/list` for `event`: one registration,
 /// going.
 fn answered_mine(event: &str) -> Value {
-    let start = (Utc::now() + Duration::days(3))
-        .naive_utc()
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string();
+    let start = crate::clock::utc_layout(crate::clock::in_days(3), "%Y-%m-%dT%H:%M:%S");
     json!({ "items": [{
         "registration": { "status": "going" },
         "event": { "eventId": event, "title": "Quiet evening", "status": "published",
@@ -1316,7 +1304,9 @@ async fn vti_cal_015_a_persona_is_read_as_itself_alone() {
         .unwrap();
 
     // One pass reads one persona at this community, signed as that persona and nothing else.
-    let results = cal::sync_personas(&state, CTX, Utc::now()).await.unwrap();
+    let results = cal::sync_personas(&state, CTX, crate::clock::now())
+        .await
+        .unwrap();
     assert_eq!(results.len(), 1, "one persona per community per pass");
     assert_eq!(results[0].status, "read");
     let asked = test_seam::signed_as(&community);
@@ -1332,9 +1322,13 @@ async fn vti_cal_015_a_persona_is_read_as_itself_alone() {
     );
 
     // The next pass reads the other persona; what the first holds is not taken over.
-    cal::sync_personas(&state, CTX, Utc::now() + Duration::minutes(15))
-        .await
-        .unwrap();
+    cal::sync_personas(
+        &state,
+        CTX,
+        crate::clock::now() + std::time::Duration::from_mins(15),
+    )
+    .await
+    .unwrap();
     let asked = test_seam::signed_as(&community);
     assert_eq!(asked.len(), 2, "{asked:?}");
     assert_ne!(
@@ -1349,12 +1343,20 @@ async fn vti_cal_015_a_persona_is_read_as_itself_alone() {
     test_seam::stand_in(&community, "did:key:z6MkTheMember", |_, _| {
         Asked::Refused("permissionDenied".into())
     });
-    cal::sync_personas(&state, CTX, Utc::now() + Duration::minutes(30))
-        .await
-        .unwrap();
-    cal::sync_personas(&state, CTX, Utc::now() + Duration::minutes(45))
-        .await
-        .unwrap();
+    cal::sync_personas(
+        &state,
+        CTX,
+        crate::clock::now() + std::time::Duration::from_mins(30),
+    )
+    .await
+    .unwrap();
+    cal::sync_personas(
+        &state,
+        CTX,
+        crate::clock::now() + std::time::Duration::from_mins(45),
+    )
+    .await
+    .unwrap();
     assert!(
         cal::persona_reads(&state.calendar_ks, CTX)
             .await
@@ -1370,7 +1372,7 @@ async fn vti_cal_015_a_persona_is_read_as_itself_alone() {
     sync_on(&state, false).await;
     let before = test_seam::signed_as(&community).len();
     assert!(
-        cal::sync_personas(&state, CTX, Utc::now())
+        cal::sync_personas(&state, CTX, crate::clock::now())
             .await
             .unwrap()
             .is_empty()

@@ -5,6 +5,7 @@
 //! the non-privileged caller 403, and the already-a-member 409.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use affinidi_status_list::StatusPurpose;
 
@@ -117,6 +118,7 @@ async fn build() -> Fixture {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )
@@ -464,7 +466,7 @@ impl Invitee {
                              "kid": format!("{}#{}", self.did,
                                             self.did.strip_prefix("did:key:").unwrap()) });
         let payload = json!({ "iss": self.did, "aud": VTC_DID,
-                              "iat": chrono::Utc::now().timestamp(), "nonce": code });
+                              "iat": vtc_service::clock::unix_secs(SystemTime::now()), "nonce": code });
         let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
         let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
         let sig = self.key.sign(format!("{h}.{p}").as_bytes());

@@ -290,6 +290,45 @@ pub async fn run_open(
             println!();
             println!("Install via the provision-integration flow on the integration host.");
         }
+        SealedPayloadV1::TemplateBootstrapKeyRoles(p) => {
+            // Checked before anything is listed: a bundle carrying an
+            // attestation or update key (VTI-VTA-033) is refused, never
+            // described as one that does not, and nothing of it is written.
+            p.integration
+                .check_deliverable()
+                .map_err(|refusal| format!("refusing this bundle: {refusal}"))?;
+            println!("Payload: TemplateBootstrapKeyRoles");
+            println!("  Template:     {}", p.config.template_name);
+            println!("  Kind:         {}", p.config.template_kind);
+            println!(
+                "  Integration:  {} (key assurance level {})",
+                p.integration.did, p.integration.assurance_level
+            );
+            println!("  Outputs:      {}", p.config.outputs.len());
+            // Name every key by role: the bundle carries only operational and
+            // messaging keys; the attestation and update keys stay in the VTA
+            // (VTI-VTA-033), and an operator should see that before installing.
+            for key in &p.integration.keys {
+                println!("    {} ({:?}) {}", key.role, key.key_type, key.key_id);
+            }
+            println!("    attestation and update keys: held by the VTA, not in this bundle");
+            for (did, material) in &p.secrets {
+                println!("  {did}");
+                println!(
+                    "    {} (signing, {:?})",
+                    material.signing_key.slot, material.signing_key.key_type
+                );
+                println!(
+                    "    {} (key agreement, {:?})",
+                    material.ka_key.slot, material.ka_key.key_type
+                );
+            }
+            if let Some(ref u) = p.config.vta_url {
+                println!("  VTA URL:      {u}");
+            }
+            println!();
+            println!("Install via the provision-integration flow on the integration host.");
+        }
         SealedPayloadV1::TemplateBootstrapV2(p) => {
             println!("Payload: TemplateBootstrapV2");
             println!("  Template:     {}", p.config.template_name);
@@ -686,19 +725,44 @@ fn config_report_request(
     Ok(serde_json::to_string(&doc)?)
 }
 
-/// The report from the VTA's `#response` document. The wire type denies
-/// unknown fields, so a refusal or any other shape fails here.
+/// The report from the VTA's `#response` document, read as the generated
+/// `vta/attestation/config-report/0.1` response (so a refusal or any other
+/// shape fails here) and handed to the SDK's verifier form. The task carries
+/// `generatedAt` as an RFC 3339 `date-time`, where the verifier form (the
+/// REST-era report) holds Unix seconds; both treat it as informational.
 fn parse_config_report(
     bytes: &[u8],
 ) -> Result<vta_sdk::attestation_report::ConfigAttestationReport, Box<dyn std::error::Error>> {
+    use vta_sdk::specs::vta::attestation::config_report::v0_1 as spec;
+
     let mut doc: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("config attestation: not a Trust Task document: {e}"))?;
     let payload = doc
         .get_mut("payload")
         .map(serde_json::Value::take)
         .ok_or("config attestation: the response has no payload")?;
-    serde_json::from_value(payload)
-        .map_err(|e| format!("config attestation: the payload is not a config report: {e}").into())
+    let response: spec::Response = serde_json::from_value(payload)
+        .map_err(|e| format!("config attestation: the payload is not a config report: {e}"))?;
+    let wire = serde_json::to_value(&response)?;
+    let field = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+        wire.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("config attestation: the report has no `{name}`").into())
+    };
+    let generated_at = affinidi_time::parse_rfc3339(&field("generatedAt")?)
+        .map(affinidi_time::unix_seconds)
+        .map_err(|e| format!("config attestation: `generatedAt` is not a date-time: {e}"))?;
+    Ok(vta_sdk::attestation_report::ConfigAttestationReport {
+        config_digest_sha384: field("configDigestSha384")?,
+        config_view: field("configView")?,
+        nonce: field("nonce")?,
+        tee_type: field("teeType")?,
+        evidence: field("evidence")?,
+        // Informational only (freshness is the signed nonce); a pre-1970
+        // stamp is no reason to refuse a report that verifies.
+        generated_at: u64::try_from(generated_at).unwrap_or(0),
+    })
 }
 
 /// VTI-B034: before anything is claimed, check that the enclave sealed its
@@ -798,13 +862,14 @@ async fn fetch_claim_vta_did(
 ///    config attestation pins the tenant's KMS key ([`verify_attested_key_arn`],
 ///    VTI-B034) before anything is sent.
 /// 2. Sign a claim on the VTA's DID with it and POST it to
-///    `/bootstrap/request`. The VTA enrols the claim DID itself as an
-///    expiring, hand-off-marked bootstrap admin — it mints no key for us
-///    (VTI-CLT-002) — and answers with an attested acknowledgement, which is
-///    checked against the claim and the pinned enclave image.
+///    `/bootstrap/request`. The VTA enrols the claim DID itself as a bootstrap
+///    admin with a claim deadline (`claimBy`, VTI-CLT-014, VTI-ACL-059) — it
+///    mints no key for us (VTI-CLT-002) — and answers with an attested
+///    acknowledgement, which is checked against the claim and the pinned
+///    enclave image.
 /// 3. Mint the long-term did:key here, persist it, and — authenticated as the
-///    claim DID — exercise the hand-off onto it (VTI-CLT-017; see
-///    [`hand_over_claim`]).
+///    claim DID — rotate the entry onto it with `acl/swap-key` (VTI-CLT-025;
+///    see [`hand_over_claim`]).
 /// 4. Destroy the claim key (VTI-CLT-034).
 ///
 /// A 403 at step 2 is the substitution signal (VTI-CLT-016). A 410 means the
@@ -1065,7 +1130,7 @@ fn handover_keyring_key(claim_did: &str) -> String {
 /// the claim is the one; a session left under the slug by an older pnm is
 /// considered only when it is for this VTA and is not the claim key itself,
 /// and — like every reuse — is accepted only once the VTA shows the entry it
-/// holds was written by this claim's hand-off ([`check_handed_over`]).
+/// holds is this claim's rotated bootstrap entry ([`check_handed_over`]).
 fn reusable_successor(
     resume: Resume,
     bound: Option<vta_sdk::session::SessionInfo>,
@@ -1082,11 +1147,19 @@ fn reusable_successor(
     bound.filter(for_this).or_else(|| legacy.filter(for_this))
 }
 
+/// The writer the VTA records on the Mode B bootstrap entry, which a rotation
+/// keeps (VTI-CLT-029). The carve-out is single-use, so a VTA holds at most
+/// one entry ever written by it.
+const MODE_B_WRITER: &str = "tee:mode-b";
+
 /// The evidence a hand-over completed: the VTA's entry for the long-term DID
-/// exists, is an administrator's, and was written by this claim's hand-off.
-/// Authenticating as the long-term DID alone proves only that *some* entry
-/// exists for it — one left by an earlier enrolment would pass, and the claim
-/// key would be destroyed with the bootstrap entry never handed over.
+/// exists, is an administrator's, is the claim's bootstrap entry — written by
+/// the Mode B enrolment and kept by the rotation, or by this claim's hand-off
+/// rollover on a VTA from before it was withdrawn — and has been rotated
+/// (`claimBy` cleared, VTI-CLT-029). Authenticating as the long-term DID alone
+/// proves only that *some* entry exists for it — one left by an earlier
+/// enrolment would pass, and the claim key would be destroyed with the
+/// bootstrap entry never rotated.
 fn check_handed_over(
     entry: &vta_sdk::client::AclEntryResponse,
     claim_did: &str,
@@ -1098,10 +1171,10 @@ fn check_handed_over(
             entry.did
         ));
     }
-    if entry.created_by != claim_did {
+    if entry.created_by != MODE_B_WRITER && entry.created_by != claim_did {
         return Err(format!(
-            "the VTA's entry for {admin_did} was written by {}, not by this claim's hand-off \
-             ({claim_did}): it is not the entry this command hands over",
+            "the VTA's entry for {admin_did} was written by {}, not by this claim's enrolment \
+             ({MODE_B_WRITER}): it is not the entry this command hands over",
             if entry.created_by.is_empty() {
                 "an unnamed writer"
             } else {
@@ -1115,7 +1188,13 @@ fn check_handed_over(
             entry.role
         ));
     }
-    Ok(())
+    match entry.claim_by() {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(format!(
+            "the VTA's entry for {admin_did} still carries a claim deadline: it was not rotated"
+        )),
+        Err(e) => Err(format!("the VTA's entry for {admin_did}: {e}")),
+    }
 }
 
 /// Hand the claim DID's bootstrap entry over to a long-term did:key minted
@@ -1129,16 +1208,15 @@ fn check_handed_over(
 ///    DID a lost-response commit already enrolled. Persisting first closes the
 ///    window VTI-CLT-033 is about: at the commit the replacement key is
 ///    already durable.
-/// 2. **Commit**: authenticated as the claim DID, `acl/grant` with the
-///    hand-off rollover (VTI-ACL-054 – VTI-ACL-057). Not `acl/swap-key`: a
-///    rotation preserves expiry exactly (VTI-CLT-029), so rotating off the
-///    expiring bootstrap entry would leave the VTA's only administrator
-///    expiring with it. The rollover writes the successor bounded by the
-///    first-boot authority instead — a permanent unrestricted admin.
+/// 2. **Commit**: authenticated as the claim DID, `acl/swap-key` onto the
+///    long-term DID, with a link proof signed by its key (VTI-CLT-025 –
+///    VTI-CLT-028). The bootstrap entry carries `claimBy` and no expiry; the
+///    rotation clears `claimBy` and keeps everything else (VTI-CLT-029), so
+///    the long-term admin is a permanent unrestricted one.
 /// 3. **Confirm** by authenticating as the long-term DID and reading its
-///    entry back: it must be an admin entry written by the claim DID
-///    ([`check_handed_over`]). This, not the grant's answer, is the evidence:
-///    a retried grant after a lost response is refused (the claim DID no
+///    entry back: it must be the claim's admin entry, rotated
+///    ([`check_handed_over`]). This, not the swap's answer, is the evidence:
+///    a retried swap after a lost response is refused (the claim DID no
 ///    longer has an entry) although the commit happened.
 /// 4. **Install** the long-term key as this slug's session, and **destroy**
 ///    the claim key (VTI-CLT-034).
@@ -1188,26 +1266,20 @@ async fn hand_over_claim(
                 private_key_multibase: claim.private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             token.access_token,
         )
         .await;
         client
-            .roll_over_handoff(
-                &admin_did,
-                "admin",
-                Vec::new(),
-                Some("TEE first-boot admin".to_string()),
-                // A first-boot admin entry predates any narrowing: `any`.
-                vta_sdk::acl::PurposeScope::Any,
-            )
+            .claim_bootstrap_entry(&claim.did, &admin_did, &admin_key, vta_did)
             .await?;
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
 
     // 3. Confirm as the long-term DID, whatever the commit reported, and read
-    //    back the entry the hand-off wrote.
+    //    back the entry the rotation moved.
     let confirmed = async {
         let client = auth::authenticated_client(base_url, &staging_key).await?;
         let entry = client.get_acl(&admin_did).await?;
@@ -1224,7 +1296,7 @@ async fn hand_over_claim(
             "the VTA enrolled the claim DID, but handing its entry over to the long-term \
              DID {admin_did} did not complete: {cause}\n\n\
              The claim key is kept. Re-run the same `pnm bootstrap connect` command before \
-             the bootstrap entry expires to resume the hand-over."
+             the bootstrap entry's claim deadline to resume the hand-over."
         )
         .into());
     }
@@ -1239,8 +1311,10 @@ async fn hand_over_claim(
 
 /// Epoch seconds as RFC 3339, for messages.
 fn format_epoch(epoch: u64) -> String {
-    chrono::DateTime::from_timestamp(epoch as i64, 0)
-        .map(|t| t.to_rfc3339())
+    i64::try_from(epoch)
+        .ok()
+        .and_then(affinidi_time::from_unix_seconds)
+        .and_then(|t| vta_sdk::tt_time::rfc3339_offset(t).ok())
         .unwrap_or_else(|| epoch.to_string())
 }
 
@@ -1455,8 +1529,17 @@ fn default_slug(vta_did: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_var;
+    use super::{format_epoch, parse_var};
     use serde_json::Value;
+
+    /// chrono's `DateTime::from_timestamp(..).to_rfc3339()`: `+00:00`; past
+    /// what it could write, the number.
+    #[test]
+    fn format_epoch_writes_chronos_form() {
+        assert_eq!(format_epoch(1_797_138_000), "2026-12-13T05:00:00+00:00");
+        assert_eq!(format_epoch(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(format_epoch(u64::MAX), u64::MAX.to_string());
+    }
 
     const CLAIM_DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
     const VTA_DID: &str =
@@ -1664,16 +1747,38 @@ mod tests {
         .expect("an AclEntry")
     }
 
-    /// The hand-over is complete only when the long-term DID's entry is an
-    /// admin entry the claim's hand-off wrote. An entry some earlier
-    /// enrolment left for the same key authenticates just as well, and would
-    /// otherwise be reported as success with the claim key destroyed.
+    /// The hand-over is complete only when the long-term DID's entry is the
+    /// claim's bootstrap entry, rotated. An entry some earlier enrolment left
+    /// for the same key authenticates just as well, and would otherwise be
+    /// reported as success with the claim key destroyed; so would the
+    /// bootstrap entry itself, unrotated (VTI-CLT-031).
     #[test]
     fn a_hand_over_is_confirmed_only_by_the_entry_this_claim_wrote() {
-        use super::check_handed_over;
+        use super::{MODE_B_WRITER, check_handed_over};
+        assert!(
+            check_handed_over(
+                &entry(ADMIN_DID, "admin", MODE_B_WRITER),
+                CLAIM_DID,
+                ADMIN_DID
+            )
+            .is_ok()
+        );
+        // A VTA from before the hand-off was withdrawn recorded the claim DID.
         assert!(
             check_handed_over(&entry(ADMIN_DID, "admin", CLAIM_DID), CLAIM_DID, ADMIN_DID).is_ok()
         );
+        let unrotated: vta_sdk::client::AclEntryResponse =
+            serde_json::from_value(serde_json::json!({
+                "subject": ADMIN_DID,
+                "role": "admin",
+                "scopes": [],
+                "createdAt": "2026-12-12T00:00:00Z",
+                "createdBy": MODE_B_WRITER,
+                "ext": { "org.openvtc.claim-by": "2027-01-15T08:00:00Z" },
+            }))
+            .expect("an AclEntry");
+        let pending = check_handed_over(&unrotated, CLAIM_DID, ADMIN_DID).unwrap_err();
+        assert!(pending.contains("not rotated"), "{pending}");
         let foreign = check_handed_over(
             &entry(ADMIN_DID, "admin", "did:key:z6MkSomeOtherAdmin"),
             CLAIM_DID,
@@ -1901,17 +2006,25 @@ mod tests {
 
     #[test]
     fn config_report_parsing_fails_closed() {
+        // What the VTA sends (vta-service `handle_config_report`): the
+        // schema's patterns, and `generatedAt` as an RFC 3339 date-time.
         let report = serde_json::json!({
-            "configDigestSha384": "AAAA",
+            "configDigestSha384": "A".repeat(64),
             "configView": "e30=",
-            "nonce": "00",
+            "nonce": "0".repeat(64),
             "teeType": "nitro",
             "evidence": "AAAA",
-            "generatedAt": 0
+            "generatedAt": "2026-12-16T17:01:52Z"
         });
         let ok = serde_json::json!({ "type": "x#response", "payload": report });
-        super::parse_config_report(ok.to_string().as_bytes()).unwrap();
+        let parsed = super::parse_config_report(ok.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.generated_at, 1_797_440_512);
+        assert_eq!(parsed.tee_type, "nitro");
+        assert_eq!(parsed.config_view, "e30=");
+        let mut unix_seconds = report.clone();
+        unix_seconds["generatedAt"] = serde_json::json!(0);
         for bad in [
+            serde_json::json!({ "type": "x#response", "payload": unix_seconds }),
             serde_json::json!({ "type": "x#error", "payload": { "code": "notAttested" } }),
             serde_json::json!({ "type": "x#response" }),
             serde_json::json!({ "type": "x#response", "payload": { "extra": 1 } }),
@@ -1947,12 +2060,12 @@ mod tests {
                 let body = serde_json::json!({
                     "type": "https://trusttasks.org/spec/vta/attestation/config-report/0.1#response",
                     "payload": {
-                        "configDigestSha384": "AAAA",
+                        "configDigestSha384": "A".repeat(64),
                         "configView": "e30=",
-                        "nonce": "00",
+                        "nonce": "0".repeat(64),
                         "teeType": "nitro",
                         "evidence": "AAAA",
-                        "generatedAt": 0
+                        "generatedAt": "2026-12-16T17:01:52Z"
                     }
                 })
                 .to_string();

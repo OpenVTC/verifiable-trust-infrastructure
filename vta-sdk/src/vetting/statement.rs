@@ -112,8 +112,8 @@ pub async fn sign_statement(draft: StatementDraft, signer: &Secret) -> Result<Va
         draft.subject,
         value,
         &draft.session,
-        super::dtg_instant(draft.valid_from),
-        Some(super::dtg_instant(draft.valid_until)),
+        draft.valid_from,
+        Some(draft.valid_until),
     )
     .map_err(|e| malformed(e.to_string()))?
     .with_id(draft.id);
@@ -313,9 +313,8 @@ pub async fn verify_statement(
         .to_string();
     let valid_until = credential
         .valid_until()
-        .map(std::time::SystemTime::from)
         .ok_or_else(|| malformed("no validUntil — statements are bounded evidence".into()))?;
-    let valid_from = std::time::SystemTime::from(credential.valid_from());
+    let valid_from = credential.valid_from();
     // A `now` past what the platform holds is outside the window.
     if now
         .checked_add(CLOCK_SKEW)
@@ -570,8 +569,8 @@ pub(crate) mod tests {
             IssuerScope::Directed,
             did(&applicant),
             serde_json::to_value(vetted_value("zC", "zD")).unwrap(),
-            now.into(),
-            Some((now + std::time::Duration::from_secs(86_400 * 30)).into()),
+            now,
+            Some(now + std::time::Duration::from_secs(86_400 * 30)),
         )
         .unwrap()
         .with_id("urn:uuid:not-a-vetting".to_string());
@@ -608,8 +607,8 @@ pub(crate) mod tests {
             subject.into(),
             serde_json::to_value(&value).unwrap(),
             &request,
-            now.into(),
-            Some((now + std::time::Duration::from_secs(86_400 * 365)).into()),
+            now,
+            Some(now + std::time::Duration::from_secs(86_400 * 365)),
         )
         .unwrap()
         .with_id("urn:uuid:desk-check-1".to_string());
@@ -713,8 +712,8 @@ pub(crate) mod tests {
             did(&applicant),
             serde_json::to_value(&value).unwrap(),
             &session,
-            now.into(),
-            Some((now + std::time::Duration::from_secs(86_400 * 30)).into()),
+            now,
+            Some(now + std::time::Duration::from_secs(86_400 * 30)),
         )
         .unwrap()
         .with_id("urn:uuid:no-card".to_string());

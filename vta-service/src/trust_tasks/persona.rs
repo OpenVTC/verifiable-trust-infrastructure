@@ -406,11 +406,8 @@ impl vta_persona::CredentialSource for VaultCredentials {
             // leave the credential usable is read as withdrawn.
             _ => return Ok(Derived::Stale(StaleReason::Revoked)),
         }
-        let now = chrono::Utc::now();
-        let parse = |t: &Option<String>| {
-            t.as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        };
+        let now = crate::clock::now();
+        let parse = |t: &Option<String>| t.as_deref().and_then(crate::clock::parse);
         if parse(&cred.valid_until).is_some_and(|u| u <= now) {
             return Ok(Derived::Stale(StaleReason::Expired));
         }
@@ -821,7 +818,7 @@ pub(super) async fn handle_attribute_put(
         "attributeId": attribute_id,
         "version": written.version,
         "wasCreated": written.created,
-        "updatedAt": chrono::Utc::now().to_rfc3339(),
+        "updatedAt": vta_sdk::tt_time::now_rfc3339_offset(),
         "correlation": {
             "severity": if shared > 0 { "high" } else { "none" },
             "sharedWithProfileCount": shared,
@@ -1311,7 +1308,7 @@ pub(super) async fn handle_profile_put(
             "profileId": profile_id,
             "version": written.version,
             "wasCreated": written.created,
-            "updatedAt": chrono::Utc::now().to_rfc3339(),
+            "updatedAt": vta_sdk::tt_time::now_rfc3339_offset(),
         }),
     )
 }
@@ -1404,7 +1401,7 @@ pub(super) async fn handle_profile_compose(
         until: req
             .until
             .as_ref()
-            .map(|u| chrono::DateTime::<chrono::Utc>::from(u.system_time()).to_rfc3339()),
+            .map(|u| crate::clock::rfc3339_offset(u.system_time())),
     };
 
     let s = store(state);
@@ -1796,7 +1793,7 @@ pub(super) async fn handle_profile_timeline(
     let since = req
         .since
         .as_ref()
-        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()).to_rfc3339());
+        .map(|t| crate::clock::rfc3339_offset(t.system_time()));
     let limit = usize::try_from(req.limit.get()).unwrap_or(100).min(500);
     let page = match store(state)
         .face_timeline(
@@ -2070,7 +2067,7 @@ pub(super) async fn handle_binding_set(
     let until = req
         .until
         .as_ref()
-        .map(|u| chrono::DateTime::<chrono::Utc>::from(u.system_time()).to_rfc3339());
+        .map(|u| crate::clock::rfc3339_offset(u.system_time()));
     let s = store(state);
     // Named, or the persona the holder already uses here (§9.7). Never minted:
     // a DID has a lifecycle of its own, and a write that could half-create one
@@ -2162,7 +2159,7 @@ pub(super) async fn handle_binding_set(
             "severity": if bound.also_bound_persona_count > 0 { "high" } else { "none" },
             "alsoBoundPersonaCount": bound.also_bound_persona_count,
         },
-        "boundAt": chrono::Utc::now().to_rfc3339(),
+        "boundAt": vta_sdk::tt_time::now_rfc3339_offset(),
     });
     // Absent, not null — see `put_opt`.
     put_opt(&mut body, "until", until);
@@ -2186,7 +2183,7 @@ async fn refuse_binding(
 ) -> Option<TrustTaskOutcome> {
     let slug = slug_from_doc(doc);
     if let Some(u) = until {
-        let future = chrono::DateTime::parse_from_rfc3339(u).is_ok_and(|t| t > chrono::Utc::now());
+        let future = crate::clock::parse(u).is_some_and(|t| t > crate::clock::now());
         if profile_id.is_none() || !future {
             return Some(reject_with_code(
                 doc,
@@ -2432,7 +2429,7 @@ pub(super) async fn handle_disclosure_history(
     let since = req
         .since
         .as_ref()
-        .map(|s| chrono::DateTime::<chrono::Utc>::from(s.system_time()).to_rfc3339());
+        .map(|s| crate::clock::rfc3339_offset(s.system_time()));
 
     let records = match store(state)
         .disclosure_history(&vta_persona::HistoryQuery {
@@ -3130,7 +3127,7 @@ pub(super) async fn handle_local_binding_set(
     let until = req
         .until
         .as_ref()
-        .map(|u| chrono::DateTime::<chrono::Utc>::from(u.system_time()).to_rfc3339());
+        .map(|u| crate::clock::rfc3339_offset(u.system_time()));
     let s = store(state);
     if let Some(refused) = refuse_binding(
         &doc,
@@ -3481,7 +3478,7 @@ pub(super) async fn handle_world_put(
             "worldId": world_id,
             "version": written.version,
             "wasCreated": written.created,
-            "updatedAt": chrono::Utc::now().to_rfc3339(),
+            "updatedAt": vta_sdk::tt_time::now_rfc3339_offset(),
         }),
     )
 }
@@ -3933,7 +3930,7 @@ pub(super) async fn handle_contact_list(
     let since = p
         .get("changedSince")
         .and_then(Value::as_str)
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+        .and_then(crate::clock::parse);
     let starred = p.get("starred").and_then(Value::as_bool);
     let list_id = p.get("listId").and_then(Value::as_str);
     let vtc = p.get("directoryVtcDid").and_then(Value::as_str);
@@ -3989,7 +3986,7 @@ pub(super) async fn handle_contact_list(
             since.is_none_or(|t| {
                 c.received_at
                     .as_deref()
-                    .and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok())
+                    .and_then(crate::clock::parse)
                     .is_none_or(|r| r > t)
             }) && starred.is_none_or(|st| a.starred == st)
                 && list_id.is_none_or(|l| a.lists.iter().any(|x| x == l))
@@ -4008,7 +4005,7 @@ pub(super) async fn handle_contact_list(
                 "knownByPersona": c.known_by_persona,
                 "rev": c.rev,
                 "claimCount": c.document.claims.len(),
-                "receivedAt": c.received_at.clone().unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                "receivedAt": c.received_at.clone().unwrap_or_else(vta_sdk::tt_time::now_rfc3339_secs),
                 "hasUnreviewedChange": c.has_unreviewed_change,
             });
             if !c.subject_did.is_empty() {

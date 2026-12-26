@@ -226,13 +226,11 @@ mod stored_time_forms {
             "2026-06-01T12:00:00.123456Z",
             "2026-06-01T12:00:00.123456789Z",
         ] {
-            let chrono_at: chrono::DateTime<chrono::Utc> = at.parse().unwrap();
-            let stored = format!(
-                r#"{{"at":{},"from":"listed","to":"acknowledged","reason":null}}"#,
-                serde_json::to_string(&chrono_at).unwrap()
-            );
+            // chrono's serde wrote a `DateTime<Utc>` as exactly this text.
+            let stored =
+                format!(r#"{{"at":"{at}","from":"listed","to":"acknowledged","reason":null}}"#);
             let change: StateChange = serde_json::from_str(&stored).unwrap();
-            assert_eq!(change.at, SystemTime::from(chrono_at));
+            assert_eq!(change.at, affinidi_time::parse_rfc3339(at).unwrap());
             assert_eq!(serde_json::to_string(&change).unwrap(), stored);
         }
     }

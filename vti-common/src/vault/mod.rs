@@ -225,7 +225,8 @@ impl VaultEntry {
     /// if `now >= grace_until` (the sweeper has purged it or is about to).
     /// The `now >= grace_until` comparison is lexical over RFC 3339 strings —
     /// consistent with the rest of this module's timestamp handling (both
-    /// stamps are produced by `chrono::Utc::now().to_rfc3339()`).
+    /// stamps are written in the form chrono's `to_rfc3339()` wrote: UTC,
+    /// `+00:00`, `vta_sdk::tt_time::rfc3339_offset`).
     pub fn restore(&mut self, now: &str, actor: Option<&str>) -> Result<(), LifecycleError> {
         if self.status != VaultStatus::Deleted {
             return Err(LifecycleError::NotDeleted);

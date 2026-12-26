@@ -279,7 +279,7 @@ async fn vti_b084_migration_attributes_legacy_keys_to_their_creator_else_the_vta
     let (state, _dir) = build_signing_test_app_state().await;
     // `build_signing_test_app_state` has booted no migration; the VTA's own
     // provisioning keys are DID-bound or already the VTA's.
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     for id in ["legacy-alice", "legacy-unknown"] {
         let record = KeyRecord {
             owner: None,
@@ -295,8 +295,8 @@ async fn vti_b084_migration_attributes_legacy_keys_to_their_creator_else_the_vta
             exportable: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         state
             .keys_ks

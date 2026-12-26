@@ -77,6 +77,7 @@ pub(super) async fn plan_task(
     if type_uri == vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0
         || type_uri == vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1
         || type_uri == vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4
+        || type_uri == vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5
     {
         return plan_webvh_update(state, auth, payload).await.map(Some);
     }

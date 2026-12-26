@@ -2,6 +2,16 @@
 //! commands that fix it — filled in with this VTC's own DID and contexts, so an
 //! administrator can paste them (`docs/03-vtc/community-rooms.md`, *Troubleshooting*).
 //!
+//! # One entry: the room powers and the community's seal
+//!
+//! The entry is an `initiator` one, the role carrying the room powers, and it also holds
+//! the community's seal: a `sign-attestation` grant qualified by the VTC's own DID
+//! (`--attestation-grant`, Appendix C.2, VTI-ACL-111), through which a community at key
+//! assurance level 2 has its credentials and status lists signed (`vta/dids/attest`).
+//! `initiator` admits the grant as `application` does, and a change of role between the
+//! two keeps it. The grant lasts while the administrator entry that wrote it holds
+//! `sign-attestation` for the community's identity (VTI-ACL-112).
+//!
 //! # Why the entry must cover the context holding the VTC's DID
 //!
 //! The VTA acts on a community room **as the community**: it founds the room's group with
@@ -287,13 +297,13 @@ pub fn fixes(f: &Facts) -> Vec<Fix> {
         " `--contexts` replaces the entry's list: keep any other context it needs (`pnm acl \
          get {did}` shows them)."
     );
-    let create = Command {
-        purpose: "give the VTC's DID an entry that may mint, issue and keep credentials".into(),
-        command: format!(
-            "pnm acl create --did {did} --role initiator --contexts {contexts} \
-             --capabilities {caps} --label \"community (rooms)\""
-        ),
-    };
+    let create = create_from(
+        &did,
+        &contexts,
+        &caps,
+        "give the VTC's DID an entry that may mint, issue and keep credentials, and sign as \
+         the community",
+    );
     let scope = Command {
         purpose: format!(
             "scope the entry to the context holding the VTC's DID ({did_ctx}), which covers \
@@ -315,8 +325,25 @@ pub fn fixes(f: &Facts) -> Vec<Fix> {
         purpose: "let it hold what the community's rooms use".into(),
         command: format!("pnm acl update {did} --capabilities {caps}"),
     };
+    let seal = Command {
+        purpose: "let it sign the community's credentials and status lists as the community \
+                  (its seal, needed at key assurance level 2; kept across a change between \
+                  initiator and application)"
+            .into(),
+        command: format!("pnm acl update {did} --attestation-grant {did}"),
+    };
+    // Stating a grant the entry already holds keeps it unchanged (VTI-ACL-112),
+    // so one that is no longer honoured is removed first, then stated anew.
+    let unseal = Command {
+        purpose: "if `pnm acl get` lists the grant but marks it NOT HONOURED, or the VTA refuses \
+                  it as not honoured, remove it first; then run the next command"
+            .into(),
+        command: format!("pnm acl update {did} --remove-attestation-grant {did}"),
+    };
     let caps_note = " `--capabilities` sets exactly this list: add any other capability the VTC \
-         uses at its VTA (such as `sign-jws` for an OpenID4VP verifier).";
+         uses at its VTA (such as `sign-jws` for an OpenID4VP verifier); it keeps the entry's \
+         `--attestation-grant`, which only an administrator who holds sign-attestation for the \
+         VTC's DID can write.";
 
     vec![
         Fix {
@@ -334,7 +361,8 @@ pub fn fixes(f: &Facts) -> Vec<Fix> {
             ],
             summary: "The VTC's DID needs an entry at its VTA that may mint DIDs, issue \
                       credentials and keep them, covering the context holding the VTC's DID \
-                      and the rooms context."
+                      and the rooms context, and holding the community's seal (a \
+                      sign-attestation grant for its own DID)."
                 .into(),
             commands: vec![create],
             note: format!(
@@ -368,7 +396,13 @@ pub fn fixes(f: &Facts) -> Vec<Fix> {
                 "The VTC's entry at its VTA lacks a capability the community's rooms use \
                  ({caps}); the role that carries them is initiator."
             ),
-            commands: vec![get.clone(), role.clone(), caps_cmd.clone()],
+            commands: vec![
+                get.clone(),
+                role.clone(),
+                caps_cmd.clone(),
+                unseal.clone(),
+                seal.clone(),
+            ],
             note: format!("{who}{caps_note}"),
             check: check.clone(),
         },
@@ -384,10 +418,12 @@ pub fn fixes(f: &Facts) -> Vec<Fix> {
                 .into(),
             commands: vec![
                 get,
-                create_from(&did, &contexts, &caps),
+                create_from(&did, &contexts, &caps, "if it has no entry"),
                 scope,
                 role,
                 caps_cmd,
+                unseal,
+                seal,
             ],
             note: format!("{who}{keep_others}{caps_note}{unknown_ctx}"),
             check,
@@ -395,12 +431,35 @@ pub fn fixes(f: &Facts) -> Vec<Fix> {
     ]
 }
 
-fn create_from(did: &str, contexts: &str, caps: &str) -> Command {
+/// The label of the community's entry at its VTA, as every command here and `vtc setup`
+/// write it.
+pub const COMMUNITY_ENTRY_LABEL: &str = "community (rooms)";
+
+/// The `pnm` command that writes the entry `vtc setup` writes for a new community at key
+/// assurance level 2 ([`community_entry_request`]), printed when setup's own admin DID
+/// cannot write it: `initiator` in `context` (the one holding the VTC's DID), the
+/// capabilities the community's rooms use, and its seal (VTI-ACL-111).
+pub fn community_entry_command(did: &str, context: &str) -> String {
+    create_from(did, context, &ROOM_CAPABILITIES.join(","), "").command
+}
+
+/// The entry [`community_entry_command`] writes, as an `acl/grant/0.3` request.
+pub fn community_entry_request(did: &str, context: &str) -> vta_sdk::client::CreateAclRequest {
+    vta_sdk::client::CreateAclRequest::new(did, "initiator")
+        .contexts(vec![context.to_string()])
+        .capabilities(ROOM_CAPABILITIES.iter().map(|c| c.to_string()).collect())
+        .attestation_grants(vec![did.to_string()])
+        .label(COMMUNITY_ENTRY_LABEL)
+}
+
+/// The entry to create: `initiator` with the room capabilities and the community's seal,
+/// a `sign-attestation` grant qualified by its own DID (VTI-ACL-111).
+fn create_from(did: &str, contexts: &str, caps: &str, purpose: &str) -> Command {
     Command {
-        purpose: "if it has no entry".into(),
+        purpose: purpose.into(),
         command: format!(
             "pnm acl create --did {did} --role initiator --contexts {contexts} \
-             --capabilities {caps} --label \"community (rooms)\""
+             --capabilities {caps} --attestation-grant {did} --label \"{COMMUNITY_ENTRY_LABEL}\""
         ),
     }
 }
@@ -521,7 +580,8 @@ mod tests {
             command_of(&fix, "pnm acl create"),
             format!(
                 "pnm acl create --did {VTC} --role initiator --contexts vtc --capabilities \
-                 key-mint,credential-write,vault-write,room-open --label \"community (rooms)\""
+                 key-mint,credential-write,vault-write,room-open --attestation-grant {VTC} \
+                 --label \"community (rooms)\""
             )
         );
         // `noKeyHolder` gets the same entry to add.
@@ -567,6 +627,11 @@ mod tests {
             format!(
                 "pnm acl update {VTC} --capabilities key-mint,credential-write,vault-write,room-open"
             )
+        );
+        // VTI-ACL-111: the community's seal rides the same initiator entry.
+        assert_eq!(
+            command_of(&fix, &format!("pnm acl update {VTC} --attestation-grant")),
+            format!("pnm acl update {VTC} --attestation-grant {VTC}")
         );
     }
 

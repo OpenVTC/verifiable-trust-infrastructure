@@ -18,8 +18,8 @@
 //! `schedulingPoll` notification (VTI-EVT-274, [`crate::community_events::poll_notices`]).
 
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use vtc_audit::EventChangedData;
 use vti_specs::vtc::events::{
@@ -242,11 +242,11 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             json!({ "reason": reason }),
         );
     }
-    let closes_at = str_of(p, "closesAt").and_then(|t| t.parse::<DateTime<Utc>>().ok());
+    let closes_at = str_of(p, "closesAt").and_then(|t| affinidi_time::parse_rfc3339(t).ok());
     let Some(voters) = str_of(p, "voters").and_then(Voters::parse) else {
         return super::malformed(&doc, "`voters` does not read");
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let poll = Poll {
         poll_id: polls::new_poll_id(),
         calendar_id: cal.calendar_id.clone(),
@@ -296,7 +296,7 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     let answers = tri!(&doc, polls::answers_of(ks, &st.poll.poll_id).await);
     // Item 2: the counts to every reader; who answered what only as `voters` admits.
     let tallies = polls::tallies(&st.poll, &answers, st.sees_voters());
-    let mut out = json!({ "poll": st.poll.wire(Utc::now()), "tallies": tallies });
+    let mut out = json!({ "poll": st.poll.wire(SystemTime::now()), "tallies": tallies });
     // Items 3 – 4: the caller's own answers, whatever the setting, and who gave them — told to
     // the caller alone (VTI-EVT-275).
     if let Some(entry) = &who.entry_id
@@ -332,7 +332,7 @@ async fn handle_answer(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         );
     }
     // Item 2.
-    if !st.poll.takes_answers(Utc::now()) {
+    if !st.poll.takes_answers(SystemTime::now()) {
         return declared(
             &doc,
             POLL_ANSWER_ERR_POLL_CLOSED,
@@ -378,7 +378,7 @@ async fn handle_answer(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         poll_id: st.poll.poll_id.clone(),
         entry_id: entry,
         answers,
-        updated_at: Utc::now(),
+        updated_at: SystemTime::now(),
         answered_by: by,
     };
     tri!(&doc, polls::put_answers(ks, &held).await);
@@ -497,7 +497,7 @@ async fn handle_close(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         };
         poll.event_id = Some(made.ev.event_id);
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     poll.closed = true;
     poll.closed_at = Some(now);
     poll.chosen_slot_id = chosen.map(str::to_string);

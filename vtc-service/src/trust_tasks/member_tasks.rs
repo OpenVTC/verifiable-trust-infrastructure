@@ -57,10 +57,11 @@
 //! renewing or rotating someone's own membership is not an administrative act.
 
 use super::routing::{Routes, on};
-use chrono::Utc;
+use crate::clock;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::time::SystemTime;
 use trust_tasks_rs::validate::ValidatedPayload;
 use trust_tasks_rs::{RejectReason, StandardCode, TrustTask, TrustTaskCode};
 use uuid::Uuid;
@@ -292,7 +293,7 @@ async fn endorsement_actor(
 }
 
 fn now_unix() -> u64 {
-    Utc::now().timestamp().max(0) as u64
+    clock::unix_secs(SystemTime::now()).max(0) as u64
 }
 
 // ─── the reply ───────────────────────────────────────────────────────────
@@ -541,7 +542,7 @@ async fn handle_relationships_list(
                 "subjectDid": r.subject_did,
                 "vrcJsonld": r.vrc_jsonld,
                 "vrcDigestMultibase": r.vrc_digest_multibase,
-                "createdAt": r.created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "createdAt": crate::clock::secs(r.created_at),
             })
         })
         .collect();
@@ -576,7 +577,7 @@ async fn handle_relationships_publish(
     if let Err(reject) = parse_spec_payload::<rel_publish::Payload>(&doc) {
         return reject;
     }
-    match publish_inner(state, &doc, &signer, Utc::now()).await {
+    match publish_inner(state, &doc, &signer, SystemTime::now()).await {
         Ok((_status, res)) => respond_as::<rel_publish::Response>(&doc, res),
         Err(PublishError::App(e)) => task_error_to_reject(&doc, &e),
         // A limiter refusal is `unavailable` — retryable, which is the truth —
@@ -931,7 +932,7 @@ mod tests {
                 type_uri: ENDORSEMENT_TYPE.into(),
                 claim_schema: None,
                 description: None,
-                created_at: Utc::now(),
+                created_at: SystemTime::now(),
                 created_by_did: f.admin.did.clone(),
             },
         )
@@ -1135,10 +1136,9 @@ mod tests {
         ok(&out, "rotate-challenge");
         let challenge = payload_of(&out);
         let rotation_id = challenge["rotationId"].as_str().unwrap().to_string();
-        let expires_at =
-            chrono::DateTime::parse_from_rfc3339(challenge["expiresAt"].as_str().unwrap())
-                .unwrap()
-                .timestamp();
+        let expires_at = clock::unix_secs(
+            affinidi_time::parse_rfc3339(challenge["expiresAt"].as_str().unwrap()).unwrap(),
+        );
         let bytes = crate::members::ops::rotate::canonical_signing_bytes(
             Uuid::parse_str(&rotation_id).unwrap(),
             &old.did,
@@ -1206,7 +1206,7 @@ mod tests {
     async fn assert_personhood(vtc: &TestVtc, did: &str) {
         crate::members::storage::edit_member(&vtc.state.members_ks, did, |m| {
             m.personhood = true;
-            m.personhood_asserted_at = Some(Utc::now());
+            m.personhood_asserted_at = Some(SystemTime::now());
             true
         })
         .await
@@ -1296,7 +1296,7 @@ mod tests {
                 subject_did: subject.into(),
                 vrc_jsonld: json!({ "type": ["VerifiableCredential"] }),
                 vrc_digest_multibase: DIGEST.into(),
-                created_at: Utc::now(),
+                created_at: SystemTime::now(),
                 persona: None,
                 lifecycle: Default::default(),
             },

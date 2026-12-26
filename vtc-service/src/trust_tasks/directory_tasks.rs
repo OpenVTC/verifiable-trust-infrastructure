@@ -33,10 +33,11 @@
 //! read pictures as the member.
 
 use super::routing::{Routes, on};
+use crate::clock;
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use base64::Engine as _;
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::{Payload, RejectReason, TrustTask};
 use vtc_audit::{
@@ -513,7 +514,7 @@ async fn handle_fields_define(
     {
         return app_error_to_reject(&doc, &e);
     }
-    match fields::define(state.directory.ks(), &input, Utc::now()).await {
+    match fields::define(state.directory.ks(), &input, SystemTime::now()).await {
         Ok(field) => success_response(&doc, json!({ "field": field })),
         Err(e) => field_error(&doc, "define", e),
     }
@@ -534,10 +535,11 @@ async fn handle_fields_update(
     if let Err(reject) = parse_spec_payload::<fields_update::Payload>(&doc) {
         return reject;
     }
-    let change = match fields::plan_update(state.directory.ks(), &doc.payload, Utc::now()).await {
-        Ok(c) => c,
-        Err(e) => return field_error(&doc, "update", e),
-    };
+    let change =
+        match fields::plan_update(state.directory.ks(), &doc.payload, SystemTime::now()).await {
+            Ok(c) => c,
+            Err(e) => return field_error(&doc, "update", e),
+        };
     if change.changes_nothing() {
         return success_response(&doc, json!({ "field": change.before }));
     }
@@ -634,7 +636,7 @@ async fn handle_fields_retire(
         state.directory.ks(),
         &key,
         state.directory.settings().retention_days,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     {
@@ -680,7 +682,7 @@ async fn settle_after_card_write(state: &AppState, before: &Card, after: &Card) 
     let held_before = images::held_by(before.values.values());
     let held_after = images::held_by(after.values.values());
     if held_before.difference(&held_after).next().is_some()
-        && let Err(e) = images::collect(state.directory.ks(), Utc::now()).await
+        && let Err(e) = images::collect(state.directory.ks(), SystemTime::now()).await
     {
         tracing::warn!(error = %e, "could not erase pictures a card let go of");
     }
@@ -696,7 +698,7 @@ async fn check_pictures(
     values: &BTreeMap<String, Option<Value>>,
     owner: &Owner,
 ) -> Result<Option<CardError>, AppError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     for (key, value) in values {
         let Some(value) = value else { continue };
         let is_image = schema
@@ -870,11 +872,7 @@ async fn handle_card_update(
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     // The spine refuses a document without one (`issuedAtRequirement`).
-    let Some(issued_at) = doc
-        .issued_at
-        .as_ref()
-        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
-    else {
+    let Some(issued_at) = doc.issued_at.as_ref().map(|t| t.system_time()) else {
         return app_error_to_reject(
             &doc,
             &AppError::Validation("card/update needs issuedAt".into()),
@@ -907,7 +905,7 @@ async fn handle_card_update(
             writer,
             &doc.id,
             issued_at,
-            Utc::now(),
+            SystemTime::now(),
         ) {
             Ok(a) => a,
             Err(e) => return card_error(&doc, e),
@@ -1033,7 +1031,7 @@ async fn handle_card_present(
         return app_error_to_reject(&doc, &AppError::Internal("VTC DID not configured".into()));
     };
     let did = member.member.did.clone();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let presented = match present::verify(state, presentation, &doc.id, &community, &did, now).await
     {
         Ok(p) => p,
@@ -1057,7 +1055,7 @@ async fn handle_card_present(
             Ok(c) => c,
             Err(e) => return app_error_to_reject(&doc, &e),
         };
-        let applied = match cards::apply_presented(&card, &values, Utc::now()) {
+        let applied = match cards::apply_presented(&card, &values, SystemTime::now()) {
             Ok(a) => a,
             Err(e) => {
                 return app_error_to_reject(
@@ -1160,7 +1158,7 @@ async fn judge(
     let role = entry.role.to_string();
     let facts = WriteFacts {
         operation,
-        now: Utc::now(),
+        now: SystemTime::now(),
         actor_did,
         actor_role: Some(&role),
         actor_directory_admin: entry.can(Capability::DirectoryAdmin, None),
@@ -1220,7 +1218,7 @@ async fn handle_card_assert(
             Ok(s) => s,
             Err(e) => return app_error_to_reject(&doc, &e),
         };
-        let applied = match cards::apply_assertion(&card, &schema, &values, Utc::now()) {
+        let applied = match cards::apply_assertion(&card, &schema, &values, SystemTime::now()) {
             Ok(a) => a,
             Err(e) => return assert_error(&doc, e),
         };
@@ -1523,7 +1521,7 @@ async fn handle_images_upload(
             return app_error_to_reject(&doc, &e);
         }
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut answer = None;
     for owner in &owners {
         match images::store(dir.ks(), owner, &encoded, now).await {
@@ -1534,7 +1532,10 @@ async fn handle_images_upload(
     let Some((image, expires_at)) = answer else {
         return app_error_to_reject(&doc, &AppError::Internal("no owner".into()));
     };
-    success_response(&doc, json!({ "image": image, "expiresAt": expires_at }))
+    success_response(
+        &doc,
+        json!({ "image": image, "expiresAt": crate::clock::rfc3339(expires_at) }),
+    )
 }
 
 /// `images/get/0.1` (items 1 – 6). Every refusal is the same `notFound`.
@@ -1633,7 +1634,7 @@ async fn picture_for(
         return Ok(None);
     };
     let ctx = read::read_context(state).await?;
-    let pctx = ctx.projection_at(Utc::now());
+    let pctx = ctx.projection_at(SystemTime::now());
     let fields = if viewer.public {
         // Only a picture on the card the member published, still current.
         if external::served(state, entry_id).await?.is_none() {
@@ -1734,7 +1735,7 @@ async fn handle_card_publish(
     };
     let subject =
         project::Subject::from_records(card.clone(), Some(&member.entry), Some(&member.member));
-    let expected = match external::expected_for(&rctx.projection_at(Utc::now()), &subject) {
+    let expected = match external::expected_for(&rctx.projection_at(SystemTime::now()), &subject) {
         Ok(e) => e,
         Err(e) => return app_error_to_reject(&doc, &e),
     };
@@ -1770,7 +1771,7 @@ async fn handle_card_publish(
     let published = external::Published {
         card: signed,
         card_digest: card_digest.clone(),
-        published_at: Utc::now(),
+        published_at: SystemTime::now(),
         expected,
         document_id: doc.id.clone(),
     };
@@ -1804,7 +1805,7 @@ async fn handle_card_publish(
                 "externalCard": {
                     "state": "published",
                     "cardDigest": card_digest,
-                    "publishedAt": published.published_at,
+                    "publishedAt": crate::clock::rfc3339(published.published_at),
                 }
             }),
         ),
@@ -1842,7 +1843,7 @@ async fn handle_card_public(
             json!({
                 "card": p.card,
                 "cardDigest": p.card_digest,
-                "publishedAt": p.published_at,
+                "publishedAt": crate::clock::rfc3339(p.published_at),
             }),
         ),
         Ok(_) => not_found(&doc),
@@ -1958,7 +1959,7 @@ async fn handle_notes_append(
             .payload
             .get("followUp")
             .and_then(Value::as_str)
-            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()),
+            .and_then(crate::clock::parse_date),
         redacts: doc
             .payload
             .get("redacts")
@@ -2006,7 +2007,7 @@ async fn handle_notes_append(
     {
         return app_error_to_reject(&doc, &e);
     }
-    match notes::append(ks, &entry_id, &actor.did, new, note_id, Utc::now()).await {
+    match notes::append(ks, &entry_id, &actor.did, new, note_id, SystemTime::now()).await {
         Ok(Ok(note)) => success_response(&doc, json!({ "note": note.wire() })),
         Ok(Err(e)) => refused(&doc, e),
         Err(e) => app_error_to_reject(&doc, &e),
@@ -2155,7 +2156,7 @@ async fn handle_notes_export(
     let items: Vec<Value> = all.iter().map(|(_, n)| n.wire_whole()).collect();
     success_response(
         &doc,
-        json!({ "entryId": entry_id, "notes": items, "exportedAt": Utc::now() }),
+        json!({ "entryId": entry_id, "notes": items, "exportedAt": clock::rfc3339(SystemTime::now()) }),
     )
 }
 
@@ -2285,7 +2286,7 @@ async fn handle_export(
         })
         .collect();
     // On the last page `nextCursor` is absent, never `null` (0.2).
-    let mut body = json!({ "items": items, "exportedAt": Utc::now() });
+    let mut body = json!({ "items": items, "exportedAt": clock::rfc3339(SystemTime::now()) });
     if let Some(next) = next {
         body["nextCursor"] = json!(next);
     }

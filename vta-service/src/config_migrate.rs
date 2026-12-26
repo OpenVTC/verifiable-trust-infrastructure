@@ -29,7 +29,7 @@ pub const VTA_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Today in UTC, `YYYY-MM-DD`.
 pub fn today() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    crate::clock::rfc3339_secs(crate::clock::now())[..10].to_string()
 }
 
 fn ignored(settings: &[&'static RetiredSetting]) -> Vec<&'static RetiredSetting> {

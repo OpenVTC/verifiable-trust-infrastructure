@@ -12,7 +12,8 @@
 //! Seed corpus: `seeds/oid4vci-proof/`.
 #![no_main]
 
-use chrono::{DateTime, Utc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use libfuzzer_sys::fuzz_target;
 use vtc_service::credentials::exchange::verify_oid4vci_proof;
 
@@ -21,6 +22,6 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     // 2026-01-01T00:00:00Z.
-    let now: DateTime<Utc> = DateTime::from_timestamp(1_767_225_600, 0).expect("valid timestamp");
+    let now: SystemTime = UNIX_EPOCH + Duration::from_secs(1_767_225_600);
     let _ = verify_oid4vci_proof(proof, "did:web:vtc.example", now);
 });

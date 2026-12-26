@@ -79,7 +79,7 @@ async fn signed(uri: &str, issuer: &str, key: &HolderKey, payload: Value) -> Val
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": uri,
         "issuer": issuer,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .unwrap();
@@ -90,26 +90,23 @@ async fn signed(uri: &str, issuer: &str, key: &HolderKey, payload: Value) -> Val
 }
 
 fn manifest(id: &str, ballot_box: &str, open: bool, secrecy: &str) -> Value {
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let (opens, closes) = if open {
         (
-            now - chrono::Duration::hours(1),
-            now + chrono::Duration::days(1),
+            now - std::time::Duration::from_hours(1),
+            now + crate::clock::days(1),
         )
     } else {
-        (
-            now - chrono::Duration::days(3),
-            now - chrono::Duration::days(1),
-        )
+        (now - crate::clock::days(3), now - crate::clock::days(1))
     };
-    let t = |d: chrono::DateTime<chrono::Utc>| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let t = |d: std::time::SystemTime| crate::clock::rfc3339_secs(d);
     json!({
         "electionId": id, "community": COMMUNITY,
         "questions": [{ "key": "budget", "type": "choice",
             "options": [{ "key": "yes" }, { "key": "no" }],
             "minSelections": 1, "maxSelections": 1, "optional": false }],
         "secrecy": secrecy, "roll": { "rule": "members" },
-        "registrationOpensAt": t(opens - chrono::Duration::days(1)), "votingOpensAt": t(opens),
+        "registrationOpensAt": t(opens - crate::clock::days(1)), "votingOpensAt": t(opens),
         "votingClosesAt": t(closes), "revote": "replace",
         "board": { "visibility": "public", "auditors": [] }, "ballotBox": ballot_box,
         "binding": false, "allowEarlyClose": false, "resultsBeforeClose": false,
@@ -227,22 +224,18 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
 
     // The ballot box admits it; its signed receipt and head come back to the VTA.
     let mut bb = BallotBox::new(&box_did);
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     bb.register(
         COMMUNITY,
         &json!({ "community": COMMUNITY, "manifest": m,
                  "manifestDigest": digest_multibase(&digest), "parameters": params }),
-        std::time::SystemTime::from(now),
+        now,
     )
     .unwrap();
     let sel = json!({ "community": COMMUNITY, "electionId": "agm-2027" });
     // The head as it stood before the cast: one that cannot hold it.
-    let before = bb
-        .board_head(BoxCaller::Anonymous, &sel, std::time::SystemTime::from(now))
-        .unwrap();
-    let receipt_payload = bb
-        .cast(&cast_doc["payload"], std::time::SystemTime::from(now))
-        .unwrap();
+    let before = bb.board_head(BoxCaller::Anonymous, &sel, now).unwrap();
+    let receipt_payload = bb.cast(&cast_doc["payload"], now).unwrap();
     assert_eq!(receipt_payload["outcome"], "counted");
     let receipt = signed(
         "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
@@ -251,9 +244,7 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
         receipt_payload.clone(),
     )
     .await;
-    let head = bb
-        .board_head(BoxCaller::Anonymous, &sel, std::time::SystemTime::from(now))
-        .unwrap();
+    let head = bb.board_head(BoxCaller::Anonymous, &sel, now).unwrap();
     let checkpoint = signed(
         "https://trusttasks.org/spec/voting/board/head/0.1#response",
         &box_did,
@@ -264,9 +255,7 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
     let mut q = sel.clone();
     q["leafIndex"] = receipt_payload["leafIndex"].clone();
     q["treeSize"] = head["head"]["treeSize"].clone();
-    let inclusion = bb
-        .board_inclusion(BoxCaller::Anonymous, &q, std::time::SystemTime::from(now))
-        .unwrap();
+    let inclusion = bb.board_inclusion(BoxCaller::Anonymous, &q, now).unwrap();
     let receipt_doc = |r: &Value, c: Option<&Value>| {
         let mut p = json!({ "contextId": "member", "community": COMMUNITY,
                             "electionId": "agm-2027", "receipt": r });
@@ -624,20 +613,15 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
     let voted = ok(&handle_vote(&state, &auth, vote_doc(&params, &m, ballot(&m, "no"))).await);
 
     let mut bb = BallotBox::new(&box_did);
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     bb.register(
         COMMUNITY,
         &json!({ "community": COMMUNITY, "manifest": m,
                  "manifestDigest": digest_multibase(&digest), "parameters": params }),
-        std::time::SystemTime::from(now),
+        now,
     )
     .unwrap();
-    let receipt_payload = bb
-        .cast(
-            &voted["castDocument"]["payload"],
-            std::time::SystemTime::from(now),
-        )
-        .unwrap();
+    let receipt_payload = bb.cast(&voted["castDocument"]["payload"], now).unwrap();
     let receipt = signed(
         "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
         &box_did,
@@ -676,8 +660,8 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
         let ks = state.pcs_engine_ks.clone();
         async move { ks.prefix_iter_raw(prefix).await.unwrap().len() }
     };
-    let closes: chrono::DateTime<chrono::Utc> =
-        m["votingClosesAt"].as_str().unwrap().parse().unwrap();
+    let closes: std::time::SystemTime =
+        crate::clock::parse(m["votingClosesAt"].as_str().unwrap()).unwrap();
     let sweep = |at| crate::operations::pcs_voter::sweep(&state.pcs_engine_ks, at);
 
     // Before voting closes nothing goes.
@@ -707,6 +691,137 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
 }
 
 /// `vta/pcs/voter/read`: one of the election reads, signed as the member — and nothing else.
+/// A `MakeWriter` that keeps everything written.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+async fn holds(ks: &crate::store::KeyspaceHandle, needle: &str) -> bool {
+    let contains = |hay: &[u8]| hay.windows(needle.len()).any(|w| w == needle.as_bytes());
+    ks.prefix_iter_raw("")
+        .await
+        .unwrap()
+        .iter()
+        .any(|(k, v)| contains(k.as_ref()) || contains(v.as_ref()))
+}
+
+/// VTI-VOT-100, `vta/pcs/vote` *Retention*: through the whole spine, a vote leaves no copy of
+/// the ballot or the cast in either record that answers a repeat, keyed or not, and a client
+/// whose response was lost gets a cast by asking again.
+#[tokio::test]
+async fn vti_vot_100_no_record_of_a_request_keeps_the_ballot() {
+    let log = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(log.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = crate::test_support::super_admin_claims();
+    let mut rng = StdRng::seed_from_u64(0xB9);
+    let reg = Registrar::generate(COMMUNITY, &mut rng).unwrap();
+    let (box_did, _) = box_key(11);
+    let m = manifest("agm-2030", &box_did, true, "open");
+    let params = params_for(&reg, &m);
+    let first = ok(&handle_voter_register(&state, &auth, register_doc(&params, &m)).await);
+    let election = Election::new(
+        COMMUNITY,
+        ElectionId::new("agm-2030").unwrap(),
+        manifest_digest(&m).unwrap(),
+    )
+    .unwrap();
+    let id =
+        vti_vetting_pcs::scheme::point_from_text(first["request"]["id"].as_str().unwrap()).unwrap();
+    let request =
+        vti_vetting_pcs::issuer::request_from_value(&first["request"]["request"]).unwrap();
+    let pre = reg
+        .issue_ticket(&election, &id, &request, &mut rng)
+        .unwrap();
+    let pre = vti_vetting_pcs::scheme::enc(&pre).unwrap();
+    ok(&handle_voter_accept(&state, &auth, accept_doc("agm-2030", &params, &pre)).await);
+
+    let vta_did = state.config.read().await.vta_did.clone();
+    let document = |b: Value| {
+        let mut d = vote_doc(&params, &m, b);
+        d.issuer = Some(auth.did.clone());
+        d.recipient = vta_did.clone();
+        d.issued_at = Some(vta_sdk::tt_time::stamp(crate::clock::now()));
+        d.extra
+            .insert("idempotencyKey".into(), json!("one-vote-one-key"));
+        crate::test_support::sign_as_test_admin(&mut d);
+        d
+    };
+    let send = async |d: &TrustTask<Value>| {
+        super::super::dispatch_trust_task_core(
+            &state,
+            &auth,
+            &serde_json::to_vec(d).unwrap(),
+            super::super::transport::TransportConfidentiality::EndToEnd,
+        )
+        .await
+    };
+
+    let request = document(ballot(&m, "yes"));
+    let cast = ok(&send(&request).await);
+    // The same document again is absorbed: not executed a second time, and no cast to give.
+    let again = send(&request).await;
+    assert_eq!(again.status, axum::http::StatusCode::NO_CONTENT);
+    assert!(again.body.is_empty());
+    // A new document is answered, whatever key it carries, with a new cast under the same tag:
+    // the ballot box counts one of them (VTI-VOT-041).
+    let retry = ok(&send(&document(ballot(&m, "yes"))).await);
+    assert_ne!(retry["castDocument"]["id"], cast["castDocument"]["id"]);
+    assert_eq!(retry["tag"], cast["tag"]);
+
+    // A malformed ballot is refused with its reason, which the log does not repeat.
+    let mut bad = ballot(&m, "yes");
+    bad["answers"][0]["choice"] = json!("a-choice-nobody-may-read");
+    assert_eq!(code(&send(&document(bad)).await), "malformedRequest");
+
+    drop(_guard);
+    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    assert!(
+        logged.contains("payload failed schema validation"),
+        "the log capture is broken, not the code"
+    );
+    assert!(!logged.contains("a-choice-nobody-may-read"), "{logged}");
+    assert!(
+        holds(&state.accepted_ids_ks, &request.id).await,
+        "the request itself is recorded, by its digest"
+    );
+    for answer in [&cast, &retry] {
+        for needle in [
+            answer["tag"].as_str().unwrap(),
+            answer["castDocument"]["id"].as_str().unwrap(),
+            answer["castDocument"]["issuer"].as_str().unwrap(),
+        ] {
+            assert!(!holds(&state.accepted_ids_ks, needle).await, "{needle}");
+            assert!(!holds(&state.idempotency_ks, needle).await, "{needle}");
+            assert!(!logged.contains(needle), "{needle} is in the log");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_election_read_is_signed_as_the_member() {
     let (state, _dir) = build_signing_test_app_state().await;
@@ -765,6 +880,21 @@ async fn an_election_read_is_signed_as_the_member() {
     assert_eq!(
         ok(&out)["document"]["type"],
         "https://trusttasks.org/spec/vtc/elections/show/0.6"
+    );
+    // Its list is the one its specification names, 0.5 (voter/read/0.6 item 7).
+    let out = handle_voter_read(
+        &state,
+        &auth,
+        doc(
+            uris::TASK_VTA_PCS_VOTER_READ_0_6,
+            json!({ "contextId": "member", "community": COMMUNITY, "member": persona.did,
+                    "read": "list", "payload": {} }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        ok(&out)["document"]["type"],
+        "https://trusttasks.org/spec/vtc/elections/list/0.5"
     );
 
     let shown = ok(&handle_voter_read(
@@ -1069,4 +1199,239 @@ async fn vti_vot_016_a_read_presents_only_a_credential_memberof_issued() {
     assert_eq!(vp["domain"], COMMUNITY);
     assert_eq!(vp["verifiableCredential"][0]["issuer"], party);
     assert_eq!(d["payload"]["electionId"], "party-2027");
+}
+
+/// One counted cast in a public open election: the ballot box that holds it and the signed
+/// receipt, for the receipt checks below.
+struct Counted {
+    election: &'static str,
+    bb: BallotBox,
+    box_did: String,
+    box_signer: HolderKey,
+    receipt: Value,
+}
+
+impl Counted {
+    async fn new(state: &AppState, auth: &AuthClaims, election: &'static str) -> Self {
+        let mut rng = StdRng::seed_from_u64(0xBE);
+        let reg = Registrar::generate(COMMUNITY, &mut rng).unwrap();
+        let (box_did, box_signer) = box_key(12);
+        let m = manifest(election, &box_did, true, "open");
+        let digest = manifest_digest(&m).unwrap();
+        let params = params_for(&reg, &m);
+        let registered = ok(&handle_voter_register(state, auth, register_doc(&params, &m)).await);
+        let now = crate::clock::now();
+        let mut bb = BallotBox::new(&box_did);
+        bb.register(
+            COMMUNITY,
+            &json!({ "community": COMMUNITY, "manifest": m,
+                     "manifestDigest": digest_multibase(&digest), "parameters": params }),
+            now,
+        )
+        .unwrap();
+
+        // receipt/0.1 item 3: a request for a ticket is not an accepted one.
+        let early = signed(
+            "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
+            &box_did,
+            &box_signer,
+            json!({ "electionId": election }),
+        )
+        .await;
+        assert_eq!(
+            code(&handle_voter_receipt(state, auth, Self::ask(election, &early, None)).await),
+            "vta/pcs/voter/receipt:notFound",
+            "no ticket accepted yet"
+        );
+
+        let e = Election::new(COMMUNITY, ElectionId::new(election).unwrap(), digest).unwrap();
+        let id =
+            vti_vetting_pcs::scheme::point_from_text(registered["request"]["id"].as_str().unwrap())
+                .unwrap();
+        let request =
+            vti_vetting_pcs::issuer::request_from_value(&registered["request"]["request"]).unwrap();
+        let pre =
+            vti_vetting_pcs::scheme::enc(&reg.issue_ticket(&e, &id, &request, &mut rng).unwrap())
+                .unwrap();
+        ok(&handle_voter_accept(state, auth, accept_doc(election, &params, &pre)).await);
+        let mut receipts = Vec::new();
+        // A revote, so the tree is deep enough for a path to have a length to get wrong.
+        for choice in ["yes", "no"] {
+            let voted =
+                ok(&handle_vote(state, auth, vote_doc(&params, &m, ballot(&m, choice))).await);
+            receipts.push(bb.cast(&voted["castDocument"]["payload"], now).unwrap());
+        }
+        let receipt = signed(
+            "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
+            &box_did,
+            &box_signer,
+            receipts.remove(0),
+        )
+        .await;
+        Self {
+            election,
+            bb,
+            box_did,
+            box_signer,
+            receipt,
+        }
+    }
+
+    fn ask(
+        election: &str,
+        receipt: &Value,
+        evidence: Option<(&Value, &Value)>,
+    ) -> TrustTask<Value> {
+        let mut p = json!({ "contextId": "member", "community": COMMUNITY,
+                            "electionId": election, "receipt": receipt });
+        if let Some((checkpoint, inclusion)) = evidence {
+            p["checkpoint"] = checkpoint.clone();
+            p["inclusion"] = inclusion.clone();
+        }
+        doc(uris::TASK_VTA_PCS_VOTER_RECEIPT_0_1, p)
+    }
+
+    /// The board's current head payload and the receipt's inclusion in it.
+    fn evidence(&mut self) -> (Value, Value) {
+        let now = crate::clock::now();
+        let mut q = json!({ "community": COMMUNITY, "electionId": self.election });
+        let head = self.bb.board_head(BoxCaller::Anonymous, &q, now).unwrap();
+        q["leafIndex"] = self.receipt["payload"]["leafIndex"].clone();
+        q["treeSize"] = head["head"]["treeSize"].clone();
+        let inclusion = self
+            .bb
+            .board_inclusion(BoxCaller::Anonymous, &q, now)
+            .unwrap();
+        (head, inclusion)
+    }
+
+    async fn head(&self, payload: Value) -> Value {
+        signed(
+            "https://trusttasks.org/spec/voting/board/head/0.1#response",
+            &self.box_did,
+            &self.box_signer,
+            payload,
+        )
+        .await
+    }
+
+    async fn kept(&self, state: &AppState) -> Vec<(String, Value, Value)> {
+        crate::operations::pcs_voter::kept_omissions(state, "member", COMMUNITY, self.election)
+            .await
+    }
+}
+
+/// receipt/0.1 items 3 and 7, VTI-VOT-053: a proof that is not one for the leaf and tree says
+/// nothing either way, so it is `evidenceInvalid` and never blames the ballot box; a `notIncluded`
+/// keeps the checkpoint and inclusion that produced it with the receipt, a bounded number of them.
+#[tokio::test]
+async fn vti_vot_053_a_malformed_proof_blames_nobody_and_an_omission_keeps_its_evidence() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkVoter", Role::Admin, "member");
+    let mut c = Counted::new(&state, &auth, "agm-2031").await;
+    let (head, inclusion) = c.evidence();
+    let checkpoint = c.head(head.clone()).await;
+    let check = async |checkpoint: &Value, inclusion: &Value| {
+        let ask = Counted::ask("agm-2031", &c.receipt, Some((checkpoint, inclusion)));
+        handle_voter_receipt(&state, &auth, ask).await
+    };
+
+    // Item 7.3: a path too short, too long, or empty.
+    let path = inclusion["path"].as_array().unwrap();
+    assert!(!path.is_empty());
+    let mut long = path.clone();
+    long.push(path[0].clone());
+    for wrong in [path[1..].to_vec(), long, Vec::new()] {
+        let mut bad = inclusion.clone();
+        bad["path"] = json!(wrong);
+        assert_eq!(
+            code(&check(&checkpoint, &bad).await),
+            "vta/pcs/voter/receipt:evidenceInvalid",
+            "a path of {} where {} belong",
+            wrong.len(),
+            path.len()
+        );
+    }
+    // A head whose size cannot be read is no head to be missing from.
+    let mut sizeless = head.clone();
+    sizeless["head"].as_object_mut().unwrap().remove("treeSize");
+    let sizeless = c.head(sizeless).await;
+    assert_eq!(
+        code(&check(&sizeless, &inclusion).await),
+        "vta/pcs/voter/receipt:evidenceInvalid"
+    );
+    assert_eq!(
+        ok(&check(&checkpoint, &inclusion).await)["status"],
+        "included"
+    );
+    assert!(c.kept(&state).await.is_empty(), "nothing was omitted");
+    // The receipt is kept whatever became of the evidence.
+    let list = doc(
+        uris::TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1,
+        json!({ "contextId": "member", "community": COMMUNITY, "electionId": "agm-2031" }),
+    );
+    assert_eq!(
+        ok(&handle_voter_receipts_list(&state, &auth, list).await)["receipts"],
+        json!([c.receipt])
+    );
+
+    // A head of a board without the cast: a well-formed proof does not reach its root.
+    let mut other = head.clone();
+    other["head"]["rootHash"] = c.receipt["payload"]["entryHash"].clone();
+    let omitting = c.head(other.clone()).await;
+    let entry = c.receipt["payload"]["entryHash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for _ in 0..2 {
+        assert_eq!(
+            ok(&check(&omitting, &inclusion).await)["status"],
+            "notIncluded"
+        );
+    }
+    assert_eq!(
+        c.kept(&state).await,
+        vec![(entry.clone(), omitting.clone(), inclusion.clone())],
+        "whole, and once however often it is checked"
+    );
+    // A head too small to hold the cast (item 7.2).
+    let mut short = head.clone();
+    short["head"]["treeSize"] = c.receipt["payload"]["leafIndex"].clone();
+    let short = c.head(short).await;
+    assert_eq!(
+        ok(&check(&short, &inclusion).await)["status"],
+        "notIncluded"
+    );
+    assert_eq!(
+        c.kept(&state).await[1],
+        (entry, short.clone(), inclusion.clone())
+    );
+
+    // Nothing of it is readable without the seed.
+    for row in unwrapped_rows(&state).await {
+        assert!(!row.contains("rootHash"), "evidence in the clear: {row}");
+    }
+
+    // However many heads omit it, the store does not grow with them: the newest are kept.
+    let max = crate::operations::pcs_voter::MAX_OMISSIONS_PER_CAST;
+    let mut last = Value::Null;
+    for _ in 0..max {
+        last = c.head(other.clone()).await;
+        assert_eq!(ok(&check(&last, &inclusion).await)["status"], "notIncluded");
+    }
+    let kept = c.kept(&state).await;
+    assert_eq!(kept.len(), max);
+    assert_eq!(kept[max - 1].1, last);
+    // A head too large to be one is refused rather than answered and not kept.
+    let mut huge = other.clone();
+    huge["ext"] = json!({ "org.example.pad": "x".repeat(70_000) });
+    let huge = c.head(huge).await;
+    assert_eq!(
+        code(&check(&huge, &inclusion).await),
+        "vta/pcs/voter/receipt:evidenceInvalid"
+    );
+    assert_eq!(c.kept(&state).await.len(), max);
 }

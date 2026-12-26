@@ -51,7 +51,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
@@ -123,12 +123,12 @@ pub struct ConsentAsk {
     /// spine places in the request's `effects`.
     pub effects: Vec<serde_json::Value>,
     /// When the hold times out undecided (the producer's own `expiresAt`).
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
     /// For a request that asked for persistence, until when the person's
     /// election is accepted: the spine tells the Management Client it in the
     /// consent request's `ext["vnd.trusttasks.hcp-carriage"].electBy` (the
     /// suite's `hcp/grants/elect`, "The election", rule 2). `None` otherwise.
-    pub elect_by: Option<DateTime<Utc>>,
+    pub elect_by: Option<SystemTime>,
 }
 
 /// A grant issued for a response: the wire grant and the plaintext token.
@@ -141,7 +141,7 @@ pub struct IssuedGrant {
     pub token: AccessToken,
     /// `tokenExpiresAt`: the grant's `expiresAt` (§11 decision 21), or for a
     /// persistent grant the token's own end, 24 hours after minting (HCP 13.4).
-    pub token_expires_at: DateTime<Utc>,
+    pub token_expires_at: SystemTime,
     /// How the person's election ended, for a request that asked for
     /// persistence: the 0.2 response's `election`. `None` for one that did not.
     pub election: Option<ElectionOutcome>,
@@ -179,9 +179,7 @@ impl IssuedGrant {
     fn response_json(self) -> serde_json::Value {
         let mut response = serde_json::json!({
             "accessToken": self.token.expose(),
-            "tokenExpiresAt": self
-                .token_expires_at
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "tokenExpiresAt": crate::clock::secs(self.token_expires_at),
             "grant": self.grant,
         });
         if let Some(outcome) = self.election {
@@ -196,9 +194,7 @@ impl IssuedGrant {
     pub fn into_response_0_1(self) -> Result<grants_request_0_1::Response, HcpError> {
         let response = serde_json::json!({
             "accessToken": self.token.expose(),
-            "tokenExpiresAt": self
-                .token_expires_at
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "tokenExpiresAt": crate::clock::secs(self.token_expires_at),
             "grant": self.grant,
         });
         serde_json::from_value(response)
@@ -217,7 +213,7 @@ pub struct ElectedGrant {
     /// Whether it was issued persistent.
     pub persistent: bool,
     /// Its `expiresAt`; `None` for a persistent grant.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<SystemTime>,
 }
 
 impl ElectedGrant {
@@ -228,7 +224,7 @@ impl ElectedGrant {
             "grantType": if self.persistent { "persistent" } else { "temporary" },
             "expiresAt": self
                 .expires_at
-                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                .map(crate::clock::secs),
         }))
         .map_err(|e| HcpError::Internal(format!("elect response: {e}")))
     }
@@ -247,7 +243,7 @@ pub enum GrantRequestOutcome {
         /// request asking for persistence), its `electBy`: the 0.3 hint's
         /// `electBy` (the suite's rule 7). `None` before approval, and for a
         /// request that asked for no persistence.
-        elect_by: Option<DateTime<Utc>>,
+        elect_by: Option<SystemTime>,
         /// The consent to raise, `Some` only when this request newly raised
         /// the hold, so a resubmission never re-rings the phone.
         ask: Option<ConsentAsk>,
@@ -296,10 +292,10 @@ pub struct NoticePlan {
     /// The VID the client registered for notices.
     pub recipient: Vid,
     /// The notice's `revokedAt`.
-    pub revoked_at: DateTime<Utc>,
+    pub revoked_at: SystemTime,
     /// When nothing more is sent: 24 hours after the notice's first attempt
     /// ([`crate::notify::gives_up_at`]). A push of the notice ends here.
-    pub gives_up_at: DateTime<Utc>,
+    pub gives_up_at: SystemTime,
 }
 
 /// How an `hcp/grants/revoke` came out. The wire response is empty either way.

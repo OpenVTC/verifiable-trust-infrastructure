@@ -20,10 +20,10 @@
 //! `trust_tasks::install_tasks`, no REST route mounts it.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::acl::{VtcAclEntry, VtcRole, create_acl_entry_if_absent, list_acl_entries};
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde::Serialize;
 use tracing::info;
 use uuid::Uuid;
@@ -153,7 +153,7 @@ pub(crate) async fn bootstrap(
     // credential. Only fall back to building one here if it's
     // somehow missing — recovery against a partial install where
     // the AdminEntry write failed but the PasskeyUser succeeded.
-    let now = Utc::now();
+    let now = SystemTime::now();
     if crate::acl::admin::get_admin_entry(&state.passkey_ks, &admin_did)
         .await?
         .is_none()
@@ -198,6 +198,7 @@ pub(crate) async fn bootstrap(
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     };
     // Created only while the DID has no entry: a concurrent bootstrap of the
@@ -242,6 +243,7 @@ pub(crate) async fn bootstrap(
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             };
             // Never over an entry the DID already holds: that one is kept as it

@@ -1528,18 +1528,31 @@ pub(super) async fn handle_remove_v0_4(
     }
     // A named key is checked whatever the tier: one the caller may not name is refused
     // before anything else.
-    if let Some(key) = signing_key_id.as_deref()
-        && let Err(e) =
-            crate::operations::keys::require_key_nameable(&state.keys_ks, &state.acl_ks, auth, key)
-                .await
-    {
-        return reject_with_code(
-            &doc,
-            declared(codes::NO_SIGNING_KEY),
-            format!("this agent will not sign as room `{room_id}` with key `{key}`: {e}"),
-            None,
-        );
-    }
+    let signing_key = match signing_key_id.as_deref() {
+        Some(key) => {
+            match crate::operations::keys::require_key_nameable(
+                &state.keys_ks,
+                &state.acl_ks,
+                auth,
+                key,
+            )
+            .await
+            {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    return reject_with_code(
+                        &doc,
+                        declared(codes::NO_SIGNING_KEY),
+                        format!(
+                            "this agent will not sign as room `{room_id}` with key `{key}`: {e}"
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+        None => None,
+    };
     let (_, resolver) = match outbound_identity(state, &doc).await {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1684,15 +1697,40 @@ pub(super) async fn handle_remove_v0_4(
                 return app_error_to_reject(&doc, e);
             }
         };
-        let signed_at = chrono::Utc::now();
+        let signed_at = crate::clock::now();
         let entry = vti_rooms::revocation::Entry::Subject {
             subject: member.clone(),
-            revoked_at: signed_at.into(),
+            revoked_at: signed_at,
             until: req.until.as_ref().map(|t| t.system_time()),
         };
-        let signed = match revocation::sign_next(
+        // The method the room's document lists the key under, so a host verifying the list
+        // against that document finds it.
+        let method = match signing_key.as_ref() {
+            Some(k) => {
+                revocation::list_method(
+                    crate::operations::persona::PersonaStores::from_state(state),
+                    &room_id,
+                    k,
+                )
+                .await
+            }
+            None => Ok(format!("{room_id}#key-1")),
+        };
+        let method = match method {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = room_groups::discard_pending_advance(
+                    &state.room_groups_ks,
+                    &host_call.owner_member,
+                )
+                .await;
+                return app_error_to_reject(&doc, e);
+            }
+        };
+        let signed = match revocation::sign_next_as(
             signing_context(state, auth),
             &signing_key_id,
+            &method,
             &room_id,
             held.as_ref(),
             std::slice::from_ref(&entry),
@@ -1727,7 +1765,7 @@ pub(super) async fn handle_remove_v0_4(
             list: signed.raw().clone(),
             previous: held.map(|h| h.raw().clone()),
             // As the entry writes it, sub-second part included.
-            revoked_at: signed_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            revoked_at: crate::clock::rfc3339(signed_at),
             confirmed: false,
         });
         if let Err(e) = room_groups::update_pending_advance(
@@ -1870,7 +1908,6 @@ mod tests {
 
     use std::sync::{Arc, Mutex};
 
-    use chrono::{Duration as Span, Utc};
     use dtg_credentials::DTGCredential;
     use trust_tasks_rs::TypeUri;
     use vti_rooms_dtg::test_support::Party;
@@ -2083,7 +2120,7 @@ mod tests {
                             "type": ty,
                             "issuer": host_did,
                             "recipient": vta_did,
-                            "issuedAt": Utc::now().to_rfc3339(),
+                            "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
                             "threadId": req["id"],
                             "payload": payload,
                         }))
@@ -2221,15 +2258,15 @@ mod tests {
         );
         let room = Party::new();
 
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut vac = DTGCredential::new_vac(
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member.clone(),
             room.did.clone(),
             vec!["read".into(), "write".into(), "admin".into()],
-            now - Span::minutes(1),
-            now + Span::days(30),
+            now - std::time::Duration::from_mins(1),
+            now + crate::clock::days(30),
         )
         .unwrap()
         .with_id("urn:uuid:vac-owner");
@@ -2238,8 +2275,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member.clone(),
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            now - std::time::Duration::from_mins(1),
+            Some(now + crate::clock::days(30)),
             false,
         );
         vmc.sign(&room.secret, None).await.unwrap();
@@ -2768,7 +2805,7 @@ mod tests {
         create(&o, &o.room_key).await;
         let (_s, _d, j_did, kp) = joiner(&o.room.did).await;
         add_v0_3(&o, &j_did, &kp).await;
-        let now = u64::try_from(Utc::now().timestamp()).unwrap();
+        let now = u64::try_from(affinidi_time::unix_seconds(crate::clock::now())).unwrap();
         assert_eq!(
             room_groups::sweep_retained_admissions(&o.state.room_groups_ks, now)
                 .await
@@ -5155,16 +5192,17 @@ mod tests {
     async fn retain_list_for(o: &Owner, persona: &str) {
         use crate::operations::room_revocation as revocation;
         let auth = crate::test_support::super_admin_claims();
-        let list = revocation::sign_next(
+        let list = revocation::sign_next_as(
             super::super::room_group::signing_context(&o.state, &auth),
             &o.room_key,
+            &format!("{}#key-1", o.room.did),
             &o.room.did,
             None,
             &[vti_rooms::revocation::Entry::Room {
-                revoked_at: Utc::now().into(),
+                revoked_at: crate::clock::now(),
                 until: None,
             }],
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .expect("the room signs its list");
@@ -6121,7 +6159,7 @@ mod tests {
         use super::super::room_owner as owner_tasks;
         use vta_sdk::trust_tasks as uris;
         let auth = crate::test_support::super_admin_claims();
-        let until = (Utc::now() + Span::days(7)).to_rfc3339();
+        let until = crate::clock::rfc3339_offset(crate::clock::now() + crate::clock::days(7));
         let subject = Party::new().did;
         let credential = |uri: &str, extra: Value| {
             let mut payload = serde_json::json!({
@@ -6304,5 +6342,11 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `rooms/owner/retire/0.1`, on this module's owner fixtures and stub host.
+    #[cfg(feature = "webvh")]
+    mod retire_tests {
+        include!("room_owner_retire_tests.rs");
     }
 }

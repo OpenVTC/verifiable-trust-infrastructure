@@ -26,8 +26,8 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use vta_audit::SharedAuditSink;
 
 use crate::error::{HcpError, NotPermittedCause};
@@ -296,7 +296,7 @@ pub struct HcpCtx<'a> {
     keys: &'a dyn HcpKeys,
     policy: &'a HcpPolicy,
     origin: &'a RequestOrigin,
-    now: DateTime<Utc>,
+    now: SystemTime,
     credentials: Option<CredentialSources>,
 }
 
@@ -310,7 +310,7 @@ impl<'a> HcpCtx<'a> {
         keys: &'a dyn HcpKeys,
         policy: &'a HcpPolicy,
         origin: &'a RequestOrigin,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Self {
         Self {
             stores,
@@ -372,7 +372,7 @@ impl<'a> HcpCtx<'a> {
 
     /// The request's one reading of the clock.
     #[must_use]
-    pub fn now(&self) -> DateTime<Utc> {
+    pub fn now(&self) -> SystemTime {
         self.now
     }
 }
