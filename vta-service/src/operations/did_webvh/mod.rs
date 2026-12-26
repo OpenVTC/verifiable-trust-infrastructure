@@ -1177,7 +1177,39 @@ pub async fn create_did_webvh(
     // is an administrator's act (VTI-CTX-028), and `setPrimary` is true unless
     // sent false, so without this every `key-mint` holder repointed the primary
     // DID of each context it reaches. Checked before anything is minted.
-    if params.set_primary {
+    //
+    // VTI-CTX-043: a service entry holding `context-did-create` may instead
+    // name, on a context in its reach with no primary DID, the identity this
+    // create mints from that context's own keys. Decided here, before
+    // anything is minted; the DID is set below only while the context still
+    // has none (`set_primary_if_unset`).
+    // No ACL store (an internal create) means no entry to hold the capability.
+    let did_create_entry = if let Some(acl_ks) = acl_ks
+        && params.set_primary
+        && auth.require_admin().is_err()
+    {
+        let mints_every_key = params.signing_key_id.is_none()
+            && params.ka_key_id.is_none()
+            && params.did_document.is_none()
+            && params.did_log.is_none()
+            && params.template.is_none()
+            && params.pre_derived.is_none()
+            && !params.is_vta_identity;
+        crate::operations::dids::primary::context_did_create_entry(
+            acl_ks,
+            contexts_ks,
+            auth,
+            audit,
+            &params.context_id,
+            "did:webvh",
+            mints_every_key,
+            channel,
+        )
+        .await?
+    } else {
+        None
+    };
+    if params.set_primary && did_create_entry.is_none() {
         crate::operations::dids::primary::require_primary_authority(
             auth,
             audit,
@@ -2149,7 +2181,20 @@ pub async fn create_did_webvh(
     let identity = presented_identity(&final_did, applied);
 
     // Optionally set as primary DID
-    if params.set_primary {
+    if let Some(entry_id) = did_create_entry.as_deref() {
+        crate::operations::dids::primary::set_primary_if_unset(
+            contexts_ks,
+            audit,
+            auth,
+            entry_id,
+            &params.context_id,
+            &identity.context_did(),
+            now,
+            channel,
+        )
+        .await?;
+        ctx.did = Some(identity.context_did());
+    } else if params.set_primary {
         ctx.did = Some(identity.context_did());
         ctx.updated_at = now;
         crate::contexts::store_context(contexts_ks, &ctx)
