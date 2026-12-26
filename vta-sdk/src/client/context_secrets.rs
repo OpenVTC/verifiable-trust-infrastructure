@@ -299,9 +299,12 @@ impl ContextSecretsRelease {
     /// and no earlier release or `vta/contexts/secrets/changed` notice makes it
     /// `true`.
     pub fn shows_holder_of_record(&self) -> bool {
-        self.states
-            .iter()
-            .any(|s| !matches!(s, ReleasedKeyState::Active))
+        self.states.iter().any(|s| {
+            matches!(
+                s,
+                ReleasedKeyState::Staged | ReleasedKeyState::Retiring { .. }
+            )
+        })
     }
 
     /// Whether this release — newer than the one the key was loaded from (a
@@ -313,6 +316,10 @@ impl ContextSecretsRelease {
     /// `holdUntil` included — and otherwise only when held as `active`: a
     /// `staged` or `retiring` key missing from such a release shows nothing,
     /// and a `retiring` key is kept, to decrypt only, until its `holdUntil`.
+    ///
+    /// `key_id` must be spelled exactly as [`ReleasedKey::key_id`] returned it
+    /// (the absolute DID URL): any other spelling, such as a relative `#key-1`,
+    /// reads as missing.
     pub fn shows_withdrawn(&self, key_id: &str, held_as: ReleasedKeyState) -> bool {
         if self.keys().any(|k| k.key_id() == key_id) {
             return false;
@@ -850,7 +857,18 @@ mod tests {
         assert!(!active_only.shows_withdrawn(&format!("{DID}#key-0"), ReleasedKeyState::Active));
 
         let key = ContextSecretsSealingKey::generate();
-        let response = response_to(recipient_of(&key), DID, 7, json!([])).await;
+        let secrets = json!([entry("key-2", "retiring", Some("2027-01-31T00:00:00Z"))]);
+        let response = response_to(recipient_of(&key), DID, 7, secrets).await;
+        let retiring_only = open_with(&key, response, Some(DID)).expect("opens");
+        assert!(
+            retiring_only.shows_holder_of_record(),
+            "a retiring key alone shows the holder of record"
+        );
+        assert!(retiring_only.shows_withdrawn(&gone, retiring));
+        assert!(!retiring_only.shows_withdrawn(&format!("{DID}#key-2"), retiring));
+
+        let key = ContextSecretsSealingKey::generate();
+        let response = response_to(recipient_of(&key), DID, 8, json!([])).await;
         let empty = open_with(&key, response, Some(DID)).expect("opens");
         assert!(!empty.shows_holder_of_record());
         assert!(empty.shows_withdrawn(&gone, ReleasedKeyState::Active));
