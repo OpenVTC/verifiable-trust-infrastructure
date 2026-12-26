@@ -132,7 +132,9 @@ pub fn read(
     election: Election<'_>,
     signer: &str,
 ) -> Result<TrusteeStep, StepError> {
+    // No fragment and `#request` name the same document (framework SPEC §4.4.1).
     let ty = request["type"].as_str().unwrap_or_default();
+    let ty = ty.strip_suffix("#request").unwrap_or(ty);
     let payload = &request["payload"];
     if request["issuer"].as_str() != Some(signer) {
         return Err(StepError::Unproven);
