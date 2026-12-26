@@ -12,7 +12,6 @@ pub mod wrapping;
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use ed25519_dalek::SigningKey;
-use multibase::Base;
 use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
 
 use vti_common::store::KeyspaceHandle;
@@ -34,13 +33,53 @@ pub fn encode_private_multibase(key_type: &KeyType, raw_bytes: &[u8]) -> String 
     multibase::encode(key_type.private_multibase_base(), &buf)
 }
 
-/// Encode raw public key bytes as multibase (Base58BTC) with multicodec prefix.
+/// Encode raw public key bytes as multibase with multicodec prefix (Base58BTC),
+/// except a key type with no multicodec (`mlkem1024p384`, `keys/_shared/0.6`
+/// §11.4): the whole key under base64url (`u`), unprefixed.
 pub fn encode_public_multibase(key_type: &KeyType, raw_bytes: &[u8]) -> String {
     let codec = key_type.multicodec_public();
     let mut buf = Vec::with_capacity(codec.len() + raw_bytes.len());
     buf.extend_from_slice(codec);
     buf.extend_from_slice(raw_bytes);
-    multibase::encode(Base::Base58Btc, &buf)
+    multibase::encode(key_type.public_multibase_base(), &buf)
+}
+
+#[cfg(test)]
+mod public_encoding_tests {
+    use super::*;
+
+    /// 1,665 bytes is 2,220 base64url characters plus the `u`; no prefix.
+    #[test]
+    fn the_public_half_of_mlkem1024p384_is_unprefixed_base64url() {
+        let key = [0x5au8; 1665];
+        let s = encode_public_multibase(&KeyType::MlKem1024P384, &key);
+        assert_eq!(s.len(), 2221);
+        assert!(s.starts_with('u'));
+        let (_base, bytes) = multibase::decode(&s).unwrap();
+        assert_eq!(bytes, key);
+    }
+
+    /// Every other type keeps its prefixed Base58BTC form, byte for byte.
+    #[test]
+    fn other_public_encodings_are_unchanged() {
+        for k in [
+            KeyType::Ed25519,
+            KeyType::X25519,
+            KeyType::P256,
+            KeyType::MlDsa44,
+            KeyType::MlKem1024,
+            KeyType::MlKem768X25519,
+        ] {
+            let raw = [7u8; 40];
+            let mut prefixed = k.multicodec_public().to_vec();
+            prefixed.extend_from_slice(&raw);
+            assert_eq!(
+                encode_public_multibase(&k, &raw),
+                multibase::encode(multibase::Base::Base58Btc, &prefixed),
+                "{k:?}"
+            );
+        }
+    }
 }
 
 pub fn store_key(key_id: &str) -> String {
