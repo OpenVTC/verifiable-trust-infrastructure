@@ -563,6 +563,10 @@ async fn install_own_posture_keys(deps: &AppendDeps<'_>) {
     let Some(vta_did) = deps.config.vta_did.as_deref() else {
         return;
     };
+    #[cfg(test)]
+    if let Some(live) = deps.own_keys {
+        AT_INSTALL.with(|at| *at.borrow_mut() = Some(live.snapshot()));
+    }
     let webvh_ks = Some(deps.webvh_ks);
     let mut secrets = crate::server::load_own_ml_kem_secrets(
         vta_did,
@@ -602,6 +606,54 @@ async fn install_own_posture_keys(deps: &AppendDeps<'_>) {
         secrets = held,
         "the VTA's own post-quantum keys are held after its posture change"
     );
+}
+
+/// Set the live `OwnKeyIds::reply_pq` from the own document just published
+/// (`self_keys::reply_pq_key`), unconditionally: this change is the newest
+/// word on it, so a periodic pass that read the document before it does not
+/// overwrite it (`LiveOwnKeys::set_reply_pq_if_current`). On the running
+/// VTA's own ids (`AppState::own_keys`), so REST-only builds are covered too.
+async fn set_own_reply_pq(deps: &AppendDeps<'_>) {
+    let (Some(vta_did), Some(live)) = (deps.config.vta_did.as_deref(), deps.own_keys) else {
+        return;
+    };
+    // Read and set under the lock a switch stores the ids under, so neither
+    // overtakes the other between the read and the write.
+    let _serialised = crate::operations::own_identity::OWN_SECRETS_LOCK
+        .lock()
+        .await;
+    live.set_reply_pq(crate::self_keys::reply_pq_key(vta_did, Some(deps.webvh_ks), None).await);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The live own ids as `install_own_posture_keys` began: what a test reads
+    /// to pin that replies' post-quantum key was set before the keys loaded.
+    pub(crate) static AT_INSTALL: std::cell::RefCell<
+        Option<std::sync::Arc<crate::operations::own_identity::OwnKeyIds>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether `plan` is a `vta/dids/posture/set` plan (any version served).
+pub(super) fn is_posture_plan(plan: &vta_key_roles::plan::Plan) -> bool {
+    #[allow(deprecated)] // 1.0: superseded by 1.1, still served
+    let uris = [
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1,
+    ];
+    let uri = plan.type_uri.split('#').next().unwrap_or_default();
+    uris.contains(&uri)
+}
+
+/// What the running VTA does once a change to its own identity's document is
+/// committed, by the apply or by the reconciler completing it
+/// (`key_role_reconcile::complete`): set what replies' post-quantum proof is
+/// read from, then hold the post-quantum keys the document lists. In that
+/// order, so no success is signed classical-only in between
+/// (2.0 Conformance item 10).
+pub(super) async fn after_own_document_change(deps: &AppendDeps<'_>) {
+    set_own_reply_pq(deps).await;
+    install_own_posture_keys(deps).await;
 }
 
 /// Whether the change's plan is held for a bound step-up: as any of the
@@ -989,7 +1041,14 @@ async fn apply(
             Err(e) => return Err(apply_error(e, request.did)),
         };
     if own {
-        install_own_posture_keys(deps).await;
+        // What replies' post-quantum proof is read from, set as soon as the
+        // document listing it is published and before its key is loaded: no
+        // success is ever signed classical-only by a DID whose clients now
+        // require the ML-DSA proof (2.0 Conformance item 10). Until the key
+        // is held, `own_reply_keys` finds it not resident and withholds
+        // successes; once `install_own_posture_keys` holds it, replies carry
+        // both proofs.
+        after_own_document_change(deps).await;
     }
     let did = &appended.entry.did;
     let protection = derived_protection(deps.config);

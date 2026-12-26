@@ -212,11 +212,6 @@ const REACHES: &[(&str, &str, &str)] = &[
     ),
     (
         "vta-tee",
-        "acl",
-        "TEE Mode B admin bootstrap enrols the first administrator's ACL entry (TEE, set aside under D10)",
-    ),
-    (
-        "vta-tee",
         "bootstrap",
         "the KMS-protected boot keyspace holds the TEE integrity manifest and anchor MAC (TEE, set aside under D10)",
     ),

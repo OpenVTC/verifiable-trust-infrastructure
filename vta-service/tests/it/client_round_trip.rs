@@ -176,9 +176,8 @@ async fn acl_expiry_survives_the_epoch_rfc3339_conversion() {
 /// authority-bearing: a dropped `approve` silently confers nothing (safe but
 /// wrong), and a dropped `stepUp.approver` loses a field a caller set.
 ///
-/// `stepUp.require` is deliberately **not** part of this any more — see the test
-/// below. It is the one member of the nesting that is now refused rather than
-/// carried.
+/// `stepUp.require` has its own tests below: `self` round-trips, a delegated
+/// mode is refused.
 #[tokio::test]
 async fn acl_step_up_and_approve_survive_their_canonical_nesting() {
     let mock = MockVta::start().await;
@@ -205,14 +204,70 @@ async fn acl_step_up_and_approve_survive_their_canonical_nesting() {
     assert_eq!(fetched.step_up_approver(), Some("did:key:z6MkTheApprover"));
 }
 
-/// `stepUp.require` is refused, not carried.
+/// `stepUp.require: self` is written, read back and cleared through the real
+/// client — the path `pnm acl create/update --step-up-require` takes.
 ///
-/// It used to round-trip here, and that assertion was correct while a per-entry
-/// override could raise an `[auth.step_up]` floor. The floors are retired, so
-/// there is no floor for an override to raise: storing one would echo back on
-/// every read as a gate that does not exist, which is a worse outcome than
-/// refusing the write. The refusal has to reach the client — a caller that sets
-/// the field and gets a success has been told something false.
+/// #914 refused every value; with the requirement enforced again
+/// (`trust_tasks::entry_step_up`, VTI-ACL-002), `self` is a requirement this
+/// VTA satisfies, so a write may set it.
+#[tokio::test]
+async fn acl_step_up_require_self_round_trips_and_clears() {
+    let mock = MockVta::start().await;
+    let client = admin_client(&mock).await;
+    let subject = "did:key:z6MkSelfStepUpSubject";
+
+    let created = client
+        .create_acl(
+            CreateAclRequest::new(subject, "application")
+                .contexts(vec!["ctx1".into()])
+                .step_up_require("self"),
+        )
+        .await
+        .expect("a `self` step-up requirement is accepted on create");
+    assert_eq!(created.step_up_require(), Some("self"));
+    let fetched = client.get_acl(subject).await.expect("show round-trips");
+    assert_eq!(fetched.step_up_require(), Some("self"));
+
+    for clear in ["", "none"] {
+        client
+            .update_acl(
+                subject,
+                UpdateAclRequest {
+                    step_up_require: Some("self".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a `self` step-up requirement is accepted on update");
+        assert_eq!(
+            client.get_acl(subject).await.unwrap().step_up_require(),
+            Some("self")
+        );
+        client
+            .update_acl(
+                subject,
+                UpdateAclRequest {
+                    step_up_require: Some(clear.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{clear:?} clears the requirement: {e}"));
+        assert_eq!(
+            client.get_acl(subject).await.unwrap().step_up_require(),
+            None,
+            "{clear:?} must clear the requirement"
+        );
+    }
+}
+
+/// A delegated `stepUp.require` is refused, not carried.
+///
+/// A third party ratifying the subject's elevation is what VTI-APV-005
+/// forbids, and an entry carrying one is refused on every request
+/// (`trust_tasks::entry_step_up`), so storing it would lock the subject out.
+/// The refusal has to reach the client — a caller that sets the field and gets
+/// a success has been told something false.
 #[tokio::test]
 async fn acl_step_up_require_is_refused_rather_than_stored() {
     let mock = MockVta::start().await;
@@ -229,8 +284,8 @@ async fn acl_step_up_require_is_refused_rather_than_stored() {
 
     let msg = err.to_string();
     assert!(
-        msg.contains("no longer honoured"),
-        "the refusal must say the field is dead, got: {msg}"
+        msg.contains("not accepted on a new write"),
+        "the refusal must say the write is not accepted, got: {msg}"
     );
     assert!(
         msg.contains("pnm approvals require"),

@@ -152,6 +152,12 @@ struct InProcessBox {
     register_0_2_only: AtomicBool,
     /// The `voting/election/register` versions the community sent, in order.
     registered_at: Mutex<Vec<String>>,
+    /// Act on `voting/election/close` and `voting/election/cancel`, and lose the answer.
+    lose_end_answer: AtomicBool,
+    /// Hold every `voting/election/close` that arrives until this is notified.
+    hold_close: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// How many `voting/election/close` requests arrived.
+    closes: AtomicI64,
 }
 
 impl InProcessBox {
@@ -165,6 +171,9 @@ impl InProcessBox {
             signer: Mutex::new(None),
             register_0_2_only: AtomicBool::new(false),
             registered_at: Mutex::new(Vec::new()),
+            lose_end_answer: AtomicBool::new(false),
+            hold_close: Mutex::new(None),
+            closes: AtomicI64::new(0),
         })
     }
 
@@ -263,6 +272,13 @@ impl BallotBoxChannel for InProcessBox {
                 });
             }
         }
+        if slug == "voting/election/close" {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            let hold = self.hold_close.lock().unwrap().clone();
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
+        }
         if self.refuse.load(Ordering::SeqCst) {
             return Ok(BoxAnswer::Refused {
                 code: format!("{slug}:refused"),
@@ -310,6 +326,16 @@ impl BallotBoxChannel for InProcessBox {
                 bb.trustees_authorize(signer, authorization.as_ref().unwrap(), now)
             }
             "voting/election/close" => bb.close(signer, payload, now),
+            "voting/election/show" => bb.show_at(
+                match version {
+                    "0.2" => ElectionVersion::V0_2,
+                    "0.3" => ElectionVersion::V0_3,
+                    _ => ElectionVersion::V0_4,
+                },
+                Caller::Did(signer),
+                payload,
+                now,
+            ),
             "voting/election/cancel" => bb.cancel(signer, payload, now),
             "voting/board/head" => bb
                 .board_head(Caller::Did(signer), payload, now)
@@ -338,6 +364,11 @@ impl BallotBoxChannel for InProcessBox {
             }),
             other => panic!("the community sent {other}"),
         };
+        if matches!(slug, "voting/election/close" | "voting/election/cancel")
+            && self.lose_end_answer.load(Ordering::SeqCst)
+        {
+            return Err(LinkError::Unavailable("no reply".into()));
+        }
         Ok(match out {
             Ok(p) => BoxAnswer::Success {
                 document: json!({ "type": format!("{type_uri}#response"), "payload": p }),
@@ -956,6 +987,243 @@ async fn close_and_cancel_are_refused_for_each_rule_they_break() {
     assert_eq!(status, StatusCode::OK, "{doc}");
     let (_, doc) = call(&tv, &chair, &uri("cancel"), close("agm")).await;
     assert_eq!(tt_error_code(&doc), CANCEL_ERR_NOT_OPEN, "{doc}");
+}
+
+/// A community with one election open for voting, its chair and a member, and that member's view
+/// of the election.
+async fn voting_open(bx: &Arc<InProcessBox>) -> (TestVtc, Party, Party, Ballot) {
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("agm", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let bob = member(&tv).await;
+    let b = read_election(&tv, &bob, "agm").await;
+    (tv, chair, bob, b)
+}
+
+async fn close_agm(tv: &TestVtc, chair: &Party) -> (StatusCode, Value) {
+    call(tv, chair, &uri("close"), json!({ "electionId": "agm" })).await
+}
+
+/// `party` asks for a ticket and is told the election is not open.
+async fn refused_a_ticket(tv: &TestVtc, party: &Party, b: &Ballot) {
+    let voter = Voter::generate(&b.params, &mut vti_voting::rand::rngs::OsRng).unwrap();
+    let (body, _) = ask(b, &voter, "voter/agm");
+    let (_, doc) = call(tv, party, &uri("tickets/issue"), body).await;
+    assert_eq!(tt_error_code(&doc), ISSUE_ERR_NOT_OPEN, "{doc}");
+}
+
+/// VTI-VOT-024, close item 4: the ballot box closed and its answer was lost. Nobody is given a
+/// ticket they could never use, whether or not the box can be reached; the state is on the
+/// record, so the sweeper finds the close out by itself, a restart later or not.
+#[tokio::test]
+async fn a_close_whose_answer_was_lost_is_found_out_by_the_sweeper() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    bx.lose_end_answer.store(true, Ordering::SeqCst);
+    let (_, doc) = close_agm(&tv, &chair).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        CLOSE_ERR_BALLOT_BOX_UNAVAILABLE,
+        "{doc}"
+    );
+    refused_a_ticket(&tv, &bob, &b).await;
+
+    // Unreachable: nothing is concluded, however long it lasts.
+    bx.up.store(false, Ordering::SeqCst);
+    let now = SystemTime::now();
+    sweep(&tv, now + clock::minutes(5)).await;
+    sweep(&tv, now + clock::minutes(40)).await;
+    refused_a_ticket(&tv, &bob, &b).await;
+    assert!(record(&tv, "agm").await.close_in_flight);
+
+    // Reachable again: the close is recorded, with the final head, and not sent a second time.
+    bx.up.store(true, Ordering::SeqCst);
+    sweep(&tv, now + clock::minutes(41)).await;
+    let rec = record(&tv, "agm").await;
+    assert_eq!(
+        rec.standing,
+        vtc_service::elections::store::Standing::Closed
+    );
+    assert!(!rec.close_in_flight && rec.final_checkpoint);
+    assert_eq!(bx.closes.load(Ordering::SeqCst), 1);
+    refused_a_ticket(&tv, &bob, &b).await;
+}
+
+/// The administrator asks again after a lost answer: the ballot box refuses the repeat
+/// `notOpen`, and the community reads that it had closed and answers as the first would have.
+#[tokio::test]
+async fn a_repeated_close_after_a_lost_answer_records_the_close() {
+    let bx = InProcessBox::new();
+    let (tv, chair, _, _) = voting_open(&bx).await;
+    bx.lose_end_answer.store(true, Ordering::SeqCst);
+    close_agm(&tv, &chair).await;
+    bx.lose_end_answer.store(false, Ordering::SeqCst);
+    let (status, doc) = close_agm(&tv, &chair).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let rec = record(&tv, "agm").await;
+    assert_eq!(
+        rec.standing,
+        vtc_service::elections::store::Standing::Closed
+    );
+    assert!(rec.final_checkpoint);
+}
+
+/// The close never reached the ballot box. Issuing resumes, but only once the box says voting is
+/// open and the close sent to it is too old for it to accept any more.
+#[tokio::test]
+async fn issuing_resumes_once_an_unanswered_close_can_no_longer_take_effect() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    bx.up.store(false, Ordering::SeqCst);
+    close_agm(&tv, &chair).await;
+    bx.up.store(true, Ordering::SeqCst);
+    let now = SystemTime::now();
+    sweep(&tv, now + clock::minutes(5)).await;
+    refused_a_ticket(&tv, &bob, &b).await;
+    sweep(&tv, now + clock::minutes(15)).await;
+    assert!(!record(&tv, "agm").await.close_in_flight);
+    take_ticket(&tv, &bob, &b).await;
+}
+
+/// The community cancelled after a close that was never answered, and lost that answer too: what
+/// the sweeper finds is the cancellation, never a close.
+#[tokio::test]
+async fn a_cancellation_found_while_a_close_is_unanswered_is_recorded_as_one() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    bx.up.store(false, Ordering::SeqCst);
+    close_agm(&tv, &chair).await;
+    bx.up.store(true, Ordering::SeqCst);
+    bx.lose_end_answer.store(true, Ordering::SeqCst);
+    let body = json!({ "electionId": "agm", "reason": "test" });
+    let (_, doc) = call(&tv, &chair, &uri("cancel"), body).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        CANCEL_ERR_BALLOT_BOX_UNAVAILABLE,
+        "{doc}"
+    );
+    sweep(&tv, SystemTime::now() + clock::minutes(5)).await;
+    assert_eq!(
+        record(&tv, "agm").await.standing,
+        vtc_service::elections::store::Standing::Cancelled
+    );
+    refused_a_ticket(&tv, &bob, &b).await;
+}
+
+/// The ballot box refused the close and says voting is open: issuing resumes at once. While it
+/// cannot be asked, it does not.
+#[tokio::test]
+async fn a_refused_close_resumes_issuing_only_when_voting_is_known_open() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    // Refuses everything, the read of its state too.
+    bx.refuse.store(true, Ordering::SeqCst);
+    let (_, doc) = close_agm(&tv, &chair).await;
+    assert_eq!(tt_error_code(&doc), CLOSE_ERR_BALLOT_BOX_REFUSED, "{doc}");
+    refused_a_ticket(&tv, &bob, &b).await;
+    bx.refuse.store(false, Ordering::SeqCst);
+    sweep(&tv, SystemTime::now() + clock::minutes(15)).await;
+    take_ticket(&tv, &bob, &b).await;
+}
+
+/// A close to a box this community no longer trusts is never sent, so it stops nothing.
+#[tokio::test]
+async fn a_close_that_was_never_sent_does_not_stop_issuing() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    tv.state.config.write().await.voting = VotingConfig::default();
+    let (_, doc) = close_agm(&tv, &chair).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        CLOSE_ERR_BALLOT_BOX_UNAVAILABLE,
+        "{doc}"
+    );
+    assert_eq!(bx.closes.load(Ordering::SeqCst), 0);
+    take_ticket(&tv, &bob, &b).await;
+}
+
+/// Close item 4: a close waits for a ticket being issued, so none is recorded once it is sent;
+/// and it does not hold issuing up while the ballot box answers — a request is refused at once.
+#[tokio::test]
+async fn no_ticket_is_issued_during_a_close_and_none_waits_for_the_ballot_box() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *bx.hold_close.lock().unwrap() = Some(hold.clone());
+    // The critical section a ticket is issued in, taken as a rotation takes it.
+    let issuing = tv
+        .state
+        .elections
+        .carry_tickets("did:key:zNobody", "did:key:zNobodyElse")
+        .await
+        .unwrap();
+    let short = std::time::Duration::from_millis(300);
+    let closing = close_agm(&tv, &chair);
+    tokio::pin!(closing);
+    assert!(tokio::time::timeout(short, &mut closing).await.is_err());
+    assert_eq!(
+        bx.closes.load(Ordering::SeqCst),
+        0,
+        "sent while a ticket was being issued"
+    );
+    drop(issuing);
+    for _ in 0..40 {
+        assert!(tokio::time::timeout(short, &mut closing).await.is_err());
+        if bx.closes.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+    }
+    assert_eq!(bx.closes.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        refused_a_ticket(&tv, &bob, &b),
+    )
+    .await
+    .expect("answered while the ballot box is still closing");
+    hold.notify_one();
+    let (status, doc) = closing.await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+}
+
+/// The count of tickets issued comes from the tickets: one whose count never reached the
+/// election's record is counted, and one a rotation copied to a new DID is counted once — for
+/// the manager who reads it and for certification (VTI-VOT-072).
+#[tokio::test]
+async fn vti_vot_072_every_ticket_issued_is_counted_once() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    let (voter, ticket) = take_ticket(&tv, &bob, &b).await;
+    bx.cast(cast_for(&b, &voter, &ticket, "alice"), "agm");
+    // As a failure between the ticket's write and the count's leaves it.
+    backdate(&tv, "agm", |r| r.tickets_issued = 0).await;
+    let count = async || {
+        payload(
+            &call(&tv, &chair, &uri("show"), json!({ "electionId": "agm" }))
+                .await
+                .1,
+        )["ticketsIssued"]
+            .clone()
+    };
+    assert_eq!(count().await, 1);
+    drop(
+        tv.state
+            .elections
+            .carry_tickets(&bob.did, "did:key:zBobsNewDid")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(count().await, 1);
+
+    bx.ahead.store(2 * 3600, Ordering::SeqCst);
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("certify"),
+        json!({ "electionId": "agm", "auditAttestations": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
 }
 
 #[tokio::test]

@@ -903,8 +903,8 @@ fn valid_until(valid_for: Option<&str>, valid_until: Option<&str>) -> CliResult<
                 .ok_or_else(|| format!("--expires {d} is too far away").into())
         }
         (None, Some(t)) => {
-            let t = affinidi_time::parse_rfc3339(t)
-                .map_err(|e| format!("--valid-until is not an RFC 3339 time: {e}"))?;
+            let t = vta_cli_common::time_fmt::instant_arg(t)
+                .map_err(|e| format!("--valid-until: {e}"))?;
             Ok(vta_sdk::tt_time::rfc3339_secs(t)
                 .map_err(|e| format!("--valid-until is out of range: {e}"))?)
         }
@@ -1818,6 +1818,11 @@ mod tests {
         // `to_rfc3339_opts(Secs, true)` wrote it.
         assert_eq!(
             valid_until(None, Some("2027-10-01T02:00:00.75+02:00")).unwrap(),
+            "2027-10-01T00:00:00Z"
+        );
+        // The relaxed forms the other CLIs read.
+        assert_eq!(
+            valid_until(None, Some("2027-10-01 02:00:00+0200")).unwrap(),
             "2027-10-01T00:00:00Z"
         );
         assert!(valid_until(Some("999999999999w"), None).is_err());

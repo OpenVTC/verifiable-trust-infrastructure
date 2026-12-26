@@ -850,7 +850,7 @@ pub(super) async fn handle_voter_read(
     }
     // Item 3: the read's own payload, against its own schema.
     let (type_uri, checked) = match (read, version) {
-        ("list", 0) => (
+        ("list", 0 | 6) => (
             <list::Payload as trust_tasks_rs::Payload>::TYPE_URI,
             vta_sdk::schema_cache::check_payload::<list::Payload>(&payload)
                 .map_err(|e| e.to_string()),

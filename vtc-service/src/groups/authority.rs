@@ -218,7 +218,19 @@ pub(crate) async fn rows_for(
         let Some(ab) = AuthorityBinding::from_spec(&b.binding) else {
             continue;
         };
-        let binder_did = binder(&b);
+        // A departure or re-establishment records the binder here, in the ACL
+        // keyspace beside the rows (VTI-ACL-075): a suspended or withdrawn
+        // binding provisions nothing, a transferred one its adopter's.
+        let record =
+            crate::acl::departure::binder_record(&state.acl_ks, &group.group_id, &b.binding_id)
+                .await?;
+        if record
+            .as_ref()
+            .is_some_and(|r| r.suspension.is_some() || r.withdrawn)
+        {
+            continue;
+        }
+        let binder_did = record.as_ref().map_or(binder(&b), |r| r.binder.as_str());
         let Some(binder_entry) = get_acl_entry(&state.acl_ks, binder_did).await? else {
             continue;
         };
@@ -233,6 +245,8 @@ pub(crate) async fn rows_for(
                 binding_id: b.binding_id.clone(),
                 delegated_by: binder_did.to_string(),
                 granted_at: now,
+                delegator_entry: binder_entry.lineage.entry_id.clone(),
+                delegator_departed: false,
             };
             if let Some(held) = entry.group_grants.iter().find(|g| g.same_row(&row)) {
                 row.granted_at = held.granted_at;
@@ -510,6 +524,8 @@ mod tests {
             binding_id: "gb_a".into(),
             delegated_by: "did:key:zB".into(),
             granted_at: SystemTime::now(),
+            delegator_entry: None,
+            delegator_departed: false,
         }];
         assert!(binder.holds(&invite));
         assert!(!binder_holds(&binder, &invite));

@@ -358,24 +358,24 @@ enclave verifies the claim's signature by that key, and that the claim names
 the carve-out; with no claim DID configured it accepts no claim at all.
 
 **The enclave mints no key for you (#2066).** On a verified claim it enrols the
-claim DID *itself* as the bootstrap administrator — unrestricted, but expiring
-after 24 hours and marked as a hand-off (VTI-CLT-014, VTI-ACL-054) — closes the
-carve-out, and answers with an attested acknowledgement that carries no key
-material (VTI-CLT-002). `connect` then mints the long-term admin `did:key` on
-this machine, stores it in the keyring, authenticates as the claim DID and
-exercises the hand-off onto the new key (an `acl/grant` carrying
-`ext["org.openvtc"].handoffRollover`), confirms by authenticating as the new
-key, and only then removes the claim key (VTI-CLT-034). The long-term entry is
-permanent: it is bounded by the first-boot authority recorded with the marker,
-not by the claim DID's expiry. It is a hand-off rather than an `acl/swap-key`
-rotation because a rotation preserves the expiry exactly (VTI-CLT-029), which
-would leave the VTA's only administrator expiring with the claim DID.
+claim DID *itself* as the bootstrap administrator — unrestricted, with no
+expiry but a claim deadline (`claimBy`) 24 hours out (VTI-CLT-014,
+VTI-ACL-059) — closes the carve-out, and answers with an attested
+acknowledgement that carries no key material (VTI-CLT-002). `connect` then
+mints the long-term admin `did:key` on this machine, stores it in the keyring,
+authenticates as the claim DID and rotates the entry onto the new key with
+`acl/swap-key` (VTI-CLT-025 – 030), confirms by authenticating as the new key,
+and only then removes the claim key (VTI-CLT-033 – 036). The rotation clears
+`claimBy` and keeps everything else, including the absent expiry, so the
+long-term entry is permanent; the short window was the claim deadline, never
+an expiry. Until it is claimed the entry may write no entry for another subject
+(VTI-ACL-053).
 
 If `connect` is interrupted after the acknowledgement, run the same command
-again before the bootstrap entry expires: the VTA answers `410` (the carve-out
+again before the bootstrap entry's `claimBy`: the VTA answers `410` (the carve-out
 is spent), and `pnm` — which registered the VTA only after a verified, pinned
-acknowledgement — resumes the hand-over with the claim key it still holds.
-After the expiry the VTA has no administrator and must be redeployed.
+acknowledgement — resumes the rotation with the claim key it still holds.
+Once `claimBy` passes the entry lapses, the VTA has no administrator and must be redeployed.
 (`claim-did discard --claim-did <did>` removes the claim key otherwise.)
 
 Claims are wire version 2: the signature covers

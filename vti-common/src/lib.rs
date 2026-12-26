@@ -20,6 +20,7 @@ pub mod health;
 pub mod host_session;
 pub mod idempotency;
 pub mod identifier;
+pub mod inbound_slot;
 /// Keeping a node's mediator inbox collected: the catch-up watch (with
 /// receive-leg health and bounded socket reconnects), the unprocessable-frame
 /// count, and the per-recipient "not collecting" report. Shared by the VTA and

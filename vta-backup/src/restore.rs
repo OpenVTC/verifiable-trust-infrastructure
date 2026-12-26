@@ -382,6 +382,8 @@ async fn write_state(
                     .decode(v)
                     .map_err(|e| AppError::Validation(format!("restored row value: {e}")))?,
             );
+            // Checked before staging too; this is the write.
+            crate::ops::check_restored_acl_row(&dump.name, &key, &value)?;
             ks.insert_raw(key, value.to_vec()).await?;
         }
     }

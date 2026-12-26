@@ -189,6 +189,23 @@ pub async fn open_election(
     requester: &str,
     now: SystemTime,
 ) -> Result<crate::elections::store::ElectionRecord, OpenError> {
+    // A board whose audience is an event enfranchises by roll rule `listed`, which shows every
+    // party it lists (VTI-VOT-015): on a `hidden` or `anonymous` roster no idea is accepted
+    // (VTI-EVT-250, VTI-BRD-030). The board itself may stand — ideas and notes are shown as
+    // VTI-EVT-251 allows — but nothing on it is put to a vote.
+    if let Some(event_id) = board.audience.event_id() {
+        let roster = crate::community_events::get_event(&state.events_ks, event_id)
+            .await?
+            .map(|ev| ev.roster);
+        if roster != Some(crate::community_events::Roster::Visible) {
+            return Err(OpenError::Refused {
+                code: crate::community_events::attachments::ROSTER_NOT_LISTABLE.into(),
+                message: "the board's event does not show its roster, so its registrants \
+                          cannot be listed on a roll (VTI-EVT-250)"
+                    .into(),
+            });
+        }
+    }
     let manifest = manifest_for(state, board, idea, now).await?;
     let refused = |code: &str, message: String| OpenError::Refused {
         code: code.to_string(),

@@ -105,9 +105,10 @@ pub fn allow_private_did_hosts() -> bool {
 ///
 /// The cache SDK's own default is 1,000 bytes. Since 0.11.4 it leaves one
 /// ML-DSA key and one ML-KEM / X-Wing key of a `did:peer:2` uncounted, so a
-/// single-key post-quantum `did:key` and the `pnm` post-quantum client
-/// `did:peer:2` resolve on it. The bound here is still needed for the rest:
-/// a verification method URL, a `did:webvh` / `did:scid` with long path
+/// single-key post-quantum `did:key` resolves on it. The bound here is still
+/// needed for the rest: the `pnm` post-quantum client `did:peer:2`, which has
+/// a key-encapsulation key for DIDComm and another for TSP, a verification
+/// method URL, a `did:webvh` / `did:scid` with long path
 /// segments, a `did:peer:2` naming a `did:peer` mediator in its services, or
 /// any DID with more than one post-quantum key of a kind. Every DID or DID URL
 /// a workspace resolver is handed must fit the suite's bound, so the

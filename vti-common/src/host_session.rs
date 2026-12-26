@@ -473,12 +473,13 @@ async fn serve(
                 let identity = session.identity.clone();
                 let mediator_did = session.mediator_did.clone();
                 let requester = session.requester.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
+                // The permit is held for the handler, unless it gives it back
+                // before a deliberate wait (`inbound_slot::release`).
+                tokio::spawn(crate::inbound_slot::hold(permit, async move {
                     ticket.ready().await;
                     let _ticket = ticket;
                     handle_frame(frame, &live, &*identity, &mediator_did, requester.as_ref()).await;
-                });
+                }));
             }
             // A dropped sender disables this arm for the iteration; the
             // session's end is the inbound stream's or the watch's to call.

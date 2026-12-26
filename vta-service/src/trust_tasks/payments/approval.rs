@@ -172,6 +172,7 @@ async fn raise(
         subject_context: None,
         requester_authorized: true,
         bound_approver: Some(waiting.owner.clone()),
+        approval_reach: None,
         created_at: now,
         expires_at,
     };
@@ -249,6 +250,7 @@ async fn raise_to_administrators(
         approvals: Vec::new(),
         state_pin: None,
         guards: Default::default(),
+        approval_reach: Some(administrators_reach(governed.context.as_deref())),
         subject_context: governed.context,
         requester_authorized: true,
         bound_approver: None,
@@ -288,6 +290,17 @@ pub(crate) fn checks_proof(pending: &PendingTaskConsent) -> bool {
 /// not configured: they are the administrators of the instrument's context
 /// when each decision arrives (`administrators_now`).
 pub(crate) const ADMINISTRATORS_SET: &str = "com.affinidi.payments.instrument-administrators";
+
+/// The approve authority a change to a community instrument asks of its
+/// administrators (VTI-APV-006): the instrument's context, the rule
+/// `policy_gate::approval_reach` applies — an instrument in no context reaches
+/// every one, so only approve scope `all` covers it.
+fn administrators_reach(context: Option<&str>) -> consent::ApprovalReach {
+    consent::ApprovalReach {
+        contexts: context.map(str::to_owned).into_iter().collect(),
+        all: context.is_none(),
+    }
+}
 
 /// The effect of a change to a community instrument, as each administrator's
 /// device shows it.
@@ -444,6 +457,7 @@ pub(super) async fn ask_administrators(
         subject_context: governed.context.clone(),
         requester_authorized: true,
         bound_approver: None,
+        approval_reach: Some(administrators_reach(governed.context.as_deref())),
         created_at: now,
         expires_at: now + QUORUM_WINDOW_SECS,
     };
@@ -648,6 +662,7 @@ async fn raise_unfreeze(
         subject_context: None,
         requester_authorized: true,
         bound_approver: Some(asked_by.to_owned()),
+        approval_reach: None,
         created_at: now,
         expires_at,
     };

@@ -34,19 +34,18 @@ use serde_json::Value;
 /// device binding's local capability list.
 pub const CAPABILITIES_EXT_MEMBER: &str = "org.openvtc.capabilities";
 
-/// The `ext` member that marks a new entry as a one-time hand-off
-/// (VTI-ACL-054): `true` on a grant asks the maintainer to set the marker, and
-/// on a read says the entry carries one that has not been exercised.
-///
-/// Only a grant may carry it. The maintainer refuses it on an update, and a
-/// rotation never carries it across.
+/// The `ext` member that asked for the one-time hand-off marker (VTI-ACL-054).
+/// The hand-off is withdrawn (VTI-ACL-054 – 058); its replacement is the
+/// bootstrap claim deadline, [`CLAIM_BY_EXT_MEMBER`]. Kept only so the
+/// maintainer can recognise an old client's grant or update naming it and
+/// refuse it by name.
 pub const HANDOFF_EXT_MEMBER: &str = "org.openvtc.handoff";
 
-/// Whether an `ext` object asks for (or reports) the hand-off marker.
+/// Whether an `ext` object asks for the withdrawn hand-off marker, for the
+/// maintainer to refuse it.
 ///
-/// Anything but a boolean is an error rather than a guess: this member widens
-/// what the subject may later do, so a malformed value must not read as `true`,
-/// and silently reading it as `false` would hide an operator's mistake.
+/// Anything but a boolean is an error rather than a guess, so a malformed
+/// value is refused too.
 pub fn handoff_from_ext(ext: Option<&Value>) -> Result<bool, String> {
     match ext.and_then(|e| e.get(HANDOFF_EXT_MEMBER)) {
         None => Ok(false),
@@ -57,17 +56,49 @@ pub fn handoff_from_ext(ext: Option<&Value>) -> Result<bool, String> {
     }
 }
 
-/// Put the hand-off marker into an `ext` object, preserving anything else
-/// already there. `false` leaves `ext` as it is.
-pub fn handoff_into_ext(ext: Option<Value>, handoff: bool) -> Option<Value> {
-    if !handoff {
-        return ext;
+/// The `ext` member that carries an entry's bootstrap claim deadline
+/// (`claimBy`, VTI-ACL-002, VTI-CLT-014) under the pinned `acl/*` versions,
+/// as an RFC 3339 instant.
+///
+/// AclEntry 0.5 (trust-tasks-tf #1663) makes `claimBy` a member of the entry
+/// itself; until that version is published and pinned, the pinned schemas are
+/// `additionalProperties: false`, so it rides the extension slot. It narrows
+/// authority — past it, unrotated, the entry confers nothing (VTI-ACL-004),
+/// and until it is cleared the entry writes for nobody else (VTI-ACL-053) — so
+/// carrying it in `ext` confers nothing (VTI-ACL-005).
+///
+/// Set only on a grant. The maintainer refuses it on an update; only
+/// `acl/swap-key` clears it.
+pub const CLAIM_BY_EXT_MEMBER: &str = "org.openvtc.claim-by";
+
+/// The claim deadline an `ext` object states, as Unix-epoch seconds.
+///
+/// Anything but an RFC 3339 string is an error rather than a guess: a deadline
+/// read as absent would leave a bootstrap entry with no claim window at all.
+pub fn claim_by_from_ext(ext: Option<&Value>) -> Result<Option<u64>, String> {
+    match ext.and_then(|e| e.get(CLAIM_BY_EXT_MEMBER)) {
+        None => Ok(None),
+        Some(Value::String(s)) => affinidi_time::parse_rfc3339(s)
+            .ok()
+            .map(|t| Some(to_epoch(t)))
+            .ok_or_else(|| format!("`{CLAIM_BY_EXT_MEMBER}` is not an RFC 3339 instant: {s}")),
+        Some(v) => Err(format!(
+            "`{CLAIM_BY_EXT_MEMBER}` must be an RFC 3339 string, found {v}"
+        )),
     }
+}
+
+/// Put a claim deadline (Unix-epoch seconds) into an `ext` object, preserving
+/// anything else already there. `None` leaves `ext` as it is.
+pub fn claim_by_into_ext(ext: Option<Value>, claim_by: Option<u64>) -> Option<Value> {
+    let Some(rfc) = claim_by.and_then(to_rfc3339).map(until_text) else {
+        return ext;
+    };
     let mut base = match ext {
         Some(Value::Object(map)) => map,
         _ => serde_json::Map::new(),
     };
-    base.insert(HANDOFF_EXT_MEMBER.to_string(), Value::Bool(true));
+    base.insert(CLAIM_BY_EXT_MEMBER.to_string(), Value::String(rfc));
     Some(Value::Object(base))
 }
 
@@ -359,8 +390,9 @@ pub struct StepUp {
     /// own approver, when it holds a usable authenticator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver: Option<String>,
-    /// Minimum step-up mode: `self` or `delegated`. Absent → the system floor
-    /// applies unchanged.
+    /// The subject's step-up requirement: `self` (re-authenticate before
+    /// acting) or `delegated`. Absent → none. A VTA writes only `self` and
+    /// refuses an entry carrying `delegated` (VTI-APV-005).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require: Option<String>,
 }
@@ -576,7 +608,7 @@ impl AclEntry {
             // One extension member the VTA does author: the capability
             // narrowing. The framework has no vocabulary for it, and an
             // operator who cannot read a restriction back cannot verify it.
-            ext: handoff_into_ext(capabilities_into_ext(None, &r.capabilities), r.handoff),
+            ext: claim_by_into_ext(capabilities_into_ext(None, &r.capabilities), r.claim_by),
         }
     }
 
@@ -602,6 +634,29 @@ impl AclEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VTI-CLT-014: the claim deadline round-trips through `ext` as RFC 3339,
+    /// beside what `ext` already holds, and a malformed value is refused
+    /// rather than read as no deadline.
+    #[test]
+    fn vti_clt_014_claim_by_round_trips_through_ext() {
+        let ext = claim_by_into_ext(Some(serde_json::json!({"x.y": 1})), Some(1_800_000_000));
+        assert_eq!(
+            ext.as_ref().unwrap()[CLAIM_BY_EXT_MEMBER],
+            "2027-01-15T08:00:00Z"
+        );
+        assert_eq!(ext.as_ref().unwrap()["x.y"], 1);
+        assert_eq!(claim_by_from_ext(ext.as_ref()), Ok(Some(1_800_000_000)));
+        assert_eq!(claim_by_into_ext(None, None), None);
+        assert_eq!(claim_by_from_ext(None), Ok(None));
+        for bad in [
+            serde_json::json!(1_800_000_000),
+            serde_json::json!("tomorrow"),
+        ] {
+            let ext = serde_json::json!({ CLAIM_BY_EXT_MEMBER: bad });
+            assert!(claim_by_from_ext(Some(&ext)).is_err(), "{ext}");
+        }
+    }
 
     #[test]
     fn empty_approve_and_step_up_are_omitted_not_emitted() {

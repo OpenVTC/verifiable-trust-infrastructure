@@ -37,6 +37,19 @@ pub struct SelfKey {
 }
 
 impl SelfKey {
+    /// The key stored as `record_id` (an id the document of the DID the
+    /// records are minted for gives it), named under `vta_did` as a proof or
+    /// `kid` names it.
+    pub fn named(vta_did: &str, record_id: &str) -> Self {
+        Self {
+            vm_id: match node_keys::fragment(record_id) {
+                Some(fragment) => format!("{vta_did}#{fragment}"),
+                None => record_id.to_string(),
+            },
+            record_id: record_id.to_string(),
+        }
+    }
+
     /// The method's fragment, without `#`.
     pub fn fragment(&self) -> &str {
         node_keys::fragment(&self.vm_id).unwrap_or_default()
@@ -74,13 +87,7 @@ impl SelfKeys {
     /// The keys `ids` (from the document of `key_record_did`) give a VTA
     /// configured as `vta_did`.
     pub fn from_ids(vta_did: &str, key_record_did: &str, ids: &NodeKeyIds) -> Self {
-        let key = |record_id: &str| SelfKey {
-            vm_id: match node_keys::fragment(record_id) {
-                Some(fragment) => format!("{vta_did}#{fragment}"),
-                None => record_id.to_string(),
-            },
-            record_id: record_id.to_string(),
-        };
+        let key = |record_id: &str| SelfKey::named(vta_did, record_id);
         let _ = key_record_did;
         Self {
             signing: key(&ids.signing),
@@ -205,8 +212,21 @@ pub async fn self_keys(
             );
             return SelfKeys::unusable(vta_did, &key_record_did);
         }
-        Some(document) => match NodeKeyIds::from_document(&key_record_did, &document) {
-            Ok(ids) => ids,
+        // Read for signing and sending: a key-role identity without a
+        // `messaging` key still signs, and only receiving fails, for want of
+        // the key-agreement key, which no other key stands in for.
+        Some(document) => match NodeKeyIds::for_sending(&key_record_did, &document) {
+            Ok(ids) => {
+                if let Err(e) = NodeKeyIds::messaging_from_document(&key_record_did, &document) {
+                    tracing::error!(
+                        did = %key_record_did, error = %e, security_alert = true,
+                        "this VTA's own DID document binds no `messaging` key; it signs and \
+                         sends, but receives nothing (DIDComm, auth) until a `messaging` key \
+                         is added"
+                    );
+                }
+                ids
+            }
             // A key-role document names its keys by role and no convention
             // stands in for them: a `#key-0` record left from before a raise
             // is a key the document no longer lists. Serve no key at all
@@ -228,13 +248,29 @@ pub async fn self_keys(
                 );
                 return SelfKeys::unusable(vta_did, &key_record_did);
             }
-            Err(e) => {
+            // A level-1 document that lists no signing key at all: the
+            // did:webvh convention, as before. Never for a document that
+            // separates its keys by role (declared level 2 or 3 included, or
+            // one whose `keyRoles` / `keyAssurance` cannot be read): no
+            // position stands in for a role key (VTI-KEY-081, VTI-KEY-101).
+            Err(e @ vta_sdk::node_keys::NodeKeyError::NoSigningKey(_))
+                if vta_sdk::key_assurance::separates_keys_by_role(&document) == Ok(false) =>
+            {
                 tracing::warn!(
                     did = %key_record_did, error = %e,
                     "this VTA's own DID document lists no signing key; using the did:webvh \
                      convention (#key-0, #key-1, #sealed-transfer-0)"
                 );
                 NodeKeyIds::conventional(&key_record_did)
+            }
+            Err(e) => {
+                tracing::error!(
+                    did = %key_record_did, error = %e, security_alert = true,
+                    "this VTA's own DID document separates its keys by role, or cannot be read \
+                     as level 1, but gives no usable key for them; the VTA signs, decrypts and \
+                     asserts with no key until its document is corrected"
+                );
+                return SelfKeys::unusable(vta_did, &key_record_did);
             }
         },
         None if raised => {
@@ -426,6 +462,154 @@ pub fn pq_tsp_keys_of(
     .collect()
 }
 
+/// What the VTA's own document says about the post-quantum proof its replies
+/// carry (`own_identity::ReplyPqKey`, `vta/contexts/secrets/2.0`
+/// *Conformance* item 10). Read at boot, at a switch of the own keys and after
+/// an in-place posture change, so a reply reads it from the live ids, never
+/// from the store. Fails closed: a key-role own identity whose document cannot
+/// be read is `Unreadable`, never "classical". A `did:key` VTA, and a level-1
+/// identity whose document is not held here, have no ML-DSA key to list
+/// (an own identity takes an ML-DSA authentication key only through a
+/// posture change, which needs key roles).
+pub async fn reply_pq_key(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> crate::operations::own_identity::ReplyPqKey {
+    own_document_state(vta_did, webvh_ks, webs_ks)
+        .await
+        .reply_pq
+}
+
+/// One read of the VTA's own document: its version and what replies'
+/// post-quantum proof is read from in it ([`reply_pq_key`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnDocumentState {
+    /// The SHA-256 (hex) of the document as read; `None` when it cannot be
+    /// read (and for a `did:key`, which has none to change). Two reads with
+    /// the same version read the same document.
+    pub version: Option<String>,
+    /// [`reply_pq_key`] of this read.
+    pub reply_pq: crate::operations::own_identity::ReplyPqKey,
+    /// Every id the running VTA holds an own secret of a method this document
+    /// lists under (`own_identity::self_secret_ids` of each method's
+    /// fragment); empty when it cannot be read.
+    pub listed_ids: std::collections::BTreeSet<String>,
+}
+
+/// [`OwnDocumentState`] from one read of the own document.
+pub(crate) async fn own_document_state(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> OwnDocumentState {
+    use crate::operations::own_identity::ReplyPqKey;
+    let unread = |reply_pq| OwnDocumentState {
+        version: None,
+        reply_pq,
+        listed_ids: Default::default(),
+    };
+    if vta_did.starts_with("did:key:") {
+        return unread(ReplyPqKey::None);
+    }
+    let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
+    match own_document(&key_record_did, webvh_ks, webs_ks).await {
+        Some(document) => {
+            use sha2::Digest as _;
+            let bytes = serde_json::to_vec(&document).unwrap_or_default();
+            OwnDocumentState {
+                version: Some(hex::encode(sha2::Sha256::digest(&bytes))),
+                reply_pq: reply_pq_key_of(vta_did, &document),
+                listed_ids: listed_own_ids(vta_did, &document),
+            }
+        }
+        // Only a raised did:webvh own identity can list an ML-DSA key: a
+        // posture change is a did:webvh operation, and a did:webs own
+        // identity takes no key role it could carry one under. So only the
+        // did:webvh raise marker decides that an unreadable document fails
+        // closed.
+        None if own_identity_raised(&key_record_did, webvh_ks).await => {
+            tracing::error!(
+                did = %key_record_did, security_alert = true,
+                "this VTA's own document could not be read: replies whose post-quantum proof \
+                 it decides are withheld until it can be"
+            );
+            unread(ReplyPqKey::Unreadable)
+        }
+        None => unread(ReplyPqKey::None),
+    }
+}
+
+/// Every id the running VTA holds an own secret of a method `document` lists
+/// (its `verificationMethod`s, and methods embedded in a verification
+/// relationship; never a `service` entry) under.
+fn listed_own_ids(
+    vta_did: &str,
+    document: &serde_json::Value,
+) -> std::collections::BTreeSet<String> {
+    use serde_json::Value;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut methods: Vec<&Value> = document
+        .get("verificationMethod")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    // Methods embedded in a verification relationship; never `service`.
+    for relationship in [
+        "authentication",
+        "assertionMethod",
+        "keyAgreement",
+        "capabilityInvocation",
+        "capabilityDelegation",
+    ] {
+        if let Some(entries) = document.get(relationship).and_then(Value::as_array) {
+            methods.extend(entries.iter().filter(|v| v.is_object()));
+        }
+    }
+    for method in methods {
+        if let Some(fragment) = method
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(node_keys::fragment)
+            .filter(|f| !f.is_empty())
+        {
+            ids.extend(crate::operations::own_identity::self_secret_ids(
+                vta_did, fragment,
+            ));
+        }
+    }
+    ids
+}
+
+/// [`reply_pq_key`] over a document already read: the first ML-DSA-65 key it
+/// lists under `authentication`. Only ML-DSA-65 is ever minted for the own
+/// identity (`vta_key_roles::posture::PLAN_OPERATIONAL_ML_DSA`, suite 2026;
+/// `keys/add` refuses the own identity) and loaded for it
+/// (`server::load_own_pq_tsp_secrets`), so a document listing an ML-DSA-44 or
+/// -87 authentication key and no ML-DSA-65 one is `NotSignable`: its clients
+/// require a proof this VTA does not make.
+pub fn reply_pq_key_of(
+    vta_did: &str,
+    document: &serde_json::Value,
+) -> crate::operations::own_identity::ReplyPqKey {
+    use crate::operations::own_identity::ReplyPqKey;
+    use vta_sdk::keys::KeyType;
+    let fragment_of = |id: &str| node_keys::fragment(id).map(str::to_string);
+    if let Some(fragment) = method_ids_of_type(document, "authentication", KeyType::MlDsa65)
+        .iter()
+        .find_map(|id| fragment_of(id).filter(|f| !f.is_empty()))
+    {
+        return ReplyPqKey::MlDsa65(format!("{vta_did}#{fragment}"));
+    }
+    if [KeyType::MlDsa44, KeyType::MlDsa87]
+        .into_iter()
+        .any(|t| !method_ids_of_type(document, "authentication", t).is_empty())
+    {
+        return ReplyPqKey::NotSignable;
+    }
+    ReplyPqKey::None
+}
+
 /// The ids of the methods `document` lists under `relationship` whose
 /// Multikey is a `key_type` key: a reference is read from
 /// `verificationMethod` (a relative one, `#x`, matches an id ending in it),
@@ -579,6 +763,54 @@ pub(crate) mod tests {
             keys.sealed_transfer.map(|k| k.vm_id),
             Some(format!("{did}#sealed-transfer-0"))
         );
+    }
+
+    /// What replies' post-quantum proof is read from: the first ML-DSA-65
+    /// authentication key; an ML-DSA-44 or -87 one alone, which this VTA
+    /// neither mints for nor loads into its own identity, is `NotSignable`,
+    /// never classical; a classical document, `None`.
+    #[test]
+    fn replies_take_the_ml_dsa_65_authentication_key_and_refuse_another_set() {
+        use crate::operations::own_identity::ReplyPqKey;
+        use vta_sdk::keys::KeyType;
+        let did = "did:webvh:scid:vta.example";
+        let key = |t: KeyType, len: usize| {
+            let mut bytes = t.multicodec_public().to_vec();
+            bytes.extend(vec![7u8; len]);
+            multibase::encode(multibase::Base::Base58Btc, bytes)
+        };
+        let doc = |methods: &[(&str, String)]| {
+            serde_json::json!({
+                "id": did,
+                "verificationMethod": methods.iter().map(|(f, mb)| serde_json::json!({
+                    "id": format!("{did}#{f}"),
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": mb,
+                })).collect::<Vec<_>>(),
+                "authentication": methods.iter().map(|(f, _)| format!("{did}#{f}"))
+                    .collect::<Vec<_>>(),
+            })
+        };
+        let ed = ("op", key(KeyType::Ed25519, 32));
+        assert_eq!(
+            reply_pq_key_of(did, &doc(std::slice::from_ref(&ed))),
+            ReplyPqKey::None
+        );
+        assert_eq!(
+            reply_pq_key_of(
+                did,
+                &doc(&[ed.clone(), ("pq", key(KeyType::MlDsa65, 1952))])
+            ),
+            ReplyPqKey::MlDsa65(format!("{did}#pq"))
+        );
+        for (t, len) in [(KeyType::MlDsa44, 1312), (KeyType::MlDsa87, 2592)] {
+            assert_eq!(
+                reply_pq_key_of(did, &doc(&[ed.clone(), ("pq", key(t.clone(), len))])),
+                ReplyPqKey::NotSignable,
+                "{t:?}"
+            );
+        }
     }
 
     /// A did:webs key-role identity (affinidi-did-webs `key_roles`): its keys

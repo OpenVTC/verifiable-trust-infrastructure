@@ -905,8 +905,9 @@ fn own_identity_layout() -> Result<Vec<(IdentityKeyRole, Vec<KeyType>)>, KeyRole
 /// layout, the one a new VTA is created with (VTI-KEY-196); a different
 /// layout is refused. Its ML-KEM-1024 key-agreement keys are carried into
 /// `messaging` with their recorded derivation paths (VTI-KEY-147,
-/// VTI-KEY-150), never retired and minted again: the mediator and every
-/// sender encapsulating to them keep working.
+/// VTI-KEY-150), not retired and minted again: the mediator and every
+/// sender encapsulating to them keep working. Under `previousKeys: revoke`
+/// they are revoked with the rest, and a fresh one is minted.
 #[allow(clippy::too_many_arguments)]
 async fn preview(
     deps: &AppendDeps<'_>,
@@ -964,8 +965,8 @@ async fn preview(
     // `didcomm/v2;env=pq-hybrid` advertisement needs, and the raise keeps every
     // member but the keys (design note did-key-change-lifecycle, "A raise
     // carries the PQ KEM keys across"; `vta/dids/_shared/0.4` CONVENTIONS §14
-    // item 8). The VTA's own go into `messaging` as they are (VTI-KEY-147).
-    // Any other identity's are carried the same way under `retire` and `keep`
+    // item 8). Under `retire` and `keep` the VTA's own go into `messaging` as
+    // they are (VTI-KEY-147), and any other identity's are carried the same way
     // where this VTA holds them as derived keys, so the holder keeps the
     // secret it already has; under `revoke`, or for a key not held so, a fresh
     // ML-KEM-1024 `messaging` key is minted with the other role keys and
@@ -980,14 +981,18 @@ async fn preview(
         })
     });
     let mut carried = Vec::new();
-    for p in &ml_kem_previous {
-        if own {
-            carried.push(kept_key(deps, context_id, p, IdentityKeyRole::Messaging).await?);
-        } else if !layout_mints_ml_kem && !matches!(request.previous, PreviousKeys::Revoke(_)) {
-            carried.extend(held_key(deps, context_id, p, IdentityKeyRole::Messaging).await?);
+    // Under `revoke` nothing is carried, the VTA's own included: a key the
+    // document lists as compromised cannot stay in use beside that entry.
+    if !matches!(request.previous, PreviousKeys::Revoke(_)) {
+        for p in &ml_kem_previous {
+            if own {
+                carried.push(kept_key(deps, context_id, p, IdentityKeyRole::Messaging).await?);
+            } else if !layout_mints_ml_kem {
+                carried.extend(held_key(deps, context_id, p, IdentityKeyRole::Messaging).await?);
+            }
         }
     }
-    let mint_ml_kem = !own && !ml_kem_previous.is_empty() && carried.is_empty();
+    let mint_ml_kem = !ml_kem_previous.is_empty() && carried.is_empty();
     let held_over: Vec<PendingKey> = kept.iter().chain(&carried).cloned().collect();
     // A previous method a held-over key keeps under its own id: no change
     // names it. One renamed (VTI-KEY-150) is retired under its old id.
@@ -1255,7 +1260,9 @@ async fn preview(
         // `PreviewWarning` cannot name: under `ext`, for the operator's
         // surface to say before it approves (decision D).
         response["ext"] = json!({
-            super::own_raise::PREVIEW_EXT: super::own_raise::preview_notes(),
+            super::own_raise::PREVIEW_EXT: super::own_raise::preview_notes(
+                matches!(request.previous, PreviousKeys::Revoke(_)),
+            ),
         });
     }
 

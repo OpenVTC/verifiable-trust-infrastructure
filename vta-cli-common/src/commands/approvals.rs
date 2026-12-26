@@ -284,18 +284,10 @@ pub async fn cmd_explain(
     let model = load(client).await?;
     let ctx = context.as_deref().unwrap_or("default");
 
-    // Same precedence the VTA applies: a context-scoped rule beats an unscoped
-    // one for the same task type.
-    let matched = model
-        .rules
-        .iter()
-        .find(|r| r.task_type == task_type && r.contexts.iter().any(|c| c == ctx))
-        .or_else(|| {
-            model
-                .rules
-                .iter()
-                .find(|r| r.task_type == task_type && r.contexts.is_empty())
-        });
+    // Same precedence the VTA applies (VTI-APV-001, VTI-APV-010): the scoped
+    // rule naming the deepest context that is `ctx` or an ancestor of it, else
+    // the unscoped rule.
+    let matched = vta_sdk::approvals::applicable_rule(&model.rules, &task_type, ctx);
 
     // JSON under --json or off a terminal, like every read (#2588).
     if crate::render::is_json_output() {

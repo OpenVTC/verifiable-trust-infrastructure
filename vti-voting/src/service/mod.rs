@@ -15,12 +15,27 @@
 //!
 //! # Durability
 //!
-//! A [`Journal`] receives, before any answer is sent, the three things that cannot be
-//! recomputed: each registration (manifest and parameters as received), each board entry, and
-//! each receipt token. Everything else — the state, the tag record, the counted ballots, the
-//! result, the roots — is rebuilt by replaying the board ([`BallotBox::restore`]), so there is
+//! A [`Journal`] receives, before any answer is sent, what cannot be recomputed: each
+//! registration (manifest and parameters as received), each board entry, each receipt token and,
+//! for an election published in batches, the last [`Batch`]. Everything else — the state, the tag
+//! record, the counted ballots, the result, the roots — is rebuilt by replaying the board
+//! ([`BallotBox::restore`]), so there is
 //! one record of what happened and no second copy to disagree with it. A receipt token is
 //! journalled before its cast's entry; a token without an entry is never answered.
+//!
+//! Entries that mean something only together — a replacing cast and its `replaced` entry, a
+//! trustee's step and the key it forms — are one write ([`Journal::entries`]), and nothing
+//! changes in memory until it has succeeded. Where a crash still leaves only the first of them at
+//! the board's end, [`BallotBox::restore`] appends the other before the election takes anything
+//! else.
+//!
+//! # Elections under `voting/election/register/0.5`
+//!
+//! Each election runs under the rules it was registered under, whichever version of a later task
+//! names it (CONVENTIONS §10). One registered under 0.5 is registered, shown, published in hourly
+//! batches (`batches.rs`), taken through its trustees' ceremony, closed and cancelled. Casts, the
+//! ticket count and everything after it are not run for it yet and are refused: it is never tallied
+//! under the earlier rules, and nothing of it is disclosed.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -29,19 +44,21 @@ use std::{
 };
 
 use rand::RngCore;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vti_specs::voting::{
     ballot::cast::v0_1 as cast, board::consistency::v0_1 as consistency, board::head::v0_1 as head,
     board::inclusion::v0_1 as inclusion, board::read::v0_2 as read,
     election::cancel::v0_1 as cancel, election::close::v0_1 as close,
-    election::register::v0_4 as register, election::show::v0_4 as show,
-    result::show::v0_1 as result,
+    election::register::v0_4 as register, election::register::v0_5 as register_v0_5,
+    election::show::v0_4 as show, election::show::v0_5 as show_v0_5, result::show::v0_1 as result,
 };
 
+mod batches;
 mod encrypted;
 
+pub use batches::Batch;
 use encrypted::Encrypted;
 
 use crate::{
@@ -49,6 +66,7 @@ use crate::{
     board::{Board, Hash},
     ceremony::{Ceremony, Decryption},
     election::{Election, ElectionId},
+    rule_set::{self, CrowdRules, RuleSet},
     rules::{self, RuleError, digest_multibase},
     scheme::{Hvk, VotingParams},
     tally,
@@ -59,11 +77,12 @@ use crate::{
 
 /// The version of `voting/election/register` or `voting/election/show` a request named.
 ///
-/// All three carry the same manifest shape and differ only in what their schema admits: under
+/// 0.2 to 0.4 carry the same manifest shape and differ only in what their schema admits: under
 /// 0.2 (voting/_shared/0.2) a `textReleaseThreshold` of at least 10, under 0.3
 /// (voting/_shared/0.3) of at least 1 (VTI-VOT-065), and under 0.4 (voting/_shared/0.4) also the
 /// `credential` roll rule (VTI-VOT-025). A request is held to its own version's schema, then
-/// read as 0.4, so the ballot box keeps one election whichever version registered it.
+/// read as 0.4, so the ballot box keeps one election whichever of them registered it. 0.5
+/// registers an election under other rules ([`RuleSet::V0_5`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ElectionVersion {
@@ -73,6 +92,9 @@ pub enum ElectionVersion {
     V0_3,
     /// `voting/election/{register,show}/0.4`: a threshold of at least 1, and the credential roll.
     V0_4,
+    /// `voting/election/{register,show}/0.5`: the manifest or its projection without text, and
+    /// the crowd floor.
+    V0_5,
 }
 
 impl ElectionVersion {
@@ -81,14 +103,14 @@ impl ElectionVersion {
     pub fn least_text_release_threshold(self) -> u64 {
         match self {
             Self::V0_2 => 10,
-            Self::V0_3 | Self::V0_4 => 1,
+            Self::V0_3 | Self::V0_4 | Self::V0_5 => 1,
         }
     }
 
     /// Whether this version's manifest can carry a `credential` roll (voting/_shared/0.4).
     #[must_use]
     pub fn carries_credential_roll(self) -> bool {
-        matches!(self, Self::V0_4)
+        matches!(self, Self::V0_4 | Self::V0_5)
     }
 
     /// The version's number, as its Type URI ends.
@@ -98,6 +120,7 @@ impl ElectionVersion {
             Self::V0_2 => "0.2",
             Self::V0_3 => "0.3",
             Self::V0_4 => "0.4",
+            Self::V0_5 => "0.5",
         }
     }
 }
@@ -207,12 +230,100 @@ impl State {
     }
 }
 
-/// A registration as received: everything a restored election is rebuilt from, beside its
-/// board.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+/// A registration as received, and the rules it was made under: everything a restored election is
+/// rebuilt from, beside its board.
+///
+/// Stored as `{manifest, parameters}` under [`RuleSet::Earlier`], as it always has been, and
+/// otherwise as `{rules, registration: {manifest, parameters}}`. The second has no top-level
+/// `manifest`, so a release that knows nothing of `rules` fails to read it, rather than running
+/// the election under the earlier ones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "StoredForm", into = "StoredForm")]
 pub struct StoredElection {
     pub manifest: Value,
     pub parameters: Value,
+    pub rules: RuleSet,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRegistration {
+    manifest: Value,
+    parameters: Value,
+}
+
+/// The two stored forms' members; [`StoredElection`] takes exactly one form's.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredForm {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parameters: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules: Option<RuleSet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration: Option<StoredRegistration>,
+}
+
+impl From<StoredElection> for StoredForm {
+    fn from(e: StoredElection) -> Self {
+        if e.rules.is_earlier() {
+            return Self {
+                manifest: Some(e.manifest),
+                parameters: Some(e.parameters),
+                ..Self::default()
+            };
+        }
+        Self {
+            rules: Some(e.rules),
+            registration: Some(StoredRegistration {
+                manifest: e.manifest,
+                parameters: e.parameters,
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+impl TryFrom<StoredForm> for StoredElection {
+    type Error = String;
+    fn try_from(f: StoredForm) -> Result<Self, String> {
+        match f {
+            StoredForm {
+                manifest: Some(manifest),
+                parameters: Some(parameters),
+                rules: None,
+                registration: None,
+            } => Ok(Self {
+                manifest,
+                parameters,
+                rules: RuleSet::Earlier,
+            }),
+            StoredForm {
+                manifest: None,
+                parameters: None,
+                rules: Some(rules),
+                registration: Some(r),
+            } => {
+                // The manifest says whether it is a small group vote's; the rules kept beside it
+                // must be the ones it was registered under.
+                if let RuleSet::V0_5(kept) = rules
+                    && CrowdRules::registered(&r.manifest, kept.crowd_floor()) != Ok(kept)
+                {
+                    return Err("the stored rules are not the stored manifest's".into());
+                }
+                Ok(Self {
+                    manifest: r.manifest,
+                    parameters: r.parameters,
+                    rules,
+                })
+            }
+            _ => Err(
+                "a stored registration is {manifest, parameters} or {rules, registration}".into(),
+            ),
+        }
+    }
 }
 
 /// One election as a journal returns it for [`BallotBox::restore`].
@@ -223,6 +334,8 @@ pub struct Restored {
     pub entries: Vec<Vec<u8>>,
     /// Receipt tokens by leaf index.
     pub receipts: HashMap<u64, String>,
+    /// The last batch published, for an election published in batches.
+    pub batch: Option<Batch>,
 }
 
 /// Where the ballot box makes what it accepted durable. Each call completes before the answer
@@ -249,6 +362,19 @@ pub trait Journal: Send + Sync {
         index: u64,
         bytes: &[u8],
     ) -> Result<(), String>;
+    /// Board entries `first`, `first + 1`, … of an election, as one write: when it fails, none
+    /// of them is in the journal. A crash during it may leave the entries' first few, whole and
+    /// in order, and no more; [`BallotBox::restore`] completes the board from there.
+    ///
+    /// # Errors
+    /// The store's reason.
+    fn entries(
+        &self,
+        community: &str,
+        election_id: &str,
+        first: u64,
+        entries: &[Vec<u8>],
+    ) -> Result<(), String>;
     /// The receipt token of the cast at `leaf`.
     ///
     /// # Errors
@@ -260,6 +386,13 @@ pub trait Journal: Send + Sync {
         leaf: u64,
         token: &str,
     ) -> Result<(), String>;
+    /// The last batch published of an election's board, in place of the one before. Nothing is
+    /// answered from it, and nothing appended after it, until this has returned; a crash during it
+    /// leaves the old one or the new one.
+    ///
+    /// # Errors
+    /// The store's reason.
+    fn batch(&self, community: &str, election_id: &str, batch: Batch) -> Result<(), String>;
 }
 
 /// Keeps nothing: a ballot box that forgets on restart.
@@ -273,7 +406,13 @@ impl Journal for NoJournal {
     fn entry(&self, _: &str, _: &str, _: u64, _: &[u8]) -> Result<(), String> {
         Ok(())
     }
+    fn entries(&self, _: &str, _: &str, _: u64, _: &[Vec<u8>]) -> Result<(), String> {
+        Ok(())
+    }
     fn receipt(&self, _: &str, _: &str, _: u64, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn batch(&self, _: &str, _: &str, _: Batch) -> Result<(), String> {
         Ok(())
     }
 }
@@ -301,12 +440,15 @@ impl Journal for MemoryJournal {
         Ok(())
     }
     fn entry(&self, c: &str, id: &str, index: u64, bytes: &[u8]) -> Result<(), String> {
+        self.entries(c, id, index, &[bytes.to_vec()])
+    }
+    fn entries(&self, c: &str, id: &str, first: u64, entries: &[Vec<u8>]) -> Result<(), String> {
         let mut m = self.0.lock().map_err(|e| e.to_string())?;
         let r = m.entry((c.into(), id.into())).or_default();
-        if r.entries.len() as u64 != index {
-            return Err(format!("entry {index} out of order"));
+        if r.entries.len() as u64 != first {
+            return Err(format!("entry {first} out of order"));
         }
-        r.entries.push(bytes.to_vec());
+        r.entries.extend_from_slice(entries);
         Ok(())
     }
     fn receipt(&self, c: &str, id: &str, leaf: u64, token: &str) -> Result<(), String> {
@@ -315,6 +457,11 @@ impl Journal for MemoryJournal {
             .or_default()
             .receipts
             .insert(leaf, token.to_string());
+        Ok(())
+    }
+    fn batch(&self, c: &str, id: &str, batch: Batch) -> Result<(), String> {
+        let mut m = self.0.lock().map_err(|e| e.to_string())?;
+        m.entry((c.into(), id.into())).or_default().batch = Some(batch);
         Ok(())
     }
 }
@@ -426,15 +573,31 @@ enum OpenCast {
 struct ElectionRecord {
     community: String,
     journal: Arc<dyn Journal>,
+    /// The rules it was registered under, never those of a version a later request names.
+    rules: RuleSet,
+    /// As the rules read it ([`rule_set::read_manifest`]).
     manifest: register::Manifest,
+    /// The manifest, or its projection, exactly as registered.
     manifest_value: Value,
     digest: [u8; 32],
     parameters: Value,
     /// Shared, so a cast's pairing check runs on it without the ballot box ([`CastCheck`]).
     verifier: Arc<Verifier<MemoryNullifiers>>,
     state: State,
+    /// Whole. An answer shows [`Self::published_size`] entries of it.
     board: Board,
     entries: Vec<Vec<u8>>,
+    /// The last batch published, where the board is published in batches.
+    batch: Batch,
+    /// How many ballots that batch counts.
+    batch_ballots: usize,
+    /// While replaying: the `replaced` entry the board's last entry calls for, with that
+    /// entry's index. Left over at the end, it is what a crash cut off, and
+    /// [`Self::resume`] appends it.
+    owed: Option<(u64, Value)>,
+    /// The first entry replayed that breaks the pairing of a replacing cast with its `replaced`
+    /// entry where nothing appended can mend it: the audit will refuse this board.
+    unpaired: Option<u64>,
     /// Exact casts already on the board, by the digest of the cast's JCS form.
     exact: HashMap<[u8; 32], Admitted>,
     /// The counted cast under each tag.
@@ -457,6 +620,8 @@ struct ElectionRecord {
     ctx: Vec<u8>,
     /// The trustees' key ceremony, at the encrypted levels.
     ceremony: Option<Ceremony>,
+    /// Whether the key it formed is on the board, as its `electionKey` entry.
+    key_entered: bool,
     /// The decryption round, once an encrypted election has closed with its key formed.
     decryption: Option<Decryption<Target>>,
     result: Option<Value>,
@@ -571,6 +736,7 @@ impl ElectionRecord {
         if self.state != State::Voting {
             return Err(Failure::task("notOpen", "voting is not open"));
         }
+        self.require_cast_rules()?;
         rules::check_ballot(&self.manifest, &self.digest, &p.cast.ballot)?;
         let cast_value = &payload["cast"];
         let cast_digest: [u8; 32] = Sha256::digest(jcs(cast_value)?).into();
@@ -617,6 +783,19 @@ impl ElectionRecord {
         })
     }
 
+    /// Refuse a cast in an election whose casts this release cannot keep as its rules ask
+    /// (CONVENTIONS §10.2). Retryable: a later release takes it.
+    fn require_cast_rules(&self) -> Result<(), Failure> {
+        if self.rules.is_earlier() {
+            return Ok(());
+        }
+        Err(Failure::standard(
+            "unavailable",
+            "this ballot box does not take casts yet in an election registered under \
+             voting/election/register/0.5",
+        ))
+    }
+
     fn head(&self, size: usize, now: SystemTime) -> Value {
         json!({
             "electionId": self.id(),
@@ -642,6 +821,92 @@ impl ElectionRecord {
         Ok(index)
     }
 
+    /// Append `entries` in order as one write, all of them or none; the first one's leaf.
+    fn append_all(&mut self, entries: &[Value]) -> Result<u64, Failure> {
+        let bytes = entries.iter().map(jcs).collect::<Result<Vec<_>, _>>()?;
+        let first = self.board.len() as u64;
+        self.journal
+            .entries(
+                &self.community,
+                self.manifest.election_id.as_str(),
+                first,
+                &bytes,
+            )
+            .map_err(journal_failure)?;
+        for b in bytes {
+            self.board.append(&b);
+            self.entries.push(b);
+        }
+        Ok(first)
+    }
+
+    /// Put a proven cast on the board as an entry of `kind`, with its `replaced` entry when a
+    /// ballot was counted under its tag (VTI-VOT-041): both or, on an error, neither. Returns
+    /// what its receipt names, and the outcome.
+    fn admit(
+        &mut self,
+        kind: &str,
+        cast_value: &Value,
+        tag: &str,
+        ballot_digest: [u8; 32],
+        held: Option<&Admitted>,
+    ) -> Result<(Admitted, &'static str), Failure> {
+        let mut token = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut token);
+        let receipt_token = multibase::encode(multibase::Base::Base58Btc, token);
+        let leaf = self.board.len() as u64;
+        self.journal
+            .receipt(
+                &self.community,
+                self.manifest.election_id.as_str(),
+                leaf,
+                &receipt_token,
+            )
+            .map_err(journal_failure)?;
+        let entry = json!({ "kind": kind, "cast": cast_value });
+        let outcome = match held {
+            Some(prev) => {
+                self.append_all(&[entry, replaced_entry(tag, prev.leaf, leaf)])?;
+                "replaced"
+            }
+            None => {
+                self.append(&entry)?;
+                "counted"
+            }
+        };
+        Ok((
+            Admitted {
+                leaf,
+                ballot_digest,
+                receipt_token,
+            },
+            outcome,
+        ))
+    }
+
+    /// A replayed cast at `leaf` under a tag whose counted cast was at `earlier`: the next entry
+    /// is its `replaced` one.
+    fn owe_replacement(&mut self, tag: &str, earlier: u64, leaf: u64) {
+        if self.manifest.revote == register::Revote::Replace {
+            self.owed = Some((leaf, replaced_entry(tag, earlier, leaf)));
+        }
+    }
+
+    /// Hold a replayed entry to the replacement the one before it calls for; whether it was a
+    /// `replaced` entry. A mismatch is noted, not refused: such a board still answers its
+    /// readers, and its community learns from the audit that it cannot be certified.
+    fn replay_replaced(&mut self, entry: &Value, leaf: u64) -> bool {
+        let owed = self.owed.take();
+        let is_replaced = entry["kind"] == "replaced";
+        let broken = match owed {
+            Some((_, wanted)) if is_replaced => (wanted != *entry).then_some(leaf),
+            Some((by, _)) => Some(by),
+            None => is_replaced.then_some(leaf),
+        };
+        self.unpaired = self.unpaired.or(broken);
+        is_replaced
+    }
+
     /// Rebuild state from entries already journalled, journalling nothing.
     fn replay(
         &mut self,
@@ -655,7 +920,16 @@ impl ElectionRecord {
             if let Some(why) = crate::rules::v0_1_lifecycle_entry(leaf, &entry) {
                 return Err(journal_failure(why));
             }
-            if self.replay_encrypted(&entry, leaf, receipts)? {
+            let kind = entry["kind"].as_str().unwrap_or_default();
+            if !self.rules.is_earlier() && !KINDS_RUN_UNDER_0_5.contains(&kind) {
+                return Err(journal_failure(format!(
+                    "entry {leaf}: this release does not run {kind:?} entries in an election \
+                     registered under voting/election/register/0.5; run the release that wrote it"
+                )));
+            }
+            if self.replay_replaced(&entry, leaf)
+                || self.replay_encrypted(&entry, leaf, receipts)?
+            {
                 self.entries.push(bytes);
                 continue;
             }
@@ -678,8 +952,12 @@ impl ElectionRecord {
                         receipt_token: receipts.get(&leaf).cloned().unwrap_or_default(),
                     };
                     self.exact.insert(cast_digest, admitted.clone());
-                    self.counted
-                        .insert(typed.tag.as_str().to_string(), (admitted, typed.ballot));
+                    let tag = typed.tag.as_str().to_string();
+                    if let Some((earlier, _)) =
+                        self.counted.insert(tag.clone(), (admitted, typed.ballot))
+                    {
+                        self.owe_replacement(&tag, earlier.leaf, leaf);
+                    }
                 }
                 Some("closed" | "closedEarly") => {
                     self.state = State::Closed;
@@ -694,22 +972,81 @@ impl ElectionRecord {
                     self.state = State::Tallied;
                 }
                 Some("cancelled") => self.state = State::Cancelled,
-                _ => {}
+                // Every kind this build appends is read above or by `replay_encrypted`. One
+                // it does not know may carry what the election's state depends on — a vote, a
+                // rule — so it is never passed over.
+                Some(kind) => {
+                    return Err(journal_failure(format!(
+                        "entry {leaf}: unknown entry kind {kind:?}; this journal may have been \
+                         written by a later release"
+                    )));
+                }
+                None => {
+                    return Err(journal_failure(format!("entry {leaf}: no kind")));
+                }
             }
             self.entries.push(bytes);
         }
         Ok(())
     }
 
+    /// The election as every task's answer sums it up: its board and count as published.
     fn summary(&self, now: SystemTime) -> Value {
         json!({
             "electionId": self.id(),
             "community": self.manifest.community.as_str(),
             "manifestDigest": digest_multibase(&self.digest),
             "state": self.state.wire(),
-            "ballotsAdmitted": self.counted.len() + self.encrypted.len(),
-            "head": self.head(self.board.len(), now),
+            "ballotsAdmitted": self.published_ballots(),
+            "head": self.head(self.published_size(), now),
         })
+    }
+
+    /// [`Self::summary`] in the form of voting/_shared/0.5, which alone has the crowd floor.
+    fn summary_v0_5(&self, now: SystemTime) -> Value {
+        let mut summary = self.summary(now);
+        if let RuleSet::V0_5(crowd) = &self.rules {
+            summary["crowdFloor"] = json!(crowd.crowd_floor());
+        }
+        summary
+    }
+
+    /// The answer to `voting/election/show/0.5`. Its manifest, or projection, goes out exactly as
+    /// registered: a reader takes its digest.
+    fn shown_v0_5(&self, now: SystemTime) -> Result<Value, Failure> {
+        // One that carries no text is both a manifest and a projection, and is shown as the first.
+        let member = match register_v0_5::Manifest::deserialize(&self.manifest_value) {
+            Ok(_) => "manifest",
+            Err(_) => "manifestProjection",
+        };
+        let answer = json!({ "election": self.summary_v0_5(now), member: self.manifest_value });
+        if let Err(e) =
+            <show_v0_5::Response as trust_tasks_rs::validate::ValidatedPayload>::validate_value(
+                &answer,
+            )
+        {
+            // 0.5 bounds lists that 0.4 does not.
+            return Err(if self.rules.is_earlier() {
+                Failure::standard(
+                    "unsupportedVersion",
+                    "voting/election/show/0.5 cannot carry this election's manifest; read it with \
+                     voting/election/show/0.4",
+                )
+            } else {
+                Failure::standard("internalError", format!("response shape: {e}"))
+            });
+        }
+        Ok(answer)
+    }
+
+    /// The answer to a registration at `version`, first or repeated.
+    fn registered(&self, version: ElectionVersion, now: SystemTime) -> Result<Value, Failure> {
+        if version == ElectionVersion::V0_5 {
+            return respond::<register_v0_5::Response>(
+                json!({ "election": self.summary_v0_5(now) }),
+            );
+        }
+        respond::<register::Response>(json!({ "election": self.summary(now) }))
     }
 
     /// May `caller` read this election's board (conventions §4)?
@@ -729,7 +1066,7 @@ impl ElectionRecord {
         let (n, questions) = match &self.provisional {
             Some((at, n, questions)) if *at == size => (*n, questions.clone()),
             _ => {
-                let ballots: Vec<&cast::Ballot> = self.counted.values().map(|(_, b)| b).collect();
+                let ballots = self.counted_ballots();
                 let (n, questions) = tally::tally(&self.manifest, ballots, true)?;
                 let questions = serde_json::to_value(&questions)
                     .map_err(|e| Failure::standard("internalError", e.to_string()))?;
@@ -746,8 +1083,15 @@ impl ElectionRecord {
         }))
     }
 
+    /// The counted ballots in board order, the order a result lists written answers in.
+    fn counted_ballots(&self) -> Vec<&cast::Ballot> {
+        let mut counted: Vec<_> = self.counted.values().collect();
+        counted.sort_unstable_by_key(|(a, _)| a.leaf);
+        counted.into_iter().map(|(_, b)| b).collect()
+    }
+
     fn tally_now(&self, provisional: bool, now: SystemTime) -> Result<Value, Failure> {
-        let ballots: Vec<&cast::Ballot> = self.counted.values().map(|(_, b)| b).collect();
+        let ballots = self.counted_ballots();
         let (n, questions) = tally::tally(&self.manifest, ballots, provisional)?;
         Ok(json!({
             "electionId": self.id(),
@@ -759,10 +1103,15 @@ impl ElectionRecord {
     }
 
     /// Close at `at` and publish the result on the board — at the encrypted levels, once the
-    /// trustees have decrypted it.
+    /// trustees have decrypted it. Under 0.5 the election stays closed: nothing of it is
+    /// disclosed before the community's ticket count (VTI-VOT-066), which is not taken yet.
     fn close(&mut self, kind: &str, at: SystemTime) -> Result<(), Failure> {
         let leaf = self.append(&json!({ "kind": kind, "occurredAt": time(at) }))?;
         self.closing = Some((leaf, time(at)));
+        if !self.rules.is_earlier() {
+            self.state = State::Closed;
+            return Ok(());
+        }
         if self.ceremony.is_some() {
             self.state = State::Closed;
             self.start_decryption();
@@ -788,6 +1137,8 @@ impl ElectionRecord {
         }
         if self.state <= State::Registration && now >= voting_opens_at {
             let at = voting_opens_at;
+            // Batches fall where they would have, had the election been touched on time.
+            self.publish_batch(at)?;
             self.ceremony_deadline()?;
             self.append(&json!({ "kind": "opened", "occurredAt": time(at) }))?;
             self.state = State::Voting;
@@ -795,7 +1146,8 @@ impl ElectionRecord {
         if self.state == State::Voting && now >= voting_closes_at {
             self.close("closed", voting_closes_at)?;
         }
-        Ok(())
+        // Before whatever `now` brings is appended or answered.
+        self.publish_batch(now)
     }
 }
 
@@ -848,12 +1200,20 @@ impl BallotBox {
                     ),
                 ));
             }
-            let mut record = bb
-                .build_record(stored.manifest, stored.parameters)
-                .map_err(in_journal)?;
-            record.replay(r.entries, &r.receipts).map_err(in_journal)?;
-            // A close, or a last partial, whose result never reached the board: finish it now,
-            // as the step that was cut short would have.
+            let mut record = bb.build_record(&stored).map_err(in_journal)?;
+            let mut entries = r.entries;
+            if !record.rules.is_earlier() {
+                let batch = batches::journalled(r.batch, entries.len()).map_err(in_journal)?;
+                // Never more than the board holds, which `journalled` checked.
+                let since = entries.split_off(batch.size as usize);
+                record.replay(entries, &r.receipts).map_err(in_journal)?;
+                record.resume_batch(batch);
+                entries = since;
+            }
+            record.replay(entries, &r.receipts).map_err(in_journal)?;
+            // An entry whose other half never reached the board — a replacing cast without its
+            // `replaced`, a close or a last partial without the result — is finished now, as
+            // the step that was cut short would have, and before any other entry can follow.
             record.resume().map_err(in_journal)?;
             let key = (record.community.clone(), record.id().to_string());
             bb.elections.insert(key, record);
@@ -861,17 +1221,20 @@ impl BallotBox {
         Ok(bb)
     }
 
-    fn build_record(
-        &self,
-        manifest_value: Value,
-        parameters: Value,
-    ) -> Result<ElectionRecord, Failure> {
-        rules::require_current_manifest(&manifest_value)
-            .map_err(|e| Failure::malformed(e.to_string()))?;
-        let manifest: register::Manifest = parse(&manifest_value)?;
-        let voting: register::VotingParameters = parse(&parameters)?;
+    fn build_record(&self, stored: &StoredElection) -> Result<ElectionRecord, Failure> {
+        let manifest: register::Manifest = match &stored.rules {
+            RuleSet::Earlier => {
+                rules::require_current_manifest(&stored.manifest)
+                    .map_err(|e| Failure::malformed(e.to_string()))?;
+                parse(&stored.manifest)?
+            }
+            RuleSet::V0_5(crowd) => {
+                rule_set::check_registration(&stored.manifest, crowd.crowd_floor(), None)?.1
+            }
+        };
+        let voting: register::VotingParameters = parse(&stored.parameters)?;
         let community = manifest.community.as_str().to_string();
-        let digest = rules::manifest_digest(&manifest_value)?;
+        let digest = rule_set::election_digest(&stored.rules, &stored.manifest)?;
         let hvk: Hvk = vti_vetting_pcs::scheme::dec(voting.voting_key.as_str())
             .map_err(|e| Failure::malformed(format!("votingKey: {e}")))?;
         let params =
@@ -904,14 +1267,19 @@ impl BallotBox {
         Ok(ElectionRecord {
             community,
             journal: Arc::clone(&self.journal),
+            rules: stored.rules,
             manifest,
-            manifest_value,
+            manifest_value: stored.manifest.clone(),
             digest,
-            parameters,
+            parameters: stored.parameters.clone(),
             verifier: Arc::new(verifier),
             state: State::Registered,
             board: Board::new(),
             entries: Vec::new(),
+            batch: Batch::default(),
+            batch_ballots: 0,
+            owed: None,
+            unpaired: None,
             exact: HashMap::new(),
             counted: HashMap::new(),
             encrypted: HashMap::new(),
@@ -922,6 +1290,7 @@ impl BallotBox {
             settled: BTreeMap::new(),
             ctx,
             ceremony,
+            key_entered: false,
             decryption: None,
             result: None,
             provisional: None,
@@ -930,6 +1299,31 @@ impl BallotBox {
 
     pub fn did(&self) -> &str {
         &self.did
+    }
+
+    /// The restored elections, but for cancelled ones, whose board the audit will refuse
+    /// whatever is appended to it, each named with the entry at fault: a replacing cast
+    /// followed by something other than its
+    /// `replaced` entry, which releases before the two were one write could leave behind. For
+    /// the operator's log: the board is served as it is, never rewritten, and its community has
+    /// to cancel the election or run it again.
+    #[must_use]
+    pub fn uncertifiable(&self) -> Vec<String> {
+        self.elections
+            .values()
+            .filter(|e| e.state != State::Cancelled)
+            .filter_map(|e| {
+                e.unpaired.map(|leaf| {
+                    format!(
+                        "election {} / {}: board entry {leaf} breaks the pairing of a replacing \
+                         cast with its `replaced` entry (VTI-VOT-041), so the election cannot \
+                         be certified",
+                        e.community,
+                        e.id()
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Whether `community`'s election `election_id` is registered here.
@@ -983,8 +1377,9 @@ impl BallotBox {
     ///
     /// # Errors
     /// `permissionDenied` unless the signer is the community; `manifestMismatch`,
-    /// `invalidManifest`, `unsupportedSecrecy`; `conflict` for the identifier with another
-    /// manifest or key.
+    /// `invalidManifest` (also for a new election whose `votingClosesAt` has passed),
+    /// `unsupportedSecrecy`; `alreadyRegistered` for the identifier with another manifest or
+    /// key.
     pub fn register(
         &mut self,
         signer: &str,
@@ -998,6 +1393,11 @@ impl BallotBox {
     /// under 0.2, a threshold below 10 is refused there, and under 0.2 and 0.3 a `credential`
     /// roll — and then read as 0.4. A threshold of 1 – 9 is never refused under 0.3 or 0.4
     /// (VTI-VOT-065).
+    ///
+    /// Under 0.5 the election is registered under that version's rules
+    /// ([`rule_set::check_registration`]) and kept under them. An identifier registered under
+    /// one of the two is `alreadyRegistered` to the other: their digest rules differ, and only
+    /// one states a crowd floor.
     ///
     /// # Errors
     /// As [`BallotBox::register`].
@@ -1025,6 +1425,7 @@ impl BallotBox {
                 .map_err(|e| Failure::malformed(e.to_string()))?;
             }
             ElectionVersion::V0_4 => {}
+            ElectionVersion::V0_5 => return self.register_v0_5(signer, payload, now),
         }
         let p: register::Payload = parse_payload(payload)?;
         let community = p.community.as_str().to_string();
@@ -1037,34 +1438,83 @@ impl BallotBox {
             return Err(RuleError::ManifestMismatch.into());
         }
         rules::check_manifest(&p.manifest, Some(&self.did))?;
-        let parameters = payload["parameters"].clone();
+        let stored = StoredElection {
+            manifest: manifest_value,
+            parameters: payload["parameters"].clone(),
+            rules: RuleSet::Earlier,
+        };
+        self.admit_election(version, stored, digest, &p.manifest, now)
+    }
+
+    /// `voting/election/register/0.5`: its consumer items 1 to 5, in their order.
+    fn register_v0_5(
+        &mut self,
+        signer: &str,
+        payload: &Value,
+        now: SystemTime,
+    ) -> Result<Value, Failure> {
+        let p: register_v0_5::Payload = parse_payload(payload)?;
+        let manifest = &payload["manifest"];
+        let community = p.community.as_str();
+        if signer != community || manifest["community"].as_str() != Some(community) {
+            return Err(Failure::denied());
+        }
+        let digest = rules::manifest_digest(&rule_set::project(manifest)?)?;
+        if rules::digest_from_multibase(p.manifest_digest.as_str()) != Some(digest) {
+            return Err(RuleError::ManifestMismatch.into());
+        }
+        let floor = payload["crowdFloor"]
+            .as_u64()
+            .ok_or_else(|| Failure::malformed("crowdFloor"))?;
+        let (crowd, typed) = rule_set::check_registration(manifest, floor, Some(&self.did))?;
+        let stored = StoredElection {
+            manifest: manifest.clone(),
+            parameters: payload["parameters"].clone(),
+            rules: RuleSet::V0_5(crowd),
+        };
+        self.admit_election(ElectionVersion::V0_5, stored, digest, &typed, now)
+    }
+
+    /// Answer the registration of an election already held if it is a repeat, or create it:
+    /// `stored`, whose digest and typed manifest are `digest` and `manifest`, already checked.
+    fn admit_election(
+        &mut self,
+        version: ElectionVersion,
+        stored: StoredElection,
+        digest: [u8; 32],
+        manifest: &register::Manifest,
+        now: SystemTime,
+    ) -> Result<Value, Failure> {
         let key = (
-            community.clone(),
-            p.manifest.election_id.as_str().to_string(),
+            manifest.community.as_str().to_string(),
+            manifest.election_id.as_str().to_string(),
         );
         if let Some(existing) = self.elections.get_mut(&key) {
-            if existing.digest == digest && existing.parameters == parameters {
+            // The rules hold the crowd floor. The stored manifest is not compared: under 0.5 a
+            // repeat may carry the manifest where the first carried its projection.
+            if existing.digest == digest
+                && existing.parameters == stored.parameters
+                && existing.rules == stored.rules
+            {
                 existing.advance(now)?;
-                return respond::<register::Response>(json!({ "election": existing.summary(now) }));
+                return existing.registered(version, now);
             }
             return Err(Failure::task(
                 "alreadyRegistered",
                 "this election is registered with another manifest or key (VTI-VOT-013)",
             ));
         }
-        let mut record = self.build_record(manifest_value.clone(), parameters.clone())?;
+        // Consumer item 5, for a new election only: a repeat of one registered in time is
+        // answered as it now stands, however late.
+        rules::check_not_closed(manifest, now)?;
+        let mut record = self.build_record(&stored)?;
         self.journal
-            .election(
-                &community,
-                &key.1,
-                &StoredElection {
-                    manifest: manifest_value,
-                    parameters,
-                },
-            )
+            .election(&key.0, &key.1, &stored)
             .map_err(journal_failure)?;
+        // This hour's batch is the empty board, whatever the clock now appends.
+        record.publish_batch(now)?;
         record.advance(now)?;
-        let answer = respond::<register::Response>(json!({ "election": record.summary(now) }));
+        let answer = record.registered(version, now);
         self.elections.insert(key, record);
         answer
     }
@@ -1085,7 +1535,9 @@ impl BallotBox {
     /// [`BallotBox::show`] at `version`. An election whose manifest `version`'s answer cannot
     /// carry — a `textReleaseThreshold` below 10 under 0.2, a `credential` roll under 0.2 or 0.3
     /// — is refused `unsupportedVersion` naming the version that can, never answered in a shape
-    /// that version forbids.
+    /// that version forbids. So is, under any version before 0.5, an election registered under
+    /// 0.5: its projection and crowd floor have no member there, and its manifest's digest is not
+    /// the one those versions define.
     ///
     /// # Errors
     /// As [`BallotBox::show`]; `unsupportedVersion` as above.
@@ -1102,6 +1554,16 @@ impl BallotBox {
         // manifest, and its decryption the time voting closed (CONVENTIONS §4, §9.6).
         if !(e.readable_by(caller) || e.is_trustee(caller)) {
             return Err(Failure::unknown());
+        }
+        if version == ElectionVersion::V0_5 {
+            return e.shown_v0_5(now);
+        }
+        if !e.rules.is_earlier() {
+            return Err(Failure::standard(
+                "unsupportedVersion",
+                "this election was registered under voting/election/register/0.5; read it with \
+                 voting/election/show/0.5",
+            ));
         }
         if e.manifest.roll.rule == register::RollRuleRule::Credential
             && !version.carries_credential_roll()
@@ -1282,36 +1744,8 @@ impl BallotBox {
         if let Some(a) = held.as_ref().filter(|a| a.ballot_digest == ballot_digest) {
             return receipt(e, a, "alreadyCounted", now);
         }
-        let cast_value = &payload["cast"];
-        let mut token = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut token);
-        let receipt_token = multibase::encode(multibase::Base::Base58Btc, token);
-        e.journal
-            .receipt(
-                &e.community,
-                e.manifest.election_id.as_str(),
-                e.board.len() as u64,
-                &receipt_token,
-            )
-            .map_err(journal_failure)?;
-        let leaf = e.append(&json!({ "kind": "cast", "cast": cast_value }))?;
-        let admitted = Admitted {
-            leaf,
-            ballot_digest,
-            receipt_token,
-        };
-        let outcome = match held {
-            Some(prev) => {
-                e.append(&json!({
-                    "kind": "replaced",
-                    "tag": tag,
-                    "replaces": prev.leaf,
-                    "by": leaf,
-                }))?;
-                "replaced"
-            }
-            None => "counted",
-        };
+        let (admitted, outcome) =
+            e.admit("cast", &payload["cast"], &tag, ballot_digest, held.as_ref())?;
         e.exact.insert(cast_digest, admitted.clone());
         e.counted.insert(tag, (admitted.clone(), p.cast.ballot));
         receipt(e, &admitted, outcome, now)
@@ -1332,7 +1766,7 @@ impl BallotBox {
         if !e.readable_by(caller) {
             return Err(Failure::unknown());
         }
-        respond::<head::Response>(json!({ "head": e.head(e.board.len(), now) }))
+        respond::<head::Response>(json!({ "head": e.head(e.published_size(), now) }))
     }
 
     /// `voting/board/read`.
@@ -1350,8 +1784,9 @@ impl BallotBox {
         if !e.readable_by(caller) {
             return Err(Failure::unknown());
         }
-        let size = p.tree_size.unwrap_or(e.board.len() as u64);
-        if size > e.board.len() as u64 || p.from > size {
+        let published = e.published_size() as u64;
+        let size = p.tree_size.unwrap_or(published);
+        if size > published || p.from > size {
             return Err(Failure::task("outOfRange", "beyond the board"));
         }
         let last = size.min(p.from.saturating_add(p.limit.get()));
@@ -1390,6 +1825,7 @@ impl BallotBox {
         if !(e.readable_by(caller) || by_receipt) {
             return Err(Failure::unknown());
         }
+        e.require_published(p.tree_size.get())?;
         let (index, size) = (p.leaf_index as usize, p.tree_size.get() as usize);
         let path = e
             .board
@@ -1418,6 +1854,8 @@ impl BallotBox {
         if !e.readable_by(caller) {
             return Err(Failure::unknown());
         }
+        // `firstSize` may be of any head signed, a receipt's too, up to one published since.
+        e.require_published(p.second_size.get())?;
         let path = e
             .board
             .consistency_proof(p.first_size.get() as usize, p.second_size.get() as usize)
@@ -1447,7 +1885,7 @@ impl BallotBox {
         }
         let (result, provisional) = match (&e.result, e.state) {
             (Some(r), State::Tallied) => (r.clone(), false),
-            (_, State::Voting) if e.manifest.results_before_close => {
+            (_, State::Voting) if e.rules.is_earlier() && e.manifest.results_before_close => {
                 (e.provisional_tally(now)?, true)
             }
             _ => return Err(Failure::task("notTallied", "no result yet")),
@@ -1458,6 +1896,22 @@ impl BallotBox {
             "state": e.state.wire(),
         }))
     }
+}
+
+/// The entries an election registered under 0.5 may hold in this release. A board with any other —
+/// a cast, a ticket count, a result — was written by a later one, whose rules for it are not here.
+const KINDS_RUN_UNDER_0_5: [&str; 6] = [
+    "opened",
+    "closed",
+    "closedEarly",
+    "cancelled",
+    crate::steps::KIND,
+    "electionKey",
+];
+
+/// The board entry for the cast at `by` replacing the one at `replaces`, both under `tag`.
+fn replaced_entry(tag: &str, replaces: u64, by: u64) -> Value {
+    json!({ "kind": "replaced", "tag": tag, "replaces": replaces, "by": by })
 }
 
 fn receipt(

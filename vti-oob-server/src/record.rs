@@ -171,7 +171,9 @@ pub struct OobRequest<A: Audience> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_scope: Option<Vec<String>>,
     /// Why a request was declined, when the starter is told
-    /// ([`crate::Eligibility::RefusedTelling`]). `redeem` reports it in
+    /// ([`crate::Eligibility::RefusedTelling`] at [`crate::Gate::Decided`]:
+    /// only for a decline after the approver approved, never at `prove`).
+    /// `redeem/0.7` reports it as the response's `reason`, `redeem/0.2` in
     /// `details.reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decline_reason: Option<String>,

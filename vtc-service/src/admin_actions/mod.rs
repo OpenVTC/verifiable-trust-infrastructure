@@ -2269,6 +2269,12 @@ pub fn spawn_sweeper(
             if let Err(e) = crate::acl::delegation::sweep(&state).await {
                 warn!(error = %e, "delegation-review sweep failed");
             }
+            // A lapsed writer's departure, and the withdrawal of whatever
+            // suspended dependant nobody re-established by its deadline
+            // (VTI-ACL-074, VTI-ACL-078).
+            if let Err(e) = crate::acl::suspended::sweep(&state).await {
+                warn!(error = %e, "departure sweep failed");
+            }
             tokio::select! {
                 _ = shutdown_rx.changed() => return,
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {}

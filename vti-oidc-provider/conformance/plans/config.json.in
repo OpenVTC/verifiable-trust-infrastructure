@@ -1,0 +1,11 @@
+{
+  "alias": "tessero-config",
+  "description": "vti-oidc-provider conformance harness: Config OP",
+  "server": {
+    "discoveryUrl": "https://@HOST@/.well-known/openid-configuration"
+  },
+  "client": {
+    "client_id": "basic",
+    "client_secret": "@SECRET_BASIC@"
+  }
+}

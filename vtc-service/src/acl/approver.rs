@@ -326,19 +326,11 @@ pub fn ed25519_did_key(did: &str) -> Option<[u8; 32]> {
     bytes[2..].try_into().ok()
 }
 
-/// Every public key `subject`'s DID document lists. A `did:key` resolves
-/// locally; anything else through the configured resolver. Failing to resolve
-/// is an error, which every caller treats as "not distinct" — fail closed.
-///
-/// Keys are read in either form a document publishes them: `publicKeyMultibase`
-/// or `publicKeyJwk` (a `did:webs` publishes only JWKs). A method carrying no
-/// key at all, such as a `ConditionalProof2022`, is skipped; one whose key
-/// cannot be read is an error, since the approver's key could be the one
-/// hidden in it.
 /// A digest of every key `subject`'s DID document lists, in no particular
 /// order: what a payment approver's binding records of its member's keys
 /// (`payments/community/approvers/enrol/finish` rule 8). An error when the
 /// document cannot be read, which the caller must not read as "unchanged".
+#[cfg(feature = "payments")]
 pub(crate) async fn subject_keys_digest(
     state: &AppState,
     subject: &str,
@@ -354,6 +346,15 @@ pub(crate) async fn subject_keys_digest(
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Every public key `subject`'s DID document lists. A `did:key` resolves
+/// locally; anything else through the configured resolver. Failing to resolve
+/// is an error, which every caller treats as "not distinct" — fail closed.
+///
+/// Keys are read in either form a document publishes them: `publicKeyMultibase`
+/// or `publicKeyJwk` (a `did:webs` publishes only JWKs). A method carrying no
+/// key at all, such as a `ConditionalProof2022`, is skipped; one whose key
+/// cannot be read is an error, since the approver's key could be the one
+/// hidden in it.
 async fn subject_keys(state: &AppState, subject: &str) -> Result<Vec<Vec<u8>>, AppError> {
     if subject.starts_with("did:key:") {
         let mb = subject.trim_start_matches("did:key:");

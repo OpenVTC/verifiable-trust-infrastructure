@@ -25,7 +25,7 @@
 //!   (`did_webvh::key_roles::create_provisioned_identity`, which reads and
 //!   writes it, and `sweep_sealed_provisions`; nothing here iterates it).
 //! - `rollover:<holder>\0<request id>` — a key-role provisioning's admin
-//!   rollover still owed once its answer is recorded: the hand-off or the
+//!   rollover still owed once its answer is recorded: the claim rotation or the
 //!   holder's retirement (`operations::provision_integration::rollover`, which
 //!   reads and writes it; nothing here iterates it).
 //!
@@ -1189,6 +1189,12 @@ pub async fn sweep(
         if store.reap(reapable).await? {
             report.reaped.push((id, lapsed));
         }
+    }
+    // Decryption holds past their `holdUntil` (or whose key record went with
+    // its context), and holder snapshots whose plan is gone (VTI-KEY-236):
+    // kept until the instant has passed, as item 1 asks, and no longer.
+    if let Err(e) = super::role_keys::sweep_holds(keys_ks, &store, now).await {
+        tracing::warn!(error = %e, "the decryption holds could not be swept; the next pass retries");
     }
     Ok(report)
 }

@@ -751,6 +751,9 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
     // `vtc/elections/certify`: fixes the result for good.
     "close",
     "certify",
+    // `voting/election/ticket-count`: stated once and for good; a count below the crowd
+    // floor withholds the election's result for ever (VTI-VOT-066).
+    "ticket-count",
     // `vtc/groups/leave`, `vtc/networks/leave`, `vtn/memberships/leave`: ends
     // the caller's own membership.
     "leave",
@@ -864,6 +867,10 @@ const MUTATING_VERBS: &[&str] = &[
     "promote",
     // `persona/profile/reinstate`: makes a face wearable; binds nothing.
     "reinstate",
+    // `acl/suspended/re-establish`: lets a suspended dependant of a departed
+    // writer confer again under an eligible re-establisher (VTI-ACL-077). It
+    // restores what the entry held and removes nothing.
+    "re-establish",
     // Mints a KeyPackage and retains its private half. Consequential, but
     // what it emits is public by construction — hence Mutating rather than
     // Sensitive, unlike its siblings `welcome` and `open`.

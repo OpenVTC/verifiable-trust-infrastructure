@@ -82,6 +82,13 @@ members = [
   # The voting service binary (a ballot box host service): `publish = false`,
   # not a default member.
   "vti-voting-service",
+  # The optional OIDC provider (docs/05-design-notes/oidc-provider.md): wallet
+  # sign-in for existing web apps. `publish = false`, not a default member.
+  "vti-oidc-provider",
+  # The conformance harness for that provider (plan step 3): plays the sign-in
+  # page and a wallet for generated test DIDs. `publish = false`, not a default
+  # member, and nothing depends on it.
+  "vti-oidc-provider/conformance",
 ]
 # `vta-mobile-core` is a UniFFI client crate that cross-compiles to Android/iOS.
 # Keep it out of `default-members` so a bare `cargo build`/`test` for the server
@@ -1198,10 +1205,12 @@ affinidi-messaging-didcomm = "0.17.3"
 # metrics 0.25.
 # 0.66 is the first on didwebvh-rs 0.11, the workspace's own line, so the graph
 # holds one didwebvh-rs again.
-affinidi-messaging-test-mediator = { version = "0.68", features = ["tsp"] }
+# 0.71.1 is the first that signs in a client whose did:peer holds a post-quantum
+# key for DIDComm and one for TSP (`pnm auth upgrade-pq`).
+affinidi-messaging-test-mediator = { version = "0.71.1", features = ["tsp"] }
 # The test mediator's store trait, for tests that inspect what it holds
 # (already in the graph through the test mediator, same release line).
-affinidi-messaging-mediator-common = "0.68"
+affinidi-messaging-mediator-common = "0.71.1"
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).

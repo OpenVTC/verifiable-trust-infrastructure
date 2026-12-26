@@ -28,7 +28,7 @@
 
 use serde_json::Value;
 
-use super::{KeyAssuranceLevel, absolute, read_declaration};
+use super::{RoleSeparationError, absolute, read_declaration, separates_keys_by_role};
 
 /// Why an approver's method may not sign its decision.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -65,9 +65,7 @@ pub fn require_approver_method(
     method_id: &str,
 ) -> Result<(), ApproverMethodError> {
     let did = document.get("id").and_then(Value::as_str).unwrap_or("");
-    let declared = read_declaration(document)
-        .map_err(|_| ApproverMethodError::Malformed("keyAssurance"))?
-        .level;
+    read_declaration(document).map_err(|_| ApproverMethodError::Malformed("keyAssurance"))?;
     let roles = match document.get("keyRoles") {
         None => None,
         Some(Value::Object(roles)) => Some(roles),
@@ -98,8 +96,10 @@ pub fn require_approver_method(
     // A persona DID's `keyRoles` binds `authenticator` alone (VTI-KEY-191): it
     // separates nothing else, and its other methods are judged by their
     // relationships (VTI-KEY-022).
-    let separates_by_role = roles.is_some_and(|r| r.keys().any(|k| k != "authenticator"))
-        || declared > KeyAssuranceLevel::SingleKey;
+    let separates_by_role = separates_keys_by_role(document).map_err(|e| match e {
+        RoleSeparationError::MalformedKeyRoles => ApproverMethodError::Malformed("keyRoles"),
+        _ => ApproverMethodError::Malformed("keyAssurance"),
+    })?;
     if !separates_by_role {
         return Ok(());
     }

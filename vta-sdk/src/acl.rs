@@ -297,6 +297,9 @@ pub const ATTESTATION_GRANT_FIX_NAMED: &str = "(This refusal names the write tha
 pub const ADDITIVE_CAPABILITIES: &[&str] = &[
     "persona-holder",
     "context-create",
+    "context-secrets-release",
+    "context-messaging-release",
+    "service-owner",
     "payment-instrument-read",
     "payment-instrument-manage",
     "payment-policy-manage",

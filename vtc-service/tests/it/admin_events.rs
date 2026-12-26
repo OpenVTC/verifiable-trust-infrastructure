@@ -77,6 +77,7 @@ fn entry(did: &str, admin: AdminAuthority, expires_at: Option<u64>) -> VtcAclEnt
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     }
 }

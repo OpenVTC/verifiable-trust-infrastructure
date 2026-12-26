@@ -208,12 +208,12 @@ removes the entry.
   `acme/engineering`. A second revocation widens the record; nothing narrows it.
 - **What is refused** with `subjectRevoked` (an `AppError::SubjectRevoked`, 403):
   creating an entry for the subject whose reach overlaps the record, moving an
-  entry onto it (rotation, hand-off successor), and an update that widens an
+  entry onto it (rotation, including a claim rotation), and an update that widens an
   entry back into the record. An update within the entry's existing reach is
   not refused. A subject with a live entry is still a conflict (`Exists`,
   `TargetExists`), never `subjectRevoked`. An unreadable record refuses.
-- **Only a revocation writes one.** A rotation, a hand-off, expiry, context
-  deletion and an undo of one's own write remove entries without revoking.
+- **Only a revocation writes one.** A rotation, expiry, a bootstrap entry
+  lapsing at its `claimBy` (VTI-ACL-083), context deletion and an undo of one's own write remove entries without revoking.
 - **Lifting** is a separate, admin-only act whose act scope covers the whole
   record, audited before it commits, writing no entry: offline,
   `vta acl lift-revocation <did> --reason ...`; `vta acl revoked` lists the

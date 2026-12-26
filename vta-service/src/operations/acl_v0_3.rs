@@ -258,14 +258,16 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
         .starts_with("did:")
         .then(|| e.created_by.clone());
     out.expires_at = e.expires_at.and_then(to_rfc3339);
+    // The requirement is stated as stored, so an operator reads back what
+    // gates the subject (`trust_tasks::entry_step_up`) — a `delegated` one
+    // included, which is how an entry this VTA refuses is found and cleared.
     let step_up = StepUp {
         approver: e.step_up_approver.clone().filter(|a| !a.is_empty()),
-        require: None,
+        require: v1::step_up_require_to_wire(e.step_up_require),
     };
-    out.step_up = step_up.approver.is_some().then_some(step_up);
-    if e.handoff.is_some() {
-        out.ext = vta_sdk::protocols::acl_management::entry::handoff_into_ext(None, true);
-    }
+    out.step_up = (step_up.approver.is_some() || step_up.require.is_some()).then_some(step_up);
+    out.ext =
+        vta_sdk::protocols::acl_management::entry::claim_by_into_ext(out.ext.take(), e.claim_by);
     out.ext = rooms_into_ext(out.ext.take(), stored_rooms(e).as_ref());
     out.ext = presentation_lifetime_into_ext(out.ext.take(), e.presentation_lifetime_secs);
     // A grant with no writing entry is never honoured (VTI-ACL-112); the pinned
@@ -712,11 +714,13 @@ fn capabilities(role: &Role, scope: &CapabilityScope) -> Result<Vec<Capability>,
     Ok(caps)
 }
 
-fn step_up_require(s: Option<&str>) -> Result<Option<String>, V03Error> {
-    // The per-entry override is retired (see `parse_step_up_require`); a value
-    // is refused rather than stored and consulted by nothing.
+/// Validate a wire `stepUp.require` before anything is read or written:
+/// `self` and `none` pass, `delegated`/`delegated-any` and anything else are
+/// refused (see `parse_step_up_require`). The value itself is handed on as
+/// written and parsed again where it is stored.
+fn step_up_require(s: Option<&str>) -> Result<(), V03Error> {
     v1::parse_step_up_require(s)?;
-    Ok(None)
+    Ok(())
 }
 
 // ─── acl/grant/0.3 ───────────────────────────────────────────────────────
@@ -740,7 +744,21 @@ pub async fn grant(
     let (capabilities, attestation_dids) =
         capabilities_and_attestation(&role, &entry.capabilities)?;
     let approve_scope = approve_scope(entry.approve.as_ref(), entry.approve_capabilities.as_ref())?;
-    let handoff = vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
+    // The one-time hand-off marker is withdrawn (VTI-ACL-054 – 058). A grant
+    // still asking for one is refused, not quietly written without it: the
+    // writer meant a short bootstrap window, which is now `claimBy`.
+    if vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
+        .map_err(|r| V03Error::App(AppError::Validation(r)))?
+    {
+        return Err(V03Error::App(AppError::Validation(format!(
+            "the one-time hand-off (`{}`) is withdrawn (VTI-ACL-054 – 058): give the entry a \
+             bootstrap claim deadline instead (`{}`, VTI-CLT-014) — e.g. `pnm acl create \
+             --claim-by 1h` — and have its client rotate it with acl/swap-key",
+            vta_sdk::protocols::acl_management::entry::HANDOFF_EXT_MEMBER,
+            vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER,
+        ))));
+    }
+    let claim_by = vta_sdk::protocols::acl_management::entry::claim_by_from_ext(entry.ext.as_ref())
         .map_err(|r| V03Error::App(AppError::Validation(r)))?;
     let rooms =
         rooms_from_ext(entry.ext.as_ref()).map_err(|r| V03Error::App(AppError::Validation(r)))?;
@@ -760,10 +778,12 @@ pub async fn grant(
                 entry.subject, existing.role
             ))));
         }
-        if handoff {
+        // `claimBy` is set once, by the writer, when the entry is created;
+        // only `acl/swap-key` clears it (acl/_shared/0.5 CONVENTIONS §14).
+        if claim_by.is_some() {
             return Err(V03Error::App(AppError::Conflict(format!(
-                "{} already has an entry; a hand-off marker is set only when an entry is created \
-                 (VTI-ACL-054)",
+                "{} already has an entry; a claim deadline (claimBy) is set only when an entry \
+                 is created (VTI-CLT-014)",
                 entry.subject
             ))));
         }
@@ -788,7 +808,7 @@ pub async fn grant(
             expires_at: (entry.expires_at != held.expires_at).then_some(entry.expires_at),
             step_up: entry.step_up.as_ref().map(|s| StepUpReplacement {
                 approver: s.approver.clone().map(Some),
-                require: None,
+                require: s.require.clone().map(Some),
             }),
             purposes: (purposes != existing.purposes).then_some(purposes),
             reason: None,
@@ -814,7 +834,7 @@ pub async fn grant(
             allowed_contexts,
             expires_at: entry.expires_at.map(to_epoch),
             step_up_approver: step_up.approver,
-            step_up_require: None,
+            step_up_require: step_up.require,
             approve_scope,
             allowed_keys: entry
                 .keys
@@ -824,97 +844,10 @@ pub async fn grant(
             presentation_rooms: rooms.room_ids(),
             presentation_lifetime_secs: presentation_lifetime.flatten(),
             capabilities,
-            handoff,
+            claim_by,
             purposes,
         },
         channel,
-    )
-    .await?;
-    Ok(serde_json::json!({ "entry": render_stored(acl_ks, &stored.did).await? }))
-}
-
-/// `acl/grant/0.3` carrying the hand-off rollover flag →
-/// [`v1::exercise_handoff`]. The successor carries only subject, role, label,
-/// act and capabilities; everything else is refused rather than dropped, and
-/// `keys` must be `all` because the successor inherits the marked entry's key
-/// filter.
-#[allow(clippy::too_many_arguments)]
-pub async fn rollover(
-    acl_ks: &KeyspaceHandle,
-    audit: &vta_audit::SharedAuditSink,
-    keys_ks: &KeyspaceHandle,
-    contexts_ks: &KeyspaceHandle,
-    auth: &AuthClaims,
-    entry: WireEntry,
-    purposes: PurposeScope,
-    channel: &str,
-) -> Result<Value, V03Error> {
-    let role = parse_role(&entry.role)?;
-    // The successor holds the marked entry's purposes, as it holds its key
-    // filter; a request stating others is refused rather than reinterpreted.
-    let marked = get_acl_entry(acl_ks, &auth.did).await?;
-    if let Some(marked) = &marked
-        && marked.purposes != purposes
-    {
-        return Err(V03Error::App(AppError::Validation(format!(
-            "a hand-off successor holds the marked entry's purposes ({}); state those",
-            marked.purposes
-        ))));
-    }
-    if !entry.subject.starts_with("did:") {
-        return Err(V03Error::App(AppError::Validation(format!(
-            "a hand-off successor must be a DID, found {}",
-            entry.subject
-        ))));
-    }
-    if entry.expires_at.is_some() {
-        return Err(V03Error::App(AppError::Validation(
-            "a hand-off successor takes the expiry the granter recorded with the marker \
-             (VTI-ACL-055); omit `expiresAt`"
-                .into(),
-        )));
-    }
-    let approves = !matches!(entry.approve, None | Some(AuthorityScope::None))
-        && !matches!(
-            entry.approve_capabilities,
-            None | Some(ApproveCapabilityScope::None)
-        );
-    if entry.step_up.is_some() || approves || entry.keys != KeyScope::All {
-        return Err(V03Error::App(AppError::Validation(
-            "a hand-off successor carries the marked entry's key filter and no step-up or \
-             approve authority of its own; omit `stepUp` and `approve`, and state \
-             keys {\"scope\":\"all\"}"
-                .into(),
-        )));
-    }
-    if vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
-        .map_err(|r| V03Error::App(AppError::Validation(r)))?
-    {
-        return Err(V03Error::App(AppError::Forbidden(
-            "a hand-off successor cannot itself be marked as a hand-off (VTI-ACL-054)".into(),
-        )));
-    }
-    let allowed_contexts = act_contexts(&role, &entry.act)?;
-    // A successor carries the marked entry's authority and writes none of its
-    // own, so no sign-attestation grant either.
-    let (capabilities, attestation_dids) =
-        capabilities_and_attestation(&role, &entry.capabilities)?;
-    attestation_grants_to_write(None, acl_ks, auth, &attestation_dids, None).await?;
-    let stored = v1::exercise_handoff(
-        acl_ks,
-        audit,
-        keys_ks,
-        contexts_ks,
-        auth,
-        v1::HandOffSuccessor {
-            did: entry.subject.clone(),
-            role,
-            label: entry.label.clone(),
-            allowed_contexts,
-            capabilities,
-        },
-        channel,
-        None,
     )
     .await?;
     Ok(serde_json::json!({ "entry": render_stored(acl_ks, &stored.did).await? }))
@@ -997,9 +930,11 @@ pub async fn show(
     channel: &str,
 ) -> Result<Value, V03Error> {
     auth.require_manage()?;
+    // A suspended entry is answered as one that does not exist: AclEntry 0.3
+    // cannot say why it confers nothing (`acl/_shared/0.5` CONVENTIONS §16).
     let entry = get_acl_entry(acl_ks, subject)
         .await?
-        .filter(|e| is_acl_entry_auditable(auth, e));
+        .filter(|e| is_acl_entry_auditable(auth, e) && !e.is_suspended());
     tracing::info!(channel, did = %subject, found = entry.is_some(), "ACL entry shown");
     Ok(serde_json::json!({ "entry": entry.as_ref().map(render_json) }))
 }
@@ -1050,9 +985,21 @@ impl ListQuery {
     }
 }
 
-/// What a cursor binds: the caller and every filter (list item 5).
-fn list_binding(auth: &AuthClaims, q: &ListQuery) -> Vec<u8> {
-    serde_json::json!({
+/// Which `acl/list` version a listing answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListVersion {
+    /// `acl/list/0.4`, AclEntry 0.3: a suspended entry is not listed
+    /// (`acl/_shared/0.5` CONVENTIONS §16).
+    V0_4,
+    /// `acl/list/0.7`, AclEntry 0.6: every entry, a suspended one with its
+    /// `suspension` under its own cause, `removed` included.
+    V0_7,
+}
+
+/// What a cursor binds: the caller and every filter (list item 5), and for
+/// 0.7 the version, so that neither version resumes the other's listing.
+fn list_binding(auth: &AuthClaims, q: &ListQuery, version: ListVersion) -> Vec<u8> {
+    let mut binding = serde_json::json!({
         "caller": auth.did,
         "role": q.role,
         "context": q.context,
@@ -1060,9 +1007,11 @@ fn list_binding(auth: &AuthClaims, q: &ListQuery) -> Vec<u8> {
         "resource": q.resource,
         "direction": q.direction.map(|d| d.as_str()),
         "subjectPrefix": q.subject_prefix,
-    })
-    .to_string()
-    .into_bytes()
+    });
+    if version == ListVersion::V0_7 {
+        binding["version"] = serde_json::json!("0.7");
+    }
+    binding.to_string().into_bytes()
 }
 
 /// `acl/list/0.4`.
@@ -1071,6 +1020,18 @@ pub async fn list(
     auth: &AuthClaims,
     q: &ListQuery,
     channel: &str,
+) -> Result<Value, V03Error> {
+    list_as(acl_ks, auth, q, channel, ListVersion::V0_4).await
+}
+
+/// `acl/list/0.4` or `0.7`: the same filters and paging, answered in the
+/// version's AclEntry.
+pub async fn list_as(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    q: &ListQuery,
+    channel: &str,
+    version: ListVersion,
 ) -> Result<Value, V03Error> {
     auth.require_manage()?;
     // List item 2: a hierarchical filter needs a direction, and a direction
@@ -1107,7 +1068,7 @@ pub async fn list(
     let cursor_key = vti_common::pagination::CursorKey::new(acl_ks.clone())
         .get()
         .await?;
-    let binding = list_binding(auth, q);
+    let binding = list_binding(auth, q, version);
     let resume_after = match q.cursor.as_deref() {
         Some(wire) => Some(
             vti_common::pagination::Cursor::decode_bound(wire, &cursor_key, &binding)?.last_key,
@@ -1119,6 +1080,12 @@ pub async fn list(
         .await?
         .into_iter()
         .filter(|e| is_acl_entry_auditable(auth, e))
+        // AclEntry 0.3 cannot say why a suspended entry confers nothing, so it
+        // is not rendered to a 0.3 client as though it were in force
+        // (`acl/_shared/0.5` CONVENTIONS §16): `acl/suspended/list/0.1` and
+        // `acl/show/0.5` show it. `acl/list/0.7` lists it with its
+        // suspension.
+        .filter(|e| version == ListVersion::V0_7 || !e.is_suspended())
         .filter(|e| match &role {
             None => true,
             Some(None) => false,
@@ -1174,9 +1141,17 @@ pub async fn list(
         more,
         "ACL listed"
     );
-    let mut body = serde_json::json!({
-        "entries": matching.iter().map(render_json).collect::<Vec<_>>(),
-    });
+    let entries: Vec<Value> = match version {
+        ListVersion::V0_4 => matching.iter().map(render_json).collect(),
+        ListVersion::V0_7 => {
+            let subjects = super::acl_departure::subjects_by_entry_id(acl_ks).await?;
+            matching
+                .iter()
+                .map(|e| super::acl_departure::render_v0_5(e, &subjects))
+                .collect()
+        }
+    };
+    let mut body = serde_json::json!({ "entries": entries });
     if let Some(c) = next_cursor {
         body["nextCursor"] = Value::String(c);
     }
@@ -1214,6 +1189,21 @@ impl UpdateBody {
     /// Read the amendment out of a payload the dispatcher has already held to
     /// the published schema.
     pub fn from_payload(p: &Value) -> Result<Self, V03Error> {
+        // `claimBy` is set once, by the writer, at creation; no update sets,
+        // moves or clears it — only `acl/swap-key` does (acl/_shared/0.5
+        // CONVENTIONS §14 item 1). Named, even to clear it, is refused rather
+        // than ignored, so the caller learns that it cannot.
+        if p.get("ext")
+            .and_then(|e| e.get(vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER))
+            .is_some()
+        {
+            return Err(V03Error::App(AppError::Validation(format!(
+                "`{}` is set only when an entry is created; an update cannot set, move or clear \
+                 it — the subject clears it by rotating with acl/swap-key (VTI-CLT-014, \
+                 VTI-CLT-029)",
+                vta_sdk::protocols::acl_management::entry::CLAIM_BY_EXT_MEMBER
+            ))));
+        }
         /// `expiresAt` as chrono's serde read it: an RFC 3339 string, or `null`.
         #[derive(serde::Deserialize)]
         #[serde(transparent)]
@@ -1323,7 +1313,11 @@ pub async fn update(
         label: body.label.clone().map(|l| l.unwrap_or_default()),
         allowed_contexts,
         step_up_approver: step_up.approver.map(|a| a.unwrap_or_default()),
-        step_up_require: None,
+        // `stepUp.require`: absent leaves it, `null` (or `none`) clears it,
+        // `self` sets it (`trust_tasks::entry_step_up` enforces it); a
+        // delegated mode was refused above. The clear is how an administrator
+        // removes a `delegated` requirement this VTA refuses to satisfy.
+        step_up_require: step_up.require.map(Option::unwrap_or_default),
         approve_scope: approve,
         expires_at: body.expires_at.and_then(|e| e.map(to_epoch)),
         clear_expiry: matches!(body.expires_at, Some(None)),
@@ -2476,6 +2470,11 @@ mod tests {
             .with_writer(log.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
+        // With one subscriber alive, `tracing` takes a callsite's interest from
+        // the thread that reaches it first: a parallel test with no subscriber
+        // would switch the warning off for this one too. A second keeps
+        // `tracing` asking every live subscriber instead.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
 
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
         let (a, b, c) = (

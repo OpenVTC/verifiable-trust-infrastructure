@@ -599,6 +599,43 @@ pub struct AppStateParts {
     pub metrics_handle: Option<crate::metrics::PrometheusHandle>,
 }
 
+/// Record the boot audit event the TEE first-boot enrolment queued before the
+/// audit sink existed, then drop it from the queue (VTI-AUD-001). A failure is
+/// logged and the event stays queued for the next boot.
+#[cfg(feature = "tee")]
+pub(crate) async fn record_pending_boot_audit(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+) {
+    use crate::tee::admin_bootstrap::{clear_pending_boot_audit, pending_boot_audit};
+    let event = match pending_boot_audit(keys_ks).await {
+        Ok(Some(event)) => event,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(error = %e, "could not read the queued boot audit event");
+            return;
+        }
+    };
+    if let Err(e) = vta_audit::record_with_detail(
+        audit_sink,
+        &event.action,
+        &event.actor,
+        Some(&event.resource),
+        &event.outcome,
+        Some("boot"),
+        None,
+        Some(&event.detail),
+    )
+    .await
+    {
+        warn!(error = %e, action = %event.action, "queued boot audit event not recorded; kept for the next boot");
+        return;
+    }
+    if let Err(e) = clear_pending_boot_audit(keys_ks).await {
+        warn!(error = %e, "recorded boot audit event could not be dequeued; it may be recorded again");
+    }
+}
+
 /// Build the shared application state from config, store, and TEE context.
 ///
 /// This is the **single** `AppState` constructor. The server path (`run()`)
@@ -850,6 +887,13 @@ pub async fn build_app_state(
         .audit_sink
         .unwrap_or_else(|| vta_audit::shared_chained_sink(audit_ks.clone(), audit_key_ks.clone()));
 
+    // The TEE first-boot enrolment of `[tee.kms] admin_did` (or its refusal)
+    // ran before this sink existed and queued its audit event (VTI-AUD-001,
+    // VTI-ACL-059 item 6). Record it now; drop it from the queue only once it
+    // is recorded, so a failure here leaves it for the next boot.
+    #[cfg(feature = "tee")]
+    record_pending_boot_audit(&keys_ks, &audit_sink).await;
+
     // The node's key engine: the one holder of the seed store past this point.
     let key_engine = Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone()));
 
@@ -909,6 +953,78 @@ pub async fn build_app_state(
             "ACL entries now state purposes: any (VTI-ACL-101)"
         ),
         Err(e) => warn!(error = %e, "ACL entries not rewritten with their purposes"),
+    }
+
+    // The one-time hand-off is withdrawn (VTI-ACL-054 – 058): an unexercised
+    // marker becomes a bootstrap claim window (`claimBy`, VTI-CLT-014), and a
+    // rollover successor's recorded bounds are dropped, settling the grants
+    // its line wrote as unbound (VTI-ACL-112) — the safe direction. Runs
+    // before grant writers are bound, so a settled grant stays settled. A
+    // failure leaves the legacy members in place, which no code reads any
+    // more: a marked entry then just expires where it always would have, and
+    // a line's grants are honoured as any other — logged, not fatal.
+    match vti_common::acl::migrate_handoff_entries(&acl_ks).await {
+        Ok(report) => {
+            for (did, claim_by, expires_at) in &report.claimed {
+                let detail = format!(
+                    "withdrawn hand-off marker migrated: claimBy {claim_by:?}, expiresAt \
+                     {expires_at:?} (VTI-ACL-054, VTI-CLT-014). Rotate with acl/swap-key \
+                     before claimBy."
+                );
+                info!(subject = %did, ?claim_by, ?expires_at, "{detail}");
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.handoff.migrated",
+                    "vta",
+                    Some(did),
+                    "success",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
+            }
+            for did in &report.bounds_dropped {
+                info!(
+                    subject = %did,
+                    "withdrawn hand-off bounds dropped from a rollover successor (VTI-ACL-058)"
+                );
+            }
+            for u in &report.grants_unbound {
+                let restore =
+                    crate::operations::attestation_grants::restate_advice(&u.grantee, &u.did);
+                warn!(
+                    security_alert = true,
+                    grantee = %u.grantee,
+                    identity = %u.did,
+                    granted_by = %u.granted_by,
+                    reason = u.reason,
+                    restore = %restore,
+                    "sign-attestation grant written under a withdrawn hand-off is no longer \
+                     honoured (VTI-ACL-112)"
+                );
+                let detail = format!(
+                    "grant for {} written by {} not honoured: {} (VTI-ACL-112). {restore}",
+                    u.did, u.granted_by, u.reason
+                );
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.attestation_grant.unbound",
+                    "vta",
+                    Some(&u.grantee),
+                    "denied",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
+            }
+        }
+        Err(e) => warn!(
+            security_alert = true,
+            error = %e,
+            "stored hand-off entries not migrated to claimBy; retried at the next boot"
+        ),
     }
 
     // Every entry carries an entry id, and every sign-attestation grant names
@@ -987,6 +1103,53 @@ pub async fn build_app_state(
             error = %e,
             "sign-attestation grant writers not migrated; legacy grants are not honoured \
              (VTI-ACL-112)"
+        ),
+    }
+
+    // Every context creator record names its creating entry, beside the
+    // entries, before anything is served (VTI-CTX-029, VTI-ACL-074). A legacy
+    // row that named its creator by DID is bound to the entry under that DID
+    // only where that entry can be the creator, and is otherwise recorded
+    // suspended for an administrator to re-establish. Until migrated, a legacy
+    // row makes no one the creator: this fails closed.
+    match crate::contexts::migrate_legacy_creator_records(
+        &contexts_ks,
+        &acl_ks,
+        crate::auth::session::now_epoch(),
+    )
+    .await
+    {
+        Ok(report) => {
+            for (context, did) in &report.bound {
+                info!(
+                    context = %context,
+                    creator = %did,
+                    "context creator record bound to its creating entry (VTI-CTX-029)"
+                );
+            }
+            for (context, did, why) in &report.suspended {
+                warn!(
+                    security_alert = true,
+                    context = %context,
+                    creator = %did,
+                    reason = why,
+                    "context creator record suspended: it makes no entry the creator until an \
+                     administrator re-establishes it (VTI-CTX-029, VTI-ACL-077)"
+                );
+            }
+            if report.left > 0 {
+                warn!(
+                    left = report.left,
+                    "legacy context creator rows not migrated; retried at the next boot"
+                );
+            }
+            // The suspensions' audit rows (VTI-ACL-079).
+            let _ = crate::acl_sweeper::audit_departure_events(&acl_ks, &audit_sink).await;
+        }
+        Err(e) => warn!(
+            security_alert = true,
+            error = %e,
+            "legacy context creator rows not migrated; they make no entry a creator (VTI-CTX-029)"
         ),
     }
 
@@ -1113,7 +1276,8 @@ pub async fn build_app_state(
                 auth.signing_vm_id,
                 auth.ka_vm_id,
                 auth.held_ids,
-            ),
+            )
+            .with_reply_pq(auth.reply_pq),
         ),
         #[cfg(any(feature = "didcomm", feature = "tsp"))]
         didcomm_bridge: parts
@@ -2119,6 +2283,28 @@ pub async fn run_with(
                 ),
             }
 
+            // A row whose module an earlier release synthesized would go on
+            // deciding by the old guards (scoped rules matching their named
+            // contexts exactly, VTI-APV-001): re-derive it from its rules.
+            match vta_policy::approvals::resynthesize_stale_module(
+                &app_state.policy_ks,
+                &vta_sdk::tt_time::now_rfc3339_offset(),
+            )
+            .await
+            {
+                Ok(true) => tracing::warn!(
+                    "approval rules' module re-derived from the stored rules: scoped rules now \
+                     cover descendant contexts and yield to deeper scopes (VTI-APV-001)"
+                ),
+                Ok(false) => {}
+                Err(e) => tracing::error!(
+                    error = %e,
+                    security_alert = true,
+                    "the approval rules' module could not be re-derived; it decides by the guards \
+                     an earlier release generated until the rules are edited"
+                ),
+            }
+
             // Enforcement is opt-in and stays off by default (flipping it would
             // turn every written-but-unintended policy into a gate on upgrade).
             // The cost is that a rule written with `pnm approvals` is stored,
@@ -2683,7 +2869,7 @@ fn run_storage_thread(
     witness_sessions_ks: KeyspaceHandle,
     dids_plans_ks: KeyspaceHandle,
     keys_ks: KeyspaceHandle,
-    #[cfg_attr(not(feature = "webvh"), allow(unused_variables))] sealed_nonces_ks: KeyspaceHandle,
+    sealed_nonces_ks: KeyspaceHandle,
     notifications_ks: KeyspaceHandle,
     notifications_retain_days: u32,
     room_groups_ks: KeyspaceHandle,
@@ -2754,6 +2940,30 @@ fn run_storage_thread(
                             crate::acl_sweeper::sweep_expired(&acl_ks, &audit_sink).await
                         {
                             warn!("acl sweeper error: {e}");
+                        }
+                        // Removals of `context-secrets-release` the sweep's
+                        // (or any) entry writes recorded, into the audit log
+                        // (VTI-CTX-032).
+                        if let Err(e) =
+                            crate::operations::context_secrets_release::audit_capability_removals(
+                                &acl_ks,
+                                &audit_sink,
+                                None,
+                            )
+                            .await
+                        {
+                            warn!("capability removal audit error: {e}");
+                        }
+                        // The sweep's deletes removed their entries'
+                        // holder-of-record rows in the same batch; this is
+                        // the backstop for any row left behind (VTI-CTX-032).
+                        if let Err(e) = crate::operations::context_secrets_release::prune_holders(
+                            &acl_ks,
+                            &audit_sink,
+                        )
+                        .await
+                        {
+                            warn!("holder-of-record prune error: {e}");
                         }
                         // Prune expired pending consents (never answered) and
                         // lapsed grants, so the consent keyspace can't grow
@@ -2950,6 +3160,19 @@ fn run_storage_thread(
                             }
                             Ok(_) => {}
                             Err(e) => warn!("provisioning answer sweeper error: {e}"),
+                        }
+                        // Drop `vta/contexts/secrets/2.0` sealing-key records, and
+                        // the nonce rows of the bundles sealed to them, once their
+                        // document can no longer be accepted.
+                        match crate::trust_tasks::sweep_sealing_keys(
+                            &sealed_nonces_ks,
+                            crate::clock::now_secs(),
+                        )
+                        .await
+                        {
+                            Ok(n) if n > 0 => debug!(removed = n, "sealing-key sweeper"),
+                            Ok(_) => {}
+                            Err(e) => warn!("sealing-key sweeper error: {e}"),
                         }
                         // Discard held notifications that lapsed or were withdrawn
                         // longer ago than `[notifications] retain_lapsed_days`
@@ -3532,6 +3755,8 @@ struct AuthInit {
     ka_vm_id: Option<String>,
     /// Every id an own secret was inserted under (`OwnKeyIds::held`).
     held_ids: Vec<String>,
+    /// What replies' post-quantum proof is read from (`OwnKeyIds::reply_pq`).
+    reply_pq: crate::operations::own_identity::ReplyPqKey,
 }
 
 impl AuthInit {
@@ -3544,6 +3769,7 @@ impl AuthInit {
             signing_vm_id: None,
             ka_vm_id: None,
             held_ids: Vec::new(),
+            reply_pq: Default::default(),
         }
     }
 }
@@ -3771,6 +3997,7 @@ async fn init_auth(
     // Every id an own secret is inserted under, for the live ids a switch
     // later retires (`own_identity::OwnKeyIds::held`).
     let mut held_ids: Vec<String> = Vec::new();
+    let mut reply_pq = crate::operations::own_identity::ReplyPqKey::None;
 
     if vta_did.starts_with("did:key:") {
         // did:key uses fragment IDs like {did}#{ed_pub_mb} and {did}#{x_pub_mb},
@@ -3816,8 +4043,8 @@ async fn init_auth(
 
         let Some(ka_key) = self_keys.key_agreement.clone() else {
             warn!(
-                "this VTA's DID document lists no key-agreement key — auth endpoints will not \
-                 work"
+                "this VTA's DID document lists no key-agreement key (a key-role identity: no \
+                 `messaging` key) — auth endpoints will not work"
             );
             return AuthInit {
                 did_resolver: Some(did_resolver),
@@ -3948,6 +4175,11 @@ async fn init_auth(
             held_ids.push(secret.id.clone());
             secrets_resolver.insert(secret).await;
         }
+        // Whether replies carry an ML-DSA proof beside the operational key's,
+        // read with the ids so no reply reads the store (2.0 Conformance
+        // item 10). An unreadable key-role document withholds successes
+        // rather than signing them classical-only.
+        reply_pq = crate::self_keys::reply_pq_key(&vta_did, webvh_ks, webs_ks).await;
     }
 
     // 3. The session-token key (random, not BIP-32 derived), read here from
@@ -3978,6 +4210,7 @@ async fn init_auth(
                     signing_vm_id,
                     ka_vm_id,
                     held_ids,
+                    reply_pq,
                     ..AuthInit::empty()
                 };
             }
@@ -3992,6 +4225,7 @@ async fn init_auth(
                 signing_vm_id,
                 ka_vm_id,
                 held_ids,
+                reply_pq,
                 ..AuthInit::empty()
             };
         }
@@ -4065,6 +4299,7 @@ async fn init_auth(
         signing_vm_id,
         ka_vm_id,
         held_ids,
+        reply_pq,
     }
 }
 
@@ -4304,7 +4539,12 @@ pub(crate) async fn find_vta_key_records(
             .key_agreement
             .as_ref()
             .map(|k| k.record_id.clone())
-            .ok_or_else(|| AppError::NotFound("VTA key-agreement key not listed".into()))?;
+            .ok_or_else(|| {
+                AppError::NotFound(
+                    "VTA key-agreement key not listed (a key-role identity: no `messaging` key)"
+                        .into(),
+                )
+            })?;
         let ka: KeyRecord = keys_ks
             .get(crate::keys::store_key(&ka_key_id))
             .await?
@@ -4571,24 +4811,95 @@ pub(crate) async fn load_own_pq_tsp_secrets(
     audit_sink: &vta_audit::SharedAuditSink,
     channel: &str,
 ) -> Vec<affinidi_tdk::secrets_resolver::secrets::Secret> {
+    load_pq_tsp(
+        vta_did,
+        keys,
+        contexts_ks,
+        keys_ks,
+        engine,
+        audit_sink,
+        channel,
+        false,
+    )
+    .await
+    .unwrap_or_default()
+}
+
+/// [`load_own_pq_tsp_secrets`] for a switch, or a load that holds a key its
+/// replies need: a key the document lists that cannot be loaded — its record
+/// unreadable or missing, of another type or inactive, underivable, or not
+/// the key it publishes — is an error, never left out, so the caller does not
+/// go on as if the document did not list it. Only material this VTA refuses
+/// on purpose (retired, withdrawn, or refused while a rotation is pending:
+/// `own_identity::own_material_refused`) is left out, as every door leaves it.
+pub(crate) async fn load_own_pq_tsp_secrets_strict(
+    vta_did: &str,
+    keys: &[crate::self_keys::SelfKey],
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Result<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>, String> {
+    load_pq_tsp(
+        vta_did,
+        keys,
+        contexts_ks,
+        keys_ks,
+        engine,
+        audit_sink,
+        channel,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_pq_tsp(
+    vta_did: &str,
+    keys: &[crate::self_keys::SelfKey],
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+    strict: bool,
+) -> Result<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>, String> {
     use vta_sdk::keys::KeyType;
+    // Strict: the failure is the caller's error. Otherwise logged, and the
+    // key left out.
+    macro_rules! fail {
+        ($key:expr, $($msg:tt)+) => {{
+            let why = format!($($msg)+);
+            if strict {
+                return Err(format!("post-quantum TSP key `{}`: {why}", $key));
+            }
+            warn!(key_id = %$key, "VTA post-quantum TSP key {why}; not loaded");
+            continue;
+        }};
+    }
     let mut out = Vec::new();
     for key in keys {
-        let record: Option<KeyRecord> = keys_ks
-            .get(crate::keys::store_key(&key.record_id))
-            .await
-            .ok()
-            .flatten();
+        let record: Option<KeyRecord> =
+            match keys_ks.get(crate::keys::store_key(&key.record_id)).await {
+                Ok(record) => record,
+                Err(e) => fail!(key.record_id, "record could not be read: {e}"),
+            };
         let Some(record) = record else {
-            warn!(key_id = %key.record_id, "VTA post-quantum TSP key record not found; not loaded");
-            continue;
+            fail!(key.record_id, "record not found");
         };
         if !matches!(record.key_type, KeyType::MlDsa65 | KeyType::MlKem768X25519) {
-            warn!(key_id = %key.record_id, "VTA post-quantum TSP record is of another key type; not loaded");
-            continue;
+            fail!(key.record_id, "record is of another key type");
         }
         if let Err(e) = require_active(&record) {
-            warn!(key_id = %key.record_id, "{e}");
+            fail!(key.record_id, "{e}");
+        }
+        if strict && crate::operations::own_identity::own_material_refused(&record.public_key) {
+            warn!(
+                key_id = %key.record_id,
+                "VTA post-quantum TSP key is material this VTA refuses (retired, withdrawn, or \
+                 a rotation is pending); not loaded"
+            );
             continue;
         }
         let built = crate::operations::key_custody::derive_record_key(
@@ -4617,9 +4928,9 @@ pub(crate) async fn load_own_pq_tsp_secrets(
                 error!(
                     security_alert = matches!(e, AppError::Forbidden(_)),
                     key_id = %key.record_id,
-                    "VTA post-quantum TSP key refused or underivable: {e}; not loaded"
+                    "VTA post-quantum TSP key refused or underivable: {e}"
                 );
-                continue;
+                fail!(key.record_id, "refused or underivable: {e}");
             }
         };
         match secret.get_public_keymultibase() {
@@ -4628,9 +4939,9 @@ pub(crate) async fn load_own_pq_tsp_secrets(
                 error!(
                     key_id = %key.vm_id,
                     "POST-QUANTUM TSP KEY MISMATCH: the runtime-derived key does not match the \
-                     one published; not loaded"
+                     one published"
                 );
-                continue;
+                fail!(key.vm_id, "does not match the key it publishes");
             }
         }
         for id in crate::operations::own_identity::self_secret_ids(vta_did, key.fragment()) {
@@ -4640,7 +4951,7 @@ pub(crate) async fn load_own_pq_tsp_secrets(
         }
         info!(key_id = %key.vm_id, key_type = %record.key_type, "post-quantum TSP key loaded");
     }
-    out
+    Ok(out)
 }
 
 /// The VTA loads only active records as its own identity: a revoked record

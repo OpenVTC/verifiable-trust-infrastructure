@@ -132,7 +132,7 @@ async fn run_first_enable_handshake(
     let ka_vm_id = own_ids
         .key_agreement
         .as_ref()
-        .ok_or_else(|| missing("key-agreement verification method"))?;
+        .ok_or_else(|| missing("key-agreement (`messaging`) verification method"))?;
     let vta_did = state
         .config
         .read()

@@ -2,6 +2,63 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.72.0...vta-keys-v0.73.0) — 2026-12-26
+
+
+### Fixed
+
+- **vta-service**: Refuse a non-admin's primary-DID change and a key copied across contexts ([#3485](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3485))
+
+Two holes in DID creation, both found reviewing #3476.
+
+  A context's primary DID is set only by an administrator (VTI-CTX-028).
+  `webvh/dids/create` defaulted `setPrimary` to true and checked only the
+  node-identity case, so any `key-mint` holder could repoint the primary DID of
+  any context it reached; `did:webs` create honoured an explicit `setPrimary`
+  the same way. Both now call `require_primary_authority` (administrator within
+  act scope) before anything is minted; a refusal is audited as
+  `context.primary_did_denied` with `security_alert` and names the fix
+  (`--no-primary`, then `pnm contexts update-did`). The creator's `did:key`
+  path through `vta/contexts/update-did` is unchanged.
+
+  A key is recorded again only in its own context (custody rule 9,
+  `check_key_of_context` / `require_key_of_context`). A caller-named
+  `signingKeyId` / `kaKeyId` must belong to the target context and, if derived,
+  lie on a path that context owns (the deepest base strictly above it); it is
+  also held to the entry's `allowed_keys` (`require_key_nameable`). Release and
+  export (`release_key_secret`) apply the same owner test to every derived
+  record, closing a child's key copied into its parent, which rule 6 passed.
+  The owner test reads contexts through a strict listing that refuses, audited,
+  when any context row is unreadable; a release lists contexts once.
+
+
+
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.71.0...vta-keys-v0.72.0) — 2026-12-23
+
+
+### Fixed
+
+- **vta-service**: Resume a part-finished room retirement on its own ([#3447](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3447))
+
+A `rooms/owner/retire/0.1` retirement interrupted after its durable record
+  (VTI-VTA-021) is now resumed by `room_list_delivery`'s sweep, the single retry
+  owner: the final revocation list is signed once, retained and delivered to every
+  host the record names, then the room's DID is deactivated, its watches stopped and
+  its keys retired, in that order. Each step runs only while the record lacks it,
+  so nothing is signed twice, and room keys are used only under a RetirementPass.
+
+  - A host's delivery is retained before deactivation; a retain failure no longer
+    stops the retirement silently. A host past the 64-host cap whose retain fails
+    is answered `unreachable` (not sent, nothing carries it on, repeat naming it),
+    and a repeat of a complete retirement answers from the record and is audited.
+  - An undecryptable seed generation is a key-derivation failure (vta-keys
+    `seeds::UndecryptableSeedGeneration`), so a deactivation that cannot be signed
+    is held back (Refused) with a security alert rather than retried as a store
+    failure. REST routes that derive keys now answer such a failure with 400
+    instead of 500; Trust Task callers still see `internalError`.
+
+
+
 ## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.70.0...vta-keys-v0.71.0) — 2026-12-20
 
 

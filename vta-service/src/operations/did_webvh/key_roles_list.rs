@@ -531,6 +531,20 @@ async fn scheduled_state(
     key: &mut Value,
     now: i64,
 ) -> Result<(), AppError> {
+    // A removed `messaging` key in its decryption hold is `retiring` until
+    // its recorded `holdUntil`, which `retireAfter` states (VTI-KEY-236;
+    // `vta/dids/keys/retire/1.5` *Conformance* item 4).
+    if key["state"] == "retired" {
+        if let Some(key_id) = key["custody"]["keyId"].as_str()
+            && let Some(hold) =
+                crate::operations::dids::role_keys::decryption_hold(keys_ks, key_id).await?
+            && hold.stands_at(now)
+        {
+            key["state"] = json!("retiring");
+            key["retireAfter"] = json!(crate::clock::unix_rfc3339_secs(hold.hold_until));
+        }
+        return Ok(());
+    }
     if key["state"] != "active" {
         return Ok(());
     }

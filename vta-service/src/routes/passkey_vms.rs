@@ -8,7 +8,9 @@
 //! - `DELETE /did/verification-methods/passkey/{fragment}?did=…`
 //!
 //! All gated by [`AdminAuth`]. Per-DID context membership is asserted
-//! inside the operations layer.
+//! inside the operations layer. None of them reaches the Trust Task gate, so
+//! each applies the caller's entry's own step-up requirement itself
+//! (VTI-ACL-002, VTI-CTX-036; `trust_tasks::entry_step_up`).
 //!
 //! **REST by design — the WebAuthn exception.** Every other remote operation
 //! is a Trust Task over TSP, DIDComm or HTTPS; the only transport restriction
@@ -75,6 +77,7 @@ pub async fn enroll_challenge_handler(
     State(state): State<AppState>,
     Json(body): Json<EnrollPasskeyChallengeBody>,
 ) -> Result<Json<EnrollPasskeyChallengeResponse>, AppError> {
+    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth.0).await?;
     ensure_webauthn_enabled(&state).await?;
     let config = state.config.read().await;
     let result = operations::passkey_vms::start_enrollment(
@@ -105,6 +108,7 @@ pub async fn enroll_submit_handler(
     State(state): State<AppState>,
     Json(body): Json<EnrollPasskeySubmitBody>,
 ) -> Result<Json<EnrollPasskeySubmitResponse>, AppError> {
+    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth.0).await?;
     ensure_webauthn_enabled(&state).await?;
     let did_resolver = state
         .did_resolver
@@ -144,6 +148,7 @@ pub async fn list_passkeys_handler(
     State(state): State<AppState>,
     Query(q): Query<PasskeyVmDidQuery>,
 ) -> Result<Json<ListPasskeyVmsResponse>, AppError> {
+    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth.0).await?;
     let result = operations::passkey_vms::list_passkeys(
         &state.webvh_ks,
         &state.passkey_vms_ks,
@@ -175,6 +180,7 @@ pub async fn revoke_passkey_handler(
     Path(fragment): Path<String>,
     Query(q): Query<PasskeyVmDidQuery>,
 ) -> Result<StatusCode, AppError> {
+    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth.0).await?;
     let did_resolver = state
         .did_resolver
         .as_ref()

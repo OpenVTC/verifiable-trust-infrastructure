@@ -49,4 +49,9 @@ impl SessionBackend for InMemorySessionBackend {
     fn clear(&self, key: &str) {
         self.data.lock().unwrap().remove(key);
     }
+
+    /// Nothing is written anywhere, so there is nothing to seal.
+    fn protection(&self) -> super::BackendProtection {
+        super::BackendProtection::SecretStore
+    }
 }

@@ -54,7 +54,7 @@ printed by step 1):
 
 ```sh
 pnm contexts create --id witness --name "Witness" \
-  --admin-did did:key:z6Mk… --admin-expires 1h --admin-handoff
+  --admin-did did:key:z6Mk… --admin-expires 1h
 ```
 
 (`pnm acl create --did did:key:z6Mk… --role admin --contexts witness --expires 1h`

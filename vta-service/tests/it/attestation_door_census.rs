@@ -4,8 +4,9 @@
 //! attestation key and records the signing. This census fails on any other
 //! use of the VTA's keys by role that could sign with one.
 //!
-//! `SelfKeys::signing` is a key-role identity's first `attestation` key, and
-//! `SelfKeys::attestation` every one of them. Each use outside the door is
+//! `SelfKeys::signing` is a key-role identity's first `attestation` key,
+//! `SelfKeys::attestation` every one of them, and
+//! `NodeKeyIds::attestation_from_document` reads them from a document alone. Each use outside the door is
 //! listed here with why it does not sign an artefact past it: a level-1
 //! issuance path (an identity with no `attestation` role, which the door does
 //! not apply to, VTI-KEY-195, and whose loader refuses an `attestation` key
@@ -28,10 +29,10 @@ use std::path::Path;
 const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "vta-service/src/operations/did_attest.rs",
-        "keys.attestation",
-        4,
-        "the door itself: the identity's active attestation keys sign the proof set, and \
-         `preflight` selects them before a caller's side effects (R2.1)",
+        "attestation_from_document",
+        1,
+        "the door itself (`attestation_keys`): the identity's active attestation keys sign the \
+         proof set, and `preflight` selects them before a caller's side effects (R2.1)",
     ),
     (
         "vta-service/src/operations/credentials.rs",
@@ -61,7 +62,9 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
 ];
 
-const PATTERNS: &[&str] = &[".signing.", "keys.attestation"];
+/// `attestation_from_document` reads a document's `attestation` keys alone
+/// (`vta_sdk::node_keys`), the reach the door itself uses.
+const PATTERNS: &[&str] = &[".signing.", "keys.attestation", "attestation_from_document"];
 
 fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {

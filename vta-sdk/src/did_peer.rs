@@ -98,7 +98,9 @@ const PEER_DIDCOMM_SERVICE: &str = "dm";
 /// signs with an Ed25519 verification key (`#key-1`) and an ML-DSA-65 one
 /// (`#key-3`), and it is reached with an X25519 key-agreement key (`#key-2`)
 /// and an ML-KEM-1024 one (`#key-4`), so DIDComm to it can be the hybrid
-/// envelope.
+/// envelope, and an `MLKEM768-X25519` one (`#key-5`), so TSP to it can be
+/// sealed with the hybrid KEM. TSP and DIDComm each take only their own: a TSP
+/// sender picks `#key-5` ahead of `#key-2` (`keys/_shared/0.5` §10.3).
 ///
 /// With `mediator_did`, the identity also names one `DIDCommMessaging`
 /// service whose endpoint is that mediator's DID, as every other VTI
@@ -114,11 +116,18 @@ const PEER_DIDCOMM_SERVICE: &str = "dm";
 /// `pq` VTA requires of a request (`vta/dids/_shared/0.5` §21.5). A `did:key`
 /// cannot be that identity: it holds one key.
 ///
-/// The bundle holds all four keys: the ML-DSA-65 key as its 32-byte seed, the
+/// `#key-4` comes before `#key-5` because the resolver leaves only the first
+/// key-encapsulation key uncounted against its size limit, and it is the
+/// longer. A resolver on the default 1,000-byte limit refuses this identity;
+/// the mediator and [`crate::resolver`] raise it.
+///
+/// The bundle holds all five keys: the ML-DSA-65 key as its 32-byte seed, the
 /// ML-KEM-1024 key as its 64-byte seed (`d ‖ z`, multicodec-prefixed, which
-/// [`crate::did_key::secret_from_entry`] loads). The
-/// identifier carries the 1,952-byte ML-DSA-65 and 1,568-byte ML-KEM-1024
-/// public keys, so with the service it is about 5,100 characters: over the
+/// [`crate::did_key::secret_from_entry`] loads), and the `MLKEM768-X25519` key
+/// as its bare 32-byte seed in base64url (`keys/_shared/0.5` §10.4). The
+/// identifier carries the 1,952-byte ML-DSA-65, 1,568-byte ML-KEM-1024 and
+/// 1,216-byte `MLKEM768-X25519` public keys, so with the service it is about
+/// 6,800 characters: over the
 /// 4,096 the registry first set for DID members and inside the 8,192 it sets
 /// now (trust-tasks-tf #1648; [`crate::identifier::MAX_DID_LEN`]).
 pub fn mint_pq_client_peer(mediator_did: Option<&str>) -> Result<DidSecretsBundle, DidKeyError> {
@@ -138,6 +147,9 @@ pub fn mint_pq_client_peer(mediator_did: Option<&str>) -> Result<DidSecretsBundl
     getrandom::fill(pq_seed.as_mut()).map_err(|e| DidKeyError::Csprng(e.to_string()))?;
     let pq = Secret::generate_ml_dsa_65(None, Some(&pq_seed));
     let kem = Secret::generate_ml_kem_1024(None, None);
+    let mut tsp_seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(tsp_seed.as_mut()).map_err(|e| DidKeyError::Csprng(e.to_string()))?;
+    let tsp_kem = Secret::generate_mlkem768_x25519(None, Some(&tsp_seed));
 
     let keys = [
         PeerCreateKey::from_multibase(
@@ -159,6 +171,12 @@ pub fn mint_pq_client_peer(mediator_did: Option<&str>) -> Result<DidSecretsBundl
         PeerCreateKey::from_multibase(
             PeerKeyPurpose::Encryption,
             kem.get_public_keymultibase()
+                .map_err(|e| construction(&e))?,
+        ),
+        PeerCreateKey::from_multibase(
+            PeerKeyPurpose::Encryption,
+            tsp_kem
+                .get_public_keymultibase()
                 .map_err(|e| construction(&e))?,
         ),
     ];
@@ -213,6 +231,14 @@ pub fn mint_pq_client_peer(mediator_did: Option<&str>) -> Result<DidSecretsBundl
                 private_key_multibase: kem
                     .get_private_keymultibase()
                     .map_err(|e| construction(&e))?,
+            },
+            SecretEntry {
+                key_id: format!("{did}#key-5"),
+                key_type: KeyType::MlKem768X25519,
+                private_key_multibase: multibase::encode(
+                    KeyType::MlKem768X25519.private_multibase_base(),
+                    tsp_seed.as_ref(),
+                ),
             },
         ],
         did,
@@ -332,13 +358,13 @@ mod tests {
         assert_eq!(signer, bundle.did);
     }
 
-    /// A post-quantum client peer resolves offline to its four keys — Ed25519
-    /// and ML-DSA-65 under `authentication`, X25519 and ML-KEM-1024 under
-    /// `keyAgreement` — and one DIDComm service through its mediator accepting
+    /// A post-quantum client peer resolves offline to its five keys — Ed25519
+    /// and ML-DSA-65 under `authentication`; X25519, ML-KEM-1024 and
+    /// `MLKEM768-X25519` under `keyAgreement` — and one DIDComm service through its mediator accepting
     /// the hybrid envelope, and it fits the 8,192 characters a DID member
     /// admits (trust-tasks-tf #1648), though not the 4,096 of before.
     #[test]
-    fn a_pq_client_peer_resolves_to_its_four_keys_and_its_pq_hybrid_service() {
+    fn a_pq_client_peer_resolves_to_its_five_keys_and_its_pq_hybrid_service() {
         let bundle = mint_pq_client_peer(Some(MEDIATOR)).unwrap();
         assert!(bundle.did.starts_with("did:peer:2"));
         assert!(
@@ -361,8 +387,8 @@ mod tests {
 
         let auth = doc["authentication"].as_array().unwrap();
         assert_eq!(auth.len(), 2, "{auth:?}");
-        assert_eq!(doc["keyAgreement"].as_array().unwrap().len(), 2);
-        assert_eq!(bundle.secrets.len(), 4);
+        assert_eq!(doc["keyAgreement"].as_array().unwrap().len(), 3);
+        assert_eq!(bundle.secrets.len(), 5);
 
         // The messaging SDK's own decision: an ML-KEM-1024 key a sender seals
         // the hybrid envelope to.
@@ -380,7 +406,7 @@ mod tests {
         // Every messaging secret loads, the ML-KEM one included, under the id
         // the document names; the ML-DSA seed is not a messaging secret.
         let secrets = crate::did_key::secrets_from_bundle(&bundle).unwrap();
-        assert_eq!(secrets.len(), 3);
+        assert_eq!(secrets.len(), 4);
         let kem = secrets
             .iter()
             .find(|s| s.id.ends_with("#key-4"))
@@ -391,14 +417,35 @@ mod tests {
         );
     }
 
-    /// The identity resolves through a `DIDCacheClient` on its **default**
-    /// configuration — no `with_max_did_size_in_bytes` — because the cache
-    /// SDK (0.11.4, with `ml-dsa`) leaves its one ML-DSA key and its one
-    /// ML-KEM key uncounted. What a mediator or peer that builds a stock
-    /// resolver sees is therefore the ML-KEM-1024 key under `keyAgreement` and
-    /// a DIDComm service accepting the hybrid envelope.
+    /// The key a TSP sender seals to is the post-quantum `#key-5`, not the
+    /// X25519 key beside it, and the bundle holds the private half of it.
+    #[cfg(feature = "tsp")]
+    #[test]
+    fn a_tsp_sender_seals_to_a_pq_client_peers_hybrid_key() {
+        use affinidi_tdk::tsp::vid::{PublishedEncryptionKey, tsp_encryption_key};
+        let bundle = mint_pq_client_peer(Some(MEDIATOR)).unwrap();
+        let doc = PeerResolver
+            .resolve(&DID::try_from(bundle.did.as_str()).unwrap())
+            .unwrap()
+            .unwrap();
+        let Some(PublishedEncryptionKey::MlKem768X25519 { id, key, .. }) =
+            tsp_encryption_key(&doc, false).unwrap()
+        else {
+            panic!("a TSP sender picks the hybrid key");
+        };
+        assert!(id.ends_with("#key-5"), "{id}");
+        let secrets = crate::did_key::secrets_from_bundle(&bundle).unwrap();
+        let held = secrets.iter().find(|s| s.id == id).expect("held");
+        assert_eq!(held.get_public_bytes(), &key[..]);
+    }
+
+    /// The identity resolves within the 4,096 counted bytes a mediator allows
+    /// (`MAX_COUNTED_DID_BYTES`): the cache SDK leaves its ML-DSA key and its
+    /// first key-encapsulation key uncounted, and counts the TSP one. What a
+    /// sender then sees is the ML-KEM-1024 key and a DIDComm service accepting
+    /// the hybrid envelope, and for TSP the `MLKEM768-X25519` key.
     #[tokio::test]
-    async fn a_pq_client_peer_resolves_through_a_default_did_cache_client() {
+    async fn a_pq_client_peer_resolves_within_a_mediators_size_limit() {
         use affinidi_did_common::DocumentExt as _;
         use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
 
@@ -408,14 +455,18 @@ mod tests {
             "over the default size bound, so the allowance is what admits it: {}",
             bundle.did.len()
         );
-        let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-            .await
-            .unwrap();
+        let client = DIDCacheClient::new(
+            DIDCacheConfigBuilder::default()
+                .with_max_did_size_in_bytes(4_096)
+                .build(),
+        )
+        .await
+        .unwrap();
         let resolved = client.resolve(&bundle.did).await.unwrap();
         let doc = resolved.doc;
 
         let kids = doc.find_key_agreement(None);
-        assert_eq!(kids.len(), 2, "{kids:?}");
+        assert_eq!(kids.len(), 3, "{kids:?}");
         let (kid, key) = affinidi_did_common::key_negotiation::recipient_ml_kem_key(&doc, &kids)
             .expect("the hybrid envelope's ML-KEM key, as the messaging SDK picks it");
         assert!(kid.ends_with("#key-4"), "{kid}");
@@ -442,7 +493,7 @@ mod tests {
             doc.get("service")
                 .is_none_or(|s| s.as_array().is_some_and(Vec::is_empty))
         );
-        assert_eq!(doc["keyAgreement"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["keyAgreement"].as_array().unwrap().len(), 3);
         assert!(mint_pq_client_peer(Some("https://mediator.example")).is_err());
     }
 

@@ -923,18 +923,17 @@ mod tests {
     }
 
     /// The identity `pnm auth upgrade-pq` mints now — resolved as `pnm health`
-    /// resolves it, through a `DIDCacheClient`, here on the default
-    /// configuration with no size override — reports DIDComm pq-hybrid: its
+    /// resolves it, on the workspace's resolver configuration — reports DIDComm pq-hybrid: its
     /// document holds ML-KEM-1024 under `keyAgreement` and a DIDComm service
     /// accepting `didcomm/v2;env=pq-hybrid`. One minted without a mediator
     /// names no service, so it does not.
     #[tokio::test]
     async fn the_upgrade_pq_identity_reports_didcomm_pq_hybrid() {
-        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
-
-        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-            .await
-            .unwrap();
+        let resolver = affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
+            vta_sdk::resolver::build_did_cache_config(None),
+        )
+        .await
+        .unwrap();
         let bundle =
             vta_sdk::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
         let doc = resolver.resolve(&bundle.did).await.unwrap().doc;

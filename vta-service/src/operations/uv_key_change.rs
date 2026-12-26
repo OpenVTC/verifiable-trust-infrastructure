@@ -261,6 +261,7 @@ pub(crate) async fn authorize_remote(
         subject_context: None,
         requester_authorized: true,
         bound_approver: Some(approver.clone()),
+        approval_reach: None,
         created_at: now_s,
         expires_at,
     };
