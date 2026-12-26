@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=e2e-cargo-registry \
     cargo build --locked --release --package pnm-cli --features config-session \
     && cp target/release/pnm /pnm-bin
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 # pnm keeps the claim key only in the OS keyring: a session bus plus gnome-keyring.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates dbus gnome-keyring libdbus-1-3 openssl \
