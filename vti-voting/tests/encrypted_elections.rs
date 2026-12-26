@@ -1157,6 +1157,25 @@ fn vot_065_a_0_5_election_with_texts_forms_its_key_and_is_withheld_below_the_thr
     }
 }
 
+/// A request's type may end in `#request` (framework SPEC §4.4.1). A trustee's step sent so is
+/// entered as received, and the election is still there after a restart.
+#[test]
+fn a_step_whose_type_has_its_fragment_is_restored() {
+    let mut r = Run::new("sealed");
+    let ctx = r.election().trustee_context();
+    let tk = r.trustees[0].transport.publish(&ctx, &mut r.rng);
+    let mut p = request::<enrol::Payload>(
+        TRUSTEES[0],
+        r.with(json!({ "transportKey": wire::transport_key_value(&tk) })),
+    );
+    p["type"] = json!(format!("{}#request", p["type"].as_str().unwrap()));
+    r.bb.trustees_enrol(TRUSTEES[0], &p, t(BEFORE)).unwrap();
+    let before = r.status(BEFORE);
+    assert_eq!(before["steps"], json!([p]));
+    r.restart();
+    assert_eq!(r.status(BEFORE)["steps"], before["steps"]);
+}
+
 /// The last entries of the board on disk.
 fn last_kinds(r: &Run, n: usize) -> Vec<String> {
     let entries = &r.journal.contents()[0].entries;
