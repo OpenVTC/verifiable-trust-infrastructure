@@ -21,8 +21,8 @@ repository.workspace = true
 
 [dependencies]
 vti-common = { path = "../vti-common", version = "0.95" }
-vta-audit = { path = "../vta-audit", version = "0.66" }
-vta-vault = { path = "../vta-vault", version = "0.70" }
+vta-audit = { path = "../vta-audit", version = "0.67" }
+vta-vault = { path = "../vta-vault", version = "0.71" }
 tracing = { workspace = true }
 # `tt_time`: the clock in the form the vault layer's grace stamps were written
 # in (chrono's `to_rfc3339()`), which the sweep compares against lexically.

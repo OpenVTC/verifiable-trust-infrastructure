@@ -34,7 +34,7 @@ vta-keys = { path = "../vta-keys", version = "0.73" }
 vta-support = { path = "../vta-support", version = "0.70" }
 # `webvh_store::own_raised`: whether the `vta` context's DID was minted at key
 # assurance level 2, which decides an interrupted first boot (`did_autogen`).
-vta-webvh = { path = "../vta-webvh", version = "0.68" }
+vta-webvh = { path = "../vta-webvh", version = "0.69" }
 aes-gcm = { workspace = true }
 utoipa = { workspace = true }
 rand = { workspace = true }

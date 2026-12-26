@@ -22,7 +22,7 @@ path = "src/main.rs"
 vti-oidc-provider = { path = "..", version = "0.1", default-features = false }
 vta-sdk = { path = "../../vta-sdk", version = "0.119", features = ["crypto-provider", "http"] }
 vti-common = { path = "../../vti-common", version = "0.95" }
-vti-oob-server = { path = "../../vti-oob-server", version = "0.37" }
+vti-oob-server = { path = "../../vti-oob-server", version = "0.38" }
 trust-tasks-rs = { workspace = true }
 affinidi-rate-limit = { workspace = true }
 
