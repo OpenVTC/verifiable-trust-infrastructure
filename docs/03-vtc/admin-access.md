@@ -825,6 +825,47 @@ told with a VTC-signed notice:
 - **A removal from the community** (`vtc/members/admin-remove`) sends the
   removal notice instead. Nobody gets both.
 
+### 3.4a When an administrator departs, what they wrote
+
+An administrator stands behind what it wrote: the entries it granted, the
+appointments it made (a group's organiser, an event's host, a board's chair
+or secretary, door staff) and the group bindings it made. When it
+**departs** — it is removed (`acl/revoke`, a member's removal, an invitation
+withdrawn, `vtc acl remove`), or its entry lapses at its expiry — each of
+these is, in the same write:
+
+- **transferred** to the administrator named as adopter, if that adopter
+  could itself have written it; or
+- **suspended**: kept as it is, but it confers nothing — no capability, no
+  approval, no sign-in — until an administrator who could write it
+  **re-establishes** it.
+
+Removing an entry that has dependants needs a stated disposition:
+`acl/revoke/0.4` with `disposition: {kind: "adopt", adopter: <DID>}` or
+`{kind: "suspend"}`; `compromised: true` suspends everything. `acl/revoke/0.2`
+cannot state one, so it is refused for such an entry. A member's removal and
+the offline paths suspend everything.
+
+`acl/suspended/list/0.1` lists the suspended dependants you could adopt,
+earliest deadline first; `acl/suspended/re-establish/0.1` adopts one. One
+that nobody re-establishes is **withdrawn** 30 days after the departure (or
+at its own expiry, if sooner): an appointment is removed, a binding goes, a
+member's entry loses its administrative authority and anything else is
+removed — and what *that* entry wrote is suspended in turn. Each transfer,
+suspension, re-establishment and withdrawal is audited (`AclDependant`).
+
+What an administrator wrote keeps depending on it when someone else amends
+it later, and a suspended entry cannot be amended — only re-established.
+Renewing an administrator whose entry has already lapsed does not bring back
+what it wrote: those stay suspended until someone re-establishes them.
+
+An appointment whose appointer keeps its entry but loses the covering
+capability is put under review instead (VTI-VTC-055): it confers nothing
+while under review, and is withdrawn at the deadline unless another
+appointer re-affirms it.
+
+Design: [`vtc-writer-departure.md`](../05-design-notes/vtc-writer-departure.md).
+
 ### 3.5 Everything is audited, including the break-glass
 
 The audit trail has a row for every grant, update, revocation, promotion,

@@ -97,6 +97,7 @@ async fn build() -> Fixture {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )
@@ -131,6 +132,7 @@ async fn build() -> Fixture {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )

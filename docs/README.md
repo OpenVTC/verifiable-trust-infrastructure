@@ -337,6 +337,9 @@ area they cover:
 - **[When a writer departs](05-design-notes/acl-writer-departure.md)** —
   transferring or suspending what a revoked, lapsed or withdrawn
   administrator wrote (VTI-ACL-074 – 079).
+- **[When a writer departs, at a community](05-design-notes/vtc-writer-departure.md)** —
+  the same for the VTC's entries, appointments and group bindings
+  (VTI-VTC-055).
 - **[Retry and idempotency](05-design-notes/retry-and-idempotency.md)** —
   which layer owns retry, and the `idempotencyKey` contract.
 - **[vta-service decomposition](05-design-notes/vta-service-decomposition.md)** —

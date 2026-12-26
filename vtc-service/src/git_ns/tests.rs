@@ -2803,6 +2803,7 @@ async fn finding_4_the_console_reads_refuse_a_context_scoped_admin() {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )

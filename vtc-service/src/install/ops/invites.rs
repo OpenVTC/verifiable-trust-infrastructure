@@ -378,6 +378,7 @@ pub(crate) async fn commit_invite(
                         resource_grants: Vec::new(),
                         group_grants: Vec::new(),
                         label_set_by_subject: false,
+                        lineage: Default::default(),
                         suspension: None,
                     },
                     expires_at,
@@ -645,8 +646,19 @@ pub(crate) async fn withdraw_invite_grant(
         if !grant.is_unchanged(&entry) {
             return Ok(None);
         }
-        if crate::acl::delete_acl_entry_if_unchanged(&state.acl_ks, &grant.did, &bytes, None)
-            .await?
+        // A departure: anything the invited administrator wrote meanwhile is
+        // suspended in the batch that removes the entry (VTI-ACL-075).
+        if crate::acl::departure::depart(
+            state,
+            crate::acl::departure::Departure::new(
+                &grant.did,
+                bytes,
+                crate::acl::departure::DepartureKind::Removal,
+                actor,
+            ),
+        )
+        .await?
+        .is_some()
         {
             break;
         }
