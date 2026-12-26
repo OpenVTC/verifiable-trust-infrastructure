@@ -94,8 +94,9 @@ Design: `docs/05-design-notes/hcp.md` (§4.2, §4.3, §5.2, §8, §9.4).
   goes only through `request_access_via`, which refuses a client that is not the
   grant client of the code for the VTA that answered, on `urn:uuid:<request id>`.
   The match number is a wallet convention (`match_number`); nothing here checks
-  a typed number. The task is not pinned (`uris::VTA_ANSWER` is a literal and
-  `the_vta_answer_task_is_not_yet_pinned` is the reminder). `MediatorInbox`
+  a typed number. The task is pinned in `vti-specs-hcp`, and `uris::VTA_ANSWER` comes from
+  its generated type: it is not in `vta_sdk::trust_tasks`, whose tasks a VTA
+  serves or sends itself. `MediatorInbox`
   is not proven against a live mediator. Vectors:
   `tests/vectors/connect-scan.json`, for other bindings too.
 - **One-scan is not proven live.** The code cannot settle three things, and no
