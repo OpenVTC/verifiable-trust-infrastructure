@@ -2120,9 +2120,21 @@ async fn vti_brd_090_a_member_appointed_facilitator_runs_the_board_until_removed
             .unwrap(),
         0
     );
+    // VTI-VTC-055: an appointment under review confers nothing, so Carol no longer runs the
+    // board; the chair sees it under review.
+    let (_, doc) = call(&tv, &carol, &uri("show"), json!({ "boardId": board })).await;
+    assert_eq!(payload(&doc)["board"]["facilitator"], false, "{doc}");
     let (_, doc) = call(
         &tv,
         &carol,
+        &uri("facilitators/list"),
+        json!({ "boardId": board }),
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), "permissionDenied", "{doc}");
+    let (_, doc) = call(
+        &tv,
+        &chair.requester,
         &uri("facilitators/list"),
         json!({ "boardId": board }),
     )
