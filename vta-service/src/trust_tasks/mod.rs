@@ -1422,6 +1422,7 @@ async fn attach_proofs(
 /// `false` when the signature will not attach; the caller decides what an
 /// unsigned answer means, because the two callers disagree — this agent
 /// refuses to send one, a harness has nothing to refuse with.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn attach_proof_in_place(
     secret: &affinidi_secrets_resolver::secrets::Secret,
     doc: &mut serde_json::Value,

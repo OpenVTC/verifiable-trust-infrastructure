@@ -1311,6 +1311,7 @@ pub(super) async fn complete(
     let hosted = head.record.server_id != "serverless";
     let did = head.record.did.clone();
     let preview_id = claimed.plan().preview_id.clone();
+    let posture = super::key_roles_posture::is_posture_plan(claimed.plan());
     commit_local(deps, head, entry, full_log, hosted).await?;
     match crate::operations::dids::role_keys::activate_and_complete_reporting(
         plans,
@@ -1339,9 +1340,16 @@ pub(super) async fn complete(
     }
     plans.forget_observation(&preview_id).await?;
     super::refresh_resolver_doc_from_log(deps.did_resolver, &did, full_log, "reconciler").await;
-    // A change to this VTA's own identity (a posture change whose publish
-    // stalled): the running VTA takes it up as the apply would have, so its
-    // replies carry the ML-DSA proof the document now requires.
+    // A posture change of this VTA's own identity whose publish stalled: the
+    // running VTA takes it up as the apply would have, so its replies carry
+    // the ML-DSA proof the document now requires. Only a posture change:
+    // what any other completion (a revocation for compromise, a rotation)
+    // retires and installs is its own, and is not touched here.
+    if !posture {
+        return Ok(Reconciled::Completed {
+            version_id: entry.version_id.clone(),
+        });
+    }
     match super::key_roles_rotate::is_own_identity(deps, &did, &did).await {
         Ok(true) => super::key_roles_posture::after_own_document_change(deps).await,
         Ok(false) => {}

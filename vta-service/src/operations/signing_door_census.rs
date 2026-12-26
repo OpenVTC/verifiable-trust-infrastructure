@@ -193,7 +193,7 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
     ),
     (
         "src/server.rs",
-        "load_own_pq_tsp_secrets",
+        "load_pq_tsp",
         "the VTA's own post-quantum TSP keys, for TSP messages it sends",
     ),
     (
@@ -462,11 +462,21 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Every `.rs` file under `dir` that is compiled outside tests: a file whose
 /// module is declared `#[cfg(test)] mod name;` — and every file under that
 /// module — is test code, read no more than a `#[cfg(test)]` item inside a
-/// file is. A module given a `#[path]` is not followed, so it stays scanned.
+/// file is. A module given a `#[path]` is not followed, so it stays scanned,
+/// and so does any file a `#[path]` attribute anywhere names: it may also be
+/// compiled under that other declaration.
 fn production_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     rust_files(dir, &mut files);
-    let test_only = test_only_modules(&files);
+    let named_by_path = path_attribute_targets(&files);
+    let test_only: Vec<PathBuf> = test_only_modules(&files)
+        .into_iter()
+        .filter(|m| {
+            !named_by_path
+                .iter()
+                .any(|n| n == m || n.starts_with(m.with_extension("")))
+        })
+        .collect();
     files
         .into_iter()
         .filter(|f| {
@@ -475,6 +485,46 @@ fn production_files(dir: &Path) -> Vec<PathBuf> {
                 .any(|m| f == m || f.starts_with(m.with_extension("")))
         })
         .collect()
+}
+
+/// Every file a `#[path = "…"]` attribute in `files` names, resolved against
+/// the declaring file's directory (and against its module directory, the
+/// other reading), with `..` and `.` folded.
+fn path_attribute_targets(files: &[PathBuf]) -> Vec<PathBuf> {
+    let fold = |p: PathBuf| {
+        let mut out = PathBuf::new();
+        for part in p.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    let mut out = Vec::new();
+    for path in files {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let module_dir = parent.join(path.file_stem().unwrap_or_default());
+        let mut rest = src.as_str();
+        while let Some(n) = rest.find("#[path") {
+            rest = &rest[n + "#[path".len()..];
+            let Some(open) = rest.find('"') else { break };
+            let Some(len) = rest[open + 1..].find('"') else {
+                break;
+            };
+            let target = &rest[open + 1..open + 1 + len];
+            out.push(fold(parent.join(target)));
+            out.push(fold(module_dir.join(target)));
+            rest = &rest[open + 1 + len..];
+        }
+    }
+    out
 }
 
 /// The files (`name.rs`, or a `name` directory's `mod.rs`) of every module
@@ -1078,6 +1128,29 @@ fn a_test_only_module_file_is_not_read() {
     std::fs::remove_dir_all(&dir).ok();
     let files: BTreeSet<&str> = found.iter().map(|(f, _)| f.as_str()).collect();
     assert_eq!(files, BTreeSet::from(["src/live.rs"]), "{found:?}");
+}
+
+/// A test-only module file that a `#[path]` attribute also names is read: it
+/// may be compiled outside tests under that declaration.
+#[test]
+fn a_test_only_module_file_a_path_names_is_read() {
+    let dir = std::env::temp_dir().join(format!("door-census-path-{}", std::process::id()));
+    let src = dir.join("src");
+    std::fs::create_dir_all(src.join("other")).unwrap();
+    std::fs::write(src.join("lib.rs"), "#[cfg(test)]\nmod sweep;\nmod other;\n").unwrap();
+    std::fs::write(
+        src.join("other.rs"),
+        "#[path = \"../sweep.rs\"]\nmod again;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("sweep.rs"),
+        "fn f() { let _ = derive_record_key_offline(); }\n",
+    )
+    .unwrap();
+    let found = signing_sites(&dir);
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(found.iter().any(|(f, _)| f == "src/sweep.rs"), "{found:?}");
 }
 
 /// A pattern outside any function is listed, not skipped.

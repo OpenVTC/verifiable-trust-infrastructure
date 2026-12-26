@@ -1065,12 +1065,18 @@ When adding a flow, add it here and a line to the root index.
   load (so successes are withheld until they do) — never per reply; a
   periodic or no-op refresh sets it only by compare-and-set against the ids
   it read first (`LiveOwnKeys::set_reply_pq_if_current`); the raise reads and
-  sets it under `OWN_SECRETS_LOCK`, and a switch reads it again under that
-  lock just before storing the ids (`switch_own_keys_rereading`), refusing as
-  `SwitchRefused::Stale` keys loaded from an older document that would retire
-  the just-installed ML-DSA key; the reconciler's completion of an own change
-  runs the same post-raise steps, and the periodic own-key pass loads a named
-  ML-DSA key that is not held (`own_key_switch::hold_reply_pq_key`) — and an unreadable
+  sets it under `OWN_SECRETS_LOCK`. A switch records the own document's
+  version when it loads its keys and, under that lock just before storing
+  them (`own_identity::switch_own_keys_at`), reads it again: moved, the load
+  is discarded and done again (up to `MAX_SWITCH_LOADS`, then the failure
+  path, which withdraws every id the document does not list and ends the
+  session); unchanged, the ids are stored with `reply_pq` from that read. A
+  post-quantum key the document lists that cannot be loaded fails the switch
+  (`server::load_own_pq_tsp_secrets_strict`), never left out as if unlisted;
+  `switch_after_replace` ends an owed session on any failure. The
+  reconciler's completion of an own posture change (only that) runs the same
+  post-raise steps, and the periodic own-key pass holds a named ML-DSA key a
+  holder lacks (`own_key_switch::hold_reply_pq_key`) — and an unreadable
   key-role document reads as `Unreadable` (successes withheld), never as
   classical. Only ML-DSA-65 is minted for and loaded into the own identity; a
   document listing only an ML-DSA-44 or -87 authentication key is

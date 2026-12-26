@@ -685,9 +685,9 @@ mod hybrid_replies {
             }
         }
 
-        async fn posture(&self, h: &H, payload: Value) -> Value {
+        async fn posture(&self, state: &AppState, payload: Value) -> Value {
             let out = crate::trust_tasks::dids_posture::handle_posture_set(
-                &h.state,
+                state,
                 &self.auth,
                 doc_with(&self.auth.did, POSTURE, payload),
             )
@@ -696,7 +696,7 @@ mod hybrid_replies {
         }
 
         /// Answer the step-up `held` asks of this administrator.
-        async fn approve(&self, h: &H, held: &Value) {
+        async fn approve(&self, state: &AppState, held: &Value) {
             let hint = &held["payload"]["expects"][0]["hint"];
             let mut doc = doc_with(
                 &self.auth.did,
@@ -711,15 +711,14 @@ mod hybrid_replies {
                 .await
                 .unwrap();
             let out =
-                crate::trust_tasks::step_up::handle_approve_response(&h.state, &self.auth, doc)
-                    .await;
+                crate::trust_tasks::step_up::handle_approve_response(state, &self.auth, doc).await;
             let b: Value = serde_json::from_slice(&out.body).unwrap();
             assert_eq!(b["payload"]["status"], "recorded", "{b}");
         }
 
         /// Preview, hold, approve and apply `payload`.
-        async fn set_posture(&self, h: &H, payload: Value) {
-            let b = self.posture(h, payload.clone()).await;
+        async fn set_posture(&self, state: &AppState, payload: Value) {
+            let b = self.posture(state, payload.clone()).await;
             let preview = b
                 .pointer("/payload/expects/0/hint/preview")
                 .or_else(|| b.pointer("/payload/preview"))
@@ -727,11 +726,11 @@ mod hybrid_replies {
                 .unwrap_or_else(|| panic!("no preview: {b}"));
             let mut apply = payload;
             apply["previewId"] = preview["previewId"].clone();
-            let held = self.posture(h, apply.clone()).await;
+            let held = self.posture(state, apply.clone()).await;
             if held["payload"]["expects"][0]["hint"]["challenge"].is_string() {
-                self.approve(h, &held).await;
+                self.approve(state, &held).await;
             }
-            let b = self.posture(h, apply).await;
+            let b = self.posture(state, apply).await;
             assert_eq!(b["payload"]["outcome"], "applied", "{b}");
         }
     }
@@ -817,7 +816,7 @@ mod hybrid_replies {
 
             h.state.config.write().await.crypto.pq_hybrid_didcomm = true;
             Admin::new()
-                .set_posture(&h, json!({ "did": h.did, "posture": "hybrid" }))
+                .set_posture(&h.state, json!({ "did": h.did, "posture": "hybrid" }))
                 .await;
             let operational = h.operational();
             h.doc = Self::document_of(&h.state, &h.did).await;
@@ -1255,49 +1254,207 @@ mod hybrid_replies {
         assert_eq!(live.snapshot().reply_pq, want);
     }
 
-    /// A switch whose keys were loaded from a document older than the stored
-    /// one — before a posture change published and installed its ML-DSA key —
-    /// is refused under the lock with nothing changed: the key just installed
-    /// is neither taken out nor retired, and replies still carry its proof.
+    /// The post-quantum keys `doc` lists — ML-DSA-65, X-Wing
+    /// (`mlkem768x25519`) and ML-KEM-1024 — by method id.
+    fn pq_ids(doc: &Value) -> Vec<String> {
+        use vta_sdk::keys::KeyType;
+        doc["verificationMethod"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| {
+                m["publicKeyMultibase"]
+                    .as_str()
+                    .and_then(KeyType::from_public_multibase)
+                    .is_some_and(|t| {
+                        matches!(
+                            t,
+                            KeyType::MlDsa65 | KeyType::MlKem768X25519 | KeyType::MlKem1024
+                        )
+                    })
+            })
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A switch racing a raise: the raise publishes and installs its keys
+    /// between the switch's load and its store. The store finds the document
+    /// moved and loads again, so the switch lands on the new document and
+    /// retires none of the post-quantum keys the raise installed.
     #[tokio::test]
-    async fn a_stale_switch_never_retires_a_just_installed_ml_dsa_key() {
-        use crate::operations::own_identity::{
-            OwnKeyIds, OwnKeySwitch, SwitchRefused, switch_own_keys_rereading,
+    async fn a_document_moving_between_load_and_store_reloads_and_retires_no_new_key() {
+        use crate::operations::own_key_switch::{
+            BETWEEN_LOAD_AND_STORE, clear_owed, mark_owed, switch_to_own_document,
         };
-        let (h, ml_dsa) = H::hybrid().await;
-        let now = h.state.own_keys.snapshot();
-        // What a switch reading the pre-raise document would load: every key
-        // held but the ML-DSA ones.
-        let mut secrets = Vec::new();
-        for id in now
-            .held
-            .iter()
-            .filter(|id| !id.ends_with(ml_dsa.split('#').nth(1).unwrap()))
-        {
-            secrets.push(h.held(id).await.unwrap_or_else(|| panic!("{id} held")));
-        }
-        assert!(secrets.len() < now.held.len(), "the ML-DSA key is left out");
-        let next = OwnKeySwitch {
-            ids: OwnKeyIds::new(
-                now.signing.clone(),
-                now.key_agreement.clone(),
-                secrets.iter().map(|s| s.id.clone()),
-            ),
-            secrets,
-        };
-        let (did, webvh) = (h.did.clone(), h.state.webvh_ks.clone());
-        let refused = switch_own_keys_rereading(&h.state, next, || async move {
-            Some(crate::self_keys::reply_pq_key(&did, Some(&webvh), None).await)
-        })
-        .await;
-        assert_eq!(refused, Err(SwitchRefused::Stale(ml_dsa.clone())));
+        let mut h = H::booted().await;
+        h.state.config.write().await.crypto.pq_hybrid_didcomm = true;
+        mark_owed(&h.did);
+        let (state, did) = (h.state.clone(), h.did.clone());
+        *BETWEEN_LOAD_AND_STORE.lock().unwrap() = Some(Box::pin(async move {
+            // A posture change is refused while a switch is owed; the race
+            // is with one not owed (an own rotation's switch).
+            clear_owed(&did);
+            Admin::new()
+                .set_posture(&state, json!({ "did": did, "posture": "hybrid" }))
+                .await;
+        }));
+        let switched = switch_to_own_document(
+            &h.did,
+            &crate::server::own_key_stores(&h.state),
+            &h.state,
+            "test",
+        )
+        .await
+        .expect("loaded again and switched");
         assert!(
-            h.held(&ml_dsa).await.is_some(),
-            "neither taken out nor retired"
+            BETWEEN_LOAD_AND_STORE.lock().unwrap().is_none(),
+            "the raise ran"
         );
-        assert_eq!(h.state.own_keys.snapshot(), now, "nothing changed");
+        h.doc = H::document_of(&h.state, &h.did).await;
+        assert_eq!(h.doc["cryptoPosture"], "hybrid", "{}", h.doc);
+        let pq = pq_ids(&h.doc);
+        let ml_dsa = ml_dsa_65(&h.doc);
+        assert!(pq.contains(&ml_dsa), "{pq:?}");
+        assert!(
+            pq.len() >= 2,
+            "the raise lists more than its ML-DSA key: {pq:?}"
+        );
+        for id in &pq {
+            assert!(h.held(id).await.is_some(), "{id} held and not retired");
+        }
+        if let Some(switched) = switched {
+            for id in &pq {
+                assert!(!switched.retired.contains(id), "{id} retired: {switched:?}");
+            }
+        }
         let b: Value = serde_json::from_slice(&signed_now(&h.state).await.body).unwrap();
         assert_dual_signed(&b, &h.operational(), &ml_dsa);
+    }
+
+    /// The running VTA as a holder, counting how often its session is ended.
+    struct Counting<'a>(&'a AppState, std::sync::atomic::AtomicUsize);
+
+    impl crate::operations::own_identity::OwnSecretHolders for Counting<'_> {
+        fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+            self.0.holders()
+        }
+        fn end_sessions(&self) -> crate::operations::own_identity::EndSessions<'_> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.end_sessions()
+        }
+        fn live_keys(&self) -> Option<crate::operations::own_identity::LiveOwnKeys> {
+            self.0.live_keys()
+        }
+    }
+
+    impl Counting<'_> {
+        fn ended(&self) -> usize {
+            self.1.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// An own rotation's switch (`switch_after_replace`, owing the end of the
+    /// session a replaced key authenticated) racing a raise between its load
+    /// and its store: it loads again and switches, and the session is ended.
+    #[tokio::test]
+    async fn an_own_rotation_switch_racing_a_raise_ends_the_replaced_keys_session() {
+        use crate::operations::own_key_switch::{BETWEEN_LOAD_AND_STORE, switch_after_replace};
+        let h = H::booted().await;
+        h.state.config.write().await.crypto.pq_hybrid_didcomm = true;
+        // Owed, so the switch runs though the ids are unchanged. A posture
+        // change is refused while a switch is owed, so the raise clears it:
+        // the race is with a switch that is not owed.
+        crate::operations::own_key_switch::mark_owed(&h.did);
+        let (state, did) = (h.state.clone(), h.did.clone());
+        *BETWEEN_LOAD_AND_STORE.lock().unwrap() = Some(Box::pin(async move {
+            crate::operations::own_key_switch::clear_owed(&did);
+            Admin::new()
+                .set_posture(&state, json!({ "did": did, "posture": "hybrid" }))
+                .await;
+        }));
+        let holders = Counting(&h.state, std::sync::atomic::AtomicUsize::new(0));
+        let out = switch_after_replace(
+            &h.did,
+            &crate::server::own_key_stores(&h.state),
+            &holders,
+            "test",
+            true,
+        )
+        .await;
+        assert!(out.is_ok(), "{out:?}");
+        assert!(holders.ended() >= 1, "the replaced key's session is ended");
+        let doc = H::document_of(&h.state, &h.did).await;
+        let ml_dsa = ml_dsa_65(&doc);
+        assert!(
+            h.held(&ml_dsa).await.is_some(),
+            "the raise's key stays held"
+        );
+    }
+
+    /// A switch owing a session's end that fails — its document unreadable
+    /// once the keys are loaded — ends that session: whatever the failure, a
+    /// session a replaced key authenticated never outlives it.
+    #[tokio::test]
+    async fn a_failed_switch_after_a_replace_ends_the_replaced_keys_session() {
+        use crate::operations::own_key_switch::{BETWEEN_LOAD_AND_STORE, switch_after_replace};
+        let h = H::booted().await;
+        let (ks, did) = (h.state.webvh_ks.clone(), h.did.clone());
+        *BETWEEN_LOAD_AND_STORE.lock().unwrap() = Some(Box::pin(async move {
+            crate::webvh_store::store_did_log(&ks, &did, "not a log")
+                .await
+                .unwrap();
+        }));
+        crate::operations::own_key_switch::mark_owed(&h.did);
+        let holders = Counting(&h.state, std::sync::atomic::AtomicUsize::new(0));
+        let out = switch_after_replace(
+            &h.did,
+            &crate::server::own_key_stores(&h.state),
+            &holders,
+            "test",
+            true,
+        )
+        .await;
+        assert!(out.is_err(), "{out:?}");
+        assert!(holders.ended() >= 1, "the replaced key's session is ended");
+        assert!(crate::operations::own_key_switch::switch_owed(&h.did));
+    }
+
+    /// A store error reading a post-quantum key's record fails the switch —
+    /// the document lists a key the VTA cannot load — rather than leaving
+    /// the key out as if unlisted.
+    #[tokio::test]
+    async fn a_store_error_loading_a_pq_key_fails_the_switch() {
+        let (h, ml_dsa) = H::hybrid().await;
+        let record = crate::self_keys::pq_tsp_keys(&h.did, Some(&h.state.webvh_ks), None)
+            .await
+            .into_iter()
+            .find(|k| k.vm_id == ml_dsa)
+            .expect("the ML-DSA key is a TSP key")
+            .record_id;
+        // An unreadable record: not a `KeyRecord`.
+        h.state
+            .keys_ks
+            .insert_raw(crate::keys::store_key(&record), b"not a record".to_vec())
+            .await
+            .unwrap();
+        let err = crate::operations::own_key_switch::load_own_live_keys(
+            &h.did,
+            &crate::server::own_key_stores(&h.state),
+            "test",
+        )
+        .await
+        .expect_err("a load error, not a key left out");
+        assert!(err.contains("post-quantum TSP key"), "{err}");
+        crate::operations::own_key_switch::mark_owed(&h.did);
+        let out = crate::operations::own_key_switch::switch_to_own_document(
+            &h.did,
+            &crate::server::own_key_stores(&h.state),
+            &h.state,
+            "test",
+        )
+        .await;
+        assert!(out.is_err(), "{out:?}");
+        assert!(crate::operations::own_key_switch::switch_owed(&h.did));
     }
 
     /// A change to the own document committed by a path other than the apply

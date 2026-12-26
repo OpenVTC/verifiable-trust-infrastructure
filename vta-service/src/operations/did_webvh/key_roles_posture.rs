@@ -634,6 +634,17 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether `plan` is a `vta/dids/posture/set` plan (any version served).
+pub(super) fn is_posture_plan(plan: &vta_key_roles::plan::Plan) -> bool {
+    #[allow(deprecated)] // 1.0: superseded by 1.1, still served
+    let uris = [
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1,
+    ];
+    let uri = plan.type_uri.split('#').next().unwrap_or_default();
+    uris.contains(&uri)
+}
+
 /// What the running VTA does once a change to its own identity's document is
 /// committed, by the apply or by the reconciler completing it
 /// (`key_role_reconcile::complete`): set what replies' post-quantum proof is

@@ -476,13 +476,53 @@ pub async fn reply_pq_key(
     webvh_ks: Option<&KeyspaceHandle>,
     webs_ks: Option<&KeyspaceHandle>,
 ) -> crate::operations::own_identity::ReplyPqKey {
+    own_document_state(vta_did, webvh_ks, webs_ks)
+        .await
+        .reply_pq
+}
+
+/// One read of the VTA's own document: its version and what replies'
+/// post-quantum proof is read from in it ([`reply_pq_key`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnDocumentState {
+    /// The SHA-256 (hex) of the document as read; `None` when it cannot be
+    /// read (and for a `did:key`, which has none to change). Two reads with
+    /// the same version read the same document.
+    pub version: Option<String>,
+    /// [`reply_pq_key`] of this read.
+    pub reply_pq: crate::operations::own_identity::ReplyPqKey,
+    /// Every id the running VTA holds an own secret of a method this document
+    /// lists under (`own_identity::self_secret_ids` of each method's
+    /// fragment); empty when it cannot be read.
+    pub listed_ids: std::collections::BTreeSet<String>,
+}
+
+/// [`OwnDocumentState`] from one read of the own document.
+pub async fn own_document_state(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> OwnDocumentState {
     use crate::operations::own_identity::ReplyPqKey;
+    let unread = |reply_pq| OwnDocumentState {
+        version: None,
+        reply_pq,
+        listed_ids: Default::default(),
+    };
     if vta_did.starts_with("did:key:") {
-        return ReplyPqKey::None;
+        return unread(ReplyPqKey::None);
     }
     let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
     match own_document(&key_record_did, webvh_ks, webs_ks).await {
-        Some(document) => reply_pq_key_of(vta_did, &document),
+        Some(document) => {
+            use sha2::Digest as _;
+            let bytes = serde_json::to_vec(&document).unwrap_or_default();
+            OwnDocumentState {
+                version: Some(hex::encode(sha2::Sha256::digest(&bytes))),
+                reply_pq: reply_pq_key_of(vta_did, &document),
+                listed_ids: listed_own_ids(vta_did, &document),
+            }
+        }
         // Only a raised did:webvh own identity can list an ML-DSA key: a
         // posture change is a did:webvh operation, and a did:webs own
         // identity takes no key role it could carry one under. So only the
@@ -494,10 +534,43 @@ pub async fn reply_pq_key(
                 "this VTA's own document could not be read: replies whose post-quantum proof \
                  it decides are withheld until it can be"
             );
-            ReplyPqKey::Unreadable
+            unread(ReplyPqKey::Unreadable)
         }
-        None => ReplyPqKey::None,
+        None => unread(ReplyPqKey::None),
     }
+}
+
+/// Every id the running VTA holds an own secret of a method `document` lists
+/// (its `verificationMethod`s, and methods embedded in a relationship) under.
+fn listed_own_ids(
+    vta_did: &str,
+    document: &serde_json::Value,
+) -> std::collections::BTreeSet<String> {
+    use serde_json::Value;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut methods: Vec<&Value> = document
+        .get("verificationMethod")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    if let Some(object) = document.as_object() {
+        for value in object.values().filter_map(Value::as_array) {
+            methods.extend(value.iter().filter(|v| v.is_object()));
+        }
+    }
+    for method in methods {
+        if let Some(fragment) = method
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(node_keys::fragment)
+            .filter(|f| !f.is_empty())
+        {
+            ids.extend(crate::operations::own_identity::self_secret_ids(
+                vta_did, fragment,
+            ));
+        }
+    }
+    ids
 }
 
 /// [`reply_pq_key`] over a document already read: the first ML-DSA-65 key it

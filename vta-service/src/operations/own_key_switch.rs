@@ -220,10 +220,13 @@ pub async fn load_own_live_keys(
         secrets.push(secret);
     }
     // The post-quantum TSP keys the document lists (ML-DSA-65,
-    // `mlkem768x25519`), by the same rule: optional, and one retired by a
-    // failed switch is not loaded again before a restart.
+    // `mlkem768x25519`); one retired for good is not loaded again before a
+    // restart.
+    // A key the document lists that cannot be loaded is an error (the switch
+    // fails closed), never left out as if unlisted; only material refused on
+    // purpose is (`server::load_own_pq_tsp_secrets_strict`).
     let pq_tsp = crate::self_keys::pq_tsp_keys(vta_did, stores.webvh_ks, stores.webs_ks).await;
-    for secret in crate::server::load_own_pq_tsp_secrets(
+    for secret in crate::server::load_own_pq_tsp_secrets_strict(
         vta_did,
         &pq_tsp,
         stores.contexts_ks,
@@ -232,7 +235,7 @@ pub async fn load_own_live_keys(
         stores.audit,
         channel,
     )
-    .await
+    .await?
     {
         if own_identity::own_secret_retired_for_good(&secret) {
             tracing::warn!(
@@ -248,7 +251,7 @@ pub async fn load_own_live_keys(
     // What replies' post-quantum proof is read from, swapped with the ids
     // (2.0 Conformance item 10): never read per reply. Provisional: a switch
     // reads it again under the lock, just before it stores the ids
-    // (`own_identity::switch_own_keys_rereading`).
+    // (`own_identity::switch_own_keys_at`).
     let reply_pq = crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await;
     let ids = OwnKeyIds::new(
         Some(self_keys.authentication.vm_id.clone()),
@@ -280,6 +283,24 @@ pub async fn switch_to_own_document(
     holders: &dyn OwnSecretHolders,
     channel: &str,
 ) -> Result<Option<SwitchedOwnKeys>, String> {
+    switch_to_own_document_ending(vta_did, stores, holders, channel)
+        .await
+        .map_err(|f| f.why)
+}
+
+/// Why [`switch_to_own_document`] failed, and whether the failure ended the
+/// session (its failure path withdraws and ends it).
+struct SwitchFailed {
+    why: String,
+    session_ended: bool,
+}
+
+async fn switch_to_own_document_ending(
+    vta_did: &str,
+    stores: &OwnKeyStores<'_>,
+    holders: &dyn OwnSecretHolders,
+    channel: &str,
+) -> Result<Option<SwitchedOwnKeys>, SwitchFailed> {
     let Some(live) = holders.live_keys() else {
         return Ok(None);
     };
@@ -294,10 +315,12 @@ pub async fn switch_to_own_document(
             Err(e) => {
                 withdraw_unlisted(holders, &live, &BTreeSet::new()).await;
                 mark_owed(vta_did);
-                return Err(e);
+                return Err(SwitchFailed {
+                    why: e,
+                    session_ended: true,
+                });
             }
         };
-    let listed_material = listed_material(&listed, &ml_kem, stores.keys_ks).await;
     // Only the authentication and key-agreement ids are compared. ML-KEM-1024
     // ids are left out on purpose: no signer, session or sender id is named
     // by them, and a change to them alone — a key `keys/add` or
@@ -317,45 +340,128 @@ pub async fn switch_to_own_document(
         refresh_reply_pq(vta_did, stores, &live).await;
         return Ok(None);
     }
-    let refused =
-        match own_identity::admitting_withdrawn(load_own_live_keys(vta_did, stores, channel)).await
-        {
-            Ok(next) => match own_identity::switch_own_keys_rereading(holders, next, || async {
-                Some(crate::self_keys::reply_pq_key(vta_did, stores.webvh_ks, stores.webs_ks).await)
-            })
-            .await
+    drop((listed, ml_kem));
+    // Load, then store only if the document is still the one loaded from:
+    // checked under `OWN_SECRETS_LOCK`, just before anything held changes
+    // (`own_identity::switch_own_keys_at`). A document that moved meanwhile —
+    // a posture change published and installed its keys — is loaded again,
+    // so nothing it installed is taken out or retired on the strength of the
+    // older read.
+    let mut refused = String::from("the own document kept changing while its keys were loaded");
+    for attempt in 1..=MAX_SWITCH_LOADS {
+        let loaded_at =
+            crate::self_keys::own_document_state(vta_did, stores.webvh_ks, stores.webs_ks)
+                .await
+                .version;
+        let material = listed_material_now(vta_did, stores).await;
+        let next =
+            match own_identity::admitting_withdrawn(load_own_live_keys(vta_did, stores, channel))
+                .await
             {
-                // Loaded from a document older than the stored one: nothing
-                // was changed, and nothing is withdrawn or retired on the
-                // strength of the older read. The retry reads the new one.
-                Err(e @ own_identity::SwitchRefused::Stale(_)) => {
-                    mark_owed(vta_did);
-                    return Err(e.to_string());
+                Ok(next) => next,
+                Err(e) => {
+                    refused = e;
+                    break;
                 }
-                Ok(switched) => {
-                    clear_owed(vta_did);
-                    if let Some(material) = &listed_material {
-                        own_identity::retire_withdrawn_unlisted(vta_did, material);
-                    }
-                    return Ok(Some(switched));
-                }
-                Err(e) => e.to_string(),
-            },
-            Err(e) => e,
+            };
+        let Some(loaded_at) = loaded_at else {
+            refused = "the own document could not be read".into();
+            break;
         };
-    let still_listed: BTreeSet<String> = std::iter::once(&listed.authentication)
-        .chain(listed.key_agreement.as_ref())
-        .chain(&ml_kem)
-        .flat_map(|k| own_identity::self_secret_ids(vta_did, k.fragment()))
-        .collect();
+        #[cfg(test)]
+        {
+            let between = BETWEEN_LOAD_AND_STORE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(between) = between {
+                between.await;
+            }
+        }
+        let at = || async {
+            let now =
+                crate::self_keys::own_document_state(vta_did, stores.webvh_ks, stores.webs_ks)
+                    .await;
+            if now.version.as_deref() == Some(loaded_at.as_str()) {
+                Ok(Some(now.reply_pq))
+            } else {
+                Err(own_identity::DocumentMoved)
+            }
+        };
+        match own_identity::switch_own_keys_at(holders, next, at).await {
+            Err(own_identity::DocumentMoved) => {
+                tracing::info!(
+                    did = %vta_did, attempt,
+                    "this VTA's own document changed while its keys were loaded; loading again"
+                );
+            }
+            Ok(Ok(switched)) => {
+                clear_owed(vta_did);
+                if let Some(material) = &material {
+                    own_identity::retire_withdrawn_unlisted(vta_did, material);
+                }
+                return Ok(Some(switched));
+            }
+            Ok(Err(e)) => {
+                refused = e.to_string();
+                break;
+            }
+        }
+    }
+    // Fail closed on a read made now: every id the document lists stays, and
+    // everything else held is withdrawn (all of it, when it cannot be read),
+    // and the session ends.
+    let still_listed =
+        match crate::self_keys::self_keys_strict(vta_did, stores.webvh_ks, stores.webs_ks).await {
+            Ok((listed, ml_kem)) => std::iter::once(&listed.authentication)
+                .chain(listed.key_agreement.as_ref())
+                .chain(&ml_kem)
+                .flat_map(|k| own_identity::self_secret_ids(vta_did, k.fragment()))
+                .chain(
+                    crate::self_keys::own_document_state(vta_did, stores.webvh_ks, stores.webs_ks)
+                        .await
+                        .listed_ids,
+                )
+                .collect(),
+            Err(_) => BTreeSet::new(),
+        };
     withdraw_unlisted(holders, &live, &still_listed).await;
-    // The read succeeded: what it proves unlisted is retired for good, and
+    // A read that succeeded: what it proves unlisted is retired for good, and
     // what it lists under another id stays withdrawn for the retry.
-    if let Some(material) = &listed_material {
-        own_identity::retire_withdrawn_unlisted(vta_did, material);
+    if let Some(material) = listed_material_now(vta_did, stores).await {
+        own_identity::retire_withdrawn_unlisted(vta_did, &material);
     }
     mark_owed(vta_did);
-    Err(refused)
+    Err(SwitchFailed {
+        why: refused,
+        session_ended: true,
+    })
+}
+
+/// How many times a switch loads its keys again when the own document moves
+/// between their load and their store, before it fails closed.
+const MAX_SWITCH_LOADS: u32 = 3;
+
+#[cfg(test)]
+type Between = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+#[cfg(test)]
+/// Run once by the next switch between its load and its store: a test makes
+/// the own document move there.
+pub(crate) static BETWEEN_LOAD_AND_STORE: std::sync::Mutex<Option<Between>> =
+    std::sync::Mutex::new(None);
+
+/// [`listed_material`] of a strict read made now: every public key the own
+/// document lists — the authentication, assertion and key-agreement keys, the
+/// ML-KEM-1024 keys and the post-quantum TSP keys. `None` when it cannot be
+/// read, so nothing is proved unlisted.
+async fn listed_material_now(vta_did: &str, stores: &OwnKeyStores<'_>) -> Option<BTreeSet<String>> {
+    let (listed, ml_kem) =
+        crate::self_keys::self_keys_strict(vta_did, stores.webvh_ks, stores.webs_ks)
+            .await
+            .ok()?;
+    let pq_tsp = crate::self_keys::pq_tsp_keys(vta_did, stores.webvh_ks, stores.webs_ks).await;
+    listed_material(&listed, &ml_kem, &pq_tsp, stores.keys_ks).await
 }
 
 /// Every public key multibase the strictly read document lists, from the
@@ -364,6 +470,7 @@ pub async fn switch_to_own_document(
 async fn listed_material(
     listed: &crate::self_keys::SelfKeys,
     ml_kem: &[crate::self_keys::SelfKey],
+    pq_tsp: &[crate::self_keys::SelfKey],
     keys_ks: &KeyspaceHandle,
 ) -> Option<BTreeSet<String>> {
     let mut material = BTreeSet::new();
@@ -371,6 +478,7 @@ async fn listed_material(
         .into_iter()
         .chain(listed.key_agreement.as_ref())
         .chain(ml_kem)
+        .chain(pq_tsp)
     {
         let record: crate::keys::KeyRecord = keys_ks
             .get(crate::keys::store_key(&key.record_id))
@@ -473,11 +581,15 @@ pub(crate) async fn refresh_reply_pq(
 }
 
 /// When the live ids name an ML-DSA key every reply must carry a proof by
-/// (`OwnKeyIds::reply_pq`) whose secret is not held — a change to the own
-/// document that a path other than the apply committed, such as a restart
+/// (`OwnKeyIds::reply_pq`) whose secret some holder lacks — a change to the
+/// own document a path other than the apply committed, such as a restart
 /// between publish and install — load the post-quantum TSP keys the document
-/// lists through the loader boot uses and hold them, as the posture change's
-/// own install does. Until then successes are withheld, never classical-only.
+/// lists (`server::load_own_pq_tsp_secrets_strict`) and hold them where they
+/// are missing (`own_identity::hold_missing_own_secrets`, which leaves out,
+/// under `OWN_SECRETS_LOCK`, material retired or withdrawn). Not while a
+/// rotation or raise of the own identity is pending, a switch is owed, or its
+/// keys are refused: those settle the keys themselves. Until it is held,
+/// successes are withheld, never classical-only.
 pub(crate) async fn hold_reply_pq_key(
     vta_did: &str,
     stores: &OwnKeyStores<'_>,
@@ -488,14 +600,25 @@ pub(crate) async fn hold_reply_pq_key(
     let own_identity::ReplyPqKey::MlDsa65(id) = live.snapshot().reply_pq.clone() else {
         return;
     };
-    let Some(resolver) = holders.holders().into_iter().next() else {
-        return;
-    };
-    if !matches!(own_identity::own_secret(&resolver, &id).await, Ok(None)) {
-        // Held, or refused (retired): a retired key is never loaded again.
+    #[cfg(feature = "webvh")]
+    if crate::operations::did_webvh::own_rotation_pending(vta_did) {
         return;
     }
-    let secrets = crate::server::load_own_pq_tsp_secrets(
+    if own_identity::own_raise_in_flight(vta_did)
+        || switch_owed(vta_did)
+        || own_identity::own_keys_refused(vta_did)
+    {
+        return;
+    }
+    let mut every_holder_has_it = true;
+    for resolver in holders.holders() {
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        every_holder_has_it &= resolver.get_secret(&id).await.is_some();
+    }
+    if every_holder_has_it {
+        return;
+    }
+    let secrets = match crate::server::load_own_pq_tsp_secrets_strict(
         vta_did,
         &crate::self_keys::pq_tsp_keys(vta_did, stores.webvh_ks, stores.webs_ks).await,
         stores.contexts_ks,
@@ -505,22 +628,24 @@ pub(crate) async fn hold_reply_pq_key(
         channel,
     )
     .await
-    .into_iter()
-    .filter(|s| !own_identity::own_secret_retired_for_good(s))
-    .collect::<Vec<_>>();
-    if secrets.is_empty() {
-        tracing::error!(
-            did = %vta_did, key_id = %id, security_alert = true,
-            "this VTA's own document names an ML-DSA authentication key its replies must carry \
-             a proof by, and it cannot be loaded: successes are withheld until it is"
+    {
+        Ok(secrets) => secrets,
+        Err(e) => {
+            tracing::error!(
+                did = %vta_did, key_id = %id, error = %e, security_alert = true,
+                "this VTA's own document names an ML-DSA authentication key its replies must \
+                 carry a proof by, and it cannot be loaded: successes are withheld until it is"
+            );
+            return;
+        }
+    };
+    let held = own_identity::hold_missing_own_secrets(holders, &secrets).await;
+    if held > 0 {
+        tracing::info!(
+            did = %vta_did, key_id = %id, held,
+            "the ML-DSA key this VTA's replies carry a proof by is held again"
         );
-        return;
     }
-    own_identity::replace_own_secrets(holders, &[], &secrets, false).await;
-    tracing::info!(
-        did = %vta_did, key_id = %id,
-        "the ML-DSA key this VTA's replies carry a proof by is held again"
-    );
 }
 
 /// [`switch_to_own_document`] after the caller took the keys a published
@@ -537,7 +662,7 @@ pub async fn switch_after_replace(
     channel: &str,
     session_end_owed: bool,
 ) -> Result<Option<SwitchedOwnKeys>, String> {
-    let outcome = switch_to_own_document(vta_did, stores, holders, channel).await;
+    let outcome = switch_to_own_document_ending(vta_did, stores, holders, channel).await;
     match &outcome {
         Ok(Some(switched)) if switched.session_ended => {}
         Ok(_) => {
@@ -545,8 +670,17 @@ pub async fn switch_after_replace(
                 own_identity::end_own_sessions(holders).await;
             }
         }
-        // The failure ended it.
-        Err(e) => tracing::error!(
+        // Whatever the failure, a session a replaced key authenticated never
+        // outlives it (VTI-KEY-125): ended here unless the failure path
+        // already ended it, so it is still ended exactly once.
+        Err(SwitchFailed {
+            why: e,
+            session_ended,
+        }) => {
+            if session_end_owed && !session_ended {
+                own_identity::end_own_sessions(holders).await;
+            }
+            tracing::error!(
             security_alert = true,
             did = %vta_did,
             error = %e,
@@ -554,9 +688,10 @@ pub async fn switch_after_replace(
              process; every key held under an id its document does not list was taken out of \
              its live secrets and is refused, its session was ended, and it is not ready until \
              a retry of the switch succeeds (or a restart loads the new keys)"
-        ),
+            );
+        }
     }
-    outcome
+    outcome.map_err(|f| f.why)
 }
 
 /// Pacing of [`retry_owed_switch`].
