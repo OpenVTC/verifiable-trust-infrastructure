@@ -601,7 +601,12 @@ These are load-bearing — know they exist before adjusting nearby code.
   `from` to the authcrypt `skid` refuses — the browser wallet's JS library did,
   after the messaging SDK began honouring `sign_by` (0.57, #3377). Authcrypt
   already authenticates the sender. A flow that needs third-party provable
-  origin uses `anoncrypt(sign(plaintext))` (no sender, a signer).
+  origin, or sender authentication that resists a quantum adversary
+  (VTI-KEY-152: no post-quantum KEM authenticates a sender), uses
+  `anoncrypt(sign(plaintext))` through `didcomm_pack::pack_anoncrypt_signed`
+  — the only place a signer may be named; the VTA's replies use it only
+  under `[crypto] pq_signed_didcomm`, off by default. Receivers accept it
+  (`vta_sdk::didcomm_policy`).
   `vta-service/tests/it/authcrypt_only_census.rs` enforces it workspace-wide,
   in both test binaries (`vtc-service` includes it by path).
 - **Never test `allowed_contexts.is_empty()`.** An empty context list on

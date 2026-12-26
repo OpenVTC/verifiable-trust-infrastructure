@@ -97,6 +97,13 @@ const MUST_SEE_CALLS_IN: &[&str] = &[
     "vta-sdk/src/didcomm_session.rs",
 ];
 
+/// The one file that may name a signer with no sender —
+/// `anoncrypt(sign(plaintext))`, VTI-KEY-152 — in
+/// `vti_common::didcomm_pack::pack_anoncrypt_signed`. Anywhere else such a
+/// call is an offender: a signed message is transferable proof of who sent it,
+/// so the choice to send one is made in one place, never by a call site.
+const SIGNED_ANONCRYPT_ONLY_IN: &str = "vti-common/src/didcomm_pack.rs";
+
 /// Files that must be read: one per service the census exists to cover.
 const MUST_READ: &[&str] = &[
     "vtc-service/src/messaging.rs",
@@ -109,6 +116,7 @@ fn no_production_code_emits_authcrypt_over_a_signed_plaintext() {
         .parent()
         .expect("workspace root");
     let mut offenders = Vec::new();
+    let mut signed_elsewhere = Vec::new();
     let mut unknown = Vec::new();
     let mut read = Vec::new();
     let mut with_calls = Vec::new();
@@ -143,6 +151,9 @@ fn no_production_code_emits_authcrypt_over_a_signed_plaintext() {
                         let signer = call.args[arity - 1].trim();
                         if sender != "None" && signer != "None" {
                             offenders
+                                .push(format!("{rel}:{line} {}(…, {sender}, {signer})", call.name));
+                        } else if signer != "None" && rel != SIGNED_ANONCRYPT_ONLY_IN {
+                            signed_elsewhere
                                 .push(format!("{rel}:{line} {}(…, {sender}, {signer})", call.name));
                         }
                     }
@@ -186,8 +197,15 @@ fn no_production_code_emits_authcrypt_over_a_signed_plaintext() {
         "these calls pack authcrypt(sign(plaintext)), which DIDComm v2.1 says SHOULD NOT be \
          emitted and which non-Rust receivers (the browser wallet) refuse:\n  {}\n\
          Use vti_common::didcomm_pack::pack_authcrypt. If a third party must be able to prove \
-         who sent the message, use anoncrypt(sign(plaintext)) — no sender, a signer.",
+         who sent the message, use vti_common::didcomm_pack::pack_anoncrypt_signed.",
         offenders.join("\n  "),
+    );
+    assert!(
+        signed_elsewhere.is_empty(),
+        "these calls sign a DIDComm message outside {SIGNED_ANONCRYPT_ONLY_IN}:\n  {}\n\
+         A signature is transferable proof of who sent the message (VTI-KEY-152), so sending \
+         one is decided in one place: use vti_common::didcomm_pack::pack_anoncrypt_signed.",
+        signed_elsewhere.join("\n  "),
     );
 }
 

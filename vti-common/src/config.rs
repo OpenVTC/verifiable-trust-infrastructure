@@ -598,6 +598,22 @@ pub struct CryptoPolicyConfig {
     /// sealed-transfer floor to 3 ([`Self::sealed_transfer_floor`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posture: Option<CryptoPostureSetting>,
+    /// VTA only: sign the VTA's DIDComm replies with its post-quantum
+    /// (ML-DSA-65) `authentication` key and send them anonymously encrypted,
+    /// `anoncrypt(sign(plaintext))`, instead of authcrypt (VTI-KEY-152). For
+    /// a deployment where the VTA's authentication to its clients has to
+    /// resist a quantum adversary: authcrypt authenticates its sender by its
+    /// classical key agreement alone, even in the hybrid envelope.
+    ///
+    /// **Off by default.** The signature is transferable proof that the VTA
+    /// sent the reply, which authcrypt avoids, and only a client that accepts
+    /// `anoncrypt(sign)` can read the reply (vta-sdk sessions do; the browser
+    /// wallet's DIDComm library does not yet). Needs the VTA's own DID to list
+    /// an ML-DSA-65 `authentication` key it holds (`hybrid` or `pq` posture);
+    /// boot warns when it does not, and a reply that cannot be signed with one
+    /// is not sent, never authcrypted instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pq_signed_didcomm: bool,
 }
 
 /// `[crypto] posture` (`vta/dids/_shared/0.5` CONVENTIONS §21).
@@ -639,6 +655,7 @@ impl Default for CryptoPolicyConfig {
             min_sealed_transfer_version: None,
             pq_hybrid_didcomm: pq_hybrid_didcomm_default(),
             posture: None,
+            pq_signed_didcomm: false,
         }
     }
 }
@@ -1059,6 +1076,24 @@ mod tests {
         };
         assert!(!parse(&toml::to_string(&off).unwrap()).pq_hybrid_didcomm);
         assert!(parse(&toml::to_string(&CryptoPolicyConfig::default()).unwrap()).pq_hybrid_didcomm);
+    }
+
+    #[test]
+    fn vti_key_152_pq_signed_didcomm_defaults_off() {
+        let parse = |t: &str| toml::from_str::<CryptoPolicyConfig>(t).unwrap();
+        assert!(!CryptoPolicyConfig::default().pq_signed_didcomm);
+        assert!(!parse("").pq_signed_didcomm);
+        assert!(parse("pq_signed_didcomm = true").pq_signed_didcomm);
+        let on = CryptoPolicyConfig {
+            pq_signed_didcomm: true,
+            ..Default::default()
+        };
+        assert!(parse(&toml::to_string(&on).unwrap()).pq_signed_didcomm);
+        assert!(
+            !toml::to_string(&CryptoPolicyConfig::default())
+                .unwrap()
+                .contains("pq_signed_didcomm")
+        );
     }
 
     #[test]
