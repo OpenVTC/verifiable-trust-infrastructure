@@ -303,7 +303,9 @@ it:
 arrived from. It never sees a member DID: casts are signed by one-time keys, and their tags
 link nothing across elections.
 
-**What it keeps:** the registration, the board and the receipt tokens, durably. A crash part way
+**What it keeps:** the registration, the board and the receipt tokens, durably, and for an
+election published in hourly batches (VTI-VOT-054) the last batch, so that a restart shows
+neither more of its board nor less. A crash part way
 through writing a record loses only that record, whose answer was never sent; a restart finishes
 a decryption whose result it had not yet written. A community or
 an auditor holding a signed head holds the service to the board it showed them

@@ -6,13 +6,19 @@
 //! - `election.json` — the registration as received (manifest and parameters);
 //! - `entries.log` — the board, one record per entry: a big-endian `u32` length and the entry's
 //!   JCS bytes;
-//! - `receipts.log` — receipt tokens: a `u64` leaf index, a `u32` length, the token.
+//! - `receipts.log` — receipt tokens: a `u64` leaf index, a `u32` length, the token;
+//! - `published.json` — for an election published in hourly batches (VTI-VOT-054), the last batch:
+//!   its hour and the size of the board it published.
 //!
 //! Every write is followed by `sync_data` before the ballot box answers, so an answer is never
 //! given for something a crash could lose. A torn final record (a crash mid-write) is
 //! truncated away on open: its answer was never sent. Entries that belong together (a replacing
 //! cast and its `replaced` entry) are records of one write; when a crash tears it after the
 //! first, the ballot box completes the board as it restores the election.
+//!
+//! `election.json` and `published.json` are replaced whole, the directory synced after: a crash
+//! leaves the old file or the new one. A `published.json` that is damaged, or missing beside a
+//! board, leaves the election unserved — what had been shown of it is then unknown.
 //!
 //! Each election's files are opened once and kept open, under a lock of their own (#2604):
 //! elections are journalled side by side, and an append is a write and a `sync_data`, not an
@@ -27,7 +33,7 @@ use std::{
 };
 
 use anyhow::Context as _;
-use vti_voting::service::{Journal, Restored, StoredElection};
+use vti_voting::service::{Batch, Journal, Restored, StoredElection};
 
 pub struct FileJournal {
     root: PathBuf,
@@ -80,6 +86,17 @@ impl ElectionFiles {
             *slot = None;
         }
         written
+    }
+
+    /// Replace the file `name` with `value` as JSON, durably: whatever is appended next relies
+    /// on it.
+    fn replace(&self, name: &str, value: &impl serde::Serialize) -> std::io::Result<()> {
+        let tmp = self.dir.join(format!("{name}.tmp"));
+        let mut f = File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec(value)?)?;
+        f.sync_data()?;
+        fs::rename(&tmp, self.dir.join(name))?;
+        File::open(&self.dir)?.sync_all()
     }
 }
 
@@ -195,7 +212,7 @@ fn load_election(dir: &Path) -> anyhow::Result<Option<Restored>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // The registration is written before any entry or receipt: with either there, it
             // was lost, and registering the election anew would append to another board.
-            for log in ["entries.log", "receipts.log"] {
+            for log in ["entries.log", "receipts.log", "published.json"] {
                 anyhow::ensure!(
                     !dir.join(log).try_exists().context(log)?,
                     "election.json is missing beside a {log}"
@@ -209,7 +226,16 @@ fn load_election(dir: &Path) -> anyhow::Result<Option<Restored>> {
         election: Some(election),
         entries: read_entries(&dir.join("entries.log")).context("entries.log")?,
         receipts: read_receipts(&dir.join("receipts.log")).context("receipts.log")?,
+        batch: read_batch(&dir.join("published.json")).context("published.json")?,
     }))
+}
+
+fn read_batch(path: &Path) -> anyhow::Result<Option<Batch>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Read length-prefixed records, truncating a torn tail.
@@ -290,14 +316,7 @@ impl Journal for FileJournal {
     ) -> Result<(), String> {
         let files = self.files(community, election_id)?;
         let files = files.lock().map_err(|e| e.to_string())?;
-        let dir = &files.dir;
-        let path = dir.join("election.json");
-        let tmp = dir.join("election.json.tmp");
-        let bytes = serde_json::to_vec(e).map_err(|e| e.to_string())?;
-        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
-        f.sync_data().map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        files.replace("election.json", e).map_err(|e| e.to_string())
     }
 
     fn entry(
@@ -350,6 +369,14 @@ impl Journal for FileJournal {
         let mut files = files.lock().map_err(|e| e.to_string())?;
         files
             .append(Log::Receipts, &record)
+            .map_err(|e| e.to_string())
+    }
+
+    fn batch(&self, community: &str, election_id: &str, batch: Batch) -> Result<(), String> {
+        let files = self.files(community, election_id)?;
+        let files = files.lock().map_err(|e| e.to_string())?;
+        files
+            .replace("published.json", &batch)
             .map_err(|e| e.to_string())
     }
 }
@@ -436,5 +463,44 @@ mod tests {
         j.entry("c", "e", 1, b"other").unwrap();
         assert_eq!(files.lock().unwrap().cut_entries, None);
         assert_eq!(read_entries(&log(&dir)).unwrap(), [&b"one"[..], b"other"]);
+    }
+
+    /// VTI-VOT-054: the last batch is replaced whole. A write cut short leaves the one before, and
+    /// a damaged record makes the election unreadable rather than guessing what it had shown.
+    #[test]
+    fn the_last_batch_is_kept_whole_or_the_election_is_not_read() {
+        let dir = Dir::new();
+        let j = FileJournal::open(&dir.0).unwrap();
+        let stored: StoredElection =
+            serde_json::from_value(serde_json::json!({ "manifest": {}, "parameters": {} }))
+                .unwrap();
+        j.election("c", "e", &stored).unwrap();
+        let kept = || {
+            let mut loaded = j.load().unwrap();
+            loaded.elections.pop().map(|r| r.batch)
+        };
+        assert_eq!(kept(), Some(None));
+        for size in [0, 7] {
+            let batch = Batch { hour: 1, size };
+            j.batch("c", "e", batch).unwrap();
+            assert_eq!(kept(), Some(Some(batch)));
+        }
+        let path = dir.0.join(dir_name("c", "e")).join("published.json");
+        let whole = fs::read(&path).unwrap();
+        // Cut short before the rename.
+        fs::write(path.with_file_name("published.json.tmp"), &whole[..5]).unwrap();
+        assert_eq!(kept(), Some(Some(Batch { hour: 1, size: 7 })));
+        // A write that fails before the rename leaves the last one as it was.
+        let tmp = path.with_file_name("published.json.tmp");
+        fs::remove_file(&tmp).unwrap();
+        fs::create_dir(&tmp).unwrap();
+        assert!(j.batch("c", "e", Batch { hour: 2, size: 9 }).is_err());
+        assert_eq!(kept(), Some(Some(Batch { hour: 1, size: 7 })));
+        for at in 0..whole.len() {
+            fs::write(&path, &whole[..at]).unwrap();
+            assert_eq!(kept(), None, "torn at {at}");
+            let loaded = j.load().unwrap();
+            assert!(loaded.unreadable[0].why.contains("published.json"));
+        }
     }
 }

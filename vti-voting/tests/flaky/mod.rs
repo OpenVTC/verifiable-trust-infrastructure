@@ -2,9 +2,10 @@
 
 use std::sync::Mutex;
 
-use vti_voting::service::{Journal, MemoryJournal, Restored, StoredElection};
+use vti_voting::service::{Batch, Journal, MemoryJournal, Restored, StoredElection};
 
-/// A [`MemoryJournal`] that refuses a write holding an entry of one kind.
+/// A [`MemoryJournal`] that refuses a write holding an entry of one kind, or, for the kind
+/// `batch`, a batch's.
 #[derive(Default)]
 pub struct Flaky {
     kept: MemoryJournal,
@@ -45,5 +46,11 @@ impl Journal for Flaky {
     }
     fn receipt(&self, c: &str, id: &str, leaf: u64, token: &str) -> Result<(), String> {
         self.kept.receipt(c, id, leaf, token)
+    }
+    fn batch(&self, c: &str, id: &str, batch: Batch) -> Result<(), String> {
+        if *self.refused.lock().unwrap() == Some("batch") {
+            return Err("disk full".into());
+        }
+        self.kept.batch(c, id, batch)
     }
 }
