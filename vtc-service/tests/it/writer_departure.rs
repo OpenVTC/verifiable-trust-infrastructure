@@ -3,7 +3,7 @@
 //!
 //! The departure batch itself (transfer, ineligible adopter, self-adoption,
 //! cascade, atomicity) is `acl::departure` unit tests; here are the doors:
-//! `acl/revoke/0.2` and `0.4`, `acl/suspended/list/0.1`,
+//! `acl/revoke/0.2`, `0.4` and `0.5`, `acl/suspended/list/0.1` and `0.2`,
 //! `acl/suspended/re-establish/0.1`, the sweep (lapse and withdrawal), and the
 //! refusal a suspended entry meets on every request.
 //!
@@ -29,6 +29,8 @@ const RP_ORIGIN: &str = "https://vtc.example.com";
 const REVOKE_V0_2: &str = "https://trusttasks.org/spec/acl/revoke/0.2";
 const REVOKE_V0_4: &str = "https://trusttasks.org/spec/acl/revoke/0.4";
 const SUSPENDED_LIST: &str = "https://trusttasks.org/spec/acl/suspended/list/0.1";
+const SUSPENDED_LIST_V0_2: &str = "https://trusttasks.org/spec/acl/suspended/list/0.2";
+const REVOKE_V0_5: &str = "https://trusttasks.org/spec/acl/revoke/0.5";
 const REESTABLISH: &str = "https://trusttasks.org/spec/acl/suspended/re-establish/0.1";
 const ACL_LIST: &str = "https://trusttasks.org/spec/acl/list/0.3";
 
@@ -423,4 +425,65 @@ async fn vti_acl_074_renewing_a_lapsed_writer_does_not_revive_its_dependants() {
         .expect("the lapse was carried out first");
     assert_eq!(s.cause.as_str(), "expired");
     assert!(!d.is_administrator());
+}
+
+/// VTI-ACL-078, CONVENTIONS §15 item 8 and §17: an operator's offline
+/// removal of `a` is not a revocation, so `d` is suspended `removed`.
+/// `acl/suspended/list/0.2` discloses it under that cause; 0.1, on AclEntry
+/// 0.5, which cannot state it, omits it rather than show another.
+#[tokio::test]
+async fn vti_acl_078_a_removal_is_disclosed_as_removed_and_never_to_0_1_as_another() {
+    let mut fix = fixture().await;
+    let out = vtc_service::acl::departure::remove_offline(
+        &fix.vtc.state.acl_ks,
+        &fix.a.did,
+        "vtc:acl-cli",
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.len(), 1, "{out:?}");
+    let s = entry(&fix, &fix.d.did)
+        .await
+        .unwrap()
+        .lineage
+        .suspension
+        .expect("suspended");
+    assert_eq!(s.cause.as_str(), "removed");
+
+    let (status, listed) = as_r(&mut fix, SUSPENDED_LIST_V0_2, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let items = listed["payload"]["dependants"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1, "{listed}");
+    assert_eq!(items[0]["dependant"]["subject"], json!(fix.d.did));
+    assert_eq!(items[0]["suspension"]["cause"], "removed", "{listed}");
+
+    let (status, old) = as_r(&mut fix, SUSPENDED_LIST, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{old}");
+    assert_eq!(old["payload"]["dependants"], json!([]), "{old}");
+}
+
+/// `acl/revoke/0.5` is 0.4 on AclEntry 0.6: a revocation stating suspension
+/// still suspends `revoked`.
+#[tokio::test]
+async fn vti_acl_078_revoke_0_5_still_suspends_revoked() {
+    let mut fix = fixture().await;
+    let payload = revoke_a(&fix, Some(json!({ "kind": "suspend" })));
+    let (status, reply) = as_r(&mut fix, REVOKE_V0_5, payload).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["payload"]["dependants"][0]["suspension"]["cause"], "revoked",
+        "{reply}"
+    );
+    let s = entry(&fix, &fix.d.did)
+        .await
+        .unwrap()
+        .lineage
+        .suspension
+        .expect("suspended");
+    assert_eq!(s.cause.as_str(), "revoked");
+    let (_, listed) = as_r(&mut fix, SUSPENDED_LIST, json!({})).await;
+    assert_eq!(
+        listed["payload"]["dependants"][0]["suspension"]["cause"], "revoked",
+        "a revocation is shown to 0.1 as it always was: {listed}"
+    );
 }

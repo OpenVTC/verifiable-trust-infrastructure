@@ -129,6 +129,8 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
     "zQmfJss7J6uNUdyZPUC64BoJ971CdnTfgd6BVEQd7aFjYwD",
   [pinKey("acl.reduce.authority", `${SPEC}/acl/revoke/0.4`)]:
     "zQmVaCUmy3N7wVQzue2V83SUe7tGyfdEzN1Hf2JtZNQN48D",
+  [pinKey("acl.reduce.authority", `${SPEC}/acl/revoke/0.5`)]:
+    "zQmeCY9qpg9hodHh6SWPsDdDsbfR3GKxnP8nXZm8VqVv7L3",
   [pinKey("acl.reduce.authority", `${SPEC}/acl/update/0.2`)]:
     "zQmNWjHGRwDCfUsvVFxx6o6eXczqjQTepMEKwkS3qqNo1N6",
   [pinKey("acl.reduce.authority", `${SPEC}/acl/change-role/0.2`)]:

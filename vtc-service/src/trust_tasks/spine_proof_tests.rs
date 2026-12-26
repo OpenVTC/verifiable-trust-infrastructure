@@ -547,6 +547,10 @@ const DISPATCHED_WITHOUT_PROOF: &[(&str, &str)] = &[
         "an admin read of the suspended dependants the caller could adopt; `admin_signer` refuses an unsigned caller regardless",
     ),
     (
+        "https://trusttasks.org/spec/acl/suspended/list/0.2",
+        "0.1 on AclEntry 0.6, answered by the same `admin_signer`-gated handler, which refuses an unsigned caller regardless",
+    ),
+    (
         role_tasks::LIST_TYPE,
         "reads the role vocabulary; the handler authorizes from the signer's own entry, so an unsigned caller is refused regardless",
     ),
