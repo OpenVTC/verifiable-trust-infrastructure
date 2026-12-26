@@ -1133,12 +1133,12 @@ async fn pack_reply(
             .await
             .map_err(|e| e.to_string());
     }
-    let Some(signer) = crate::self_keys::pq_authentication_key(
-        vta_did,
-        Some(&app_state.webvh_ks),
-        Some(&app_state.webs_ks),
-    )
-    .await
+    #[cfg(feature = "webvh")]
+    let webvh_ks = Some(&app_state.webvh_ks);
+    #[cfg(not(feature = "webvh"))]
+    let webvh_ks = None;
+    let Some(signer) =
+        crate::self_keys::pq_authentication_key(vta_did, webvh_ks, Some(&app_state.webs_ks)).await
     else {
         warn!(
             security_alert = true,
