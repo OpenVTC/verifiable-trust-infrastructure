@@ -179,9 +179,15 @@ async fn authorize(
             .ok()
     })
     .await;
-    let closing = vti_voting::audit::decryption(m, &reg.params(&election_of(m)), &entries, &proven)
-        .unwrap()
-        .expect("the board has closed");
+    let closing = vti_voting::audit::decryption(
+        &vti_voting::rule_set::RuleSet::Earlier,
+        m,
+        &reg.params(&election_of(m)),
+        &entries,
+        &proven,
+    )
+    .unwrap()
+    .expect("the board has closed");
     let size = closing.index as usize + 1;
     let mut board = vti_voting::board::Board::new();
     for e in &entries[..size] {

@@ -12,11 +12,11 @@ use vti_specs::voting::{
     election::register::v0_4::{Manifest, Question, SecrecyLevel},
 };
 
-use super::{AuditFailure, canonical};
+use super::{AuditFailure, Registered, canonical, check_replaced, owed_failure};
 use crate::{
     ballot_box::{BallotBox, MemoryNullifiers, Revote as BoxRevote},
     board::Board,
-    ceremony::{Ceremony, Decryption, Phase},
+    ceremony::{Ceremony, Decryption, Phase, Step},
     rules,
     steps::{self, ProvenRequests},
     tally,
@@ -48,22 +48,29 @@ fn idx(v: &Value, index: u64) -> Result<u32, AuditFailure> {
 
 /// What the ceremony's steps are read against.
 pub(super) struct Steps<'a> {
-    pub community: &'a str,
+    pub community: String,
     pub ctx: Vec<u8>,
     pub proven: &'a ProvenRequests,
+    /// Refuse what the ballot box of an election registered under
+    /// `voting/election/register/0.5` never appends: a step or a trustee's partials entered
+    /// twice, and an opening of anything but a counted cast, once each.
+    pub strict: bool,
 }
 
 /// A ceremony replayed from the board's entries, one at a time.
 struct Replay<'a> {
     ceremony: Ceremony,
-    community: &'a str,
+    community: String,
     election_id: &'a str,
     trustees: Vec<&'a str>,
     proven: &'a ProvenRequests,
+    strict: bool,
+    /// Whether the board holds its `electionKey` entry.
+    key_entered: bool,
 }
 
 impl<'a> Replay<'a> {
-    fn new(manifest: &'a Manifest, s: &Steps<'a>) -> Result<Self, AuditFailure> {
+    fn new(manifest: &'a Manifest, s: Steps<'a>) -> Result<Self, AuditFailure> {
         let trustees = manifest
             .trustees
             .as_ref()
@@ -74,11 +81,13 @@ impl<'a> Replay<'a> {
         )
         .map_err(|e| AuditFailure::Unreadable(e.to_string()))?;
         Ok(Self {
-            ceremony: Ceremony::new(th, s.ctx.clone()),
+            ceremony: Ceremony::new(th, s.ctx),
             community: s.community,
             election_id: manifest.election_id.as_str(),
             trustees: trustees.dids.iter().map(|d| d.as_str()).collect(),
             proven: s.proven,
+            strict: s.strict,
+            key_entered: false,
         })
     }
 
@@ -92,14 +101,17 @@ impl<'a> Replay<'a> {
                     .signer(request)
                     .ok_or_else(|| bad_step(index, steps::StepError::Unproven))?;
                 let election = steps::Election {
-                    community: self.community,
+                    community: &self.community,
                     election_id: self.election_id,
                     trustees: &self.trustees,
                 };
-                steps::read(request, election, signer)
+                let step = steps::read(request, election, signer)
                     .map_err(|e| bad_step(index, e))?
                     .apply(&mut self.ceremony)
                     .map_err(|e| bad_step(index, e))?;
+                if self.strict && step == Step::Repeat {
+                    return Err(bad_step(index, "a step already on the board"));
+                }
             }
             Some(k) if steps::RETIRED_KINDS.contains(&k) => {
                 return Err(bad_step(
@@ -116,9 +128,17 @@ impl<'a> Replay<'a> {
                 {
                     return Err(bad_step(index, "not the key the board's ceremony forms"));
                 }
+                self.key_entered = true;
             }
             Some("opened") => {
                 self.ceremony.deadline();
+                // Voters encrypt to the key the board states (CONVENTIONS §3.9 item 3).
+                if self.strict && self.ceremony.key().is_some() && !self.key_entered {
+                    return Err(bad_step(
+                        index,
+                        "voting opened without the entry of the key the ceremony forms",
+                    ));
+                }
             }
             _ => return Ok(false),
         }
@@ -132,7 +152,7 @@ pub(super) fn formed_key(
     steps: Steps<'_>,
     entries: &[Value],
 ) -> Result<Option<Value>, AuditFailure> {
-    let mut replay = Replay::new(manifest, &steps)?;
+    let mut replay = Replay::new(manifest, steps)?;
     for (i, entry) in entries.iter().enumerate() {
         replay.take(i as u64, entry)?;
         if entry["kind"] == "electionKey" {
@@ -202,19 +222,17 @@ fn cast_failure(index: u64) -> impl Fn(String) -> AuditFailure {
 
 impl<'a> Recount<'a> {
     fn new(
-        manifest: &'a Manifest,
-        digest: &'a [u8; 32],
-        steps: &Steps<'a>,
+        election: &'a Registered,
+        steps: Steps<'a>,
         verifier: &'a BallotBox<MemoryNullifiers>,
-        revote: BoxRevote,
     ) -> Result<Self, AuditFailure> {
         Ok(Self {
-            manifest,
-            digest,
+            manifest: &election.manifest,
+            digest: &election.digest,
             ctx: steps.ctx.clone(),
             verifier,
-            revote,
-            replay: Replay::new(manifest, steps)?,
+            revote: election.revote,
+            replay: Replay::new(&election.manifest, steps)?,
             counted: HashMap::new(),
             owed: None,
             seen: HashMap::new(),
@@ -225,13 +243,6 @@ impl<'a> Recount<'a> {
         })
     }
 
-    fn owed_failure(by: u64) -> AuditFailure {
-        AuditFailure::ReplacementInvalid {
-            index: by,
-            reason: "a later cast under a counted tag is not followed by its replacement".into(),
-        }
-    }
-
     /// Take one entry; `board` is the board's tree, for an authorization's head.
     fn take(&mut self, index: u64, entry: &Value, board: &Board) -> Result<(), AuditFailure> {
         if self.replay.take(index, entry)? {
@@ -239,24 +250,10 @@ impl<'a> Recount<'a> {
         }
         match entry["kind"].as_str() {
             Some("encryptedCast") => self.cast(index, &entry["cast"])?,
-            Some("replaced") => {
-                let bad = |reason: &str| AuditFailure::ReplacementInvalid {
-                    index,
-                    reason: reason.into(),
-                };
-                let Some((tag, earlier, by)) = self.owed.take() else {
-                    return Err(bad("no cast is waiting to be replaced"));
-                };
-                if entry["tag"].as_str() != Some(tag.as_str())
-                    || entry["replaces"].as_u64() != Some(earlier)
-                    || entry["by"].as_u64() != Some(by)
-                {
-                    return Err(bad("it names other casts than the two under its tag"));
-                }
-            }
+            Some("replaced") => check_replaced(index, entry, self.owed.take())?,
             Some(kind @ ("closed" | "closedEarly")) => {
                 if let Some((_, _, by)) = self.owed {
-                    return Err(Self::owed_failure(by));
+                    return Err(owed_failure(by));
                 }
                 let _ = kind;
                 let targets = targets(self.manifest, &self.counted);
@@ -285,11 +282,18 @@ impl<'a> Recount<'a> {
                     .map(|p| wire::partial(p, trustee))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| bad_step(index, e))?;
-                self.round
+                let step = self
+                    .round
                     .as_mut()
                     .ok_or_else(|| bad_step(index, "partials before close"))?
                     .accept(trustee, parts)
                     .map_err(|e| bad_step(index, e))?;
+                if self.replay.strict && step == Step::Repeat {
+                    return Err(bad_step(index, "partials already on the board"));
+                }
+            }
+            Some("unsealed" | "spoiled") if self.replay.strict => {
+                self.opening(index, entry)?;
             }
             Some("unsealed") => {
                 self.opened.insert(
@@ -306,11 +310,40 @@ impl<'a> Recount<'a> {
         Ok(())
     }
 
+    /// An `unsealed` or `spoiled` entry, which has to be of a counted cast the trustees have
+    /// decrypted, and the only one of it. What it says of the cast is [`totals_of`]'s to check.
+    fn opening(&mut self, index: u64, entry: &Value) -> Result<(), AuditFailure> {
+        let bad = |reason: &str| AuditFailure::OrderInvalid {
+            index,
+            reason: reason.into(),
+        };
+        let leaf = entry["leafIndex"].as_u64().unwrap_or(u64::MAX);
+        let Some(round) = self.round.as_ref().filter(|r| r.complete()) else {
+            return Err(bad("a ballot opened before its trustees decrypted it"));
+        };
+        // A sealed election's targets are its counted casts, in leaf order ([`targets`]).
+        let counted = round.targets().binary_search_by(|(t, _)| match t {
+            Target::Leaf(l) => l.cmp(&leaf),
+            Target::Option { .. } => std::cmp::Ordering::Less,
+        });
+        if counted.is_err() {
+            return Err(bad("it opens an entry that is not a counted cast"));
+        }
+        if self
+            .opened
+            .insert(leaf, entry.get("ballot").cloned())
+            .is_some()
+        {
+            return Err(bad("a cast opened twice"));
+        }
+        Ok(())
+    }
+
     /// An encrypted cast, re-admitted as the ballot box must have admitted it.
     fn cast(&mut self, index: u64, c: &Value) -> Result<(), AuditFailure> {
         let invalid = cast_failure(index);
         if let Some((_, _, by)) = self.owed {
-            return Err(Self::owed_failure(by));
+            return Err(owed_failure(by));
         }
         if self.closing.is_some() {
             return Err(invalid("cast after voting closed".into()));
@@ -440,15 +473,13 @@ impl<'a> Recount<'a> {
 /// # Errors
 /// The first entry that does not hold.
 pub(super) fn closing(
-    manifest: &Manifest,
-    digest: &[u8; 32],
+    election: &Registered,
     steps: Steps<'_>,
     verifier: &BallotBox<MemoryNullifiers>,
-    revote: BoxRevote,
     entries: &[Value],
     board: &Board,
 ) -> Result<Option<Closing>, AuditFailure> {
-    let mut r = Recount::new(manifest, digest, &steps, verifier, revote)?;
+    let mut r = Recount::new(election, steps, verifier)?;
     for (i, entry) in entries.iter().enumerate() {
         r.take(i as u64, entry, board)?;
         if r.closing.is_some() {
@@ -463,26 +494,44 @@ pub(super) fn closing(
 /// # Errors
 /// The first entry that does not hold.
 pub(super) fn recount(
-    manifest: &Manifest,
-    digest: &[u8; 32],
+    election: &Registered,
     steps: Steps<'_>,
     verifier: &BallotBox<MemoryNullifiers>,
-    revote: BoxRevote,
     entries: &[Value],
     board: &Board,
 ) -> Result<(u64, Value), AuditFailure> {
-    let mut r = Recount::new(manifest, digest, &steps, verifier, revote)?;
+    totals(election, steps, verifier, entries, board)?.ok_or_else(|| {
+        AuditFailure::ResultMismatch("the board holds no complete decryption".into())
+    })
+}
+
+/// As [`recount`], and `None` where the board holds no complete decryption, every entry of it
+/// holding all the same.
+///
+/// # Errors
+/// The first entry that does not hold.
+pub(super) fn totals(
+    election: &Registered,
+    steps: Steps<'_>,
+    verifier: &BallotBox<MemoryNullifiers>,
+    entries: &[Value],
+    board: &Board,
+) -> Result<Option<(u64, Value)>, AuditFailure> {
+    let mut r = Recount::new(election, steps, verifier)?;
     for (i, entry) in entries.iter().enumerate() {
         r.take(i as u64, entry, board)?;
     }
     if let Some((_, _, by)) = r.owed {
-        return Err(Recount::owed_failure(by));
+        return Err(owed_failure(by));
     }
-    let ctx = r.ctx.clone();
+    totals_of(r)
+}
+
+/// The totals of a board every entry of which was taken.
+fn totals_of(r: Recount<'_>) -> Result<Option<(u64, Value)>, AuditFailure> {
+    let (manifest, digest, ctx) = (r.manifest, r.digest, r.ctx);
     let Some(round) = r.round.filter(|d| d.complete() || d.targets().is_empty()) else {
-        return Err(AuditFailure::ResultMismatch(
-            "the board holds no complete decryption".into(),
-        ));
+        return Ok(None);
     };
     if !round.targets().is_empty() && !r.authorized {
         return Err(AuditFailure::ResultMismatch(
@@ -536,7 +585,7 @@ pub(super) fn recount(
             .map_err(|e| AuditFailure::Unreadable(e.to_string()))?;
         let rows =
             serde_json::to_value(rows).map_err(|e| AuditFailure::Unreadable(e.to_string()))?;
-        return Ok((counted_n, rows));
+        return Ok(Some((counted_n, rows)));
     }
     let mut totals: HashMap<(String, String), u64> = HashMap::new();
     for (t, m) in &plaintexts {
@@ -556,7 +605,7 @@ pub(super) fn recount(
         n,
     )
     .map_err(|e| AuditFailure::Unreadable(e.to_string()))?;
-    Ok((n, Value::Array(rows)))
+    Ok(Some((n, Value::Array(rows))))
 }
 
 /// The compressed `a` of every ciphertext in a form.
