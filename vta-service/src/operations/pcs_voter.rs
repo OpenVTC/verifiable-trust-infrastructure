@@ -13,7 +13,13 @@
 //!   client sends it from its own connection (VTI-VOT-003, VTI-VOT-033).
 //! - **Receipts are checked, not trusted.** A receipt counts only if the ballot box signed it
 //!   and it names a cast this engine built (by its board leaf hash), and an inclusion proof is
-//!   checked against a head the community kept (VTI-VOT-053).
+//!   checked against a head the community kept (VTI-VOT-053). A ballot box that commits each cast
+//!   until close names an entry this engine cannot compute; that receipt is recognised by the
+//!   cast's tag in the entry, and the cast itself by its digest once revealed (VTI-VOT-061).
+//! - **The election's rules are its registration's.** How its manifest's digest is taken is fixed at
+//!   `voter/register` and kept; no later request, and no answer of the ballot box, changes it
+//!   (CONVENTIONS §10). A small group vote is registered for only on the member's confirmation
+//!   (VTI-VOT-067).
 //! - **Nothing pairs the member with the cast in the clear.** The documents signed as the member
 //!   are dropped once the ticket is held; what names a cast (its board leaf hash, its receipt,
 //!   the evidence of a head that omits it) is wrapped like the ticket. Once voting closes the
@@ -26,7 +32,7 @@
 //! |---|---|
 //! | `voter:<digest(context, community, election)>` | [`VoterRecord`] — public |
 //! | `secret:voter:…` | the wrapped [`VoterState`]: blinding state, ticket |
-//! | `secret:voter-casts:…` | the wrapped [`VoterCasts`]: the casts' leaf hashes, receipts, evidence of omissions |
+//! | `secret:voter-casts:…` | the wrapped [`VoterCasts`]: the casts' leaf hashes, tag and digests, receipts, evidence against the ballot box |
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,8 +41,9 @@ use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
 use vti_specs::voting::{ballot::cast::v0_1 as cast, election::register::v0_4 as register};
 use vti_voting::{
-    board,
+    board, commitment,
     election::{Election, ElectionId},
+    rule_set::{self, CrowdRules, MIN_CROWD_FLOOR, RuleSet},
     rules::{self, RuleError},
     scheme::{Hvk, VotingParams},
     voter::{Ticket, TicketState, Voter},
@@ -44,8 +51,8 @@ use vti_voting::{
 use zeroize::Zeroizing;
 
 use super::pcs::{
-    Caller, PcsError, Result, allocate_member_path, load_secret_json, member_seed, proto,
-    store_secret_json, write_lock,
+    Caller, PcsError, Result, TaskVersion, allocate_member_path, digest_to_record,
+    load_secret_json, member_seed, proto, store_secret_json, write_lock,
 };
 use crate::error::AppError;
 use crate::server::AppState;
@@ -53,17 +60,41 @@ use crate::server::AppState;
 const VOTER_STATE_TYPE: &str = "pcs-voter-state";
 const VOTER_CASTS_TYPE: &str = "pcs-voter-casts";
 const SUITE: &str = "ps-ddh-bls12381";
-const CAST_TYPE: &str = "https://trusttasks.org/spec/voting/ballot/cast/0.1#request";
-const CAST_ENCRYPTED_TYPE: &str =
-    "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1#request";
 const RECEIPT_TYPE: &str = "https://trusttasks.org/spec/voting/ballot/cast/0.1#response";
+const RECEIPT_TYPE_0_2: &str = "https://trusttasks.org/spec/voting/ballot/cast/0.2#response";
 const ENCRYPTED_RECEIPT_TYPE: &str =
     "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1#response";
 const HEAD_TYPE: &str = "https://trusttasks.org/spec/voting/board/head/0.1#response";
+const HEAD_TYPE_0_2: &str = "https://trusttasks.org/spec/voting/board/head/0.2#response";
+
+/// The cast request a `vta/pcs/vote` version builds. `cast/0.2` asks the ballot box for the board
+/// entry of a committed cast, without which the voter cannot check the cast's receipt; `cast/0.1`
+/// is what the clients of the earlier versions post.
+fn cast_type(version: TaskVersion) -> &'static str {
+    match version {
+        TaskVersion::Earlier => "https://trusttasks.org/spec/voting/ballot/cast/0.1#request",
+        TaskVersion::V0_5 => "https://trusttasks.org/spec/voting/ballot/cast/0.2#request",
+    }
+}
+
+/// The encrypted cast request, in the form each `vta/pcs/vote-encrypted` version's schema names it:
+/// without a fragment from 0.6. Both forms name the same document (framework SPEC §4.4.1).
+fn encrypted_cast_type(version: TaskVersion) -> &'static str {
+    match version {
+        TaskVersion::Earlier => {
+            "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1#request"
+        }
+        TaskVersion::V0_5 => "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1",
+    }
+}
 
 /// How long after voting closes a voter's casts and receipts are kept, so the member can still
 /// check their cast against the board the result is counted from. Then the record goes.
 pub const RECEIPT_RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
+
+/// How much is kept of a board entry given as evidence, in canonical bytes: as large as any request
+/// this service takes, since a revealed cast holds a whole ballot.
+const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
 /// How many omissions are kept for one cast; past it the oldest goes. Each is evidence on its own,
 /// and a client that checks against head after head must not grow the record without end.
@@ -82,6 +113,12 @@ pub struct VoterRecord {
     pub election_id: String,
     /// The registered manifest's digest, multibase multihash.
     pub manifest_digest: String,
+    /// The rules this election was registered with the voter under: how its manifest's digest is
+    /// taken, and whether it is a small group vote. Only the ballot box and the trustees are told
+    /// the registered crowd floor, so the floor here is the least its manifest admits. A record
+    /// from before this was kept has none: [`RuleSet::Earlier`].
+    #[serde(default, skip_serializing_if = "RuleSet::is_earlier")]
+    pub rules: RuleSet,
     pub voting_key: String,
     pub ballot_box: String,
     #[serde(with = "affinidi_time::serde_rfc3339")]
@@ -137,16 +174,36 @@ struct VoterCasts {
     /// recognised as this voter's without recomputing the tag.
     #[serde(default)]
     leaves: Vec<String>,
+    /// The tag of every cast this engine built, multibase: one for a ticket. How a receipt for a
+    /// committed cast is recognised, whose leaf hash the engine cannot compute (VTI-VOT-061).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    /// The SHA-256 multihash of each such cast's canonical form: how its reveal is recognised.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cast_digests: Vec<String>,
     /// Receipts as received, kept whole: each carries a bearer token for a private board.
     #[serde(default)]
     receipts: Vec<Value>,
-    /// The evidence behind every `notIncluded` answer (`vta/pcs/voter/receipt/0.1`, VTI-VOT-053),
+    /// The evidence behind every `notIncluded` or `revealMismatch` answer (VTI-VOT-053),
     /// oldest first, at most [`MAX_OMISSIONS_PER_CAST`] a cast.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     omissions: Vec<Omission>,
 }
 
-/// A head the ballot box signed that does not show a cast it gave a receipt for.
+impl VoterCasts {
+    /// Whether `revealed` is a cast this engine built, exactly. A cast built before digests were
+    /// kept is known by the leaf hash of its `cast` entry, which binds as much.
+    fn built(&self, revealed: &Value) -> Result<bool> {
+        let digest = rules::digest_multibase(&Sha256::digest(jcs(revealed)?).into());
+        Ok(self.cast_digests.contains(&digest)
+            || self.leaves.contains(&entry_hash_of(
+                &json!({ "kind": "cast", "cast": revealed }),
+            )?))
+    }
+}
+
+/// A head the ballot box signed that does not show a cast it gave a receipt for, or shows it
+/// revealed as another.
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Omission {
@@ -155,6 +212,14 @@ struct Omission {
     /// The signed head, whole, exactly as received.
     checkpoint: Value,
     inclusion: Value,
+    /// The `committedCast` entry the receipt names, for a committed cast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry: Option<Value>,
+    /// The `revealedCast` entry and its audit path, where they are what was checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reveal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reveal_inclusion: Option<Value>,
 }
 
 /// Written by hand: a derived `Debug` would print the receipts' bearer tokens.
@@ -162,6 +227,8 @@ impl std::fmt::Debug for VoterCasts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VoterCasts")
             .field("leaves", &self.leaves.len())
+            .field("tags", &self.tags.len())
+            .field("cast_digests", &self.cast_digests.len())
             .field("receipts", &self.receipts.len())
             .field("omissions", &self.omissions.len())
             .finish()
@@ -199,6 +266,15 @@ async fn load_casts(state: &AppState, key: &str, seed_id: u32) -> Result<VoterCa
 
 fn malformed(why: impl Into<String>) -> PcsError {
     PcsError::App(AppError::Validation(why.into()))
+}
+
+fn jcs(value: &Value) -> Result<Vec<u8>> {
+    Ok(serde_json_canonicalizer::to_vec(value).map_err(|e| AppError::Internal(e.to_string()))?)
+}
+
+/// A board entry's RFC 9162 leaf hash, as a receipt's `entryHash` carries it.
+fn entry_hash_of(entry: &Value) -> Result<String> {
+    Ok(rules::digest_multibase(&board::leaf_hash(&jcs(entry)?)))
 }
 
 /// The community's published voting parameters, read and checked.
@@ -530,9 +606,64 @@ pub async fn sign_read(
     Ok(doc)
 }
 
+/// What a `vta/pcs/voter/register` request says of the election beside its manifest.
+#[derive(Debug, Clone, Copy)]
+pub enum Registration<'a> {
+    /// Version 0.5 or earlier: the digest is the whole manifest's, and the client cannot say that
+    /// a small group vote was confirmed, so none is registered for.
+    Earlier,
+    /// Version 0.6.
+    V0_6 {
+        /// The digest the election was registered under, where the request names one.
+        manifest_digest: Option<&'a str>,
+        /// `smallGroupConfirmed` as sent; absent is not confirmed.
+        small_group_confirmed: bool,
+    },
+}
+
+/// The rules and digest to record, and the refusals that come before either (voter/register/0.6
+/// items 4 and 6).
+fn settle(
+    community: &str,
+    manifest: &Value,
+    registration: Registration<'_>,
+) -> Result<(RuleSet, [u8; 32])> {
+    if manifest["community"].as_str() != Some(community) {
+        return Err(malformed("the manifest names another community"));
+    }
+    // Anything but its absence or `false` asks for the confirmation.
+    let small_group = !matches!(manifest.get("smallGroup"), None | Some(Value::Bool(false)));
+    match registration {
+        Registration::Earlier if small_group => Err(malformed(
+            "a small group vote needs the member's confirmation (VTI-VOT-067): register for it \
+             with vta/pcs/voter/register/0.6",
+        )),
+        Registration::Earlier => Ok((
+            RuleSet::Earlier,
+            rules::manifest_digest(manifest).map_err(rule)?,
+        )),
+        Registration::V0_6 {
+            manifest_digest,
+            small_group_confirmed,
+        } => {
+            if small_group && !small_group_confirmed {
+                return Err(PcsError::SmallGroupNotConfirmed);
+            }
+            let d = digest_to_record(manifest, manifest_digest)?;
+            let rules = if d.projection {
+                RuleSet::V0_5(CrowdRules::for_deployment(manifest, MIN_CROWD_FLOOR).map_err(rule)?)
+            } else {
+                RuleSet::Earlier
+            };
+            Ok((rules, d.digest))
+        }
+    }
+}
+
 /// `vta/pcs/voter/register`: the blinded ticket request under this election's voter key,
 /// creating the key on first use — and, with a `member`, the request to the community signed as
 /// that member.
+#[allow(clippy::too_many_arguments)]
 pub async fn register(
     state: &AppState,
     caller: &Caller<'_>,
@@ -540,23 +671,26 @@ pub async fn register(
     community: &str,
     published: &Value,
     manifest_value: &Value,
+    registration: Registration<'_>,
     member: Option<&dyn TicketSigner>,
     version: TicketVersion,
     presenter: Option<&MembershipPresenter<'_>>,
 ) -> Result<Value> {
     let (params, voting_key) = voting_params(community, published)?;
-    let manifest: register::Manifest = serde_json::from_value(manifest_value.clone())
-        .map_err(|e| malformed(format!("manifest: {e}")))?;
-    if manifest.community.as_str() != community {
-        return Err(malformed("the manifest names another community"));
-    }
-    let digest = rules::manifest_digest(manifest_value).map_err(rule)?;
+    let (rule_set, digest) = settle(community, manifest_value, registration)?;
+    let manifest = rule_set::read_manifest(&rule_set, manifest_value).map_err(rule)?;
     let digest_text = rules::digest_multibase(&digest);
     let election_id = manifest.election_id.as_str().to_string();
     let key = voter_key(context_id, community, &election_id);
 
     let _guard = write_lock().await;
     if let Some(existing) = record(state, &key).await? {
+        // Register 0.6 asks first whether the ticket is held (item 7), the versions before it
+        // whether the election is the same.
+        let held_first = matches!(registration, Registration::V0_6 { .. });
+        if held_first && existing.ticket_held {
+            return Err(PcsError::TicketHeld);
+        }
         if existing.manifest_digest != digest_text || existing.voting_key != voting_key {
             return Err(PcsError::ElectionChanged);
         }
@@ -630,6 +764,7 @@ pub async fn register(
         community: community.to_string(),
         election_id: election_id.clone(),
         manifest_digest: digest_text.clone(),
+        rules: rule_set,
         voting_key,
         ballot_box: manifest.ballot_box.as_str().to_string(),
         voting_closes: manifest.voting_closes_at.system_time(),
@@ -742,8 +877,85 @@ pub async fn accept(
     Ok(json!({ "electionId": election_id, "ticketHeld": true }))
 }
 
+/// The voter's record of the election `manifest` names, and its ticket.
+struct Voting {
+    key: String,
+    rec: VoterRecord,
+    ticket: Option<Zeroizing<String>>,
+}
+
+async fn voting(
+    state: &AppState,
+    context_id: &str,
+    community: &str,
+    manifest: &Value,
+) -> Result<Voting> {
+    let election_id = manifest["electionId"].as_str().unwrap_or_default();
+    let key = voter_key(context_id, community, election_id);
+    let rec = record(state, &key).await?.ok_or(PcsError::NotFound)?;
+    // Gone once voting closes ([`sweep`]), which is as if none were held.
+    let ticket = match load_secret_json::<VoterState>(
+        &super::pcs::PcsDeps::of(state),
+        &key,
+        VOTER_STATE_TYPE,
+        rec.seed_id,
+    )
+    .await
+    {
+        Ok(st) => st.ticket.map(Zeroizing::new),
+        Err(PcsError::App(AppError::NotFound(_))) => None,
+        Err(e) => return Err(e),
+    };
+    Ok(Voting { key, rec, ticket })
+}
+
+/// The manifest and digest a vote is made under: the digest by the rule recorded for the election
+/// (by the whole manifest's at a version before 0.5), and the one recorded; the ballot for this
+/// election and digest.
+fn voting_manifest(
+    rec: &VoterRecord,
+    version: TaskVersion,
+    community: &str,
+    manifest_value: &Value,
+    ballot: &cast::Ballot,
+) -> Result<(register::Manifest, [u8; 32])> {
+    let by = version.reads_by(rec.rules);
+    let digest = rule_set::election_digest(&by, manifest_value).map_err(rule)?;
+    if rules::digest_multibase(&digest) != rec.manifest_digest
+        || manifest_value["community"].as_str() != Some(community)
+        || ballot.election_id.as_str() != rec.election_id
+        || rules::digest_from_multibase(ballot.manifest_digest.as_str()) != Some(digest)
+    {
+        return Err(PcsError::ManifestMismatch);
+    }
+    let manifest = rule_set::read_manifest(&by, manifest_value).map_err(rule)?;
+    Ok((manifest, digest))
+}
+
+/// The versions made with `voting/_shared/0.5` refuse an election no ticket is held for before
+/// anything about the ballot; those before them answer that last.
+fn require_ticket_first(version: TaskVersion, held: bool) -> Result<()> {
+    match version {
+        TaskVersion::V0_5 if !held => Err(PcsError::NotFound),
+        _ => Ok(()),
+    }
+}
+
+fn in_voting_window(manifest: &register::Manifest, now: SystemTime) -> Result<()> {
+    if now < manifest.voting_opens_at.system_time()
+        || now >= manifest.voting_closes_at.system_time()
+    {
+        return Err(PcsError::NotOpen);
+    }
+    Ok(())
+}
+
 /// `vta/pcs/vote`: validate the ballot, build the cast, sign it as a key made for this cast
 /// alone, and return the document for the client to send.
+///
+/// What the voter needs to check the cast later is recorded before the document is returned, so a
+/// cast that can be counted is always one whose receipt is recognised, whether or not the answer
+/// arrives.
 #[allow(clippy::too_many_arguments)]
 pub async fn vote(
     state: &AppState,
@@ -753,48 +965,29 @@ pub async fn vote(
     published: &Value,
     manifest_value: &Value,
     ballot_value: &Value,
+    version: TaskVersion,
     now: SystemTime,
 ) -> Result<Value> {
-    let (params, voting_key) = voting_params(community, published)?;
-    let manifest: register::Manifest = serde_json::from_value(manifest_value.clone())
-        .map_err(|e| malformed(format!("manifest: {e}")))?;
     let ballot: cast::Ballot = serde_json::from_value(ballot_value.clone())
         .map_err(|e| malformed(format!("ballot: {e}")))?;
-    let election_id = manifest.election_id.as_str().to_string();
-    let key = voter_key(context_id, community, &election_id);
-
     let _guard = write_lock().await;
-    let rec = record(state, &key).await?.ok_or(PcsError::NotFound)?;
-    if rec.voting_key != voting_key {
-        return Err(PcsError::ParametersInvalid(
-            "another voting key than registered".into(),
-        ));
-    }
-    let digest = rules::manifest_digest(manifest_value).map_err(rule)?;
-    if rules::digest_multibase(&digest) != rec.manifest_digest {
-        return Err(PcsError::ManifestMismatch);
-    }
-    rules::check_ballot(&manifest, &digest, &ballot).map_err(rule)?;
+    let Voting { key, rec, ticket } = voting(state, context_id, community, manifest_value).await?;
+    require_ticket_first(version, ticket.is_some())?;
+    let (manifest, digest) = voting_manifest(&rec, version, community, manifest_value, &ballot)?;
     if manifest.secrecy != register::SecrecyLevel::Open {
         return Err(malformed(
             "a sealed or tallied-encrypted election is cast with vta/pcs/vote-encrypted",
         ));
     }
-    if now < manifest.voting_opens_at.system_time()
-        || now >= manifest.voting_closes_at.system_time()
-    {
-        return Err(PcsError::NotOpen);
+    let (params, voting_key) = voting_params(community, published)?;
+    if rec.voting_key != voting_key {
+        return Err(PcsError::ParametersInvalid(
+            "another voting key than registered".into(),
+        ));
     }
-    let st: VoterState = load_secret_json(
-        &super::pcs::PcsDeps::of(state),
-        &key,
-        VOTER_STATE_TYPE,
-        rec.seed_id,
-    )
-    .await?;
-    let Some(ticket_text) = st.ticket else {
-        return Err(PcsError::NotFound);
-    };
+    in_voting_window(&manifest, now)?;
+    rules::check_ballot(&manifest, &digest, &ballot).map_err(rule)?;
+    let ticket_text = ticket.ok_or(PcsError::NotFound)?;
     let ticket = Ticket::from_text(election_of(&rec)?, &ticket_text)
         .map_err(|e| PcsError::App(AppError::Internal(e.to_string())))?;
     let v = voter(state, caller, &rec, &params).await?;
@@ -803,26 +996,34 @@ pub async fn vote(
         .cast_wire(&params, &ticket, ballot_value, &mut rng)
         .map_err(|e| PcsError::App(AppError::Internal(format!("cast: {e}"))))?;
 
-    let document = sign_as_one_time_key(&rec, CAST_TYPE, &cast, now).await?;
-    remember_leaf(state, &rec, &key, "cast", &cast).await?;
+    let document = sign_as_one_time_key(&rec, cast_type(version), &cast, now).await?;
+    remember_cast(state, &rec, &key, "cast", &cast).await?;
     Ok(json!({ "castDocument": document, "tag": cast["tag"] }))
 }
 
-/// Record the board leaf hash of a cast this engine built, wrapped, so its receipt is
-/// recognised.
-async fn remember_leaf(
+/// Record what a cast this engine built is recognised by, wrapped: the leaf hash of its board
+/// entry; and its tag and digest, for a ballot box that commits it first and reveals it later
+/// (vote/0.6 item 11). Recorded at every version, since the version says nothing of the ballot box.
+async fn remember_cast(
     state: &AppState,
     rec: &VoterRecord,
     key: &str,
     kind: &str,
     cast: &Value,
 ) -> Result<()> {
-    let entry_jcs = serde_json_canonicalizer::to_vec(&json!({ "kind": kind, "cast": cast }))
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let tag = cast["tag"]
+        .as_str()
+        .ok_or_else(|| PcsError::App(AppError::Internal("a cast without its tag".into())))?;
     let mut casts = load_casts(state, key, rec.seed_id).await?;
     casts
         .leaves
-        .push(rules::digest_multibase(&board::leaf_hash(&entry_jcs)));
+        .push(entry_hash_of(&json!({ "kind": kind, "cast": cast }))?);
+    if !casts.tags.iter().any(|t| t == tag) {
+        casts.tags.push(tag.to_string());
+    }
+    casts
+        .cast_digests
+        .push(rules::digest_multibase(&Sha256::digest(jcs(cast)?).into()));
     store_secret_json(
         &super::pcs::PcsDeps::of(state),
         &casts_key(key),
@@ -847,55 +1048,34 @@ pub async fn vote_encrypted(
     manifest_value: &Value,
     ceremony: &Value,
     ballot_value: &Value,
+    version: TaskVersion,
     now: SystemTime,
 ) -> Result<Value> {
-    let (params, voting_key) = voting_params(community, published)?;
-    let manifest: register::Manifest = serde_json::from_value(manifest_value.clone())
-        .map_err(|e| malformed(format!("manifest: {e}")))?;
     let ballot: cast::Ballot = serde_json::from_value(ballot_value.clone())
         .map_err(|e| malformed(format!("ballot: {e}")))?;
-    let election_id = manifest.election_id.as_str().to_string();
-    let key = voter_key(context_id, community, &election_id);
-
     let _guard = write_lock().await;
-    let rec = record(state, &key).await?.ok_or(PcsError::NotFound)?;
+    let Voting { key, rec, ticket } = voting(state, context_id, community, manifest_value).await?;
+    require_ticket_first(version, ticket.is_some())?;
+    // Before the digest: a manifest of another level is `wrongLevel`, whichever election's it is.
+    if manifest_value["secrecy"] == "open" {
+        return Err(PcsError::WrongLevel);
+    }
+    let (manifest, digest) = voting_manifest(&rec, version, community, manifest_value, &ballot)?;
+    let trustees = manifest.trustees.as_ref().ok_or(PcsError::WrongLevel)?;
+    let (params, voting_key) = voting_params(community, published)?;
     if rec.voting_key != voting_key {
         return Err(PcsError::ParametersInvalid(
             "another voting key than registered".into(),
         ));
     }
-    let Some(trustees) = manifest
-        .trustees
-        .as_ref()
-        .filter(|_| manifest.secrecy != register::SecrecyLevel::Open)
-    else {
-        return Err(PcsError::WrongLevel);
-    };
     let th = vti_voting::trustees::Threshold::new(
         u32::try_from(trustees.threshold).unwrap_or(0),
         u32::try_from(trustees.dids.len()).unwrap_or(0),
     )
     .map_err(|e| PcsError::ElectionKeyInvalid(e.to_string()))?;
-    let digest = rules::manifest_digest(manifest_value).map_err(rule)?;
-    if rules::digest_multibase(&digest) != rec.manifest_digest {
-        return Err(PcsError::ManifestMismatch);
-    }
     rules::check_ballot(&manifest, &digest, &ballot).map_err(rule)?;
-    if now < manifest.voting_opens_at.system_time()
-        || now >= manifest.voting_closes_at.system_time()
-    {
-        return Err(PcsError::NotOpen);
-    }
-    let st: VoterState = load_secret_json(
-        &super::pcs::PcsDeps::of(state),
-        &key,
-        VOTER_STATE_TYPE,
-        rec.seed_id,
-    )
-    .await?;
-    let Some(ticket_text) = st.ticket else {
-        return Err(PcsError::NotFound);
-    };
+    in_voting_window(&manifest, now)?;
+    let ticket_text = ticket.ok_or(PcsError::NotFound)?;
     let election = election_of(&rec)?;
     // The key this VTA forms itself from the trustees' signed steps (CONVENTIONS §9.6): a key
     // handed to it could be one a community or a client holds.
@@ -915,7 +1095,7 @@ pub async fn vote_encrypted(
         requests,
         vti_voting::steps::Election {
             community,
-            election_id: &election_id,
+            election_id: &rec.election_id,
             trustees: &dids,
         },
         th,
@@ -941,8 +1121,8 @@ pub async fn vote_encrypted(
     let cast = v
         .cast_encrypted_wire(&params, &ticket, &form, &mut rng)
         .map_err(|e| PcsError::App(AppError::Internal(format!("cast: {e}"))))?;
-    let document = sign_as_one_time_key(&rec, CAST_ENCRYPTED_TYPE, &cast, now).await?;
-    remember_leaf(state, &rec, &key, "encryptedCast", &cast).await?;
+    let document = sign_as_one_time_key(&rec, encrypted_cast_type(version), &cast, now).await?;
+    remember_cast(state, &rec, &key, "encryptedCast", &cast).await?;
     Ok(json!({ "castDocument": document, "tag": cast["tag"] }))
 }
 
@@ -997,26 +1177,34 @@ async fn proven_issuer(state: &AppState, doc: &Value) -> std::result::Result<Str
     Ok(signer)
 }
 
-/// Keep the head and proof that made a `notIncluded` answer, with the receipts of the cast they
-/// omit (`vta/pcs/voter/receipt/0.1`: evidence against the ballot box, VTI-VOT-053). The same
-/// evidence is kept once, and no more than [`MAX_OMISSIONS_PER_CAST`] for one cast.
+/// Keep the head, proofs and entries that made a `notIncluded` or `revealMismatch` answer, with the
+/// receipts of the cast they are about (`vta/pcs/voter/receipt`: evidence against the ballot box,
+/// VTI-VOT-053). The same evidence is kept once, and no more than [`MAX_OMISSIONS_PER_CAST`] for one
+/// cast.
 async fn keep_omission(
     state: &AppState,
     key: &str,
     seed_id: u32,
     omission: Omission,
 ) -> Result<()> {
-    let size = serde_json_canonicalizer::to_vec(&json!([omission.checkpoint, omission.inclusion]))
-        .map_err(|e| AppError::Internal(e.to_string()))?
-        .len();
-    if size > MAX_OMISSION_BYTES {
+    let proofs = jcs(&json!([
+        omission.checkpoint,
+        omission.inclusion,
+        omission.reveal_inclusion
+    ]))?;
+    if proofs.len() > MAX_OMISSION_BYTES {
         return Err(PcsError::EvidenceInvalid(
             "the checkpoint is larger than any board head".into(),
         ));
     }
+    if jcs(&json!([omission.entry, omission.reveal]))?.len() > MAX_ENTRY_BYTES {
+        return Err(PcsError::EvidenceInvalid(
+            "the entries are larger than any board's".into(),
+        ));
+    }
     let _guard = write_lock().await;
     let mut casts = load_casts(state, key, seed_id).await?;
-    if !casts.leaves.contains(&omission.entry_hash) {
+    if casts.receipts.is_empty() {
         // Swept since the receipt was kept: write nothing back.
         return Err(PcsError::NotFound);
     }
@@ -1041,18 +1229,146 @@ async fn keep_omission(
     .await
 }
 
+/// What a `vta/pcs/voter/receipt` request carries.
+#[derive(Debug, Clone, Copy)]
+pub struct ReceiptEvidence<'a> {
+    pub receipt: &'a Value,
+    pub checkpoint: Option<&'a Value>,
+    pub inclusion: Option<&'a Value>,
+    /// Version 0.2: the board entry at the receipt's leaf, for a committed cast.
+    pub entry: Option<&'a Value>,
+    /// Version 0.2: the `revealedCast` entry, and its audit path in the checkpoint.
+    pub reveal: Option<&'a Value>,
+    pub reveal_inclusion: Option<&'a Value>,
+}
+
+/// The status of a cast whose head was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checked {
+    Included,
+    NotIncluded,
+    Revealed,
+    RevealMismatch,
+}
+
+impl Checked {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Included => "included",
+            Self::NotIncluded => "notIncluded",
+            Self::Revealed => "revealed",
+            Self::RevealMismatch => "revealMismatch",
+        }
+    }
+}
+
+/// A head the ballot box signed.
+struct SignedHead {
+    tree_size: u64,
+    /// `None` if it cannot be read: a head too small for a cast omits it all the same.
+    root: Option<[u8; 32]>,
+}
+
+fn evidence(why: impl Into<String>) -> PcsError {
+    PcsError::EvidenceInvalid(why.into())
+}
+
+/// `checkpoint`, as a `voting/board/head` answer the registered ballot box signed for this election
+/// (item 7.1).
+async fn signed_head(
+    state: &AppState,
+    rec: &VoterRecord,
+    checkpoint: &Value,
+    version: TaskVersion,
+) -> Result<SignedHead> {
+    match (checkpoint["type"].as_str(), version) {
+        (Some(HEAD_TYPE), _) | (Some(HEAD_TYPE_0_2), TaskVersion::V0_5) => {}
+        _ => {
+            return Err(evidence(
+                "the checkpoint is not a voting/board/head response",
+            ));
+        }
+    }
+    let signer = proven_issuer(state, checkpoint).await.map_err(evidence)?;
+    if signer != rec.ballot_box {
+        return Err(evidence(
+            "the checkpoint is not signed by the registered ballot box",
+        ));
+    }
+    let head = &checkpoint["payload"]["head"];
+    if head["electionId"].as_str() != Some(rec.election_id.as_str()) {
+        return Err(evidence("the checkpoint is for another election"));
+    }
+    Ok(SignedHead {
+        tree_size: head["treeSize"]
+            .as_u64()
+            .ok_or_else(|| evidence("the head's tree size cannot be read"))?,
+        root: head["rootHash"]
+            .as_str()
+            .and_then(rules::digest_from_multibase),
+    })
+}
+
+/// Whether `inclusion`'s audit path leads from `leaf` at `index` to `head`'s root.
+///
+/// # Errors
+/// [`PcsError::EvidenceInvalid`] for a path that proves nothing either way (item 7.3): one of
+/// another length says nothing about this leaf, so it cannot say the ballot box omitted it.
+fn in_head(head: &SignedHead, index: u64, leaf: &str, inclusion: &Value) -> Result<bool> {
+    if inclusion["leafIndex"].as_u64() != Some(index)
+        || inclusion["treeSize"].as_u64() != Some(head.tree_size)
+    {
+        return Err(evidence("the inclusion proof is for another leaf or head"));
+    }
+    let root = head
+        .root
+        .ok_or_else(|| evidence("the head's root cannot be read"))?;
+    let leaf = rules::digest_from_multibase(leaf)
+        .ok_or_else(|| evidence("the leaf hash cannot be read"))?;
+    let path = inclusion["path"]
+        .as_array()
+        .map(|p| {
+            p.iter()
+                .map(|h| h.as_str().and_then(rules::digest_from_multibase))
+                .collect::<Option<Vec<_>>>()
+        })
+        .unwrap_or(Some(Vec::new()))
+        .ok_or_else(|| evidence("the audit path cannot be read"))?;
+    let (index, size) = usize::try_from(index)
+        .ok()
+        .zip(usize::try_from(head.tree_size).ok())
+        .ok_or_else(|| evidence("the head is larger than any board"))?;
+    if board::inclusion_path_len(index, size) != Some(path.len()) {
+        return Err(evidence(
+            "the audit path has the wrong length for this leaf and head",
+        ));
+    }
+    Ok(board::verify_inclusion(index, size, &leaf, &path, &root))
+}
+
 /// `vta/pcs/voter/receipt`: keep a receipt, and say whether a head the community kept includes
-/// it — keeping the head and proof as well when they do not.
-#[allow(clippy::too_many_arguments)]
+/// it, and after close whether the cast was revealed as this engine built it — keeping the head,
+/// proofs and entries as well where the answer is against the ballot box.
+///
+/// Every answer rests on what the ballot box signed and what this engine recorded of its own
+/// casts, never on what the request says of them.
 pub async fn receipt(
     state: &AppState,
     context_id: &str,
     community: &str,
     election_id: &str,
-    receipt: &Value,
-    checkpoint: Option<&Value>,
-    inclusion: Option<&Value>,
+    given: ReceiptEvidence<'_>,
+    version: TaskVersion,
 ) -> Result<Value> {
+    if given.reveal.is_some() != given.reveal_inclusion.is_some()
+        || (given.reveal.is_some()
+            && (given.entry.is_none() || given.checkpoint.is_none() || given.inclusion.is_none()))
+    {
+        return Err(malformed(
+            "a reveal is checked with entry, checkpoint, inclusion and revealInclusion",
+        ));
+    }
+    let receipt = given.receipt;
     let key = voter_key(context_id, community, election_id);
     // Item 3: an election a ticket was accepted for, though the ticket itself goes at close.
     let rec = record(state, &key)
@@ -1061,13 +1377,14 @@ pub async fn receipt(
         .ok_or(PcsError::NotFound)?;
 
     // The receipt: the ballot box's signed answer to a cast this engine built.
-    if !matches!(
-        receipt["type"].as_str(),
-        Some(RECEIPT_TYPE | ENCRYPTED_RECEIPT_TYPE)
-    ) {
-        return Err(PcsError::ReceiptInvalid(
-            "not a voting/ballot/cast or cast-encrypted response".into(),
-        ));
+    match (receipt["type"].as_str(), version) {
+        (Some(RECEIPT_TYPE | ENCRYPTED_RECEIPT_TYPE), _)
+        | (Some(RECEIPT_TYPE_0_2), TaskVersion::V0_5) => {}
+        _ => {
+            return Err(PcsError::ReceiptInvalid(
+                "not a voting/ballot/cast or cast-encrypted response".into(),
+            ));
+        }
     }
     let signer = proven_issuer(state, receipt)
         .await
@@ -1085,14 +1402,27 @@ pub async fn receipt(
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let leaf_index = payload["leafIndex"].as_u64().unwrap_or_default();
+    let leaf_index = payload["leafIndex"]
+        .as_u64()
+        .ok_or_else(|| PcsError::ReceiptInvalid("names no board position".into()))?;
 
-    {
+    // A committed cast (item 4.3): the entry the ballot box signed for, carrying this voter's tag.
+    let committed = match given.entry {
+        Some(e) if e["kind"] == "committedCast" && entry_hash_of(e)? == entry_hash => Some(e),
+        _ => None,
+    };
+    let casts = {
         let _guard = write_lock().await;
         let mut casts = load_casts(state, &key, rec.seed_id).await?;
-        if !casts.leaves.contains(&entry_hash) {
+        let own_commitment = committed
+            .and_then(|e| e["tag"].as_str())
+            .is_some_and(|tag| casts.tags.iter().any(|t| t == tag));
+        if !own_commitment && !casts.leaves.contains(&entry_hash) {
             return Err(PcsError::ReceiptInvalid(
-                "names no cast this engine built".into(),
+                "names no cast this engine built; where the ballot box commits each cast until \
+                 close, pass the board entry at its position as `entry` \
+                 (vta/pcs/voter/receipt/0.2)"
+                    .into(),
             ));
         }
         if !casts.receipts.contains(receipt) {
@@ -1106,85 +1436,71 @@ pub async fn receipt(
             )
             .await?;
         }
-    }
+        casts
+    };
 
-    let (Some(checkpoint), Some(inclusion)) = (checkpoint, inclusion) else {
+    let (Some(checkpoint), Some(inclusion)) = (given.checkpoint, given.inclusion) else {
         return Ok(json!({ "electionId": election_id, "status": "kept", "leafIndex": leaf_index }));
     };
-    let evidence = |why: &str| PcsError::EvidenceInvalid(why.to_string());
-    if checkpoint["type"].as_str() != Some(HEAD_TYPE) {
-        return Err(evidence(
-            "the checkpoint is not a voting/board/head response",
-        ));
-    }
-    let head_signer = proven_issuer(state, checkpoint)
-        .await
-        .map_err(PcsError::EvidenceInvalid)?;
-    if head_signer != rec.ballot_box {
-        return Err(evidence(
-            "the checkpoint is not signed by the registered ballot box",
-        ));
-    }
-    let head = &checkpoint["payload"]["head"];
-    if head["electionId"].as_str() != Some(election_id) {
-        return Err(evidence("the checkpoint is for another election"));
-    }
-    let tree_size = head["treeSize"]
-        .as_u64()
-        .ok_or_else(|| evidence("the head's tree size cannot be read"))?;
-    let omission = || Omission {
-        entry_hash: entry_hash.clone(),
-        checkpoint: checkpoint.clone(),
-        inclusion: inclusion.clone(),
-    };
-    // Consumer item 7.2 before 7.3: a head too small to hold the cast omits it, whatever path
-    // came with it — the ballot box answers no inclusion read for a leaf past the head.
-    if leaf_index >= tree_size {
-        keep_omission(state, &key, rec.seed_id, omission()).await?;
-        return Ok(json!({
-            "electionId": election_id,
-            "status": "notIncluded",
-            "leafIndex": leaf_index,
-        }));
-    }
-    if inclusion["leafIndex"].as_u64() != Some(leaf_index)
-        || inclusion["treeSize"].as_u64() != Some(tree_size)
+    let head = signed_head(state, &rec, checkpoint, version).await?;
+    // Item 7.2 before 7.3: a head too small to hold the cast omits it, whatever path came with
+    // it — the ballot box answers no inclusion read for a leaf past the head.
+    let mut checked =
+        if leaf_index < head.tree_size && in_head(&head, leaf_index, &entry_hash, inclusion)? {
+            Checked::Included
+        } else {
+            Checked::NotIncluded
+        };
+    if checked == Checked::Included
+        && let (Some(reveal), Some(path)) = (given.reveal, given.reveal_inclusion)
     {
-        return Err(evidence("the inclusion proof is for another leaf or head"));
+        let committed =
+            committed.ok_or_else(|| evidence("the entry is not the committed cast's"))?;
+        checked = check_reveal(&casts, &head, leaf_index, committed, reveal, path)?;
     }
-    let root = rules::digest_from_multibase(head["rootHash"].as_str().unwrap_or_default())
-        .ok_or_else(|| evidence("the head's root cannot be read"))?;
-    let leaf = rules::digest_from_multibase(&entry_hash)
-        .ok_or_else(|| evidence("the leaf hash cannot be read"))?;
-    let path = inclusion["path"]
-        .as_array()
-        .map(|p| {
-            p.iter()
-                .map(|h| h.as_str().and_then(rules::digest_from_multibase))
-                .collect::<Option<Vec<_>>>()
-        })
-        .unwrap_or(Some(Vec::new()))
-        .ok_or_else(|| evidence("the audit path cannot be read"))?;
-    let (index, size) = usize::try_from(leaf_index)
-        .ok()
-        .zip(usize::try_from(tree_size).ok())
-        .ok_or_else(|| evidence("the head is larger than any board"))?;
-    // Item 7.3: a path of another length proves nothing about this leaf, so it cannot say the
-    // ballot box omitted it.
-    if board::inclusion_path_len(index, size) != Some(path.len()) {
-        return Err(evidence(
-            "the audit path has the wrong length for this leaf and head",
-        ));
-    }
-    let included = board::verify_inclusion(index, size, &leaf, &path, &root);
-    if !included {
-        keep_omission(state, &key, rec.seed_id, omission()).await?;
+    if matches!(checked, Checked::NotIncluded | Checked::RevealMismatch) {
+        let omission = Omission {
+            entry_hash,
+            checkpoint: checkpoint.clone(),
+            inclusion: inclusion.clone(),
+            entry: committed.cloned(),
+            reveal: given.reveal.cloned(),
+            reveal_inclusion: given.reveal_inclusion.cloned(),
+        };
+        keep_omission(state, &key, rec.seed_id, omission).await?;
     }
     Ok(json!({
         "electionId": election_id,
-        "status": if included { "included" } else { "notIncluded" },
+        "status": checked.as_str(),
         "leafIndex": leaf_index,
     }))
+}
+
+/// Receipt/0.2 item 8: whether the `revealedCast` entry `reveal` is in the head, and opens the
+/// committed entry at `leaf_index` as a cast this engine built.
+fn check_reveal(
+    casts: &VoterCasts,
+    head: &SignedHead,
+    leaf_index: u64,
+    committed: &Value,
+    reveal: &Value,
+    inclusion: &Value,
+) -> Result<Checked> {
+    if reveal["kind"] != "revealedCast" {
+        return Err(evidence("the reveal is not a revealedCast entry"));
+    }
+    let at = inclusion["leafIndex"]
+        .as_u64()
+        .ok_or_else(|| evidence("the reveal's position cannot be read"))?;
+    if !in_head(head, at, &entry_hash_of(reveal)?, inclusion)? {
+        return Ok(Checked::NotIncluded);
+    }
+    if commitment::check_reveal(leaf_index, committed, reveal).is_err()
+        || !casts.built(&reveal["cast"])?
+    {
+        return Ok(Checked::RevealMismatch);
+    }
+    Ok(Checked::Revealed)
 }
 
 /// The omissions kept for an election: `(entryHash, checkpoint, inclusion)`, oldest first.
@@ -1206,6 +1522,42 @@ pub(crate) async fn kept_omissions(
         .collect()
 }
 
+/// An election's [`VoterCasts`], opened.
+#[cfg(test)]
+pub(crate) async fn casts_as_stored(
+    state: &AppState,
+    context_id: &str,
+    community: &str,
+    election_id: &str,
+) -> Value {
+    let key = voter_key(context_id, community, election_id);
+    let rec = record(state, &key).await.unwrap().unwrap();
+    let casts = load_casts(state, &key, rec.seed_id).await.unwrap();
+    serde_json::to_value(&casts).unwrap()
+}
+
+/// Seal `casts` as given in place of an election's [`VoterCasts`], as another build wrote them.
+#[cfg(test)]
+pub(crate) async fn store_casts(
+    state: &AppState,
+    context_id: &str,
+    community: &str,
+    election_id: &str,
+    casts: &Value,
+) {
+    let key = voter_key(context_id, community, election_id);
+    let rec = record(state, &key).await.unwrap().unwrap();
+    store_secret_json(
+        &super::pcs::PcsDeps::of(state),
+        &casts_key(&key),
+        VOTER_CASTS_TYPE,
+        rec.seed_id,
+        casts,
+    )
+    .await
+    .unwrap();
+}
+
 /// `vta/pcs/voter/receipts/list`: the ballot box recorded at registration and every receipt kept
 /// for the election, whole and in the order kept, so the client can check each against the head
 /// the community kept at close (VTI-VOT-053).
@@ -1216,7 +1568,10 @@ pub async fn receipts(
     election_id: &str,
 ) -> Result<Value> {
     let key = voter_key(context_id, community, election_id);
-    let rec = record(state, &key).await?.ok_or(PcsError::NotFound)?;
+    let rec = record(state, &key)
+        .await?
+        .filter(|r| r.ticket_held)
+        .ok_or(PcsError::NotFound)?;
     let casts = load_casts(state, &key, rec.seed_id).await?;
     Ok(json!({
         "electionId": election_id,

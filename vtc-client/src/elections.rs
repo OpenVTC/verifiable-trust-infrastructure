@@ -36,6 +36,7 @@ pub mod task {
 
     pub const CREATE: &str = <super::create::Payload as Payload>::TYPE_URI;
     pub const LIST: &str = <super::list::Payload as Payload>::TYPE_URI;
+    #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
     pub const SHOW: &str = <super::show::Payload as Payload>::TYPE_URI;
     pub const CLOSE: &str = <super::close::Payload as Payload>::TYPE_URI;
     pub const CANCEL: &str = <super::cancel::Payload as Payload>::TYPE_URI;
@@ -97,6 +98,7 @@ impl VtcClient {
     /// # Errors
     /// `electionUnknown` for an election the caller may not see; `indeterminate` (retryable)
     /// when a check the community makes could not be completed; the VTC's refusal otherwise.
+    #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
     pub async fn elections_show(
         &self,
         election_id: &str,
