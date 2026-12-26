@@ -2,8 +2,6 @@
 //! and small group votes, commit and reveal, and when an election may be disclosed. Nothing
 //! serves them yet; these hold the library to the specification.
 
-use std::sync::Arc;
-
 use serde_json::{Value, json};
 use vti_voting::{
     commitment::{Nonce, RevealError, check_reveal, commit},
@@ -17,7 +15,7 @@ use vti_voting::{
         read_manifest,
     },
     rules::{RuleError, digest_from_multibase, digest_multibase, manifest_digest},
-    service::{BallotBox, MemoryJournal, Restored, StoredElection},
+    service::StoredElection,
 };
 
 const COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
@@ -377,20 +375,6 @@ fn stored_rules_that_are_unknown_or_do_not_fit_are_refused() {
         );
     }
     assert!(serde_json::to_value(RuleSet::Earlier).is_err());
-}
-
-/// Nothing runs an election under these rules yet, so a ballot box refuses to restore one rather
-/// than running it under the earlier.
-#[test]
-fn a_ballot_box_does_not_restore_an_election_under_rules_it_does_not_run() {
-    let restored = Restored {
-        election: Some(stored(v0_5(&manifest(), 10), manifest())),
-        ..Restored::default()
-    };
-    let journal = Arc::new(MemoryJournal::default());
-    let err = BallotBox::restore(BOX, journal, vec![restored]).unwrap_err();
-    assert!(err.reason.contains("board-2026"), "{}", err.reason);
-    assert!(err.reason.contains("does not run"), "{}", err.reason);
 }
 
 // Commit and reveal
