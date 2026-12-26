@@ -142,6 +142,23 @@ pub fn service_grant_notice(capabilities: &[String], contexts: &[String]) -> Opt
     Some(notice)
 }
 
+/// Show `notice` and confirm the grant (VTI-CTX-045 item 3): `--yes`
+/// proceeds (the notice is still printed), a terminal is asked `[y/N]`, and
+/// with neither the command is refused. `Ok(false)` when declined — the
+/// caller sends nothing.
+fn confirm_service_grant(
+    notice: &str,
+    subject: &str,
+    yes: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    eprintln!("{notice}");
+    let go = crate::confirm::confirm_grant(&format!("grant this to {subject}"), yes)?;
+    if !go {
+        eprintln!("Cancelled. Nothing was sent.");
+    }
+    Ok(go)
+}
+
 /// Resolve the two mutually-exclusive capability flags into the wire value.
 ///
 /// `None` leaves the narrowing unchanged; `Some(vec![])` clears it
@@ -634,6 +651,7 @@ pub async fn cmd_acl_create(
     claim_by: Option<u64>,
     purposes: Option<vta_sdk::acl::PurposeScope>,
     attestation_grants: Vec<String>,
+    yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_role(&role)?;
     if !attestation_grants.is_empty() && !role_admits_attestation_grant(&role) {
@@ -660,8 +678,10 @@ pub async fn cmd_acl_create(
         req = req.claim_by(secs);
     }
     if let Some(ref caps) = capabilities {
-        if let Some(notice) = service_grant_notice(caps, &contexts_echo) {
-            eprintln!("{notice}");
+        if let Some(notice) = service_grant_notice(caps, &contexts_echo)
+            && !confirm_service_grant(&notice, &subject, yes)?
+        {
+            return Ok(());
         }
         req = req.capabilities(caps.clone());
     }
@@ -812,6 +832,7 @@ pub async fn cmd_acl_update(
     purposes: Option<vta_sdk::acl::PurposeScope>,
     attestation_grants: Option<Vec<String>>,
     reason: Option<&str>,
+    yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Role transitions moved to `acl change-role`, which carries the
     // compare-and-swap that makes a concurrent edit an error instead of a
@@ -850,8 +871,9 @@ pub async fn cmd_acl_update(
     let allowed_keys_echo = allowed_keys.clone();
     if let Some(caps) = capabilities.as_deref()
         && let Some(notice) = service_grant_notice(caps, contexts.as_deref().unwrap_or(&[]))
+        && !confirm_service_grant(&notice, did, yes)?
     {
-        eprintln!("{notice}");
+        return Ok(());
     }
     let req = UpdateAclRequest {
         label,
