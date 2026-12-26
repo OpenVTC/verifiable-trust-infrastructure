@@ -446,6 +446,7 @@ async fn acl_attestation_grant_named_both_ways_is_refused() {
             None,
             Some(vec![own.clone()]),
             None,
+            false,
         )
         .await
         .expect_err("the CLI refuses both flags")
@@ -508,6 +509,7 @@ async fn acl_attestation_grant_refusal_names_the_fix() {
         None,
         Some(vec![own.clone()]),
         None,
+        false,
     )
     .await
     .expect_err("the CLI reports the refusal")

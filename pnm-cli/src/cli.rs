@@ -6032,6 +6032,11 @@ pub(crate) enum AclCommands {
         /// (VTI-ACL-112).
         #[arg(long = "attestation-grant", value_name = "DID")]
         attestation_grants: Vec<String>,
+        /// Grant `service-owner` without asking (scripts). The notice of what
+        /// it reaches is still printed. Without a terminal, needed for such a
+        /// grant.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Change a subject's role, guarded by a compare-and-swap.
     ///
@@ -6177,6 +6182,11 @@ pub(crate) enum AclCommands {
         /// `reason`).
         #[arg(long)]
         reason: Option<String>,
+        /// Grant `service-owner` without asking (scripts). The notice of what
+        /// it reaches is still printed. Without a terminal, needed for such a
+        /// grant.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Limit, or stop limiting, the rooms an entry may present or act in as the
     /// person (`rooms/keys/present`, `rooms/keys/act` and the member tasks).

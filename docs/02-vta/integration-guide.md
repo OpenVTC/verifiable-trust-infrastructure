@@ -631,8 +631,12 @@ pnm acl create --did <service-did> --role initiator --contexts gw \
 - Its **reach** is the service root and every context beneath it, those
   created later included; nothing above or beside (VTI-CTX-040). It is
   decided from the entries at each request, and refused when they cannot be
-  read. `pnm` prints what the grant reaches before sending it (VTI-CTX-045
-  item 3).
+  read. `pnm` (and `cnm`) print what the grant reaches and ask
+  `Proceed? [y/N]` before sending it, defaulting to no (VTI-CTX-045 item 3).
+  `--yes` answers for scripts and still prints the notice; with no terminal
+  and no `--yes` the command refuses. `vta-mcp`'s `vta_call` asks the
+  operator before any `acl/grant` or `acl/update` naming `service-owner`,
+  whatever `--confirm` says, and refuses where the host cannot ask.
 - Within that reach it creates contexts without `context-create`, and
   creates, modifies and removes entries — never the administrator role,
   `key-export`, its own entry, or an entry reaching outside (VTI-CTX-041).
