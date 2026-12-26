@@ -71,17 +71,53 @@ pub fn decide(yes: bool, interactive: bool) -> Guard {
 /// caller prints that nothing was done and returns success), and
 /// `Err(NotConfirmed)` when there was no one to ask.
 pub fn confirm_destructive(what: &str, yes: bool) -> Result<bool, Box<dyn std::error::Error>> {
-    match decide(yes, std::io::stdin().is_terminal()) {
+    confirm_with(
+        "This cannot be undone. ",
+        what,
+        yes,
+        std::io::stdin().is_terminal(),
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// Confirm a grant that confers wide authority — `service-owner`, and a
+/// release capability beside it (VTI-CTX-045 item 3) — by the same rule as
+/// [`confirm_destructive`]: `--yes` proceeds, a terminal is asked `[y/N]`
+/// (anything but an explicit yes declines), and with neither it refuses.
+/// The caller prints what the grant reaches first, `--yes` or not.
+pub fn confirm_grant(what: &str, yes: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    confirm_with(
+        "",
+        what,
+        yes,
+        std::io::stdin().is_terminal(),
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// The rule with its terminal handed in: `lead` prefixes the question,
+/// `interactive` says whether there is someone to ask, the answer is read
+/// from `input` and the question written to `prompt`.
+pub fn confirm_with(
+    lead: &str,
+    what: &str,
+    yes: bool,
+    interactive: bool,
+    input: &mut impl BufRead,
+    prompt: &mut impl Write,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    match decide(yes, interactive) {
         Guard::Proceed => Ok(true),
         Guard::Refuse => Err(Box::new(NotConfirmed::new(what))),
         Guard::Ask => {
-            let mut stderr = std::io::stderr();
-            write!(stderr, "This cannot be undone. {} [y/N] ", capitalise(what))?;
-            stderr.flush()?;
-            let mut input = String::new();
-            std::io::stdin().lock().read_line(&mut input)?;
-            let input = input.trim().to_ascii_lowercase();
-            Ok(input == "y" || input == "yes")
+            write!(prompt, "{lead}{} [y/N] ", capitalise(what))?;
+            prompt.flush()?;
+            let mut answer = String::new();
+            input.read_line(&mut answer)?;
+            let answer = answer.trim().to_ascii_lowercase();
+            Ok(answer == "y" || answer == "yes")
         }
     }
 }
@@ -108,6 +144,50 @@ fn capitalise(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ask(yes: bool, interactive: bool, answer: &str) -> Result<bool, String> {
+        let mut prompt = Vec::new();
+        confirm_with(
+            "",
+            "grant service-owner to did:key:z6MkX",
+            yes,
+            interactive,
+            &mut std::io::Cursor::new(answer.as_bytes()),
+            &mut prompt,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// VTI-CTX-045 item 3: a declined grant, and anything but an explicit
+    /// yes, is not sent.
+    #[test]
+    fn a_grant_declined_or_not_answered_yes_is_not_confirmed() {
+        for answer in ["n\n", "\n", "", "no\n", "sure\n", "yes please\n"] {
+            assert_eq!(ask(false, true, answer), Ok(false), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_grant_answered_yes_is_confirmed() {
+        for answer in ["y\n", "Y\n", "yes\n", " YES \n"] {
+            assert_eq!(ask(false, true, answer), Ok(true), "{answer:?}");
+        }
+    }
+
+    /// `--yes` proceeds without reading an answer, terminal or not.
+    #[test]
+    fn a_grant_with_yes_is_confirmed_without_asking() {
+        assert_eq!(ask(true, false, ""), Ok(true));
+        assert_eq!(ask(true, true, "n\n"), Ok(true));
+    }
+
+    /// No terminal and no `--yes`: refused, naming the flag — never assumed.
+    #[test]
+    fn a_grant_with_no_terminal_and_no_yes_is_refused() {
+        let err = ask(false, false, "y\n").unwrap_err();
+        assert!(err.contains("--yes"), "{err}");
+        assert!(err.contains("grant service-owner"), "{err}");
+    }
 
     #[test]
     fn yes_proceeds_a_terminal_asks_and_nothing_refuses() {

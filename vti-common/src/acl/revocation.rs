@@ -254,20 +254,18 @@ pub(super) fn require_record_as_read(batch: &mut Batch, did: &str, read: Option<
     };
 }
 
-/// Revoke `did`'s entry: remove it only while it still holds exactly
-/// `expected` (and `bound` is unchanged), and write or widen the subject's
-/// revocation record in the same batch (VTI-ACL-083). `Ok(false)` when the
-/// entry, the bound row or the record changed meanwhile; nothing is written,
-/// and the caller re-reads and retries. Nothing is removed without the record.
-pub async fn revoke_acl_entry_if_unchanged(
+/// Add to `batch` the write or widening of `did`'s revocation record for the
+/// removal of `entry` by `revoked_by` (VTI-ACL-083), with the record as read
+/// required unchanged (or still absent), so a revocation landing meanwhile
+/// refuses the batch rather than being narrowed by it.
+pub(super) async fn revocation_into_batch(
     acl: &KeyspaceHandle,
+    batch: &mut Batch,
     did: &str,
-    expected: Vec<u8>,
-    bound: BoundRow<'_>,
+    entry: &AclEntry,
     revoked_by: &str,
-) -> Result<bool, AppError> {
-    let entry: AclEntry = serde_json::from_slice(&expected)?;
-    let scope = Reach::of_entry(&entry);
+) -> Result<(), AppError> {
+    let scope = Reach::of_entry(entry);
     let existing = get_revocation_record_with_bytes(acl, did).await?;
     let event = RevocationEvent {
         revoked_by: revoked_by.to_string(),
@@ -289,24 +287,37 @@ pub async fn revoke_acl_entry_if_unchanged(
             None,
         ),
     };
-
-    let key = acl_key(did);
-    let mut batch = Batch::new();
-    batch.require_unchanged(key.clone(), expected);
-    if let Some((other, bytes)) = bound {
-        batch.require_unchanged(acl_key(other), bytes);
-    }
-    require_record_as_read(&mut batch, did, read);
-    batch.remove(key);
+    require_record_as_read(batch, did, read);
     batch.insert(revocation_key(did), &record)?;
-    let withdrawn =
-        super::secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&entry), None).await?;
-    if !acl.apply_batch(batch).await?.is_applied() {
-        return Ok(false);
-    }
-    super::secrets_holder::alert_withdrawn(&withdrawn);
-    crate::integrity::reseal_if_active().await?; // P0.2a
-    Ok(true)
+    Ok(())
+}
+
+/// Revoke `did`'s entry: remove it only while it still holds exactly
+/// `expected` (and `bound` is unchanged), and write or widen the subject's
+/// revocation record in the same batch (VTI-ACL-083). `Ok(false)` when the
+/// entry, the bound row, the record or any dependant changed meanwhile;
+/// nothing is written, and the caller re-reads and retries. Nothing is removed
+/// without the record.
+///
+/// A revocation is a departure (VTI-ACL-074): every dependant of the entry —
+/// the entries and `sign-attestation` grants it wrote — is **suspended** in the
+/// same batch, with the cause `revoked` (VTI-ACL-075 item 2). A caller that
+/// must let the revoker state a disposition, or name an adopting entry, uses
+/// [`super::depart_acl_entry_if_unchanged`] instead (VTI-ACL-076).
+pub async fn revoke_acl_entry_if_unchanged(
+    acl: &KeyspaceHandle,
+    did: &str,
+    expected: Vec<u8>,
+    bound: BoundRow<'_>,
+    revoked_by: &str,
+) -> Result<bool, AppError> {
+    let departure = super::Departure::revocation(did, expected, revoked_by);
+    let departure = super::Departure { bound, ..departure };
+    Ok(
+        super::depart_acl_entry_if_unchanged(acl, departure, |_, _| false)
+            .await?
+            .is_some(),
+    )
 }
 
 /// Remove `did`'s revocation record, only while it is still exactly

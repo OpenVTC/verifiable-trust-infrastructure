@@ -2,6 +2,89 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-voting-v0.48.0...vti-voting-v0.49.0) — 2026-12-26
+
+
+### Added
+
+- **voting**: Shared privacy rules for elections registered under register/0.5 ([#3519](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3519))
+
+* build(specs): pin the crowd-floor voting task versions, not yet served
+
+  voting/election/register/0.5, show/0.5, close/0.2, ticket-count/0.1;
+  ballot/cast/0.2; board/{read/0.3,head/0.2,consistency/0.2}; result/show/0.2;
+  trustees/{decrypt,status}/0.2 (VTI-VOT-054, VTI-VOT-061, VTI-VOT-065 – 067).
+  Every older version stays pinned at the bytes it had: the registry changed
+  those only to mark them superseded, which would deprecate types every voting
+  service still serves.
+
+  The ballot box's routing test names the versions pinned and not served, each
+  to be removed as it is routed.
+
+
+
+### Fixed
+
+- **voting**: Receipt evidence, a trustee's early close, and resending a held cast ([#3514](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3514))
+
+`vta/pcs/voter/receipt/0.1` (VTI-VOT-053):
+
+  - An inclusion path of the wrong length for the leaf and tree is refused
+    `evidenceInvalid`, the receipt still kept. It was answered `notIncluded`,
+    which accuses the ballot box of omitting a cast on a proof that says nothing
+    either way. `vti_voting::board::inclusion_path_len` gives the length. A head
+    whose tree size cannot be read is refused the same way.
+  - The checkpoint and inclusion behind a `notIncluded` are kept with the
+    receipt, wrapped like it and swept with it: at most 8 a cast, the oldest
+    going first, and 64 KiB each.
+  - `notFound` until a ticket was accepted, not only until one was asked for.
+
+  `vta/pcs/trustee/decrypt/0.2` item 4: an authorization whose `closedAt` is
+  before the manifest's voting opens is refused `authorizationInvalid`. The
+  trustee's record now keeps the opening time; one enrolled earlier gets it when
+  `trustee/keys` forms the key share, and one that already holds its share
+  decrypts as before.
+
+  `vta/pcs/voter/read/0.6` signs `vtc/elections/list/0.5`, as its specification
+  says. It signed 0.3, which its own response type refused, so every list read
+  at 0.6 was answered `internalError`.
+
+  `pnm elections vote`: when the ballot box's answer is lost (no answer, a 5xx,
+  or a receipt that cannot be read) the same cast document is sent again, up to
+  three more times (VTI-VOT-042), open and encrypted casts alike. A refusal is
+  never retried. The cast is never written to disk; if every attempt is lost the
+  member is told the vote may or may not have arrived, and what voting again does
+  under the election's revote rule. It used to say that running the command again
+  resends the same cast, which it does not.
+
+- **voting**: A revote and its replacement are one journal write, unknown board entries are refused, an election past its close is not registered ([#3512](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3512))
+
+A replacing cast and its `replaced` entry (VTI-VOT-041) were two journal
+  writes. A crash or a failed write between them left a board the audit refuses
+  (`ReplacementInvalid`), so the election could never be certified. At both the
+  open and the encrypted levels they are now one write, and nothing changes in
+  memory until it has succeeded. A board that ends with the cast alone (the
+  write torn by a crash, or an earlier release's journal) gets its `replaced`
+  entry on restore, before anything else can follow. A board that already went
+  on past such a cast cannot be mended by appending: it is served unchanged,
+  and the service names the election and the entry in an error log line.
+
+  The trustees' steps had the same fault: a step whose write failed stayed in
+  memory and its retry was answered as a repeat without ever reaching the board,
+  and a crash between the last confirmation and the election key lost the key's
+  entry. Both now follow the same rule.
+
+  The file journal no longer appends after a failed write it could not cut off.
+
+  Replaying a board refuses an entry of a kind this build does not know, by name,
+  instead of passing over it.
+
+  `voting/election/register` refuses a new election whose `votingClosesAt` has
+  passed with `invalidManifest` (consumer item 5). A repeat of an election
+  registered in time, and a restart, are answered as before.
+
+
+
 ## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-voting-v0.44.0...vti-voting-v0.48.0) — 2026-12-18
 
 

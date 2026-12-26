@@ -87,6 +87,7 @@ use vti_passkey::webauthn::ceremony::{self, AuthenticationCeremony, Ceremony, Ta
 use vti_passkey::webauthn::{Passkey, PasskeyAuthentication, PublicKeyCredential};
 use vti_specs::auth::step_up::approve_request::v0_5 as approve_request;
 use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
+use vti_specs::auth::step_up::approve_response::v0_8 as approve_response_v0_8;
 use vti_specs::auth::step_up::approver::attest::v0_2 as attest;
 use vti_specs::auth::step_up::requests::show::v0_1 as requests_show;
 
@@ -712,7 +713,7 @@ async fn mint_handoff(
 /// Read a hand-off and spend it, for the step-up's subject only: the first
 /// read of a live handle by `reader`, when `reader` is the subject, gets the
 /// step-up and its operation, and every later one `None`
-/// (`auth/step-up/requests/show/0.1`, consumer items 1 and 2; VTI-LNK-126). `None` too for a
+/// (`auth/step-up/requests/show/0.2`, consumer items 1 – 3). `None` too for a
 /// handle never minted, past its expiry, or whose step-up was already
 /// answered — one answer for all, so a handle tells nothing about which.
 ///
@@ -986,12 +987,44 @@ fn approve_request_payload(
 /// (`auth/step-up/requests/show/0.1`, `$defs.Handoff`): the handle by which the
 /// subject's wallet fetches this step-up when the party refused cannot answer
 /// it itself (VTI-LNK-126).
+///
+/// And `expects`: the approve-response versions this community records a
+/// step-up from, as `trust-task-next-step` entries, each with the inline
+/// request as its `hint` — 0.7 (signed for `assertionMethod`, an approver at
+/// key level 1) and 0.8 beside it (signed for `authentication`). The entries
+/// are alternatives (approve-response 0.8 consumer item 6a; requests/show 0.2
+/// consumer item 6; VTI-KEY-089): without 0.8 named, an approver whose key
+/// signs only for `authentication` is shut out of the hold.
 pub fn refusal_details(request: &ApproveRequest) -> Value {
-    let mut details = json!({ "stepUpRequest": request.request });
+    let mut details = json!({
+        "stepUpRequest": request.request,
+        "expects": response_expects(&request.request),
+    });
     if let Some(handoff) = &request.handoff {
         details["stepUpHandoff"] = handoff_details(handoff);
     }
     details
+}
+
+/// The `expects` entries of [`refusal_details`]: approve-response 0.7, then
+/// 0.8, each with the same `hint`.
+fn response_expects(request: &approve_request::Payload) -> Value {
+    let reason = format!(
+        "a step-up by {} bound to this operation is required",
+        request.subject.as_str()
+    );
+    json!([
+        {
+            "typeUri": <approve_response::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+            "reason": reason,
+            "hint": request,
+        },
+        {
+            "typeUri": <approve_response_v0_8::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+            "reason": reason,
+            "hint": request,
+        },
+    ])
 }
 
 /// The `details.stepUpHandoff` object.

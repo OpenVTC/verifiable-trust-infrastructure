@@ -895,14 +895,27 @@ When adding a flow, add it here and a line to the root index.
   `did:key` exceeds it), 4,096 at 0.5 (which every `did:key` that signs fits),
   8,192 at 0.6 (a post-quantum `did:peer`, trust-tasks-tf #1648;
   `operations::keys::SIGNER_DID_MAX_CHARS{,_0_5,_THROUGH_0_4}`). Gated on `sign-document`
-  **only**; never sign a document that names no signer or already has a proof,
-  nor one that carries the member's authority — `auth/oob/{identify,grant}` or
-  `auth/signing-key/authorize`, any version or host
-  (`oob_sign_in::gated_document_slug`, also applied by
-  `keys/derive-and-sign-document`). Those are signed only through
-  `vault/sign-trust-task`, where `oob_sign_in::authorize` holds a grant and a
-  key authorization to the device's UV decision and one signature per `id`.
-  Never add another path that signs a persona's Trust Task without that gate.
+  **only**; never sign a document that names no signer, already has a proof or
+  has an `expiresAt` that has passed, nor one whose type
+  `operations::signing_classification` classifies `UserVerified`
+  (`auth/step-up/approve-response`, `task-consent/decision`: item 7a, VTI-KEY-089)
+  or `MemberOnly` — `WalletSignIn` (`auth/oob/{identify,grant}`,
+  `auth/signing-key/authorize`) or `OwnDevice` (`auth/step-up/approver/attest`,
+  `consent/decision`, `confirm/response`, `git-ns/right/ratify`,
+  `hcp/entries/confirm`, `hcp/grants/elect`) — by slug in any version, fragment
+  or host, nor a registry type it does not classify (an unpinned slug).
+  `keys/derive-and-sign-document`, `rooms/keys/act` and `rooms/keys/seal` apply
+  the same refusal. In `vault/sign-trust-task` (`vault_gate`, inside
+  `sign_envelope_with_uv`): a `UserVerified` type that does not decline needs
+  item 7a in **every** version and purpose, the `assertionMethod` ones
+  (approve-response 0.7, decision 0.2) included, so 0.1 and 0.2 refuse it; a
+  `WalletSignIn` type goes to `oob_sign_in::authorize`; an `OwnDevice` type, a
+  gated slug outside the registry's request type and an unclassified registry
+  type are refused. One table, read by every door: a new approval type gets a
+  row there, the registry's census fails on an approval-shaped pinned type
+  without one, and `operations::signing_door_census` fails on a function that
+  signs with a held key without being listed as a door that reads it (or as
+  not one, with why).
 - **ML-DSA-87 and `keys/_shared/0.3`**: only the `keys/*` versions over
   `keys/_shared/0.3` (`list/0.4`, `create/0.3`, `import/0.4`, `show/0.3`,
   `set-exportability/0.3`, `export-secret/0.3`, `sign/0.3`, `sign-jws/0.3`,
@@ -1048,8 +1061,40 @@ When adding a flow, add it here and a line to the root index.
   leave an operator no way back. The
   operational ML-DSA-65 key (`PLAN_OPERATIONAL_ML_DSA`, on) is minted under
   `authentication` for **TSP signing only** (VTI-KEY-223), so `hybrid`
-  publishes the whole suite and declares `cryptoPosture`. VTA replies stay a
-  single Ed25519 proof; a request's ML-DSA proof is required only as above
+  publishes the whole suite and declares `cryptoPosture`. Once the VTA's
+  **own** DID lists an ML-DSA authentication key, every reply it signs is a
+  proof set — the operational key's proof and that key's
+  (`trust_tasks::own_reply_keys`, `sign_as_authentication_with`;
+  `vta/contexts/secrets/2.0` Conformance item 10) — because a client of that
+  DID refuses a reply without the ML-DSA proof; if that key cannot sign
+  (not resident, retired) a success is withheld as `cannot_sign`, never sent
+  with the classical proof alone. Which key that is is read with the own key
+  ids (`OwnKeyIds::reply_pq`, `self_keys::reply_pq_key`) at boot, at a switch
+  and by an in-place posture change as soon as it publishes, before its keys
+  load (so successes are withheld until they do) — never per reply; a
+  periodic or no-op refresh sets it only by compare-and-set against the ids
+  it read first (`LiveOwnKeys::set_reply_pq_if_current`); the raise reads and
+  sets it under `OWN_SECRETS_LOCK`. A switch records the own document's
+  version when it loads its keys and, under that lock just before storing
+  them (`own_identity::switch_own_keys_at`), reads it again: moved, the load
+  is discarded and done again (up to `MAX_SWITCH_LOADS`, then the failure
+  path, which withdraws every id the document does not list and ends the
+  session); unchanged, the ids are stored with `reply_pq` from that read. A
+  post-quantum key the document lists that cannot be loaded fails the switch
+  (`server::load_own_pq_tsp_secrets_strict`), never left out as if unlisted;
+  `switch_after_replace` ends an owed session on any failure. Both are
+  intended fail-closed behaviour: a load error, also in a raise's activation
+  window, fails the switch closed and it stays owed and is retried; and the
+  strict load is all or nothing, so a listed key that cannot be loaded
+  withholds successes rather than letting the switch retire anything. The
+  reconciler's completion of an own posture change (only that) runs the same
+  post-raise steps, and the periodic own-key pass holds a named ML-DSA key a
+  holder lacks (`own_key_switch::hold_reply_pq_key`) — and an unreadable
+  key-role document reads as `Unreadable` (successes withheld), never as
+  classical. Only ML-DSA-65 is minted for and loaded into the own identity; a
+  document listing only an ML-DSA-44 or -87 authentication key is
+  `NotSignable`. A classical own DID still signs one proof.
+  A request's ML-DSA proof is required only as above
   (`pq`), never elsewhere, and the published-algorithm rule (VTI-KEY-222,
   attestation only) is never applied to authentication proofs
   (`dids_posture_tests` holds this). Never change an existing attestation key's

@@ -30,7 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{AclEntry, Capability, acl_key};
+use super::{AclEntry, acl_key};
 use crate::error::AppError;
 use crate::store::{Batch, KeyspaceHandle};
 
@@ -212,7 +212,7 @@ pub async fn clear_capability_removal(acl: &KeyspaceHandle, key: Vec<u8>) -> Res
 }
 
 fn holds(entry: Option<&AclEntry>) -> bool {
-    entry.is_some_and(|e| e.capabilities.contains(&Capability::ContextSecretsRelease))
+    entry.is_some_and(super::holds_release_capability)
 }
 
 /// What [`withdraw_in_batch`] added to a batch.
@@ -332,7 +332,7 @@ pub(super) fn alert_withdrawn(w: &Withdrawal) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acl::Role;
+    use crate::acl::{Capability, Role};
     use crate::store::{BatchOutcome, Store};
 
     async fn acl() -> (Store, KeyspaceHandle, tempfile::TempDir) {

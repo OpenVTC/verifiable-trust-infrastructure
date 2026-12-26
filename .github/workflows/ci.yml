@@ -67,6 +67,7 @@ jobs:
   #           authorization-context types, scripts and workflows, `affects`: seconds to a minute
   #           each, little or no compile. Every tier-1 job `needs` all of them.
   #   tier 1  Clippy, Test (workspace), Test (VTC), Test (VTC, vetting-pcs),
+  #           Clippy (VTC, vetting-pcs),
   #           Test (VTC admin UI), Test (OIDC provider page), Mobile build (ios-device / ios-simulator / android).
   #   tier 2  the Feature combos groups, Feature combos (all-features), Enclave
   #           build, Enclave proxy, MSRV. Each `needs` Clippy only, and runs
@@ -332,6 +333,33 @@ jobs:
           fi
           df -h /
 
+  clippy-vtc-vetting:
+    # The lint half of Test (VTC, vetting-pcs), as a job of its own: clippy's
+    # `check` build shares almost nothing with the test build, so it was ~9 minutes in
+    # front of tests that did not need it. On 2026-12-25 that put a push to main
+    # at 40 of the test job's 45 minutes, and an earlier one over the limit.
+    name: Clippy (VTC, vetting-pcs)
+    needs: [fmt, lockfile-self-pins, lockfile-resolves, deny, authz-context-types, tooling-lint, affects]
+    if: needs.affects.outputs.vtc_tests != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: bash scripts/install-build-deps.sh
+
+      - name: Install the Rust toolchain
+        run: bash scripts/install-rust-toolchain.sh
+
+      - uses: ./.github/actions/rust-cache
+        with:
+          cache-directories: ~/.npm
+
+      - run: cargo clippy -p vtc-service --features vetting-pcs,voting --all-targets -- -D warnings
+
   test-vtc-vetting:
     # Hidden-vetter admission (development branch `zkp-pcs`). The feature is
     # off by default, which means Test (VTC) compiles none of it — about
@@ -400,7 +428,6 @@ jobs:
           FULL: ${{ github.event_name != 'pull_request' }}
           FEATURE_TESTS: "test(/election|board|vetting|pcs|voting|join|trust_task_manifest|conformance|vm_resolver|discovery|census|error_code|retention|notification|community_event|anonymity/)"
         run: |
-          cargo clippy -p vtc-service --features vetting-pcs,voting --all-targets -- -D warnings
           if [ "$FULL" = true ]; then
             cargo nextest run --profile ci -p vtc-service --features vetting-pcs,voting --no-fail-fast
             cargo test -p vtc-service --features vetting-pcs,voting --doc --no-fail-fast

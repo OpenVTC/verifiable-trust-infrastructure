@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::time::SystemTime;
 use vti_specs::voting::{
     election::register::v0_4::Manifest,
+    election::ticket_count::v0_1 as ticket_count,
     trustees::{
         authorize::v0_1 as authorize, confirm::v0_1 as confirm, deal::v0_1 as deal_task,
         decrypt::v0_1 as decrypt, enrol::v0_1 as enrol,
@@ -18,8 +19,9 @@ use vti_voting::{
     audit::{AuditFailure, Evidence, HeadRef, audit},
     election::{Election, ElectionId},
     registrar::Registrar,
+    rule_set::project,
     rules::{digest_multibase, manifest_digest},
-    service::{BallotBox, Caller, MemoryJournal, NoJournal},
+    service::{BallotBox, Caller, ElectionVersion, Failure, NoJournal, TaskVersion},
     steps::ProvenRequests,
     trustees::{
         Dealing, Share, Threshold, TransportSecret, TrusteeKey, deal, open_share, partial_decrypt,
@@ -28,6 +30,10 @@ use vti_voting::{
     voter::{EncryptedForm, Voter, encrypted_form},
     wire,
 };
+
+mod flaky;
+
+use flaky::Flaky;
 
 const COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
 const BOX: &str = "did:webvh:QmVote:vote.example.net";
@@ -109,7 +115,7 @@ struct Trustee {
 struct Run {
     reg: Registrar,
     bb: BallotBox,
-    journal: Arc<MemoryJournal>,
+    journal: Arc<Flaky>,
     manifest: Value,
     digest: [u8; 32],
     trustees: Vec<Trustee>,
@@ -126,23 +132,106 @@ impl Run {
     }
 
     fn on_board(secrecy: &str, visibility: &str) -> Self {
-        let mut rng = StdRng::seed_from_u64(7);
-        let reg = Registrar::generate(COMMUNITY, &mut rng).unwrap();
         let manifest = manifest(secrecy, visibility);
         let digest = manifest_digest(&manifest).unwrap();
-        let journal = Arc::new(MemoryJournal::default());
-        let mut bb = BallotBox::with_journal(BOX, journal.clone());
-        bb.register(
+        Self::registered(ElectionVersion::V0_4, manifest, digest)
+    }
+
+    /// A sealed election registered under `voting/election/register/0.5` by a manifest with its
+    /// texts, one question asking for text.
+    fn with_texts_under_0_5() -> Self {
+        let mut manifest = manifest("sealed", "public");
+        manifest["title"] = json!("Board 2027 \u{2014} Zo\u{eb}'s");
+        manifest["allowEarlyClose"] = json!(true);
+        let questions = manifest["questions"].as_array_mut().unwrap();
+        questions[0]["text"] = json!("Who chairs?");
+        questions[0]["options"][0]["label"] = json!("Ana");
+        questions.push(json!({ "key": "why", "type": "text", "text": "Why?",
+            "maxLength": 200, "optional": true }));
+        let digest = manifest_digest(&project(&manifest).unwrap()).unwrap();
+        assert_ne!(digest, manifest_digest(&manifest).unwrap());
+        Self::registered(ElectionVersion::V0_5, manifest, digest)
+    }
+
+    /// An encrypted election without texts, under `voting/election/register/0.5`.
+    fn under_0_5(secrecy: &str) -> Self {
+        let manifest = manifest(secrecy, "public");
+        let digest = manifest_digest(&project(&manifest).unwrap()).unwrap();
+        Self::registered(ElectionVersion::V0_5, manifest, digest)
+    }
+
+    fn count(&mut self, tickets: u64) -> Result<Value, Failure> {
+        let p = request::<ticket_count::Payload>(
             COMMUNITY,
-            &json!({
-                "community": COMMUNITY,
-                "manifest": manifest,
-                "manifestDigest": digest_multibase(&digest),
-                "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text(&Election::new(COMMUNITY, ElectionId::new("board-2027").unwrap(), digest).unwrap()).unwrap() },
-            }),
-            t("2026-10-30T00:00:00Z"),
-        )
-        .unwrap();
+            self.with(json!({
+                "manifestDigest": digest_multibase(&self.digest),
+                "ticketsIssued": tickets,
+            })),
+        );
+        self.bb.ticket_count(COMMUNITY, &p, t(AFTER))
+    }
+
+    /// An authorization naming no target, which the crowd is asked about before.
+    fn authorize_none(&mut self) -> Result<Value, Failure> {
+        let sel = self.sel();
+        let head = self
+            .bb
+            .board_head(Caller::Anonymous, &sel, t(AFTER))
+            .unwrap()["head"]
+            .clone();
+        let p = request::<authorize::Payload>(
+            COMMUNITY,
+            self.with(json!({
+                "manifestDigest": digest_multibase(&self.digest),
+                "head": head,
+                "closedAt": "2026-11-07T18:00:00Z",
+                "targetCount": 0,
+                "targetsDigest": vti_voting::audit::targets_digest(&[]).unwrap(),
+            })),
+        );
+        self.bb.trustees_authorize(COMMUNITY, &p, t(AFTER))
+    }
+
+    /// Trustee 1's partial for a target it made up, before there is anything to decrypt.
+    fn decrypt_unasked(&mut self) -> Failure {
+        let status = self.status(AFTER);
+        assert_eq!(status["targets"], json!([]));
+        assert_ne!(status["phase"], "decrypting");
+        let key = &status["electionKey"]["key"];
+        let partial = json!({
+            "target": { "leafIndex": 11, "ciphertext": { "a": key, "b": key } },
+            "d": key,
+            "proof": status["transportKeys"][0]["pok"],
+        });
+        let p = request::<decrypt::Payload>(
+            TRUSTEES[0],
+            self.with(json!({ "trustee": 1, "partials": [partial] })),
+        );
+        self.bb
+            .trustees_decrypt(TRUSTEES[0], &p, t(AFTER))
+            .unwrap_err()
+    }
+
+    fn restart(&mut self) {
+        self.bb = BallotBox::restore(BOX, self.journal.clone(), self.journal.contents()).unwrap();
+    }
+
+    fn registered(version: ElectionVersion, manifest: Value, digest: [u8; 32]) -> Self {
+        let mut rng = StdRng::seed_from_u64(7);
+        let reg = Registrar::generate(COMMUNITY, &mut rng).unwrap();
+        let journal = Arc::new(Flaky::default());
+        let mut bb = BallotBox::with_journal(BOX, journal.clone());
+        let mut registration = json!({
+            "community": COMMUNITY,
+            "manifest": manifest,
+            "manifestDigest": digest_multibase(&digest),
+            "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text(&Election::new(COMMUNITY, ElectionId::new("board-2027").unwrap(), digest).unwrap()).unwrap() },
+        });
+        if version == ElectionVersion::V0_5 {
+            registration["crowdFloor"] = json!(10);
+        }
+        bb.register_at(version, COMMUNITY, &registration, t("2026-10-30T00:00:00Z"))
+            .unwrap();
         let trustees = (1..=3)
             .map(|j| Trustee {
                 transport: TransportSecret::generate(j, &mut rng),
@@ -191,6 +280,12 @@ impl Run {
 
     /// The whole key ceremony, each step as its trustee would send it.
     fn ceremony(&mut self) {
+        self.ceremony_interrupted(false);
+    }
+
+    /// The ceremony, with the write of the last confirmation and the key it forms failing once
+    /// if `interrupted`.
+    fn ceremony_interrupted(&mut self, interrupted: bool) {
         let ctx = self.election().trustee_context();
         for j in 0..3 {
             let tk = self.trustees[j].transport.publish(&ctx, &mut self.rng);
@@ -273,6 +368,13 @@ impl Run {
                 did,
                 self.with(json!({ "trustee": j + 1, "complaints": complaints })),
             );
+            if interrupted && j == 2 {
+                self.journal.refuse(Some("electionKey"));
+                let f = self.bb.trustees_confirm(did, &p, t(BEFORE)).unwrap_err();
+                assert_eq!(f.local, "internalError");
+                assert_eq!(self.status(BEFORE)["phase"], "confirming");
+                self.journal.refuse(None);
+            }
             self.bb.trustees_confirm(did, &p, t(BEFORE)).unwrap();
         }
         let status = self.status(BEFORE);
@@ -377,6 +479,10 @@ impl Run {
     }
 
     fn decrypt(&mut self, j: usize) -> Value {
+        self.try_decrypt(j).unwrap()
+    }
+
+    fn try_decrypt(&mut self, j: usize) -> Result<Value, vti_voting::service::Failure> {
         let ctx = self.election().trustee_context();
         if self.status(AFTER).get("authorization").is_none() {
             self.authorize();
@@ -398,7 +504,7 @@ impl Run {
             TRUSTEES[j],
             self.with(json!({ "trustee": j + 1, "partials": partials })),
         );
-        self.bb.trustees_decrypt(TRUSTEES[j], &p, t(AFTER)).unwrap()
+        self.bb.trustees_decrypt(TRUSTEES[j], &p, t(AFTER))
     }
 }
 
@@ -411,12 +517,17 @@ impl Run {
 
     /// The board's entries, as anyone it admits reads them.
     fn entries(&mut self) -> Vec<Value> {
+        self.entries_at(AFTER)
+    }
+
+    fn entries_at(&mut self, now: &str) -> Vec<Value> {
         let board = self
             .bb
-            .board_read(
+            .board_read_at(
+                TaskVersion::V0_5,
                 Caller::Did(COMMUNITY),
                 &self.with(json!({ "from": 0, "limit": 1000 })),
-                t(AFTER),
+                t(now),
             )
             .unwrap();
         board["entries"]
@@ -899,4 +1010,244 @@ fn vot_063_a_restart_finishes_a_decryption_cut_short() {
     let again = restored.result(Caller::Anonymous, &sel, t(AFTER)).unwrap();
     assert_eq!(again["result"]["questions"], result["result"]["questions"]);
     assert_eq!(again["result"]["ballotsCounted"], 1);
+}
+
+/// Restart from the journal with its board's last `lost` entries cut off, as a crash would.
+fn restart_without(run: &mut Run, lost: usize) {
+    let mut contents = run.journal.contents();
+    let r = &mut contents[0];
+    r.entries.truncate(r.entries.len() - lost);
+    run.bb = BallotBox::restore(BOX, Arc::new(NoJournal), contents).unwrap();
+}
+
+/// VTI-VOT-041 at the encrypted levels: a crash or a failed write between a replacing cast and
+/// its `replaced` entry leaves a board that still certifies.
+#[test]
+fn vot_041_an_encrypted_revote_and_its_replacement_are_one_write() {
+    for level in ["sealed", "talliedEncrypted"] {
+        let mut run = Run::new(level);
+        run.ceremony();
+        // The same seed is the same voter, under the same ticket and tag.
+        let p = run.cast(500, run.ballot(Some("ana"), &["kiln"]));
+        run.bb.cast_encrypted(&p, t(DURING)).unwrap();
+        let before = run.journal.contents()[0].entries.len();
+        let second = run.cast(500, run.ballot(Some("ben"), &[]));
+
+        run.journal.refuse(Some("replaced"));
+        let f = run.bb.cast_encrypted(&second, t(DURING)).unwrap_err();
+        assert_eq!(f.local, "internalError");
+        assert_eq!(run.journal.contents()[0].entries.len(), before);
+        run.journal.refuse(None);
+        let receipt = run.bb.cast_encrypted(&second, t(DURING)).unwrap();
+        assert_eq!(receipt["outcome"], "replaced");
+
+        restart_without(&mut run, 1);
+        assert!(run.bb.uncertifiable().is_empty());
+        let again = run.bb.cast_encrypted(&second, t(DURING)).unwrap();
+        assert_eq!(again["receiptToken"], receipt["receiptToken"]);
+        run.decrypt(0);
+        run.decrypt(1);
+        assert_eq!(run.certify(|_| {}), Ok(1), "{level}");
+    }
+}
+
+/// The step that forms the election key and the key's own entry are one write: a failed one
+/// leaves the ceremony where it was, so the trustee's retry is appended rather than answered as
+/// a repeat, and a crash between the two is mended on restore.
+#[test]
+fn vot_062_the_step_that_forms_the_key_and_the_key_are_one_write() {
+    let mut run = Run::new("sealed");
+    run.ceremony_interrupted(true);
+    let key = |run: &mut Run| run.entries_at(BEFORE).pop().unwrap()["kind"] == "electionKey";
+    assert!(key(&mut run));
+
+    restart_without(&mut run, 1);
+    assert!(key(&mut run), "the restart enters the key");
+    let p = run.cast(510, run.ballot(Some("ana"), &["kiln"]));
+    run.bb.cast_encrypted(&p, t(DURING)).unwrap();
+    run.decrypt(0);
+    run.decrypt(1);
+    assert_eq!(run.certify(|_| {}), Ok(1));
+}
+
+/// A trustee's partials whose write fails are not held: the trustee's retry is appended.
+#[test]
+fn vot_063_partials_whose_write_fails_are_not_held() {
+    let mut run = Run::new("sealed");
+    run.ceremony();
+    let p = run.cast(520, run.ballot(Some("ana"), &["kiln"]));
+    run.bb.cast_encrypted(&p, t(DURING)).unwrap();
+    run.authorize();
+    run.journal.refuse(Some("partials"));
+    assert_eq!(run.try_decrypt(0).unwrap_err().local, "internalError");
+    assert!(
+        run.status(AFTER)["decrypted"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    run.journal.refuse(None);
+    run.decrypt(0);
+    run.decrypt(1);
+    assert_eq!(run.certify(|_| {}), Ok(1));
+}
+
+/// Under `voting/election/register/0.5` the ceremony runs on the projection's digest
+/// (CONVENTIONS §9.2, §10.1) and is answered as it stands, while the board is published by the hour
+/// (§10.4). With fewer ballots than the text threshold nothing of it is ever decrypted.
+#[test]
+fn vot_065_a_0_5_election_with_texts_forms_its_key_and_is_withheld_below_the_threshold() {
+    let mut r = Run::with_texts_under_0_5();
+    // A trustee that took the whole manifest's digest proves its key for another election.
+    let whole = manifest_digest(&r.manifest).unwrap();
+    let id = ElectionId::new("board-2027").unwrap();
+    let ctx = Election::new(COMMUNITY, id, whole)
+        .unwrap()
+        .trustee_context();
+    let tk = TransportSecret::generate(1, &mut StdRng::seed_from_u64(1))
+        .publish(&ctx, &mut StdRng::seed_from_u64(1));
+    let p = request::<enrol::Payload>(
+        TRUSTEES[0],
+        r.with(json!({ "transportKey": wire::transport_key_value(&tk) })),
+    );
+    let f = r.bb.trustees_enrol(TRUSTEES[0], &p, t(BEFORE)).unwrap_err();
+    assert_eq!(f.local, "transportKeyInvalid");
+
+    r.ceremony();
+    let size = |r: &mut Run, now: &str| {
+        let sel = r.sel();
+        r.bb.board_head(Caller::Anonymous, &sel, t(now)).unwrap()["head"]["treeSize"].clone()
+    };
+    assert_eq!(size(&mut r, "2026-11-02T00:59:59Z"), 0);
+    // Nine steps and the key.
+    assert_eq!(size(&mut r, "2026-11-02T01:00:00Z"), 10);
+
+    // The key formed is the one a restored box holds.
+    r.bb = BallotBox::restore(BOX, r.journal.clone(), r.journal.contents()).unwrap();
+    assert_eq!(r.status(BEFORE)["phase"], "keyed");
+
+    let mut ballot = r.ballot(Some("ana"), &["kiln"]);
+    let answers = ballot["answers"].as_array_mut().unwrap();
+    answers.push(json!({ "question": "why", "text": "Longer hours" }));
+    let first = r.cast(100, ballot.clone());
+    let a = r.bb.cast_encrypted(&first, t(DURING)).unwrap();
+    let second = r.cast(101, ballot);
+    r.bb.cast_encrypted(&second, t(DURING)).unwrap();
+    // A resend says no more of the board than the receipt did (CONVENTIONS §10.4).
+    let b = r.bb.cast_encrypted(&first, t(DURING)).unwrap();
+    assert_eq!(b["head"], a["head"]);
+    r.restart();
+    let b = r.bb.cast_encrypted(&first, t(DURING)).unwrap();
+    assert_eq!(b["head"], a["head"]);
+
+    let sel = r.sel();
+    r.bb.close(COMMUNITY, &sel, t("2026-11-04T01:00:00Z"))
+        .unwrap();
+    assert_eq!(r.authorize_none().unwrap_err().local, "belowCrowdFloor");
+    assert_eq!(r.count(500).unwrap()["election"]["state"], "closed");
+    for _ in 0..2 {
+        assert_eq!(r.authorize_none().unwrap_err().local, "belowTextThreshold");
+        let f = r.decrypt_unasked();
+        assert_eq!(f.local, "notDecrypting");
+        assert!(f.reason.contains("text release threshold"), "{}", f.reason);
+        let f = r.bb.result(Caller::Anonymous, &sel, t(AFTER)).unwrap_err();
+        assert_eq!(f.local, "notTallied");
+        assert_eq!(r.bb.load(COMMUNITY).unfinished, 0);
+        r.restart();
+    }
+}
+
+/// The last entries of the board on disk.
+fn last_kinds(r: &Run, n: usize) -> Vec<String> {
+    let entries = &r.journal.contents()[0].entries;
+    entries[entries.len() - n..]
+        .iter()
+        .map(|e| {
+            serde_json::from_slice::<Value>(e).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+/// VTI-VOT-066: no decryption is authorized, nor a partial taken, before the community's ticket
+/// count is on the board and reaches the floor. The election then runs as any encrypted one.
+#[test]
+fn vot_066_a_0_5_election_is_decrypted_only_once_its_ticket_count_allows_it() {
+    for secrecy in ["sealed", "talliedEncrypted"] {
+        for tickets in [9, 10] {
+            let mut r = Run::under_0_5(secrecy);
+            r.ceremony();
+            for seed in 0..2 {
+                let p = r.cast(100 + seed, r.ballot(Some("ana"), &["kiln"]));
+                r.bb.cast_encrypted(&p, t(DURING)).unwrap();
+            }
+            for _ in 0..2 {
+                assert_eq!(r.authorize_none().unwrap_err().local, "belowCrowdFloor");
+                let f = r.decrypt_unasked();
+                assert_eq!(f.local, "notDecrypting");
+                assert!(f.reason.contains("has not stated"), "{}", f.reason);
+                r.restart();
+            }
+            assert_eq!(last_kinds(&r, 1), ["closed"]);
+            r.count(tickets).unwrap();
+            r.restart();
+            // A trustee's VTA is shown the count it has to check itself.
+            let sel = r.sel();
+            let who = Caller::Did(TRUSTEES[0]);
+            let status =
+                r.bb.trustees_status_at(TaskVersion::V0_5, who, &sel, t(AFTER))
+                    .unwrap();
+            assert_eq!(
+                status["ticketCount"]["payload"]["ticketsIssued"],
+                json!(tickets)
+            );
+            assert!(r.status(AFTER).get("ticketCount").is_none());
+            if tickets == 9 {
+                assert_eq!(r.authorize_none().unwrap_err().local, "belowCrowdFloor");
+                assert_eq!(r.decrypt_unasked().local, "notDecrypting");
+                assert_eq!(last_kinds(&r, 1), ["ticketCount"]);
+                continue;
+            }
+            r.authorize();
+            r.decrypt(0);
+            r.restart();
+            // The result fails to be written: what was unsealed is not entered twice.
+            r.journal.refuse(Some("result"));
+            assert_eq!(r.try_decrypt(1).unwrap_err().local, "internalError");
+            r.journal.refuse(None);
+            let result = r.bb.result(Caller::Anonymous, &sel, t(AFTER)).unwrap();
+            assert_eq!(result["result"]["ballotsCounted"], 2);
+            assert_eq!(result["result"]["questions"][0]["choice"]["ana"], 2);
+            let want: &[&str] = if secrecy == "sealed" {
+                &["partials", "partials", "unsealed", "unsealed", "result"]
+            } else {
+                &["partials", "partials", "result"]
+            };
+            assert_eq!(last_kinds(&r, want.len()), want);
+            r.restart();
+            assert_eq!(
+                r.bb.result(Caller::Anonymous, &sel, t(AFTER)).unwrap(),
+                result
+            );
+        }
+    }
+}
+
+/// With no casts there is nothing to decrypt, and the result still waits for the count. It is the
+/// board's last entry: an authorization that comes after it adds nothing.
+#[test]
+fn vot_066_an_encrypted_0_5_election_without_casts_is_tallied_once_counted() {
+    let mut r = Run::under_0_5("sealed");
+    r.ceremony();
+    let sel = r.sel();
+    let f = r.bb.result(Caller::Anonymous, &sel, t(AFTER)).unwrap_err();
+    assert_eq!(f.local, "notTallied");
+    assert_eq!(last_kinds(&r, 1), ["closed"]);
+    r.count(10).unwrap();
+    assert_eq!(last_kinds(&r, 2), ["ticketCount", "result"]);
+    let _ = r.authorize_none();
+    assert_eq!(last_kinds(&r, 2), ["ticketCount", "result"]);
+    r.restart();
 }

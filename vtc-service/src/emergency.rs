@@ -42,7 +42,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::acl::{delete_acl_entry, list_acl_entries};
+use crate::acl::list_acl_entries;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -290,7 +290,10 @@ pub async fn run_emergency_bootstrap_with_store(
     let mut admin_entries_cleared = 0;
     for entry in list_acl_entries(&acl_ks).await? {
         if entry.admin.is_administrator() {
-            delete_acl_entry(&acl_ks, &entry.did).await?;
+            // A departure: what it wrote outside the administrators cleared
+            // here (appointments, members' grants) is suspended (VTI-ACL-075).
+            crate::acl::departure::remove_offline(&acl_ks, &entry.did, "vtc:emergency-bootstrap")
+                .await?;
             admin_entries_cleared += 1;
         }
     }

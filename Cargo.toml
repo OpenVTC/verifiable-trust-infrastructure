@@ -207,8 +207,10 @@ uniffi = "0.33"
 # 0.55 is the chrono-free trust-tasks generation (trust-tasks-rs 0.46), with
 # `affinidi-messaging-sdk` 0.55, tdk-common 0.10, data-integrity 0.11,
 # did-resolver-cache-sdk 0.11 and affinidi-tsp 0.7.
-# 0.61 goes with `affinidi-messaging-sdk` 0.59 (hybrid post-quantum TSP,
-# affinidi-tdk-rs #1266).
+# 0.61 went with `affinidi-messaging-sdk` 0.59 (hybrid post-quantum TSP,
+# affinidi-tdk-rs #1266). 0.62 goes with `affinidi-messaging-sdk` 0.60 and
+# `affinidi-messaging-delivery` 0.4 (receipt policy, VTI-TRN-061), the
+# generation mediator 0.72 is built on.
 affinidi-tdk = "0.62"
 # Raw crypto primitives (ed25519↔x25519 conversion, did:key helpers). Pulled
 # directly so sealed-transfer can use `affinidi_crypto::did_key::*` without
@@ -308,6 +310,11 @@ affinidi-secrets-resolver = { version = "0.7.5", features = ["ml-dsa", "ml-kem",
 # `Relayed`), a relayed entry with no receipt settles `NoEvidencePath`, and the
 # receipt packer (`AtmReceiptPacker`) emits receipts on request (#2553,
 # VTI-TRN-060 - 064).
+#
+# 0.4 is breaking: a service built `with_receipts` sends no receipt until a
+# `ReceiptPolicy` is installed (`with_receipt_policy`) saying who has standing
+# (VTI-TRN-061); the VTA and VTC install theirs (`VtaReceiptPolicy`,
+# `VtcReceiptPolicy`).
 affinidi-messaging-delivery = "0.4"
 # Transport-agnostic messaging contract (`MessageTransport`, `Inbound`,
 # `ReceivedMessage`, `MessagingError`) the delivery layer builds on. Referenced

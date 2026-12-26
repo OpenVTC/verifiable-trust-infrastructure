@@ -72,7 +72,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use crate::acl::{Capability, Role, delete_acl_entry, get_acl_entry, without_persona_signing};
+use crate::acl::{Capability, Role, get_acl_entry, without_persona_signing};
 use crate::audit::{self, audit};
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
@@ -1992,7 +1992,28 @@ async fn retire_ephemeral_after_rollover(
         return Ok(());
     };
     carry_additive_capabilities(state, &ephemeral, admin_did, context).await?;
-    delete_acl_entry(&state.acl_ks, client_did).await?;
+    // A removal, and so a departure (VTI-ACL-074): whatever the ephemeral
+    // entry wrote goes to the admin entry it rolled over to where that entry
+    // could write it, and is suspended otherwise (VTI-ACL-075).
+    let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
+    while let Some((_, bytes)) =
+        vti_common::acl::get_acl_entry_with_bytes(&state.acl_ks, client_did).await?
+    {
+        if crate::operations::acl::remove_entry_departing(
+            &state.acl_ks,
+            client_did,
+            bytes,
+            Some(admin_did),
+            "system:provision-rollover",
+        )
+        .await?
+        {
+            break;
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(client_did));
+        }
+    }
     info!(
         from = %client_did,
         to = %admin_did,

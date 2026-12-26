@@ -312,11 +312,15 @@ pub(crate) async fn verify_signed_request(
 ///    reply to this request and a replayed reply to an earlier one is refused;
 /// 3. its `issuer` is `expected_signer`, and its `recipient` is the request's
 ///    `issuer` (this device);
-/// 4. it carries an `eddsa-jcs-2022` Data Integrity proof under
-///    `authentication` (VTI-KEY-106), whose `verificationMethod` belongs to
-///    `expected_signer` and is listed under `authentication` in that DID's
-///    document;
-/// 5. the signature verifies over the reply with its `proof` removed.
+/// 4. it carries a Data Integrity proof, or a non-empty proof set, every
+///    member of which is under `authentication` (VTI-KEY-106), names a
+///    `verificationMethod` of `expected_signer`, and uses `eddsa-jcs-2022` or
+///    `mldsa{44,65,87}-jcs-2024`. A VTA whose DID lists an ML-DSA
+///    `authentication` key signs every reply with both its operational key and
+///    that key, so `proof` is an array; a classical VTA sends one object;
+/// 5. every member verifies, by a key `expected_signer` lists under
+///    `authentication`, over the reply with its `proof` removed. One member
+///    that does not refuses the reply.
 ///
 /// **Error replies are held to the same rule.** The VTA and the VTC sign
 /// refusals too (VTI-KEY-106), and an unattributable `trust-task-error` is no
@@ -392,46 +396,91 @@ pub(crate) async fn verify_reply(
     let proof_value = reply
         .get("proof")
         .ok_or_else(|| refuse("the reply carries no proof".into()))?;
-    let proof: DataIntegrityProof = serde_json::from_value(proof_value.clone()).map_err(|e| {
-        refuse(format!(
-            "the reply's proof is not a Data Integrity proof: {e}"
-        ))
-    })?;
-    if proof.proof_purpose != REPLY_PROOF_PURPOSE {
-        return Err(refuse(format!(
-            "the reply's proof purpose is `{}`, not `{REPLY_PROOF_PURPOSE}`",
-            proof.proof_purpose
-        )));
-    }
-    let vm_did = proof
-        .verification_method
-        .split('#')
-        .next()
-        .unwrap_or_default();
-    if vm_did != expected_signer {
-        return Err(refuse(format!(
-            "the reply is signed by `{vm_did}`, not by `{expected_signer}`"
-        )));
+    let members: Vec<&serde_json::Value> = match proof_value {
+        serde_json::Value::Array(set) if set.is_empty() => {
+            return Err(refuse(
+                "the reply's proof is an empty proof set; an unsigned reply is not the peer's"
+                    .into(),
+            ));
+        }
+        serde_json::Value::Array(set) => set.iter().collect(),
+        one @ serde_json::Value::Object(_) => vec![one],
+        _ => {
+            return Err(refuse(
+                "the reply's proof is neither a proof nor a proof set".into(),
+            ));
+        }
+    };
+    for (i, member) in members.iter().enumerate() {
+        check_reply_proof_member(member, expected_signer)
+            .map_err(|reason| refuse(format!("the reply's proof {i}: {reason}")))?;
     }
 
-    verify_signature(reply, &proof, expected_signer, REPLY_PROOF_PURPOSE)
-        .await
-        .map_err(refuse)
+    verify_raw(reply, expected_signer).await.map_err(refuse)
+}
+
+/// The cryptosuites a reply's proof members may use: `eddsa-jcs-2022` by the
+/// peer's operational key, and `mldsa{44,65,87}-jcs-2024` by its ML-DSA
+/// `authentication` key when it signs with both (a proof set). Any other suite
+/// refuses the reply rather than being set aside, so a member the device cannot
+/// judge never rides beside one it can.
+const REPLY_CRYPTOSUITES: [&str; 4] = [
+    "eddsa-jcs-2022",
+    "mldsa44-jcs-2024",
+    "mldsa65-jcs-2024",
+    "mldsa87-jcs-2024",
+];
+
+/// What every member of a reply's proof must say before any of it is verified:
+/// it is a proof under [`REPLY_PROOF_PURPOSE`], by a key of `expected_signer`,
+/// in one of [`REPLY_CRYPTOSUITES`]. The cryptography, all members or none, is
+/// [`verify_raw`]'s.
+fn check_reply_proof_member(
+    member: &serde_json::Value,
+    expected_signer: &str,
+) -> Result<(), String> {
+    let field = |name: &str| member.get(name).and_then(serde_json::Value::as_str);
+    if !member.is_object() {
+        return Err("is not a proof object".into());
+    }
+    match field("proofPurpose") {
+        Some(REPLY_PROOF_PURPOSE) => {}
+        Some(purpose) => {
+            return Err(format!(
+                "its proof purpose is `{purpose}`, not `{REPLY_PROOF_PURPOSE}`"
+            ));
+        }
+        None => return Err("it declares no proof purpose".into()),
+    }
+    let vm_did = field("verificationMethod")
+        .and_then(|vm| vm.split('#').next())
+        .unwrap_or_default();
+    if vm_did != expected_signer {
+        return Err(format!(
+            "it is signed by `{vm_did}`, not by `{expected_signer}`"
+        ));
+    }
+    match field("cryptosuite") {
+        Some(suite) if REPLY_CRYPTOSUITES.contains(&suite) => Ok(()),
+        Some(suite) => Err(format!(
+            "its cryptosuite `{suite}` is not one a reply may use ({})",
+            REPLY_CRYPTOSUITES.join(", ")
+        )),
+        None => Err("it names no cryptosuite".into()),
+    }
 }
 
 /// The `type` prefix of a framework error document.
 const TRUST_TASK_ERROR_TYPE_PREFIX: &str = "https://trusttasks.org/spec/trust-task-error/";
 
-/// Verify the `eddsa-jcs-2022` Data Integrity proof on `raw` as `signer`'s,
-/// through vta-sdk's shared verifier.
+/// Verify the single `eddsa-jcs-2022` Data Integrity proof on a pushed request
+/// `raw` as `signer`'s, through [`verify_raw`].
 ///
 /// The caller has already checked that the proof declares `relationship` and
 /// names a key of `signer`. The verifier binds the key to the purpose the proof
 /// declares (VTI-KEY-022): the key must be listed under that relationship in
 /// the signer's DID document, so a proof that says `authentication` made with a
-/// key listed only under `assertionMethod` is refused. It also re-resolves a
-/// cached DID document once before failing, so a signer that rotated a key in
-/// place is not refused on stale material (VTI-KEY-134).
+/// key listed only under `assertionMethod` is refused.
 async fn verify_signature(
     raw: &serde_json::Value,
     proof: &DataIntegrityProof,
@@ -449,6 +498,21 @@ async fn verify_signature(
     if proof.cryptosuite != CryptoSuite::EddsaJcs2022 {
         return Err("the proof is not an eddsa-jcs-2022 proof".to_string());
     }
+    verify_raw(raw, signer).await
+}
+
+/// Verify every proof on `raw` as `signer`'s, through vta-sdk's shared
+/// verifier, over `raw` as received.
+///
+/// `verify_trust_task_proof_value` reads a single proof or a proof set and
+/// verifies a set all or nothing: every member must verify, under one purpose,
+/// by one signer (framework SPEC §4.7.4), each by a key the signer lists under
+/// the purpose it declares (VTI-KEY-022), and a signer whose document declares
+/// the `pq` posture must carry a proof under every algorithm it publishes for
+/// that purpose. It re-resolves a cached DID document once before failing, so a
+/// signer that rotated a key in place is not refused on stale material
+/// (VTI-KEY-134).
+async fn verify_raw(raw: &serde_json::Value, signer: &str) -> Result<(), String> {
     // A shape check only: the proof is verified over `raw` as received, never over a
     // re-serialisation of the typed document (VTI-45).
     let _doc: TrustTask<serde_json::Value> = serde_json::from_value(raw.clone())
@@ -684,5 +748,129 @@ mod tests {
             matches!(&err, crate::FfiError::UntrustedIssuer { .. }),
             "{err:?}"
         );
+    }
+
+    /// A reply's `proof` may be a proof set: a VTA whose DID lists an ML-DSA
+    /// `authentication` key signs every reply with its operational Ed25519 key
+    /// and that key (`eddsa-jcs-2022` plus `mldsa65-jcs-2024`), errors too. The
+    /// set is accepted only whole, from the peer, under `authentication`, in
+    /// the suites a reply may use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_signed_with_a_proof_set_is_verified_whole() {
+        use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+        use vta_sdk::keys::KeyType;
+
+        // A hybrid VTA: Ed25519 and ML-DSA-65 both under `authentication`.
+        let vta = vta_sdk::did_peer::mint_pq_client_peer(None).expect("mint a hybrid DID");
+        let entry = |kind: KeyType| vta.secrets.iter().find(|e| e.key_type == kind).unwrap();
+        let classical = vta_sdk::did_key::secret_from_entry(entry(KeyType::Ed25519))
+            .expect("load the Ed25519 key");
+        // The bundle keeps the ML-DSA-65 key as its 32-byte seed.
+        let pq_entry = entry(KeyType::MlDsa65);
+        let (_, pq_seed) = multibase::decode(&pq_entry.private_key_multibase).unwrap();
+        let pq_seed: [u8; 32] = pq_seed.try_into().expect("a 32-byte seed");
+        let pq = affinidi_secrets_resolver::secrets::Secret::generate_ml_dsa_65(
+            Some(&pq_entry.key_id),
+            Some(&pq_seed),
+        );
+        let holder = super::test_support::did_for(31);
+        let other = super::test_support::did_for(32);
+
+        let request = json!({
+            "id": "urn:uuid:request-set-1",
+            "type": "https://trusttasks.org/spec/auth/whoami/0.1",
+            "issuer": holder,
+            "recipient": vta.did,
+            "issuedAt": "2026-12-25T10:00:00Z",
+            "payload": {},
+        });
+        let reply = json!({
+            "id": "urn:uuid:reply-set-1",
+            "type": "https://trusttasks.org/spec/auth/whoami/0.1#response",
+            "threadId": "urn:uuid:request-set-1",
+            "issuer": vta.did,
+            "recipient": holder,
+            "issuedAt": "2026-12-25T10:00:01Z",
+            "payload": { "session": { "id": "s-1" } },
+        });
+        let options = || {
+            SignOptions::new()
+                .with_proof_purpose(super::REPLY_PROOF_PURPOSE)
+                .with_created(std::time::SystemTime::now())
+        };
+        let set = DataIntegrityProof::sign_multi(&reply, &[&classical, &pq], options())
+            .await
+            .expect("sign the set");
+        assert_eq!(set.len(), 2);
+        let set = serde_json::to_value(&set).unwrap();
+        let with = |proof: serde_json::Value| {
+            let mut doc = reply.clone();
+            doc["proof"] = proof;
+            doc
+        };
+        let verify = |doc: serde_json::Value| {
+            let request = request.clone();
+            let vta_did = vta.did.clone();
+            async move { super::verify_reply(&request, &doc, &vta_did).await }
+        };
+        let refused = |r: Result<(), crate::FfiError>, needle: &str| match r {
+            Err(crate::FfiError::UnverifiedReply { reason }) => assert!(
+                reason.contains(needle),
+                "expected a refusal mentioning `{needle}`, got `{reason}`"
+            ),
+            other => panic!("expected UnverifiedReply mentioning `{needle}`, got {other:?}"),
+        };
+
+        // The two-proof set verifies.
+        assert_eq!(set[0]["cryptosuite"], "eddsa-jcs-2022");
+        assert_eq!(set[1]["cryptosuite"], "mldsa65-jcs-2024");
+        verify(with(set.clone()))
+            .await
+            .expect("a reply signed with a proof set verifies");
+
+        // So does the single classical proof a classical VTA sends.
+        let single = DataIntegrityProof::sign(&reply, &classical, options())
+            .await
+            .expect("sign one");
+        verify(with(serde_json::to_value(&single).unwrap()))
+            .await
+            .expect("a reply signed with one proof verifies");
+
+        // An empty set is no proof.
+        refused(verify(with(json!([]))).await, "empty proof set");
+
+        // One member that does not verify refuses the set.
+        let mut bad = set.clone();
+        let value = bad[1]["proofValue"].as_str().unwrap().to_string();
+        let last = value.chars().last().unwrap();
+        bad[1]["proofValue"] = json!(format!(
+            "{}{}",
+            &value[..value.len() - 1],
+            if last == '1' { '2' } else { '1' }
+        ));
+        refused(verify(with(bad)).await, "verification failed");
+
+        // A member by another DID, valid for that DID, refuses the set.
+        let mut foreign = reply.clone();
+        foreign["issuer"] = json!(other);
+        super::test_support::sign_as_with_purpose(&mut foreign, 32, super::REPLY_PROOF_PURPOSE)
+            .await;
+        let mut mixed = set.clone();
+        mixed.as_array_mut().unwrap().push(foreign["proof"].clone());
+        refused(verify(with(mixed)).await, "proof 2: it is signed by");
+
+        // A member under a suite a reply may not use refuses the set, before
+        // anything is verified.
+        let mut disallowed = set.clone();
+        disallowed[0]["cryptosuite"] = json!("ecdsa-jcs-2019");
+        refused(verify(with(disallowed)).await, "proof 0: its cryptosuite");
+
+        // A member under another purpose refuses the set.
+        let mut purpose = set.clone();
+        purpose[1]["proofPurpose"] = json!("assertionMethod");
+        refused(verify(with(purpose)).await, "proof 1: its proof purpose");
+
+        // A proof that is neither an object nor an array is no proof.
+        refused(verify(with(json!("z123"))).await, "neither a proof");
     }
 }

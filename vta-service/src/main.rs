@@ -1687,6 +1687,12 @@ enum AclCommands {
         /// Skip confirmation prompt
         #[arg(short, long)]
         yes: bool,
+        /// Suspend every entry and grant this entry wrote (VTI-ACL-075). An
+        /// entry with dependants is not deleted without it (VTI-ACL-076);
+        /// adopt them instead with `pnm acl delete --adopt` against the
+        /// running VTA, or re-establish them afterwards.
+        #[arg(long)]
+        suspend_dependants: bool,
     },
     /// List revocation records: DIDs that were revoked, and the scope each
     /// is barred from (VTI-ACL-083).
@@ -2503,9 +2509,11 @@ async fn main() {
                     )
                     .await
                 }
-                AclCommands::Delete { did, yes } => {
-                    acl_cli::run_acl_delete(cli.config, did, yes).await
-                }
+                AclCommands::Delete {
+                    did,
+                    yes,
+                    suspend_dependants,
+                } => acl_cli::run_acl_delete(cli.config, did, yes, suspend_dependants).await,
                 AclCommands::Revoked => acl_cli::run_acl_revoked(cli.config).await,
                 AclCommands::LiftRevocation { did, reason, yes } => {
                     acl_cli::run_acl_lift_revocation(cli.config, did, reason, yes).await

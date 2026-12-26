@@ -145,10 +145,22 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_ACL_UPDATE_0_3, RetrySafe),
     (trust_tasks::TASK_ACL_CHANGE_ROLE_0_3, RetrySafe),
     (trust_tasks::TASK_ACL_REVOKE_0_3, RetrySafe),
+    // A repeat finds no entry (`subjectNotPresent`) and moves or suspends no
+    // dependant again (the spec's retry class `harmless`).
+    (trust_tasks::TASK_ACL_REVOKE_0_4, RetrySafe),
+    (trust_tasks::TASK_ACL_SHOW_0_5, ReadOnly),
+    (trust_tasks::TASK_ACL_SUSPENDED_LIST_0_1, ReadOnly),
+    // A repeat finds no suspended dependant (`notFound`) and changes nothing.
+    (trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1, RetrySafe),
     // Swap deletes the current subject's entry as it creates the new one. A lost
     // reply strands the caller: old entry gone, new one unknown to them. This is
     // remediation-plan F6 seen from the wire.
     (trust_tasks::TASK_ACL_SWAP_KEY_0_1, Keyed),
+    // AclEntry 0.6 versions of the above, with the same retry behaviour.
+    (trust_tasks::TASK_ACL_REVOKE_0_5, RetrySafe),
+    (trust_tasks::TASK_ACL_SHOW_0_6, ReadOnly),
+    (trust_tasks::TASK_ACL_LIST_0_7, ReadOnly),
+    (trust_tasks::TASK_ACL_SUSPENDED_LIST_0_2, ReadOnly),
     // ── Contexts ────────────────────────────────────────────────────────
     (trust_tasks::TASK_CONTEXTS_LIST_1_0, ReadOnly),
     // Allocates an immutable BIP-32 base path. A second create is a second

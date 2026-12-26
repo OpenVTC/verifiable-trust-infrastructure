@@ -2,6 +2,99 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.91.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.90.0...pnm-cli-v0.91.0) — 2026-12-26
+
+
+### Added
+
+- **acl**: Transfer or suspend what a departing writer wrote (VTI-ACL-074 – 079) ([#3515](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3515))
+
+* build(vti-specs-core): pin acl/revoke 0.4, acl/show 0.5 and acl/suspended/* 0.1
+
+  The When-a-writer-departs tasks (trustoverip/dtgwg-trust-tasks-tf#1663),
+  fetched from the published registry with `trust-tasks update` for these
+  slugs only. The registry also marks the older acl/list, acl/revoke and
+  acl/show bundles superseded; those bundles are refreshed in place.
+
+  acl/list 0.6, acl/grant 0.5, acl/update 0.6 and acl/swap-key 0.3 are not
+  pinned: they need AclEntry 0.5 delegations and expectedVersion, which this
+  VTA does not yet serve.
+
+- **acl**: Replace the withdrawn hand-off with claimBy bootstrap entries (VTI-ACL-004/053/059, CLT-014/029) ([#3503](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3503))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+- **vta-cli-common**: Raise a held service DID with a layout and the holder-break acknowledgement ([#3498](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3498))
+
+Lets an operator raise a VTA-provisioned service DID (such as did-hosting's) to key assurance level 2, choosing its key types:
+
+  - `pnm did-mgmt dids upgrade --layout role=alg[,alg] …` sends `vta/dids/upgrade` 1.5's `layout`, checked against the vta-key-roles registry (operational and messaging required, each once). For example: `operational=ed25519,mldsa65 messaging=x25519,mlkem768x25519,mlkem1024 attestation=ed25519,mldsa44`. The SDK's `UpgradeRequest` gains `layout`; it is `#[non_exhaustive]`, so the addition is not breaking. A layout naming `mlkem768x25519` is refused before the fallback to 1.3, which cannot carry it.
+  - `--acknowledge-holder-break` on `dids upgrade` and `dids posture` (VTI-KEY-233). A `heldElsewhere` refusal prints the safe sequence and the operator's own command again with the flag added. Where no override exists (VTI-KEY-230/231, a revoke on a held DID), the refusal says so and offers no override.
+  - The did-key-change-lifecycle design note records that a VTA-provisioned service DID is owned by the VTA, which holds its update and pre-rotation keys, with the service as holder of the operating keys (VTI-KEY-226/227/114). A self-managed did-hosting daemon owns its DID and stays at level 1 (VTI-KEY-072/113). The acknowledged path runs inside the recorded Appendix F.6 row for VTI-KEY-147/228/229.
+
+
+
+### Security
+
+- **acl**: Let an ACL write set stepUp.require: self again (VTI-ACL-002) ([#3506](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3506))
+
+* security(acl): enforce an entry's own step-up requirement again (VTI-ACL-002, VTI-CTX-036)
+
+  An access control entry may carry a step-up requirement (VTI-ACL-002), and
+  a node must apply the entry's `stepUp` member (VTI-CTX-036). The VTA did,
+  until #914 (1bbd4bb91): the requirement was folded into the
+  `[auth.step_up]` floors by `resolve_step_up` (#329, 3c9dbc0e9), and when
+  the floors were retired the only code that read `step_up_require` went with
+  them. New writes were refused from then on, but an entry that already
+  carried the field -- written before #914, or restored from a backup -- kept
+  showing it on every read and gated nothing, on any transport.
+
+  The pre-dispatch gate every Trust Task passes through (HTTPS, DIDComm, TSP;
+  the consent-delegated execution included) now applies the caller's
+  entry's requirement, read from the stored entry, independently of the
+  approval rules and of `[policy] enforcement`:
+
+  - `self`: refused with `auth:step_up_required` and the VTA-signed
+    `auth/step-up/approve-request` -- the same refusal a `requireStepUp` rule
+    gives -- until the session row carries a live step-up elevation. A token's
+    `aal2` (a passkey sign-in) is not enough on its own.
+  - `delegated`, `delegated-any`: refused outright. Satisfying them would
+    elevate the subject's session on another party's approval, which
+    VTI-APV-005 forbids. The refusal names the replacement (a consent rule)
+    and how to clear the field.
+  - A store error reading the entry or session fails closed.
+
+  The passkey-VM REST routes, which never reach the gate, apply the same
+  check and refuse with `ApprovalRequired` carrying the same code and
+  approve-request. A scheduled request made on an entry's authority (key-role
+  auto-retire) is withheld, as it is for a `requireStepUp` rule. Not gated:
+  the step-up and consent answers, signing out, `auth/whoami`, public tasks
+  and the unconditioned HCP revocation.
+
+  `acl/update/0.3` `stepUp.require: null` now clears the field; it was
+  dropped, which left an administrator no remote way to remove a requirement
+  this VTA refuses to satisfy. Setting a value on a new write is still
+  refused (the message no longer claims a stored value is ignored).
+
+
+
 ## [0.90.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.89.0...pnm-cli-v0.90.0) — 2026-12-23
 
 

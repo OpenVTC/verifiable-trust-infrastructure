@@ -69,7 +69,7 @@ pub fn holds_sign_attestation(
     identity_context: Option<&str>,
     now: u64,
 ) -> bool {
-    if entry.is_expired(now)
+    if !entry.confers_authority(now)
         || entry.role != Role::Admin
         || !crate::acl::entry_has_capability(entry, Capability::SignAttestation)
     {
@@ -486,6 +486,9 @@ async fn grant_standing(
         IdentitySight::Gone => return Ok(GrantStanding::IdentityGone),
         IdentitySight::Unseen => return Ok(GrantStanding::Unknown),
     };
+    if grant.suspension.is_some() {
+        return Ok(GrantStanding::NotHonoured);
+    }
     let Some(w) = writing_entry(acl_ks, grant).await? else {
         return Ok(GrantStanding::NotHonoured);
     };

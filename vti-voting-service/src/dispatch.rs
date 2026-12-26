@@ -31,7 +31,7 @@ use vti_trust_task_server::{
     ArrivalCtx, BoxFuture, Dispatcher, ProofVerifier, ResponseSigner, SizeTable, SpineHooks,
     StoreAcceptedIds, TrustTaskOutcome,
 };
-use vti_voting::service::{Caller, ElectionVersion, Failure, VerifiedCast};
+use vti_voting::service::{Caller, ElectionVersion, Failure, Load, VerifiedCast};
 
 use crate::boxes::{Boxes, Shard};
 use crate::config::CommunitiesConfig;
@@ -738,11 +738,11 @@ async fn run(
             return boxes.register(
                 &community,
                 &election_id,
-                |held, unfinished| registration_refused(&communities, signer_did, held, unfinished),
+                |held, load| registration_refused(&communities, signer_did, held, load),
                 |bb| bb.register_at(version, signer_did, p, now),
             );
         }
-        let shard: Shard = boxes.for_task(&community, &election_id);
+        let shard: Shard = boxes.for_task(&community, &election_id)?;
         let Ok(mut bb) = shard.lock() else {
             return Err(box_unavailable());
         };
@@ -861,7 +861,7 @@ async fn check_cast(
     now: std::time::SystemTime,
 ) -> Result<Option<VerifiedCast>, Failure> {
     let (community, election_id) = named_election(task, payload);
-    let shard = state.ballot_boxes.for_task(community, election_id);
+    let shard = state.ballot_boxes.for_task(community, election_id)?;
     let payload = payload.clone();
     // On a blocking thread: running the election's clock may journal an entry.
     let check = tokio::task::spawn_blocking(move || {
@@ -889,14 +889,14 @@ async fn check_cast(
 }
 
 /// Why a registration is refused before the ballot box looks at it: a community this box does
-/// not serve (`permissionDenied`), or one already holding its quota of unfinished elections
-/// (`unavailable`: it succeeds once one finishes). A repeat of a registration already held is
+/// not serve (`permissionDenied`), or one already holding its quota of unfinished elections,
+/// or of those whose ticket count it has not stated (`unavailable`: it succeeds once one finishes). A repeat of a registration already held is
 /// never refused here — it answers as it did.
 fn registration_refused(
     communities: &CommunitiesConfig,
     signer: &str,
     held: bool,
-    unfinished: usize,
+    load: Load,
 ) -> Option<Failure> {
     if !communities.admits(signer) {
         return Some(Failure {
@@ -905,23 +905,65 @@ fn registration_refused(
             reason: "this ballot box does not register this community's elections".into(),
         });
     }
-    if !held && unfinished >= communities.max_unfinished {
-        return Some(Failure {
-            local: "unavailable",
-            standard: true,
-            reason: "this community holds as many unfinished elections here as it may".into(),
-        });
-    }
-    None
+    let reason = if load.unfinished >= communities.max_unfinished {
+        "this community holds as many unfinished elections here as it may"
+    } else if load.awaiting_count >= communities.max_awaiting_count {
+        "as many of this community's closed elections wait here for its ticket count as may; it \
+         has to send some of them"
+    } else {
+        return None;
+    };
+    (!held).then(|| Failure {
+        local: "unavailable",
+        standard: true,
+        reason: reason.into(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The `voting/*` versions pinned for `vti_voting` to be built against and not served yet.
+    /// Remove an entry when its version is routed.
+    const PINNED_NOT_SERVED: [&str; 11] = [
+        uri!(ballot::cast::v0_2),
+        uri!(board::consistency::v0_2),
+        uri!(board::head::v0_2),
+        uri!(board::read::v0_3),
+        uri!(election::close::v0_2),
+        uri!(election::register::v0_5),
+        uri!(election::show::v0_5),
+        uri!(election::ticket_count::v0_1),
+        uri!(result::show::v0_2),
+        uri!(trustees::decrypt::v0_2),
+        uri!(trustees::status::v0_2),
+    ];
+
+    /// A community's elections waiting for its ticket count take nothing from what it may still run,
+    /// and are bounded all the same. A repeat of a registration held is never refused.
+    #[test]
+    fn elections_awaiting_a_count_have_a_quota_of_their_own() {
+        let c = CommunitiesConfig {
+            max_unfinished: 2,
+            max_awaiting_count: 3,
+            ..CommunitiesConfig::any()
+        };
+        let refused = |held, unfinished, awaiting_count| {
+            let mut load = Load::default();
+            load.unfinished = unfinished;
+            load.awaiting_count = awaiting_count;
+            registration_refused(&c, "did:web:c.example", held, load).map(|f| f.reason)
+        };
+        assert_eq!(refused(false, 1, 2), None);
+        assert!(refused(false, 2, 0).unwrap().contains("unfinished"));
+        assert!(refused(false, 0, 3).unwrap().contains("ticket count"));
+        assert_eq!(refused(true, 2, 3), None);
+    }
+
     /// Every served Type URI is a version VTI pins (so its policy comes from its own
     /// specification, never "nothing to check"), and every pinned `voting/*` version is served
-    /// here — the routing table and the pin cannot drift apart.
+    /// here or named in [`PINNED_NOT_SERVED`] — the routing table and the pin cannot drift apart.
     #[test]
     fn the_served_versions_are_exactly_the_pinned_voting_versions() {
         for uri in served_uris() {
@@ -935,7 +977,9 @@ mod tests {
             .filter(|u| !u.ends_with("#response"))
             .collect();
         let routed: std::collections::BTreeSet<&str> = served_uris().collect();
-        assert_eq!(pinned, routed);
+        assert!(PINNED_NOT_SERVED.iter().all(|uri| !routed.contains(uri)));
+        let known = routed.into_iter().chain(PINNED_NOT_SERVED).collect();
+        assert_eq!(pinned, known);
     }
 
     #[test]

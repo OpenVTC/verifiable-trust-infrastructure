@@ -118,6 +118,7 @@ async fn build_fixture() -> Fixture {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )
@@ -602,6 +603,7 @@ async fn list_returns_issued_and_received_edges() {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -870,6 +872,7 @@ mod pairwise {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )

@@ -45,6 +45,12 @@ impl affinidi_messaging_delivery::ReceiptPolicy for PeerReceiptPolicy {
     async fn has_standing(&self, sender: &str) -> bool {
         crate::did_scid::identity(sender) == self.peer
     }
+
+    // No `charge`: the trait's default accepts. Only the one peer this
+    // session chose to talk to ever has standing, and it is answered only for
+    // replies to requests this client sent, so no stranger can make it spend
+    // anything; a client has no operation budget to charge (VTI-TRN-029 bounds
+    // a node's work for peers, not a client's for its own server).
 }
 
 /// Client-side DIDComm session for request-response messaging via ATM.

@@ -36,6 +36,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const CHECK: &str = "require_context_secrets_release_change_authority(";
+/// The same check, through the wrapper that first lets a service owner change
+/// a sub-service it may write (VTI-CTX-042) and otherwise calls [`CHECK`].
+const CHECK_IN_SERVICE: &str = "require_entry_bound_change_authority(";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rule {
@@ -133,10 +136,24 @@ const WRITERS: &[(&str, &str, Rule)] = &[
         ),
     ),
     (
-        "vta-service/src/operations/acl.rs",
-        "delete_acl",
+        "vta-service/src/operations/acl_service.rs",
+        "depart_sub_services",
         Exempt(
-            "removes the entry (a revocation): removing a grant is never a new one, and the holder rows go in its batch",
+            "service-owner was removed from the entry by an update already held to item 2; this suspends the sub-services written under it (VTI-CTX-045 item 2), changing no field item 2 names on them and keeping their capabilities and holder rows, and leaves the entry as stored",
+        ),
+    ),
+    (
+        "vta-service/src/operations/acl.rs",
+        "remove_entry_departing",
+        Exempt(
+            "removes the entry (a context's deletion, a deleted DID's cascade, a provisioning rollover): a removal, and the holder rows go in its batch; its dependants are transferred unchanged or suspended, keeping the capability and the holder rows, as revoke_entry's are",
+        ),
+    ),
+    (
+        "vta-service/src/operations/acl.rs",
+        "revoke_entry",
+        Exempt(
+            "removes the entry (a revocation): removing a grant is never a new one, and the holder rows go in its batch. Its dependants are transferred unchanged (VTI-ACL-075: the writer alone moves, never a field item 2 names) or suspended, which keeps the capability and the holder rows; an adopter must be able to write the dependant as it stands, so one holding the capability needs unrestricted act authority (VTI-ACL-033)",
         ),
     ),
     (
@@ -186,21 +203,11 @@ const WRITERS: &[(&str, &str, Rule)] = &[
         Exempt("sets the binding's wiped and disabled times alone: no field item 2 names"),
     ),
     (
-        "vta-service/src/operations/did_webvh/mod.rs",
-        "delete_did_webvh_with",
-        Exempt("removes the entries naming a deleted DID: a removal, never a grant"),
-    ),
-    (
         "vta-service/src/operations/provision_integration/mod.rs",
         "carry_additive_capabilities",
         Exempt(
             "adds only what is_carried_by_handoff carries, which never includes the capability, to a fresh successor",
         ),
-    ),
-    (
-        "vta-service/src/operations/provision_integration/mod.rs",
-        "retire_ephemeral_after_rollover",
-        Exempt("removes the ephemeral entry a rollover replaced: a removal"),
     ),
     (
         "vta-service/src/routes/bootstrap.rs",
@@ -222,7 +229,16 @@ const WRITERS: &[(&str, &str, Rule)] = &[
     (
         "vta-sweepers/src/acl_sweeper.rs",
         "sweep_expired",
-        Exempt("removes expired entries: a removal, and the holder rows go in its batch"),
+        Exempt(
+            "removes lapsed and withdrawn entries and withdrawn grants: a removal, and the holder rows go in its batch; the dependants it suspends keep every field item 2 names, and the capability",
+        ),
+    ),
+    (
+        "vta-service/src/operations/acl_departure.rs",
+        "reestablish",
+        Exempt(
+            "re-establishment (VTI-ACL-077) clears a suspension and records the new writer, changing no field item 2 names; the re-establishing administrator must be able to write the dependant as it stands, so one holding the capability needs unrestricted act authority (VTI-ACL-033)",
+        ),
     ),
 ];
 
@@ -239,6 +255,9 @@ const WRITES: &[&str] = &[
     "delete_acl_entry(",
     "revoke_acl_entry_if_unchanged(",
     "undo_revocation(",
+    "depart_acl_entry_if_unchanged(",
+    "reestablish_if_unchanged(",
+    "withdraw_due_grants_if_unchanged(",
 ];
 
 /// Crates whose production code writes ACL entries, relative to the workspace.
@@ -285,7 +304,7 @@ fn vti_ctx_031_every_acl_entry_writer_is_held_to_the_grants_authority_or_listed(
                     .iter()
                     .find(|(f, n, _)| *f == rel && *n == name)
                     .map(|(_, _, r)| *r);
-                if listed == Some(Check) && !calls(body, CHECK) {
+                if listed == Some(Check) && !calls(body, CHECK) && !calls(body, CHECK_IN_SERVICE) {
                     missing_check.push(format!("{rel}::{name}"));
                 }
                 found.insert((rel.clone(), name.to_string()));

@@ -31,6 +31,7 @@ pub(crate) async fn run(
             capabilities,
             purposes,
             attestation_grants,
+            yes,
         } => match vta_cli_common::duration::claim_window(
             expires.as_deref(),
             claim_by.as_deref(),
@@ -58,6 +59,7 @@ pub(crate) async fn run(
                     claim_by,
                     purposes,
                     attestation_grants,
+                    yes,
                 )
                 .await
             }
@@ -83,6 +85,7 @@ pub(crate) async fn run(
             clear_attestation_grants,
             remove_attestation_grants,
             reason,
+            yes,
         } => {
             let purposes = acl::purposes_from_flags(purposes, purposes_any)?;
             let approve_scope =
@@ -112,6 +115,7 @@ pub(crate) async fn run(
                 purposes,
                 attestation_grants,
                 reason.as_deref(),
+                yes,
             )
             .await
         }
@@ -160,8 +164,23 @@ pub(crate) async fn run(
             };
             acl::cmd_acl_rooms(client, &did, change).await
         }
-        AclCommands::Delete { did, reason, yes } => {
-            acl::cmd_acl_delete(client, &did, reason.as_deref(), yes).await
+        AclCommands::Delete {
+            did,
+            reason,
+            adopt,
+            suspend_dependants,
+            yes,
+        } => {
+            use vta_sdk::protocols::acl_management::revoke::RevokeDisposition;
+            let disposition = match (adopt, suspend_dependants) {
+                (Some(a), false) => Some(RevokeDisposition::Adopt(a)),
+                (None, true) => Some(RevokeDisposition::Suspend),
+                (None, false) => None,
+                (Some(_), true) => {
+                    return Err("name one of --adopt or --suspend-dependants".into());
+                }
+            };
+            acl::cmd_acl_delete(client, &did, reason.as_deref(), disposition, yes).await
         }
     }
 }

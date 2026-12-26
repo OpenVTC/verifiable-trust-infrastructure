@@ -1091,6 +1091,7 @@ async fn run_invite_cli(
                     resource_grants: Vec::new(),
                     group_grants: Vec::new(),
                     label_set_by_subject: false,
+                    lineage: Default::default(),
                     suspension: None,
                 };
                 vtc_service::install::write_invite_entry(

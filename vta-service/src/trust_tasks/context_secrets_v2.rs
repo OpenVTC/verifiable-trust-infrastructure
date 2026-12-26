@@ -464,7 +464,7 @@ fn fits<'a>(
         .map_err(|e| Unfit::Internal(format!("the planned keys do not form a 2.0 bundle: {e}")))?;
     let armor = sealed_armor_len_bound_for(
         VERSION_V3,
-        &SealedPayloadV1::ContextSecrets(Box::new(ContextSecretsSealed(stand_in))),
+        &SealedPayloadV1::ContextSecrets(Box::new(ContextSecretsSealed::new(stand_in))),
         producer,
     )
     .map_err(|e| {

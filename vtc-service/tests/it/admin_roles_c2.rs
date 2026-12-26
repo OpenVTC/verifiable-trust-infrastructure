@@ -22,7 +22,7 @@ use vtc_service::acl::{
 use vtc_service::admin_actions::ActionRecord;
 use vtc_service::test_support::{TEST_VTC_DID, TestVtc};
 
-use crate::common::second_party::{Gesturer, decide};
+use crate::common::second_party::Gesturer;
 use crate::common::signed::{error_code, post, signed};
 
 const RP_ORIGIN: &str = "https://vtc.example.com";
@@ -79,6 +79,7 @@ fn row(did: &str, admin: AdminAuthority, delegated_by: Option<&str>) -> VtcAclEn
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     }
 }
@@ -494,27 +495,41 @@ async fn vti_acl_041_a_least_privilege_approver_decides_grants_and_reductions() 
     );
 }
 
-// ─── a departed granter's grants (§6.3) ──────────────────────────────────
+// ─── a departed granter's grants (§6.3, VTI-ACL-074 – 078) ───────────────
 
-/// The granter `g` leaves; `s`, whose authority `g` delegated, is raised for
-/// review as one action in the action list. Returns its id.
-async fn depart(fix: &Fixture, g: &Party) -> String {
-    vtc_service::acl::delete_acl_entry(&fix.vtc.state.acl_ks, &g.did)
+/// The granter `g` is removed. Its departure (VTI-ACL-075) suspends `s`, whose
+/// authority `g` wrote, in the batch that removes `g`: no delegation review is
+/// raised — `s` is a suspended dependant, for an administrator to
+/// re-establish or let be withdrawn.
+async fn depart(fix: &Fixture, g: &Party) {
+    let state = &fix.vtc.state;
+    let (_, bytes) = vtc_service::acl::get_acl_entry_with_bytes(&state.acl_ks, &g.did)
+        .await
+        .unwrap()
+        .unwrap();
+    vtc_service::acl::departure::depart(
+        state,
+        vtc_service::acl::departure::Departure::new(
+            &g.did,
+            bytes,
+            vtc_service::acl::departure::DepartureKind::Removal,
+            "did:key:operator",
+        ),
+    )
+    .await
+    .unwrap()
+    .expect("applied");
+    vtc_service::acl::delegation::on_granter_changed(state, &g.did, None)
         .await
         .unwrap();
-    vtc_service::acl::delegation::on_granter_changed(&fix.vtc.state, &g.did, None)
-        .await
-        .unwrap();
-    let items = actions_of_kind(fix, "acl.grants.review").await;
-    assert_eq!(items.len(), 1, "one review item for the departed granter");
-    assert_eq!(items[0].subject, g.did);
-    items[0].id.clone()
+    assert!(actions_of_kind(fix, "acl.grants.review").await.is_empty());
 }
 
-/// VTI-ACL-071: approving the review re-affirms the grants under the
-/// approver's own authority.
+/// VTI-ACL-075, VTI-ACL-077: a removed granter's grantee is suspended — it
+/// confers nothing — until another administrator re-establishes it under its
+/// own authority.
 #[tokio::test]
-async fn vti_acl_071_approving_a_review_reaffirms_the_grants() {
+async fn vti_acl_077_a_departed_granters_grantee_is_re_established() {
     let fix = fixture().await;
     let g = seed(&fix, AdminAuthority::community_admin()).await;
     let a = seed(&fix, AdminAuthority::community_admin()).await;
@@ -526,55 +541,35 @@ async fn vti_acl_071_approving_a_review_reaffirms_the_grants() {
         Some(&g.did),
     )
     .await;
-    let id = depart(&fix, &g).await;
+    depart(&fix, &g).await;
+    let suspended = entry(&fix, &s.did).await.unwrap();
+    assert!(suspended.lineage.suspension.is_some());
+    assert!(!suspended.is_administrator());
 
-    let (status, ack) = decide(&fix.vtc, &a, &id, "approve").await;
-    assert_eq!(status, StatusCode::OK, "{ack}");
+    vtc_service::acl::suspended::reestablish(
+        &fix.vtc.state,
+        &a.did,
+        &vtc_service::acl::departure::Dependant::entry(s.did.clone()),
+        &g.did,
+        None,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))
+    .unwrap();
     let after = entry(&fix, &s.did).await.unwrap();
     assert_eq!(after.delegated_by.as_deref(), Some(a.did.as_str()));
     assert_eq!(after.admin, AdminAuthority::for_role(AdminRole::Moderator));
-    assert!(
-        vtc_service::acl::delegation::review_for(&fix.vtc.state, &s.did)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(after.lineage.suspension.is_none() && after.is_administrator());
 }
 
-/// Declining withdraws them at once; the membership and community role stay.
+/// VTI-ACL-074, VTI-ACL-078: an expired granter departs as surely as a removed
+/// one — the sweep carries out its lapse — and a grantee nobody re-establishes
+/// is withdrawn at its deadline: the administrative authority goes, the
+/// membership and community role stay.
 #[tokio::test]
-async fn vti_acl_071_declining_a_review_withdraws_the_grants() {
-    let fix = fixture().await;
-    let g = seed(&fix, AdminAuthority::community_admin()).await;
-    let a = seed(&fix, AdminAuthority::community_admin()).await;
-    let s = Party::new();
-    seed_as(
-        &fix,
-        &s.did,
-        AdminAuthority::for_role(AdminRole::Moderator),
-        Some(&g.did),
-    )
-    .await;
-    let id = depart(&fix, &g).await;
-
-    let (status, ack) = decide(&fix.vtc, &a, &id, "deny").await;
-    assert_eq!(status, StatusCode::OK, "{ack}");
-    let after = entry(&fix, &s.did).await.unwrap();
-    assert_eq!(after.admin, AdminAuthority::none());
-    assert_eq!(after.role, VtcRole::Moderator, "the community role stays");
-}
-
-/// Letting it lapse leaves the withdrawal to the sweeper, the backstop — and
-/// an expired granter departs as surely as a removed one.
-#[tokio::test]
-async fn vti_acl_071_a_lapsed_review_is_withdrawn_by_the_sweeper() {
+async fn vti_acl_078_an_unclaimed_grantee_of_a_lapsed_granter_is_withdrawn() {
     let fix = fixture().await;
     let g = Party::new();
-    let mut expired = row(&g.did, AdminAuthority::community_admin(), None);
-    expired.expires_at = Some(1);
-    store_acl_entry(&fix.vtc.state.acl_ks, &expired)
-        .await
-        .unwrap();
     let _a = seed(&fix, AdminAuthority::community_admin()).await;
     let s = Party::new();
     seed_as(
@@ -584,31 +579,61 @@ async fn vti_acl_071_a_lapsed_review_is_withdrawn_by_the_sweeper() {
         Some(&g.did),
     )
     .await;
+    // The granter's entry stored after `s`'s would leave `s` with no recorded
+    // writer; store it first, then let it lapse.
+    store_acl_entry(
+        &fix.vtc.state.acl_ks,
+        &row(&g.did, AdminAuthority::community_admin(), None),
+    )
+    .await
+    .unwrap();
+    vtc_service::acl::departure::assign_entry_ids(&fix.vtc.state.acl_ks)
+        .await
+        .unwrap();
+    let mut expired = entry(&fix, &g.did).await.unwrap();
+    expired.expires_at = Some(1);
+    store_acl_entry(&fix.vtc.state.acl_ks, &expired)
+        .await
+        .unwrap();
+    vtc_service::members::store_member(
+        &fix.vtc.state.members_ks,
+        &vtc_service::members::Member::fresh(&s.did),
+    )
+    .await
+    .unwrap();
 
-    // The sweeper notices the expired granter and raises the review.
+    let swept = vtc_service::acl::suspended::sweep(&fix.vtc.state)
+        .await
+        .unwrap();
+    assert_eq!(swept.lapsed, 1);
+    // Not the delegation review's: the departure has it.
     vtc_service::acl::delegation::sweep(&fix.vtc.state)
         .await
         .unwrap();
-    assert_eq!(actions_of_kind(&fix, "acl.grants.review").await.len(), 1);
-    let mut review = vtc_service::acl::delegation::review_for(&fix.vtc.state, &s.did)
-        .await
-        .unwrap()
-        .expect("under review");
-    // Nobody decides; the deadline passes.
-    review.deadline = 1;
+    assert!(actions_of_kind(&fix, "acl.grants.review").await.is_empty());
+
+    // Nobody re-establishes it; the deadline passes.
+    let mut s_row = entry(&fix, &s.did).await.unwrap();
+    s_row
+        .lineage
+        .suspension
+        .as_mut()
+        .expect("suspended")
+        .withdraw_after = 1;
+    // Straight to the row: the store keeps a suspension as it was.
     fix.vtc
         .state
-        .admin_actions_ks
-        .insert(format!("delegation-review:{}", s.did), &review)
+        .acl_ks
+        .insert(format!("acl:{}", s.did), &s_row)
         .await
         .unwrap();
-    vtc_service::acl::delegation::sweep(&fix.vtc.state)
+    let swept = vtc_service::acl::suspended::sweep(&fix.vtc.state)
         .await
         .unwrap();
-    assert_eq!(
-        entry(&fix, &s.did).await.unwrap().admin,
-        AdminAuthority::none()
-    );
+    assert_eq!(swept.withdrawn, 1);
+    let after = entry(&fix, &s.did).await.unwrap();
+    assert_eq!(after.admin, AdminAuthority::none());
+    assert_eq!(after.role, VtcRole::Moderator, "the community role stays");
 }
 
 // ─── rolling an entry to a new key ───────────────────────────────────────

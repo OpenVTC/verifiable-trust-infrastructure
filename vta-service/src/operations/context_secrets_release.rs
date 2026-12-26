@@ -142,6 +142,12 @@
 //!
 //! # `bundleVersion`
 //!
+//! Kept over the DID's whole key set, not over what any one caller is given:
+//! raised whenever a key of the DID is added, changes state or is withdrawn,
+//! `staged` and `retiring` keys included, so every entitled caller asking at
+//! the same moment is told the same version (2.0 `bundleVersion`). The key
+//! state `scan_keys` reads is the same whoever asks.
+//!
 //! Proposed by the decision, read only ([`propose_bundle_version`]), and
 //! raised by [`commit`] only after the response is known to fit and the bundle
 //! is sealed, so a refused or failed release leaves no gap. [`commit`] reads the
@@ -364,6 +370,9 @@ pub enum Authority {
     ContextSecretsRelease,
     /// `key-export` (VTI-VTA-003).
     KeyExport,
+    /// `context-messaging-release` (VTI-CTX-044): the DID's `messaging` keys
+    /// alone, every other key left out without refusing.
+    ContextMessagingRelease,
 }
 
 impl Authority {
@@ -372,9 +381,24 @@ impl Authority {
         match self {
             Self::ContextSecretsRelease => AUTHORITY,
             Self::KeyExport => KEY_EXPORT_AUTHORITY,
+            Self::ContextMessagingRelease => MESSAGING_AUTHORITY,
         }
     }
+
+    /// Whether it is a release capability (VTI-CTX-030, VTI-CTX-044) rather
+    /// than `key-export`: the capability's conditions apply, and the entry is
+    /// recorded as a holder of record (VTI-CTX-035).
+    pub fn is_capability(self) -> bool {
+        matches!(
+            self,
+            Self::ContextSecretsRelease | Self::ContextMessagingRelease
+        )
+    }
 }
+
+/// The authority a 2.0 release under `context-messaging-release` is recorded
+/// under (VTI-CTX-044 item 4).
+pub const MESSAGING_AUTHORITY: &str = "context-messaging-release";
 
 /// The authority a 2.0 release under `key-export` is recorded under.
 pub const KEY_EXPORT_AUTHORITY: &str = "key-export";
@@ -677,9 +701,18 @@ pub async fn authorize(
             Ok(None) => return Err(refusal.deny("no-entry", None).await),
             Err(_) => return Err(refusal.deny("acl-unreadable", None).await),
         };
-    refusal.holds = entry
+    // VTI-CTX-044 item 4: `context-secrets-release` before
+    // `context-messaging-release` (`key-export` was decided by `decide_v2`).
+    let holds_secrets = entry
         .capabilities
         .contains(&Capability::ContextSecretsRelease);
+    let holds_messaging = entry
+        .capabilities
+        .contains(&Capability::ContextMessagingRelease);
+    refusal.holds = holds_secrets || holds_messaging;
+    if !holds_secrets && holds_messaging {
+        refusal.authority = Authority::ContextMessagingRelease;
+    }
     let Some(entry_id) = entry.entry_id.clone() else {
         return Err(refusal.deny("entry-unidentified", None).await);
     };
@@ -687,11 +720,41 @@ pub async fn authorize(
     if entry.expires_at.is_some_and(|at| at <= now_secs()) {
         return Err(refusal.deny("entry-expired", None).await);
     }
+    // A suspended entry confers nothing until an administrator re-establishes
+    // it (VTI-ACL-075 item 2), this capability included: its holder-of-record
+    // rows stay, since the grant is not removed, but nothing is released.
+    if entry.is_suspended() {
+        return Err(refusal.deny("entry-suspended", None).await);
+    }
+    // Nor while the entry that wrote it has departed and the departure is not
+    // yet swept (VTI-ACL-075). A writer that cannot be read refuses too.
+    if !matches!(
+        vti_common::acl::writer_departed(deps.acl_ks, &entry, now_secs()).await,
+        Ok(false)
+    ) {
+        return Err(refusal.deny("writer-departed", None).await);
+    }
+    // A capability a sub-service delegation carries lasts only while the
+    // service owner that wrote it stands (VTI-CTX-042, VTI-ACL-071).
+    if !matches!(
+        vti_common::acl::service::delegation_stands(deps.acl_ks, &entry, now_secs()).await,
+        Ok(true)
+    ) {
+        return Err(refusal.deny("writer-departed", None).await);
+    }
     if !refusal.holds {
         return Err(refusal.deny("capability-not-held", None).await);
     }
+    // Within a service the capability reaches the context the act scope names
+    // and every descendant (VTI-CTX-040, VTI-CTX-044); elsewhere, exactly that
+    // one context (VTI-CTX-030).
+    let in_service = vti_common::acl::holds_service_owner(&entry) || entry.sub_service;
     match entry.act_scope() {
         ActScope::Contexts(cs) if cs.len() == 1 && cs[0] == context_id => {}
+        ActScope::Contexts(cs)
+            if cs.len() == 1
+                && in_service
+                && vti_common::context_path::is_ancestor_or_self(&cs[0], context_id) => {}
         _ => {
             return Err(refusal.deny("capability-for-another-context", None).await);
         }
@@ -1083,6 +1146,50 @@ fn methods_of(did: &str, log_did: &str, doc: &serde_json::Value) -> Vec<(String,
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
         ));
+    }
+    out
+}
+
+/// The verification relationships of `doc` that list the method `kid` (a
+/// bundle id, as [`methods_of`] gives it), by reference or embedded, in a
+/// fixed order and each once (VTI-CTX-044 item 1).
+#[cfg(feature = "webvh")]
+fn relationships_of(
+    did: &str,
+    log_did: &str,
+    doc: &serde_json::Value,
+    kid: &str,
+) -> Vec<&'static str> {
+    use vta_sdk::did_secrets::select_secret_kid;
+    let mut out = Vec::new();
+    for relationship in [
+        "authentication",
+        "assertionMethod",
+        "keyAgreement",
+        "capabilityInvocation",
+        "capabilityDelegation",
+    ] {
+        let Some(list) = doc.get(relationship).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let lists = list.iter().any(|v| {
+            let id = match v {
+                serde_json::Value::String(id) => Some(id.as_str()),
+                serde_json::Value::Object(_) => v.get("id").and_then(|i| i.as_str()),
+                _ => None,
+            };
+            id.is_some_and(|id| {
+                let id = if id.starts_with('#') {
+                    format!("{log_did}{id}")
+                } else {
+                    id.to_string()
+                };
+                select_secret_kid(did, &id, None).as_deref() == Some(kid)
+            })
+        });
+        if lists {
+            out.push(relationship);
+        }
     }
     out
 }
@@ -1579,6 +1686,44 @@ async fn read_did_keys(
             .task("every-key-withdrawn", None, Refused::FailedPrecondition)
             .await);
     }
+    // VTI-CTX-044 items 1 and 2: under `context-messaging-release` only a key
+    // the key-role record gives `messaging` for this identity, and whose only
+    // relationship in the document is `keyAgreement`, is a candidate; every
+    // other key is left out before any refusal reads it, so a DID with none
+    // is answered empty, never `failedPrecondition` or `notReleasable`.
+    let candidates = if refusal.authority == Authority::ContextMessagingRelease {
+        let mut kept = Vec::with_capacity(candidates.len());
+        for c in candidates {
+            let binding_row =
+                match crate::operations::dids::role_keys::binding(deps.keys_ks, &c.record.key_id)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(_) => {
+                        return Err(refusal
+                            .deny("binding-unreadable", Some(&c.record.key_id))
+                            .await);
+                    }
+                };
+            let messaging = binding_row.is_some_and(|b| {
+                b.role == "messaging" && doc.log_did.as_deref() == Some(b.did.as_str())
+            });
+            let key_agreement_only = match (&doc.document, &doc.log_did) {
+                (Some(document), Some(log_did)) if c.published.is_some() => {
+                    relationships_of(&did, log_did, document, &c.kid) == ["keyAgreement"]
+                }
+                // Not in the document (staged, or removed in its hold): its
+                // role decides, and `messaging` renders as `keyAgreement`.
+                _ => c.published.is_none(),
+            };
+            if messaging && key_agreement_only {
+                kept.push(c);
+            }
+        }
+        kept
+    } else {
+        candidates
+    };
 
     // `notReleasable`: a key no caller may take (VTI-CTX-033 item 5).
     for c in &candidates {
@@ -1676,6 +1821,7 @@ async fn plan_held_log(
     use vti_common::acl::KeyScope;
 
     // 3. The task's own refusals, to an entitled entry, in its order.
+    let authority = refusal.authority;
     let DidKeys {
         did,
         contexts,
@@ -1959,7 +2105,7 @@ async fn plan_held_log(
         contexts,
         fingerprint,
         version: BundleVersion::default(),
-        authority: Authority::ContextSecretsRelease,
+        authority,
     })
 }
 
@@ -2086,13 +2232,13 @@ pub async fn deliver(
         context_id: &plan.context_id,
         binding: &plan.binding,
         entry: plan.entry_id.clone(),
-        holds: plan.authority == Authority::ContextSecretsRelease,
+        holds: plan.authority.is_capability(),
         authority: plan.authority,
         did: Some(plan.did.clone()),
         answer: plan.answer.clone(),
     };
 
-    if plan.authority == Authority::ContextSecretsRelease {
+    if plan.authority.is_capability() {
         // The holder of record, by the entry, before any key is loaded
         // (VTI-CTX-035), beside any other.
         // Written only while the entry is exactly as authorized: an entry removed
@@ -2115,17 +2261,16 @@ pub async fn deliver(
         }
     }
 
-    let detail = match plan.authority {
-        Authority::ContextSecretsRelease => {
-            format!("authority={AUTHORITY}; entry={}", plan.entry_id)
-        }
-        _ => format!("authority={KEY_EXPORT_AUTHORITY}; entry={}", plan.entry_id),
-    };
+    let detail = format!(
+        "authority={}; entry={}",
+        plan.authority.as_str(),
+        plan.entry_id
+    );
     let mut secrets: Vec<SecretEntry> = Vec::with_capacity(plan.keys.len());
     let mut states: Vec<ReleaseState> = Vec::with_capacity(plan.keys.len());
     for key in &plan.keys {
         let released = match plan.authority {
-            Authority::ContextSecretsRelease => {
+            Authority::ContextSecretsRelease | Authority::ContextMessagingRelease => {
                 super::keys::release_under_context_secrets_release(
                     deps.keys_ks,
                     deps.imported_ks,
@@ -2265,7 +2410,7 @@ pub async fn commit(
         context_id: &commit.context_id,
         binding: &commit.binding,
         entry: commit.entry_id.clone(),
-        holds: commit.authority == Authority::ContextSecretsRelease,
+        holds: commit.authority.is_capability(),
         authority: commit.authority,
         did: Some(did.to_string()),
         answer: commit.answer.clone(),
@@ -2363,10 +2508,8 @@ impl Released {
     /// The key ids released, in order.
     pub fn key_ids(&self) -> Vec<String> {
         self.payload
-            .0
-            .secrets
-            .iter()
-            .map(|s| s.key_id.to_string())
+            .entries()
+            .map(|s| s.key_id().to_string())
             .collect()
     }
 }
@@ -2387,7 +2530,6 @@ fn sealed_payload(
     secrets: &[SecretEntry],
     states: &[ReleaseState],
 ) -> Result<(vta_sdk::sealed_transfer::ContextSecretsSealed, String), String> {
-    use sha2::{Digest, Sha256};
     use vta_sdk::specs::vta::contexts::secrets::v2_0 as t;
     let did: t::ContextSecretsPayloadDid = did.parse().map_err(|e| format!("did: {e}"))?;
     let bundle_version = std::num::NonZeroU64::new(bundle_version)
@@ -2428,7 +2570,7 @@ fn sealed_payload(
             .map_err(|e: t::error::ConversionError| e.to_string())?;
         entries.push(entry);
     }
-    let payload = vta_sdk::sealed_transfer::ContextSecretsSealed(
+    let payload = vta_sdk::sealed_transfer::ContextSecretsSealed::new(
         t::ContextSecretsPayload::builder()
             .did(did)
             .bundle_version(bundle_version)
@@ -2436,10 +2578,8 @@ fn sealed_payload(
             .try_into()
             .map_err(|e: t::error::ConversionError| e.to_string())?,
     );
-    let canonical = zeroize::Zeroizing::new(
-        serde_json_canonicalizer::to_vec(&payload.0.secrets).map_err(|e| e.to_string())?,
-    );
-    let digest = hex::encode(Sha256::digest(canonical.as_slice()));
+    // The one computation the holder checks against (`vta_sdk`).
+    let digest = payload.bundle_digest().map_err(|e| e.to_string())?;
     Ok((payload, digest))
 }
 
@@ -2660,9 +2800,7 @@ pub async fn prune_holders(
             );
             return Ok(());
         };
-        if entry
-            .capabilities
-            .contains(&Capability::ContextSecretsRelease)
+        if vti_common::acl::holds_release_capability(&entry)
             && let Some(id) = entry.entry_id
         {
             live.insert(id);
@@ -2675,8 +2813,8 @@ pub async fn prune_holders(
                 security_alert = true,
                 entry = %entry,
                 %did,
-                "an entry that took delivery of this DID's keys under context-secrets-release \
-                 is gone or lost the capability: its holder-of-record row is removed; rotate \
+                "an entry that took delivery of this DID's keys under a release capability \
+                 is gone or lost it: its holder-of-record row is removed; rotate \
                  the DID's keys (VTI-CTX-032)"
             );
             vta_audit::record_with_detail_best_effort(
@@ -2687,9 +2825,7 @@ pub async fn prune_holders(
                 "success",
                 None,
                 None,
-                Some(&format!(
-                    "authority={AUTHORITY}; entry={entry}; did={did}; recommend=rotate"
-                )),
+                Some(&format!("entry={entry}; did={did}; recommend=rotate")),
             )
             .await;
         }

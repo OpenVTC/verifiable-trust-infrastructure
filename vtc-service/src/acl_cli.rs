@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::acl::{
     AdminAuthority, AdminRole, CapRef, CapabilityGrant, CapabilityScope, VtcAclEntry, VtcRole,
-    delete_acl_entry, get_acl_entry, list_acl_entries, upsert_acl_entry,
+    get_acl_entry, list_acl_entries, upsert_acl_entry,
 };
 use crate::config::AppConfig;
 
@@ -189,6 +189,7 @@ pub async fn run_acl_add(args: AclAddArgs) -> CliResult {
                     .unwrap_or_default(),
                 // Written by the operator, not by the subject (VTI-ACL-052 item 2).
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             };
             Ok((Some(entry), existing.is_some()))
@@ -298,7 +299,16 @@ pub async fn run_acl_remove(config_path: Option<PathBuf>, did: String) -> CliRes
         println!("No ACL entry for {did} — nothing to remove.");
         return Ok(());
     }
-    delete_acl_entry(&acl_ks, &did).await?;
+    // A departure (VTI-ACL-074): what the entry wrote is suspended in the
+    // batch that removes it, for an administrator to re-establish or let lapse.
+    let suspended = crate::acl::departure::remove_offline(&acl_ks, &did, "vtc:acl-cli").await?;
+    if !suspended.is_empty() {
+        println!(
+            "Suspended {} dependant(s) {did} wrote; an administrator can re-establish them \
+             (acl/suspended/re-establish/0.1) before they are withdrawn.",
+            suspended.len()
+        );
+    }
     // Their admissions to the community's rooms are owed a removal, which the daemon's
     // departure worker drives when it next runs (`crate::rooms::departures`).
     let owed = crate::rooms::community::CommunityRooms::new(

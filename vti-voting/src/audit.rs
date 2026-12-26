@@ -285,8 +285,10 @@ pub fn audit(e: Evidence<'_>) -> Result<Verified, AuditFailure> {
     }
 
     // 5.
-    let ballots: Vec<&cast::Ballot> = counted.values().map(|(_, b)| b).collect();
-    let (n, questions) = tally::tally(&manifest, ballots, false)
+    // In board order, the order a result lists written answers in.
+    let mut counted: Vec<_> = counted.into_values().collect();
+    counted.sort_unstable_by_key(|(index, _)| *index);
+    let (n, questions) = tally::tally(&manifest, counted.iter().map(|(_, b)| b), false)
         .map_err(|err| AuditFailure::Unreadable(err.to_string()))?;
     let questions = serde_json::to_value(&questions)
         .map_err(|err| AuditFailure::Unreadable(err.to_string()))?;
@@ -309,6 +311,7 @@ fn check_order(manifest: &Manifest, entries: &[Value]) -> Result<usize, AuditFai
     let mut opened = false;
     let mut key = false;
     let mut closing = false;
+    let mut cancelled = false;
     let mut authorized = false;
     let mut result: Option<usize> = None;
     for (i, e) in entries.iter().enumerate() {
@@ -362,6 +365,7 @@ fn check_order(manifest: &Manifest, entries: &[Value]) -> Result<usize, AuditFai
                     return Err(bad("closed before it opened"));
                 }
                 closing = true;
+                cancelled = kind == "cancelled";
             }
             Some("decryptionAuthorized") => {
                 if !closing || authorized {
@@ -377,6 +381,9 @@ fn check_order(manifest: &Manifest, entries: &[Value]) -> Result<usize, AuditFai
             Some("result") => {
                 if !closing {
                     return Err(bad("a result before the close"));
+                }
+                if cancelled {
+                    return Err(bad("a result after the election was cancelled"));
                 }
                 result = Some(i);
             }

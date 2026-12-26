@@ -37,6 +37,14 @@ fn deps(h: &H) -> ExportDeps<'_> {
 
 /// A level-1 did:webvh in [`CONTEXT`] with `pre_rotation_count` pre-rotation keys.
 async fn level1(h: &H, pre_rotation_count: u32) -> String {
+    level1_created(h, pre_rotation_count).await.did
+}
+
+/// [`level1`], with everything its creation answered (its document included).
+async fn level1_created(
+    h: &H,
+    pre_rotation_count: u32,
+) -> vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody {
     use crate::operations::did_webvh::{
         CreateDidWebvhDeps, CreateDidWebvhParams, create_did_webvh,
     };
@@ -76,7 +84,6 @@ async fn level1(h: &H, pre_rotation_count: u32) -> String {
     )
     .await
     .expect("a level-1 identity")
-    .did
 }
 
 /// Record `did` as [`CONTEXT`]'s DID.
@@ -2226,6 +2233,12 @@ async fn vti_ctx_034_v2_a_staged_key_goes_to_the_holder_of_record_only() {
         "key-export takes active keys: {got:?}"
     );
     assert!(got.values().all(|s| s == "active"), "{got:?}");
+    // 2.0 `bundleVersion` (tf#1686): kept over the DID's whole key set, so a
+    // caller given the active keys alone is told the holder's version.
+    assert_eq!(
+        b["payload"]["bundleVersion"], second["payload"]["bundleVersion"],
+        "{b}"
+    );
 }
 
 /// 2.0 Conformance item 7 through the handler, after entitlement: a DID whose
@@ -3161,4 +3174,493 @@ async fn vti_ctx_033_a_pending_messaging_retirement_past_overlap_is_not_withdraw
     )
     .await;
     assert_eq!(code(&b), "vta/contexts/secrets:failedPrecondition", "{b}");
+}
+
+// ── The SDK's 2.0 client against the handler ──
+
+/// A `did:key` party: its DID and its multibase seed.
+fn sdk_party() -> (String, String) {
+    let (did, seed, _) = vta_sdk::did_key::generate_did_key().unwrap();
+    (did, seed)
+}
+
+/// The SDK's detached client, signing as a fresh `did:key` and taking replies
+/// only from `vta`.
+fn sdk_tasks(vta: &(String, String)) -> vta_sdk::client::detached::DetachedTrustTasks {
+    let (client_did, client_seed) = sdk_party();
+    vta_sdk::client::detached::DetachedTrustTasks::new(vta_sdk::client::ClientIdentity {
+        client_did,
+        private_key_multibase: client_seed,
+        vta_did: vta.0.clone(),
+        verification_method: None,
+        ml_dsa_65: None,
+    })
+}
+
+/// The handler's answer `body` (a `#response` or a `trust-task-error`) as the
+/// VTA's signed reply to `request`, signed by `vta`.
+async fn signed_reply_to(
+    request: &vta_sdk::client::detached::DetachedRequest,
+    vta: &(String, String),
+    body: &Value,
+) -> Value {
+    let req: TrustTask<Value> = serde_json::from_value(request.document().clone()).unwrap();
+    let mut resp = req.respond_with(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        body["payload"].clone(),
+    );
+    if let Some(t) = body["type"].as_str()
+        && !t.ends_with("#response")
+    {
+        resp.type_uri = t.parse().unwrap();
+    }
+    resp.issuer = Some(vta.0.clone());
+    resp.recipient = req.issuer.clone();
+    let fragment = vta.0.trim_start_matches("did:key:");
+    let key =
+        vta_sdk::trust_task_sign::HolderKey::new(format!("{}#{fragment}", vta.0), vta.1.clone())
+            .unwrap();
+    vta_sdk::trust_task_sign::sign_in_place_with(&mut resp, &key)
+        .await
+        .unwrap();
+    serde_json::to_value(&resp).unwrap()
+}
+
+/// A release asked for through `vta_sdk`'s public detached client — its own
+/// sealing key in the request, the handler's answer signed back as the VTA's
+/// reply — and opened by the SDK's producer-side checks: #3476's handler and
+/// its client, end to end but for the transport.
+async fn sdk_release(
+    h: &H,
+    auth: &AuthClaims,
+    did: &str,
+) -> Result<vta_sdk::client::ContextSecretsRelease, vta_sdk::error::VtaError> {
+    let vta = sdk_party();
+    let tasks = sdk_tasks(&vta);
+    let mut request = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
+    let b = serve_v2(
+        h,
+        auth,
+        v2_doc(HOLDER, CONTEXT, request.sealing_key()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "", "{b}");
+    // Another request's key opens nothing of it.
+    let mut other = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
+    let misdirected = signed_reply_to(other.request(), &vta, &b).await;
+    assert!(
+        tasks
+            .open_context_secrets_sealed_reply(&mut other, misdirected, Some(did))
+            .await
+            .is_err()
+    );
+    let reply = signed_reply_to(request.request(), &vta, &b).await;
+    tasks
+        .open_context_secrets_sealed_reply(&mut request, reply, Some(did))
+        .await
+}
+
+/// 2.0 producer rules over what the handler seals: the SDK opens the v3
+/// bundle with the request's key, binds it to the DID it expects and to
+/// `bundleVersion` / `bundleDigest`, and reports each key's state — a
+/// `messaging` predecessor in its hold as `retiring` with its `holdUntil`.
+#[tokio::test]
+async fn vti_ctx_035_the_sdk_client_opens_what_the_handler_seals() {
+    use vta_sdk::client::ReleasedKeyState;
+    let h = H::new().await;
+    let created = level1_created(&h, 1).await;
+    let did = created.did.clone();
+    let holder = holder_of(&h, &did).await;
+
+    let first = sdk_release(&h, &holder, &did).await.expect("opens");
+    assert_eq!(first.did(), did);
+    // Producer item 6 against the document the VTA published: each released
+    // key's public half, derived from what was released, is its method's.
+    let document = created.did_document.expect("the created document");
+    first
+        .check_against(&document)
+        .expect("the released keys are the published ones");
+    let mut ids: Vec<String> = first.keys().map(|k| k.key_id().to_string()).collect();
+    ids.sort();
+    assert_eq!(ids, vec![vm(&did, "key-0"), vm(&did, "key-1")]);
+    assert!(first.keys().all(|k| k.state() == ReleasedKeyState::Active));
+
+    // Now the holder of record: a `messaging` predecessor past its switch is
+    // released to it `retiring`, with its planned hold.
+    let key_id = vm(&did, "key-1");
+    bind_messaging(&h, &did, &key_id).await;
+    let now = crate::clock::now_secs();
+    let overlap_until = now + 600;
+    schedule(&h, &did, &key_id, "predecessor", now - 120, overlap_until).await;
+    let held = sdk_release(&h, &holder, &did).await.expect("opens");
+    assert!(held.bundle_version() > first.bundle_version());
+    let retiring = held
+        .keys()
+        .find(|k| k.key_id() == key_id)
+        .expect("released to the holder of record");
+    let hold_until = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(
+            (overlap_until + vta_key_roles::rotate::VERIFIER_CACHE_CAP_SECS) as u64,
+        );
+    assert_eq!(retiring.state(), ReleasedKeyState::Retiring { hold_until });
+    assert!(!retiring.state().may_sign());
+
+    // A DID other than the one expected is refused, keys and all.
+    assert!(
+        sdk_release(&h, &holder, "did:webvh:QmOther:other.example")
+            .await
+            .is_err()
+    );
+}
+
+/// What the SDK makes of the handler's empty answer: a release with no keys,
+/// not an error — distinct from `failedPrecondition`, which the handler's
+/// signed refusal becomes `ContextKeysWithdrawn`.
+#[tokio::test]
+async fn vti_ctx_033_the_sdk_client_reads_an_empty_answer_as_a_release() {
+    let h = H::new().await;
+    let (did, holder, _) = removed_messaging_key_in(
+        &h,
+        0,
+        Some(crate::clock::now_secs() + 3_600),
+        Some(vec!["another-entry".into()]),
+    )
+    .await;
+    let release = sdk_release(&h, &holder, &did).await.expect("an answer");
+    assert!(release.is_empty());
+
+    let h = H::new().await;
+    let (_, holder, _) =
+        removed_messaging_key_in(&h, 0, Some(crate::clock::now_secs()), None).await;
+    let vta = sdk_party();
+    let tasks = sdk_tasks(&vta);
+    let mut request = tasks.context_secrets_sealed_request(CONTEXT).await.unwrap();
+    let b = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, request.sealing_key()),
+        true,
+    )
+    .await;
+    assert_eq!(code(&b), "vta/contexts/secrets:failedPrecondition", "{b}");
+    let reply = signed_reply_to(request.request(), &vta, &b).await;
+    let err = tasks
+        .open_context_secrets_sealed_reply(&mut request, reply, None)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, vta_sdk::error::VtaError::ContextKeysWithdrawn(_)),
+        "{err:?}"
+    );
+}
+
+// ── When a writer departs (VTI-ACL-074 – 077) ────────────────────────────
+
+/// A stored administrator entry for `caller`, returned as stored.
+async fn admin_entry(h: &H, caller: &Caller) -> crate::acl::AclEntry {
+    let e = crate::acl::AclEntry::new(&caller.auth.did, Role::Admin, "did:key:zRoot")
+        .with_contexts(caller.auth.allowed_contexts.clone());
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &e)
+        .await
+        .unwrap();
+    e
+}
+
+/// [`HOLDER`] granted the capability for [`CONTEXT`] by `writer`'s entry, and
+/// `did` released to it once, so it is a holder of record.
+async fn holder_written_by(h: &H, did: &str, writer: &crate::acl::AclEntry) -> AuthClaims {
+    set_context_did(h, did).await;
+    vti_common::acl::store_acl_entry(
+        &h.state.acl_ks,
+        &crate::acl::AclEntry::new(HOLDER, Role::Initiator, &writer.did)
+            .with_contexts(vec![CONTEXT.into()])
+            .with_capabilities(vec![Capability::ContextSecretsRelease])
+            .written_by(writer),
+    )
+    .await
+    .unwrap();
+    let holder = auth_as(HOLDER, Role::Initiator, &[CONTEXT]);
+    assert!(fetch(h, &holder).await.0.is_ok(), "released before");
+    holder
+}
+
+async fn holder_rows(h: &H) -> usize {
+    vti_common::acl::list_secrets_holders(&h.state.acl_ks)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.subject == HOLDER)
+        .count()
+}
+
+async fn stored(h: &H, did: &str) -> crate::acl::AclEntry {
+    crate::acl::get_acl_entry(&h.state.acl_ks, did)
+        .await
+        .unwrap()
+        .expect("stored")
+}
+
+/// Revoke `writer` naming `adopter`, as the super-admin.
+async fn revoke_adopting(
+    h: &H,
+    writer: &str,
+    adopter: &str,
+) -> Vec<vti_common::acl::DependantOutcome> {
+    let sa = Caller::super_admin();
+    crate::operations::acl::revoke_entry(
+        &h.state.acl_ks,
+        &h.state.audit_sink,
+        &sa.auth,
+        writer,
+        crate::operations::acl::RevokeRequest {
+            disposition: crate::operations::acl::Disposition::Adopt(adopter.into()),
+            ..Default::default()
+        },
+        None,
+        "test",
+    )
+    .await
+    .expect("revoked")
+}
+
+async fn reestablish_holder(
+    h: &H,
+    by: &Caller,
+    departed: &str,
+) -> Result<serde_json::Value, crate::operations::acl_departure::SuspendedError> {
+    let grants = crate::operations::acl_v0_3::AttestationGrantWriter::from_state(&h.state).await;
+    crate::operations::acl_departure::reestablish(
+        &h.state.acl_ks,
+        &h.state.audit_sink,
+        &by.auth,
+        &grants,
+        &vti_common::acl::Dependant::entry(HOLDER),
+        departed,
+        None,
+        None,
+        "test",
+    )
+    .await
+}
+
+/// VTI-ACL-075 item 1 with VTI-ACL-033: an adopter that could not itself
+/// grant `context-secrets-release` (an administrator of the one context, not
+/// unrestricted) is ineligible, so the holder is suspended `adopterIneligible`
+/// with the capability and its holder-of-record rows kept; while suspended a
+/// `vta/contexts/secrets/2.0` release is refused; the same scoped
+/// administrator cannot re-establish it, and an unrestricted one can, after
+/// which the same release succeeds.
+#[tokio::test]
+async fn vti_acl_075_a_holder_whose_adopter_cannot_grant_the_capability_is_suspended_and_refused() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let sa = Caller::super_admin();
+    admin_entry(&h, &sa).await;
+    let scoped = Caller::context_admin();
+    admin_entry(&h, &scoped).await;
+    let writer_sk = SigningKey::from_bytes(&[0x74; 32]);
+    let writer = Caller {
+        auth: auth_as(&did_key(&writer_sk).0, Role::Admin, &[]),
+        sk: writer_sk,
+    };
+    let writer_entry = admin_entry(&h, &writer).await;
+    let holder = holder_written_by(&h, &did, &writer_entry).await;
+    let rows_before = holder_rows(&h).await;
+    assert!(rows_before > 0, "a holder of record");
+
+    let outcomes = revoke_adopting(&h, &writer.auth.did, &scoped.auth.did).await;
+    assert_eq!(outcomes.len(), 1);
+    let vti_common::acl::Outcome::Suspended(s) = &outcomes[0].outcome else {
+        panic!("suspended, not transferred: {outcomes:?}");
+    };
+    assert_eq!(s.cause, vti_common::acl::SuspensionCause::AdopterIneligible);
+    assert_eq!(s.departed, writer.auth.did);
+
+    let e = stored(&h, HOLDER).await;
+    assert!(e.is_suspended());
+    assert!(
+        e.capabilities.contains(&Capability::ContextSecretsRelease),
+        "the capability is kept, not dropped"
+    );
+    assert_eq!(holder_rows(&h).await, rows_before, "holder rows kept");
+    assert_refused(&h, &holder, fetch(&h, &holder).await, "entry-suspended").await;
+
+    // The scoped administrator could not write it, so cannot re-establish it.
+    match reestablish_holder(&h, &scoped, &writer.auth.did).await {
+        Err(crate::operations::acl_departure::SuspendedError::AdopterIneligible(_)) => {}
+        other => panic!("adopterIneligible, got {other:?}"),
+    }
+    assert!(stored(&h, HOLDER).await.is_suspended());
+
+    let out = reestablish_holder(&h, &sa, &writer.auth.did)
+        .await
+        .expect("an unrestricted administrator re-establishes it");
+    assert_eq!(out["adopter"], sa.auth.did);
+    let e = stored(&h, HOLDER).await;
+    assert!(!e.is_suspended());
+    assert_eq!(
+        e.writer_entry,
+        stored(&h, &sa.auth.did).await.entry_id,
+        "the re-establishing administrator is its writer"
+    );
+    assert!(fetch(&h, &holder).await.0.is_ok(), "released again");
+}
+
+/// VTI-ACL-075 item 1: an adopter with unrestricted act authority could write
+/// the holder as it stands, so it is transferred with the capability, and its
+/// release goes on succeeding.
+#[tokio::test]
+async fn vti_acl_075_an_unrestricted_adopter_takes_over_a_holder_with_the_capability() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let sa = Caller::super_admin();
+    let sa_entry = admin_entry(&h, &sa).await;
+    let writer_sk = SigningKey::from_bytes(&[0x74; 32]);
+    let writer = Caller {
+        auth: auth_as(&did_key(&writer_sk).0, Role::Admin, &[]),
+        sk: writer_sk,
+    };
+    let writer_entry = admin_entry(&h, &writer).await;
+    let holder = holder_written_by(&h, &did, &writer_entry).await;
+    let rows_before = holder_rows(&h).await;
+
+    let outcomes = revoke_adopting(&h, &writer.auth.did, &sa.auth.did).await;
+    assert!(
+        matches!(outcomes[0].outcome, vti_common::acl::Outcome::Transferred),
+        "{outcomes:?}"
+    );
+    let e = stored(&h, HOLDER).await;
+    assert!(!e.is_suspended());
+    assert_eq!(e.writer_entry, sa_entry.entry_id);
+    assert!(e.capabilities.contains(&Capability::ContextSecretsRelease));
+    assert_eq!(holder_rows(&h).await, rows_before, "holder rows kept");
+    assert!(fetch(&h, &holder).await.0.is_ok(), "still released");
+}
+
+// ── context-messaging-release (VTI-CTX-044) ─────────────────────────────────
+
+/// [`CONTEXT`]'s DID set to `did`, and [`HOLDER`] granted `caps` for exactly
+/// [`CONTEXT`].
+async fn granted(h: &H, did: &str, caps: Vec<Capability>) -> AuthClaims {
+    set_context_did(h, did).await;
+    entry(h, HOLDER, &[CONTEXT], caps).await.unwrap();
+    auth_as(HOLDER, Role::Initiator, &[CONTEXT])
+}
+
+/// VTI-CTX-044 items 1, 2 and 4: under `context-messaging-release` a level-2
+/// identity's `messaging` keys alone are released — every `operational`,
+/// `attestation` and `update` key left out without refusing — the rows name
+/// that authority, and the entry is the DID's holder of record.
+#[tokio::test]
+async fn vti_ctx_044_only_messaging_keys_are_released() {
+    use crate::operations::context_secrets_release::MESSAGING_AUTHORITY;
+    let h = H::new().await;
+    let (did, _) = h.create(&Caller::super_admin()).await;
+    let holder = granted(&h, &did, vec![Capability::ContextMessagingRelease]).await;
+    let (admin, _) = fetch_v1(&h, &Caller::super_admin().auth).await;
+    let admin = admin.unwrap();
+    let (out, rows) = fetch(&h, &holder).await;
+    let out = out.unwrap();
+    assert!(!out.is_empty(), "a level-2 identity has messaging keys");
+    assert!(out.len() < admin.len(), "{out:?} vs {admin:?}");
+    assert_eq!(rows.released().await, out);
+    // Exactly the active `messaging` role keys of the identity, by method.
+    let mut messaging: Vec<String> = Vec::new();
+    for (_, raw) in h.state.keys_ks.prefix_iter_raw("key:").await.unwrap() {
+        let r: vta_sdk::keys::KeyRecord = serde_json::from_slice(&raw).unwrap();
+        if r.context_id.as_deref() != Some(CONTEXT) || r.status != vta_sdk::keys::KeyStatus::Active
+        {
+            continue;
+        }
+        let role = crate::operations::dids::role_keys::binding(&h.state.keys_ks, &r.key_id)
+            .await
+            .unwrap()
+            .map(|b| b.role);
+        if role.as_deref() == Some("messaging")
+            && let Some(kid) = vta_sdk::did_secrets::select_secret_kid(&did, &r.key_id, None)
+            && admin.contains(&kid)
+        {
+            messaging.push(kid);
+        }
+    }
+    messaging.sort();
+    assert_eq!(out, messaging);
+    for (resource, _, detail) in rows.exports().await {
+        assert!(
+            detail.contains(&format!("authority={MESSAGING_AUTHORITY}")),
+            "{resource}: {detail}"
+        );
+    }
+    let recorded = vti_common::acl::secrets_holders(&h.state.acl_ks, &did)
+        .await
+        .unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].subject, HOLDER);
+}
+
+/// VTI-CTX-044 item 2: a DID with no key the capability releases — a level-1
+/// identity, which has no key-role record — is answered empty, never
+/// `failedPrecondition` (which would tell the holder to destroy its keys) and
+/// never `notReleasable` for a key it would not release anyway.
+#[tokio::test]
+async fn vti_ctx_044_a_did_with_no_messaging_key_is_an_empty_answer() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = granted(&h, &did, vec![Capability::ContextMessagingRelease]).await;
+    let (out, _) = fetch(&h, &holder).await;
+    assert_eq!(out.unwrap(), Vec::<String>::new());
+}
+
+/// VTI-CTX-044 item 4: an entry holding both release capabilities is answered
+/// under `context-secrets-release`, with every key that one releases.
+#[tokio::test]
+async fn vti_ctx_044_context_secrets_release_takes_precedence() {
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = granted(
+        &h,
+        &did,
+        vec![
+            Capability::ContextMessagingRelease,
+            Capability::ContextSecretsRelease,
+        ],
+    )
+    .await;
+    let (out, rows) = fetch(&h, &holder).await;
+    assert_eq!(out.unwrap(), vec![vm(&did, "key-0"), vm(&did, "key-1")]);
+    for (resource, _, detail) in rows.exports().await {
+        assert!(
+            detail.contains(&format!("authority={AUTHORITY};")),
+            "{resource}: {detail}"
+        );
+    }
+}
+
+/// VTI-CTX-044 applies VTI-CTX-031 item 1 and item 4: held only on an entry
+/// acting in one context, and never carried by a hand-off.
+#[tokio::test]
+async fn vti_ctx_044_the_capability_is_bound_like_context_secrets_release() {
+    let h = H::new().await;
+    add_context(&h, "second", false).await;
+    let wide = entry(
+        &h,
+        HOLDER,
+        &[CONTEXT, "second"],
+        vec![Capability::ContextMessagingRelease],
+    )
+    .await;
+    assert!(matches!(wide, Err(AppError::Validation(_))), "{wide:?}");
+    assert!(!vti_common::acl::is_carried_by_handoff(
+        Capability::ContextMessagingRelease
+    ));
+}
+
+/// VTI-CTX-044 with VTI-CTX-030: without either capability, the one refusal.
+#[tokio::test]
+async fn vti_ctx_044_messaging_release_needs_its_grant() {
+    let h = H::new().await;
+    let (did, _) = h.create(&Caller::super_admin()).await;
+    let auth = granted(&h, &did, vec![Capability::ContextCreate]).await;
+    assert_refused(&h, &auth, fetch(&h, &auth).await, "capability-not-held").await;
 }

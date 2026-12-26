@@ -389,6 +389,15 @@ async fn caller_entry_with_bytes(
              (VTI-ACL-004)",
             auth.did
         ))),
+        // A suspended writer writes nothing (VTI-ACL-075 item 2, CONVENTIONS
+        // §9): its entry confers no authority to grant.
+        Some((entry, _)) if entry.is_suspended() => Err(vti_common::acl::suspended(&auth.did)),
+        // Nor does one whose own writer has departed (VTI-ACL-075).
+        Some((entry, _))
+            if vti_common::acl::writer_departed(acl_ks, &entry, now_epoch()).await? =>
+        {
+            Err(vti_common::acl::writer_gone(&auth.did))
+        }
         Some((entry, bytes)) => Ok((entry, Some(bytes))),
         None => Err(AppError::Forbidden(format!(
             "{} has no ACL entry of its own, so there is no authority to bound this change by \
@@ -587,6 +596,81 @@ fn step_up_strictness(m: Option<StepUpMode>) -> u8 {
         Some(StepUpMode::DelegatedAny) => 2,
         Some(StepUpMode::Delegated) => 3,
     }
+}
+
+/// Whether `auth`, whose stored entry is `me`, may write `entry` — the whole
+/// of it, as it stands — under VTI-ACL-052 and VTI-ACL-053: the write
+/// authority a create of exactly that entry is judged by, and the one test of
+/// who may adopt a departed writer's dependant (VTI-ACL-075 item 1, VTI-ACL-077
+/// item 4, through [`could_write`]).
+///
+/// - Not the caller's own entry (VTI-ACL-052).
+/// - A caller that may manage entries, whose own stored entry is claimed.
+/// - The entry's role is one the caller may assign, and its contexts are ones
+///   the caller may write (`validate_role_assignment`,
+///   `validate_acl_modification`).
+/// - Its capabilities narrow its role; any additive capability
+///   (`context-secrets-release`, `context-create`, `persona-holder`) needs
+///   unrestricted act authority (VTI-ACL-033); its approve authority is the
+///   caller's to grant; its `sign-attestation` grants are ones its role may
+///   carry.
+/// - No axis exceeds the caller's own stored entry, and its purposes are
+///   within the caller's (VTI-ACL-053, VTI-ACL-107).
+///
+/// Widening who may write an entry widens who may adopt one: change it here.
+///
+/// `service_root` is the caller's standing service root, when it writes as a
+/// service owner (VTI-CTX-041): the entry must then lie wholly within that
+/// reach and never hold the administrator role, and the additive capabilities
+/// it carries are judged by VTI-CTX-042 rather than VTI-ACL-033.
+pub(crate) fn validate_entry_write(
+    auth: &AuthClaims,
+    me: &AclEntry,
+    entry: &AclEntry,
+    service_root: Option<&str>,
+) -> Result<(), AppError> {
+    refuse_self_modification(auth, &entry.did, "write")?;
+    auth.require_manage()?;
+    refuse_unclaimed_writer(auth, me, &entry.did)?;
+    let service_root = service_root.filter(|_| !auth.is_super_admin());
+    if let Some(root) = service_root {
+        super::acl_service::validate_role_in_service(&entry.role)?;
+        if !super::acl_service::within_reach(root, entry) {
+            return Err(AppError::Forbidden(format!(
+                "a service owner writes only entries whose reach lies wholly within its service \
+                 root `{root}` and beneath it (VTI-CTX-040, VTI-CTX-041)"
+            )));
+        }
+    }
+    validate_role_assignment(auth, &entry.role)?;
+    validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
+    super::attestation_grants::require_grants_admitted(&entry.role, &entry.attestation_grants)?;
+    // A narrowing that named something the role never had would be silently
+    // dropped, and the operator would believe the entry held less than it does.
+    let beyond = capabilities_beyond_role(&entry.role, &entry.capabilities);
+    if !beyond.is_empty() {
+        return Err(AppError::Validation(format!(
+            "role {} does not carry {beyond:?}; an entry's capabilities can only \
+             narrow what its role allows, never widen it",
+            entry.role
+        )));
+    }
+    // Additive capabilities pass the check above by construction — no role
+    // carries them — so their gate is a privilege check on the granter: an
+    // unrestricted one, or a service owner delegating within its service.
+    match service_root {
+        Some(root) => super::acl_service::validate_additive_in_service(me, root, entry)?,
+        None => validate_additive_capability_grant(auth, &entry.capabilities)?,
+    }
+    // Granting approve-authority is its own privilege check: `all` is
+    // super-admin-only, a scoped grant requires the caller to hold each context.
+    validate_approve_scope_grant(auth, &entry.approve_scope)?;
+    // No entry the caller writes may hold more than the caller does, on any
+    // axis. The checks above bound role and contexts from the token; this
+    // bounds the rest from the caller's own row (VTI-ACL-053), and its
+    // purposes from the caller's (VTI-ACL-107).
+    validate_within_caller(auth, me, entry)?;
+    validate_purposes_within_caller(me, &entry.purposes)
 }
 
 fn validate_within_caller(
@@ -1273,36 +1357,15 @@ pub async fn create_acl(
     validate_claim_by(claim_by, expires_at, now_epoch())?;
 
     auth.require_manage()?;
-    validate_role_assignment(auth, &role)?;
-    validate_acl_modification(auth, &role, &allowed_contexts)?;
     // The key filter can only narrow (it intersects with the context scope in
     // `sign_payload` gate 4), so granting it needs no privilege check beyond
-    // the ones above — only a shape check.
+    // the write authority below — only a shape check.
     validate_allowed_keys(allowed_keys.as_ref())?;
     validate_room_until(presentation_rooms.as_ref(), &presentation_room_until)?;
     validate_presentation_lifetime(presentation_lifetime_secs)?;
-    super::attestation_grants::require_grants_admitted(&role, &attestation_grants)?;
-    // Same rule the update path applies, for the same reason: a narrowing that
-    // named something the role never had would be silently dropped, and the
-    // operator would believe the entry held less than it does.
-    let beyond = capabilities_beyond_role(&role, &capabilities);
-    if !beyond.is_empty() {
-        return Err(AppError::Validation(format!(
-            "role {role} does not carry {beyond:?}; an entry's capabilities can only \
-             narrow what its role allows, never widen it"
-        )));
-    }
-    // Additive capabilities pass the check above by construction — no role
-    // carries them — so their gate is a privilege check on the granter.
-    validate_additive_capability_grant(auth, &capabilities)?;
-    // Granting approve-authority is its own privilege check: `all` is
-    // super-admin-only, a scoped grant requires the caller to hold each context.
-    validate_approve_scope_grant(auth, &approve_scope)?;
-    require_contexts_exist(contexts_ks, &allowed_contexts).await?;
-    if let ApproveScope::Contexts(cs) = &approve_scope {
-        require_contexts_exist(contexts_ks, cs).await?;
-    }
     let step_up_require = parse_step_up_require(step_up_require.as_deref())?;
+    let contexts_named = allowed_contexts.clone();
+    let approve_named = approve_scope.clone();
 
     if get_acl_entry(acl_ks, did).await?.is_some() {
         return Err(AppError::Conflict(format!(
@@ -1332,14 +1395,31 @@ pub async fn create_acl(
         ..entry
     };
 
-    // No entry the caller writes may hold more than the caller does, on any
-    // axis. The checks above bound role and contexts from the token; this
-    // bounds the rest from the caller's own row (VTI-ACL-053), and its
-    // purposes from the caller's (VTI-ACL-107).
+    // The caller's write authority over the whole entry (VTI-ACL-052,
+    // VTI-ACL-053), judged from its own stored row.
     let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
-    refuse_unclaimed_writer(auth, &me, did)?;
-    validate_within_caller(auth, &me, &entry)?;
-    validate_purposes_within_caller(&me, &entry.purposes)?;
+    let service_root = super::acl_service::service_root_for(acl_ks, auth).await?;
+    validate_entry_write(auth, &me, &entry, service_root.as_deref())?;
+    require_contexts_exist(contexts_ks, &contexts_named).await?;
+    // Written by a service owner as a sub-service, the entry is a delegation
+    // that stands only while its writer holds the service (VTI-CTX-042).
+    let mut entry = entry;
+    if let Some(root) = service_root.as_deref()
+        && super::acl_service::is_sub_service_of(root, &entry)
+    {
+        entry.sub_service = true;
+    }
+    if let ApproveScope::Contexts(cs) = &approve_named {
+        require_contexts_exist(contexts_ks, cs).await?;
+    }
+    // The entry that wrote it (VTI-ACL-074), so its dependants can be found
+    // when it departs. The local CLI principal has no stored entry: an offline
+    // writer writes an entry with no writer.
+    let entry = if me_bytes.is_some() {
+        entry.written_by(&me)
+    } else {
+        entry
+    };
 
     // One conditional write: the subject still has no entry, and the caller's
     // row is still the one its authority was checked against above. A plain
@@ -1394,6 +1474,7 @@ pub async fn create_acl(
     )
     .await;
     audit_context_secrets_release_change(acl_ks, audit, auth, None, Some(&entry), channel).await;
+    super::acl_service::audit_service_change(audit, auth, None, Some(&entry), channel).await;
     Ok(to_result_body(&entry))
 }
 
@@ -1555,7 +1636,16 @@ async fn update_acl_as(
     // shrink their `allowed_contexts`. That's a privilege-tamper surface
     // — narrow it to Admin callers (creation still accepts Initiator via
     // `require_manage` so operators can grant Reader/Application access).
-    auth.require_admin()?;
+    // A service owner may modify entries whose reach lies wholly within its
+    // own (VTI-CTX-041 item 2) — never holding the administrator role itself
+    // (VTI-CTX-039 item 2), so it is the one non-administrator let through.
+    let service_root = match auth.require_admin() {
+        Ok(()) => None,
+        Err(refused) => match super::acl_service::service_root_for(acl_ks, auth).await? {
+            Some(root) => Some(root),
+            None => return Err(refused),
+        },
+    };
     refuse_self_modification(auth, did, "update")?;
 
     // The patch is applied to the entry as read and written only while the row
@@ -1581,12 +1671,20 @@ async fn update_acl_as(
         if !caller_covers_entry(auth, &entry) {
             return Err(not_covered(did, "update"));
         }
+        if let Some(root) = service_root.as_deref()
+            && !super::acl_service::within_reach(root, &entry)
+        {
+            return Err(not_covered(did, "update"));
+        }
         let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
         refuse_unclaimed_writer(auth, &me, did)?;
         let before = entry.clone();
 
         if let Some(ref role) = params.role {
             validate_role_assignment(auth, role)?;
+            if service_root.is_some() {
+                super::acl_service::validate_role_in_service(role)?;
+            }
             entry.role = role.clone();
         }
         if let Some(label) = params.label {
@@ -1610,8 +1708,11 @@ async fn update_acl_as(
                 )));
             }
             // Same gate as the create path, and needed independently: an update is
-            // the other way an entry could acquire holder authority.
-            validate_additive_capability_grant(auth, &capabilities)?;
+            // the other way an entry could acquire holder authority. A service
+            // owner's delegation is judged whole below (VTI-CTX-042).
+            if service_root.is_none() {
+                validate_additive_capability_grant(auth, &capabilities)?;
+            }
             entry.capabilities = capabilities;
         }
         let grants_stated = params.attestation_grants.is_some();
@@ -1759,9 +1860,20 @@ async fn update_acl_as(
         validate_role_assignment(auth, &entry.role)?;
         validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
         validate_within_caller(auth, &me, &entry)?;
-        // A change to an entry holding `context-secrets-release` that alters
-        // what the grant was decided over is a new grant (VTI-CTX-031 item 2).
-        require_context_secrets_release_change_authority(auth, &before, &entry)?;
+        if let Some(root) = service_root.as_deref() {
+            super::acl_service::validate_role_in_service(&entry.role)?;
+            if !super::acl_service::within_reach(root, &entry) {
+                return Err(not_covered(did, "update"));
+            }
+            super::acl_service::validate_additive_in_service(&me, root, &entry)?;
+            if super::acl_service::is_sub_service_of(root, &entry) {
+                entry.sub_service = true;
+            }
+        }
+        // A change to an entry holding an entry-bound capability that alters
+        // what the grant was decided over is a new grant (VTI-CTX-031 item 2,
+        // VTI-CTX-039 item 3).
+        require_entry_bound_change_authority(auth, service_root.as_deref(), &me, &before, &entry)?;
         // Whoever writes the grantee's entry must hold sign-attestation for
         // every grant it goes on carrying (VTI-ACL-053, VTI-ACL-112).
         super::attestation_grants::require_rewriter_holds_every_grant(
@@ -1779,6 +1891,20 @@ async fn update_acl_as(
         // the expired one revived: it takes a new entry id, so grants the
         // expired entry wrote are never honoured again (VTI-ACL-112).
         if before.is_expired(now_epoch()) {
+            // It departed at its expiry (VTI-ACL-074): what it wrote is to be
+            // suspended with it, not left standing behind a renewed entry that
+            // never wrote it. The sweep performs that departure; a renewal
+            // that lands first would orphan them, so it waits for the sweep.
+            let dependants = vti_common::acl::acl_dependants_of(acl_ks, &before).await?;
+            if !dependants.is_empty() {
+                return Err(AppError::Conflict(format!(
+                    "{did}'s entry lapsed at its expiry and stands behind {} dependant(s); its \
+                     departure (which suspends them, VTI-ACL-075) is pending. Grant it anew \
+                     once the ACL sweep has removed it, then re-establish what it wrote with \
+                     acl/suspended/re-establish",
+                    dependants.len()
+                )));
+            }
             entry.entry_id = Some(vti_common::acl::new_entry_id());
         }
 
@@ -1853,6 +1979,19 @@ async fn update_acl_as(
         channel,
     )
     .await;
+    super::acl_service::audit_service_change(
+        audit,
+        auth,
+        Some(&landed_over),
+        Some(&entry),
+        channel,
+    )
+    .await;
+    if vti_common::acl::holds_service_owner(&landed_over)
+        && !vti_common::acl::holds_service_owner(&entry)
+    {
+        super::acl_service::depart_sub_services(acl_ks, did, &auth.did).await?;
+    }
     Ok(to_result_body(&entry))
 }
 
@@ -1869,7 +2008,7 @@ pub(crate) fn require_context_secrets_release_change_authority(
     before: &AclEntry,
     after: &AclEntry,
 ) -> Result<(), AppError> {
-    let holds = |e: &AclEntry| e.capabilities.contains(&Capability::ContextSecretsRelease);
+    let holds = vti_common::acl::holds_entry_bound_capability;
     if !holds(before) || !holds(after) || auth.is_super_admin() {
         return Ok(());
     }
@@ -1907,11 +2046,33 @@ pub(crate) fn require_context_secrets_release_change_authority(
         return Ok(());
     }
     Err(AppError::Forbidden(format!(
-        "this entry holds context-secrets-release, and a change to its {} is a new grant of it, \
-         which needs unrestricted act authority (VTI-CTX-031 item 2); remove the capability in \
-         the same change, or have an unrestricted administrator make it",
+        "this entry holds an entry-bound capability (context-secrets-release, \
+         context-messaging-release or service-owner), and a change to its {} is a new grant of \
+         it, which needs the grant's authority (VTI-CTX-031 item 2, VTI-CTX-039 item 3, \
+         VTI-CTX-044): unrestricted act authority, or the service owner that delegated it \
+         (VTI-CTX-042); remove the capability in the same change, or have one of them make it",
         changed.join(", ")
     )))
+}
+
+/// [`require_context_secrets_release_change_authority`], where a service
+/// owner (`service_root`, the caller's standing service root) changing a
+/// sub-service it may write holds the grant's authority itself: it could
+/// grant every additive capability the entry ends up with (VTI-CTX-042).
+fn require_entry_bound_change_authority(
+    auth: &AuthClaims,
+    service_root: Option<&str>,
+    me: &AclEntry,
+    before: &AclEntry,
+    after: &AclEntry,
+) -> Result<(), AppError> {
+    if let Some(root) = service_root
+        && super::acl_service::is_sub_service_of(root, after)
+        && super::acl_service::validate_additive_in_service(me, root, after).is_ok()
+    {
+        return Ok(());
+    }
+    require_context_secrets_release_change_authority(auth, before, after)
 }
 
 /// Audit a grant or removal of `context-secrets-release` by `granter` between
@@ -1926,9 +2087,7 @@ pub(crate) async fn audit_context_secrets_release_change(
     after: Option<&AclEntry>,
     channel: &str,
 ) {
-    let holds = |e: Option<&AclEntry>| {
-        e.is_some_and(|e| e.capabilities.contains(&Capability::ContextSecretsRelease))
-    };
+    let holds = |e: Option<&AclEntry>| e.is_some_and(vti_common::acl::holds_release_capability);
     let (action, entry) = match (holds(before), holds(after)) {
         (false, true) => ("acl.context_secrets_release.granted", after),
         // A removal is recorded by the entry write itself, whatever the path
@@ -1948,14 +2107,23 @@ pub(crate) async fn audit_context_secrets_release_change(
     };
     let Some(entry) = entry else { return };
     let context = entry.allowed_contexts.first().map(String::as_str);
+    // Which release capabilities the entry holds (VTI-CTX-044 shares this
+    // record with VTI-CTX-030): the action names the grant, the detail which.
+    let held: Vec<String> = entry
+        .capabilities
+        .iter()
+        .filter(|c| vti_common::acl::RELEASE_CAPABILITIES.contains(c))
+        .filter_map(|c| serde_json::to_value(c).ok()?.as_str().map(str::to_string))
+        .collect();
     let detail = format!(
-        "entry={}; subject={}; context={}; granter={}",
+        "entry={}; subject={}; context={}; granter={}; capabilities={}",
         entry.entry_id.as_deref().unwrap_or("-"),
         entry.did,
         context.unwrap_or("-"),
-        granter.did
+        granter.did,
+        held.join(",")
     );
-    info!(channel, %detail, "{action} (VTI-CTX-032)");
+    info!(channel, %detail, "{action} (VTI-CTX-032, VTI-CTX-044)");
     audit::record_with_detail_best_effort(
         audit,
         action,
@@ -2184,6 +2352,9 @@ pub async fn may_manage_subject(
     Ok(is_acl_entry_visible(auth, &entry) && validate_role_assignment(auth, &entry.role).is_ok())
 }
 
+/// Remove `did`'s entry by the revoke operation, refusing it when the entry
+/// has dependants and the request (an `acl/revoke` before 0.4, the REST
+/// delete) cannot state their disposition (VTI-ACL-076). See [`revoke_entry`].
 pub async fn delete_acl(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
@@ -2191,66 +2362,410 @@ pub async fn delete_acl(
     did: &str,
     channel: &str,
 ) -> Result<(), AppError> {
+    revoke_entry(
+        acl_ks,
+        audit,
+        auth,
+        did,
+        RevokeRequest::default(),
+        None,
+        channel,
+    )
+    .await
+    .map(|_| ())
+    .map_err(RevokeError::into_app_error)
+}
+
+/// What becomes of a revoked entry's dependants (VTI-ACL-076).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Disposition {
+    /// The request states none: refused when the entry has dependants.
+    #[default]
+    Unstated,
+    /// Suspend every dependant.
+    Suspend,
+    /// Transfer to the entry of this subject every dependant it could write,
+    /// and suspend the rest.
+    Adopt(String),
+}
+
+/// A revocation's disposition and whether the entry is stated compromised.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevokeRequest {
+    pub disposition: Disposition,
+    /// Every dependant is suspended and none transferred (VTI-ACL-076).
+    pub compromised: bool,
+    /// The revoking party's reason, for the audit row.
+    pub reason: Option<String>,
+}
+
+/// Why a revocation wrote nothing.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum RevokeError {
+    /// The entry has `count` dependants and the request states no disposition.
+    DispositionRequired { count: usize },
+    /// The named adopter holds no live, unsuspended administrative entry, is
+    /// the revoked subject, or stands on the revoked entry's word itself.
+    AdopterNotEntry(String),
+    /// Every other refusal.
+    App(AppError),
+}
+
+impl From<AppError> for RevokeError {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
+impl RevokeError {
+    /// The refusal as an [`AppError`], for a surface with no code of its own
+    /// for the first two.
+    pub fn into_app_error(self) -> AppError {
+        match self {
+            Self::DispositionRequired { count } => AppError::Conflict(format!(
+                "dispositionRequired: this entry stands behind {count} dependant(s) — entries or \
+                 grants it wrote — and its removal must say what becomes of them (VTI-ACL-076). \
+                 Revoke it with acl/revoke/0.4 naming an adopting administrator or suspension \
+                 (pnm: `pnm acl delete <DID> --adopt <ADMIN-DID>` or `--suspend-dependants`)"
+            )),
+            Self::AdopterNotEntry(why) => AppError::Validation(format!("adopterNotEntry: {why}")),
+            Self::App(e) => e,
+        }
+    }
+}
+
+/// Whether `adopter` could itself write `dependant` at `now` (VTI-ACL-075
+/// item 1, VTI-ACL-077 item 4): the adopter's standing, then exactly the
+/// write authority a create of that entry, as it stands, is judged by —
+/// [`validate_entry_write`], under the adopter's own stored authority. There
+/// is no separate list of conditions: whatever widens who may write an entry
+/// widens who may adopt one.
+///
+/// So a dependant holding an additive capability (`context-secrets-release`,
+/// `context-create`, `persona-holder`) needs an adopter with unrestricted act
+/// authority, which alone may grant one (VTI-ACL-033); any other adopter is
+/// ineligible, and the dependant is suspended with the capability (and its
+/// holder-of-record rows) kept, since a transfer changes nothing else about
+/// it.
+///
+/// A service owner adopts as it writes (VTI-ACL-075 item 1 as amended by spec
+/// #230): only a dependant whose reach lies wholly within its own, under
+/// VTI-CTX-041 and VTI-CTX-042; a sub-service only where it stays one, a
+/// context strictly beneath the adopter's root. Its standing as a service
+/// owner (its own delegation chain) is the caller's to check, as
+/// [`adopter_stands`] does.
+pub(crate) fn could_write(adopter: &AclEntry, dependant: &AclEntry, now: u64) -> bool {
+    if !adopter_standing(adopter, now) || !holds_adopting_role(adopter) {
+        return false;
+    }
+    if adopter.role == Role::Admin {
+        return validate_entry_write(&claims_of(adopter), adopter, dependant, None).is_ok();
+    }
+    let Some(root) = vti_common::acl::service::single_context(adopter) else {
+        return false;
+    };
+    (!dependant.sub_service || super::acl_service::is_sub_service_of(root, dependant))
+        && validate_entry_write(&claims_of(adopter), adopter, dependant, Some(root)).is_ok()
+}
+
+/// Whether a named adopter stands at `now` beyond its own row: its writer has
+/// not departed, and, where it is a sub-service, its service owner stands
+/// (VTI-ACL-075, VTI-CTX-042). Fails closed.
+async fn adopter_stands(
+    acl_ks: &KeyspaceHandle,
+    adopter: &AclEntry,
+    now: u64,
+) -> Result<bool, AppError> {
+    Ok(
+        !vti_common::acl::writer_departed(acl_ks, adopter, now).await?
+            && vti_common::acl::service::delegation_stands(acl_ks, adopter, now).await?,
+    )
+}
+
+/// Whether `adopter` could take over the creator record `record` at `now`
+/// (VTI-ACL-075 item 1, VTI-ACL-077, VTI-CTX-029 item 3): the adopter's
+/// standing, the adopting role ([`holds_adopting_role`]), and that it could
+/// itself have created the context now — its act scope covers the context's
+/// parent, or, for a context with none, is unrestricted (VTI-CTX-020,
+/// VTI-CTX-026). Covering the context alone is not enough: creation is an act
+/// on the parent, so this is the narrower of the two readings.
+pub(crate) fn could_adopt_creator_record(
+    adopter: &AclEntry,
+    record: &vti_common::acl::CreatorRecord,
+    now: u64,
+) -> bool {
+    let scope = adopter.act_scope();
+    adopter_standing(adopter, now)
+        && holds_adopting_role(adopter)
+        && match vti_common::context_path::parent_path(&record.context) {
+            Some(parent) => scope.covers(parent),
+            None => matches!(scope, vti_common::acl::ActScope::All),
+        }
+}
+
+/// VTI-ACL-075 item 1: the adopter is a live, unsuspended entry, recorded by
+/// `entryId` so it can be named as the dependant's writer.
+fn adopter_standing(adopter: &AclEntry, now: u64) -> bool {
+    adopter.confers_authority(now) && adopter.entry_id.is_some()
+}
+
+/// VTI-ACL-075 item 1: the adopter "holds an administrative role" — or, for
+/// a dependant whose reach lies wholly within a service, is a service owner of
+/// that service whose reach covers it (spec #230, VTI-CTX-040, VTI-CTX-041).
+/// Kept apart from the write-authority test ([`validate_entry_write`]): it is
+/// who may adopt at all; which dependants a service owner covers is
+/// [`could_write`]'s question.
+pub(crate) fn holds_adopting_role(adopter: &AclEntry) -> bool {
+    adopter.role == Role::Admin || vti_common::acl::holds_service_owner(adopter)
+}
+
+/// Remove `did`'s entry by an operation other than the revoke operation — a
+/// context's deletion, a deleted DID's cascade, a provisioning rollover — as a
+/// departure (VTI-ACL-074, VTI-ACL-075): in the one batch that removes it,
+/// every entry it wrote is transferred to `adopter` where `adopter` could
+/// write it ([`could_write`]) and suspended otherwise, and every grant it wrote
+/// is suspended. No revocation record is written. The events reach the audit
+/// log by the storage pass (`audit_departure_events`).
+///
+/// Applies only while the row is still `expected`: `Ok(false)` when it changed,
+/// for the caller to re-read and re-decide. An adopter that is not a live,
+/// administrative entry standing on a live writer is not used.
+pub(crate) async fn remove_entry_departing(
+    acl_ks: &KeyspaceHandle,
+    did: &str,
+    expected: Vec<u8>,
+    adopter: Option<&str>,
+    actor: &str,
+) -> Result<bool, AppError> {
+    let now = now_epoch();
+    let adopter = match adopter {
+        Some(a) if a != did => match vti_common::acl::get_acl_entry_with_bytes(acl_ks, a).await? {
+            Some((e, bytes))
+                if adopter_standing(&e, now)
+                    && holds_adopting_role(&e)
+                    && adopter_stands(acl_ks, &e, now).await? =>
+            {
+                Some((e, bytes))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let departure = vti_common::acl::Departure::removal(did, expected, actor).with_adopter(adopter);
+    let outcomes = vti_common::acl::depart_acl_entry_if_unchanged(
+        acl_ks,
+        departure,
+        |a, target| match target {
+            vti_common::acl::Target::Entry(e) => could_write(a, e, now),
+            vti_common::acl::Target::CreatorRecord(r) => could_adopt_creator_record(a, r, now),
+            _ => false,
+        },
+    )
+    .await?;
+    if let Some(outcomes) = &outcomes
+        && !outcomes.is_empty()
+    {
+        info!(
+            did = %did,
+            actor,
+            dependants = outcomes.len(),
+            "ACL entry removed; its dependants transferred or suspended (VTI-ACL-075)"
+        );
+    }
+    Ok(outcomes.is_some())
+}
+
+/// The claims of `entry` acting under its own stored authority, for the
+/// writer checks that take a caller's claims.
+pub(crate) fn claims_of(entry: &AclEntry) -> AuthClaims {
+    AuthClaims {
+        did: entry.did.clone(),
+        role: entry.role.clone(),
+        allowed_contexts: entry.allowed_contexts.clone(),
+        session_id: String::new(),
+        access_expires_at: 0,
+        issued_at: 0,
+        amr: Vec::new(),
+        acr: String::new(),
+    }
+}
+
+/// Whether `adopter` could itself write the grant `grant` on `carrier`
+/// (VTI-ACL-112 item 1, VTI-ACL-075 item 1): it may modify `carrier`'s entry
+/// and holds `sign-attestation` for the grant's identity, as `holds` answers.
+pub(crate) fn could_write_grant(
+    adopter: &AclEntry,
+    carrier: &AclEntry,
+    holds: bool,
+    now: u64,
+) -> bool {
+    let auth = claims_of(adopter);
+    holds
+        && adopter_standing(adopter, now)
+        && holds_adopting_role(adopter)
+        && refuse_self_modification(&auth, &carrier.did, "write").is_ok()
+        && refuse_unclaimed_writer(&auth, adopter, &carrier.did).is_ok()
+        && caller_covers_entry(&auth, carrier)
+}
+
+/// Revoke `did`'s entry (VTI-ACL-074 – 076, VTI-ACL-083): remove it, write its
+/// revocation record, and transfer or suspend every dependant, in one batch.
+///
+/// - An entry with dependants is refused unless `req` states a disposition
+///   ([`RevokeError::DispositionRequired`]).
+/// - A named adopter must hold a live, unsuspended administrative entry other
+///   than the revoked one, and must not itself stand on the revoked entry's
+///   word ([`RevokeError::AdopterNotEntry`]). Each dependant it could write
+///   ([`could_write`]; a grant, [`could_write_grant`] with `grants` answering
+///   whether it holds `sign-attestation` for the identity) is transferred to
+///   it, the rest suspended (`adopterIneligible`).
+/// - `compromised` suspends every dependant and transfers none.
+///
+/// Returns what was done with each dependant.
+pub async fn revoke_entry(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    did: &str,
+    req: RevokeRequest,
+    grants: Option<&super::acl_v0_3::AttestationGrantWriter<'_>>,
+    channel: &str,
+) -> Result<Vec<vti_common::acl::DependantOutcome>, RevokeError> {
     auth.require_manage()?;
 
     // VTI-ACL-052. Kept a `Conflict` (the historical status for this refusal)
     // rather than routed through `refuse_self_modification`.
     if auth.did == did {
-        return Err(AppError::Conflict(
-            "cannot delete your own ACL entry".into(),
-        ));
+        return Err(AppError::Conflict("cannot delete your own ACL entry".into()).into());
     }
 
-    // Judged on the entry as read and deleted only while it is still those
-    // bytes, and while the caller's own row is still the one its authority was
-    // read from: an entry an administrator widened past this caller's reach
-    // meanwhile, or a caller revoked meanwhile, deletes nothing. A lost race
-    // re-reads and re-judges.
+    // Judged on the entry as read and removed only while it is still those
+    // bytes, while the caller's own row is still the one its authority was
+    // read from, and while the adopter and every dependant are as read: an
+    // entry an administrator widened past this caller's reach meanwhile, or a
+    // caller revoked meanwhile, removes nothing. A lost race re-reads and
+    // re-judges.
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
-    let removed_entry_id = loop {
+    let (removed_entry_id, removed_service, outcomes) = loop {
         let (entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
         if !is_acl_entry_visible(auth, &entry) {
-            return Err(not_manageable(auth, &entry, did, "delete"));
+            return Err(not_manageable(auth, &entry, did, "delete").into());
         }
         // Deleting an entry withdraws its authority everywhere it holds any, so
         // the caller must hold all of it — overlap is enough to see the row, not
         // to revoke the subject from a context the caller does not administer.
         if !caller_covers_entry(auth, &entry) {
-            return Err(not_covered(did, "delete"));
+            return Err(not_covered(did, "delete").into());
         }
 
         // Caller must be at least as privileged as the entry they are
-        // deleting; otherwise an Initiator whose `allowed_contexts`
-        // overlaps an Admin entry could remove that Admin. `update_acl`
-        // is already protected by `require_admin()` at its top so this
-        // shape concern is exclusive to the delete path. Visibility
-        // alone is not sufficient — a context-admin / Initiator may
-        // legitimately *see* an Admin ACL entry without being allowed
-        // to mutate it.
+        // deleting; otherwise an Initiator whose `allowed_contexts` overlaps
+        // an Admin entry could remove that Admin. Visibility alone is not
+        // sufficient.
         validate_role_assignment(auth, &entry.role)?;
-        // The caller's own row: a caller revoked or expired since its
-        // session began withdraws nothing (VTI-ACL-001), and the delete is
+        // The caller's own row: a caller revoked, expired or suspended since
+        // its session began withdraws nothing (VTI-ACL-001), and the removal is
         // bound to the row as read.
         let (me, caller_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
         // An unclaimed bootstrap entry removes no other subject (VTI-ACL-053).
         refuse_unclaimed_writer(auth, &me, did)?;
         let bound = caller_bytes.map(|bytes| (auth.did.as_str(), bytes));
+
+        // VTI-ACL-076: the request states the disposition of the dependants.
+        let dependants = vti_common::acl::acl_dependants_of(acl_ks, &entry).await?;
+        if !dependants.is_empty() && req.disposition == Disposition::Unstated && !req.compromised {
+            return Err(RevokeError::DispositionRequired {
+                count: dependants.len(),
+            });
+        }
+        let adopter = match &req.disposition {
+            Disposition::Adopt(adopter) => {
+                let not_entry =
+                    |why: &str| RevokeError::AdopterNotEntry(format!("{adopter} {why}"));
+                if adopter == did {
+                    return Err(not_entry("is the subject being revoked"));
+                }
+                let Some((a, bytes)) =
+                    vti_common::acl::get_acl_entry_with_bytes(acl_ks, adopter).await?
+                else {
+                    return Err(not_entry("holds no entry at this VTA"));
+                };
+                if !adopter_standing(&a, now_epoch())
+                    || !holds_adopting_role(&a)
+                    || !adopter_stands(acl_ks, &a, now_epoch()).await?
+                {
+                    return Err(not_entry(
+                        "holds no live, unsuspended entry with an administrative role or \
+                         service-owner",
+                    ));
+                }
+                if dependants
+                    .iter()
+                    .any(|d| d.subject.as_deref() == Some(adopter.as_str()))
+                {
+                    return Err(not_entry(
+                        "stands on the revoked entry's word itself (it is one of its \
+                         dependants), so it cannot answer for the others",
+                    ));
+                }
+                Some((a, bytes))
+            }
+            Disposition::Unstated | Disposition::Suspend => None,
+        };
+        // Whether the adopter holds sign-attestation for each grant's identity
+        // (VTI-ACL-112 item 1), decided before the batch: the eligibility test
+        // the batch asks is synchronous.
+        let mut holds = std::collections::BTreeMap::new();
+        if let (Some((a, _)), Some(writer)) = (&adopter, grants) {
+            let acting = claims_of(a);
+            for d in dependants
+                .iter()
+                .filter(|d| d.kind == vti_common::acl::DependantKind::Grant)
+            {
+                if let Some(identity) = &d.resource {
+                    let h = writer.party_holds(&acting, a, identity).await?;
+                    holds.insert(identity.clone(), h);
+                }
+            }
+        }
+        let now = now_epoch();
+        let departure = vti_common::acl::Departure::revocation(did, expected, &auth.did)
+            .with_bound(bound)
+            .with_adopter(adopter)
+            .compromised(req.compromised);
         #[cfg(test)]
         write_hook::run().await;
-        // A revocation (VTI-ACL-083): the entry goes and the subject's
-        // revocation record is written or widened in the same batch, so the
-        // DID cannot be enrolled again in the scope it reached — by a grant, a
-        // rotation — until an administrator lifts the record.
-        if vti_common::acl::revoke_acl_entry_if_unchanged(acl_ks, did, expected, bound, &auth.did)
-            .await?
-        {
-            break entry.entry_id.clone();
+        // A revocation (VTI-ACL-083) and a departure (VTI-ACL-074): the entry
+        // goes, the subject's revocation record is written or widened, and
+        // every dependant is transferred or suspended, in the same batch.
+        let applied =
+            vti_common::acl::depart_acl_entry_if_unchanged(acl_ks, departure, |a, target| {
+                match target {
+                    vti_common::acl::Target::Entry(e) => could_write(a, e, now),
+                    vti_common::acl::Target::Grant { carrier, grant } => could_write_grant(
+                        a,
+                        carrier,
+                        holds.get(&grant.did).copied().unwrap_or(false),
+                        now,
+                    ),
+                    vti_common::acl::Target::CreatorRecord(r) => {
+                        could_adopt_creator_record(a, r, now)
+                    }
+                    _ => false,
+                }
+            })
+            .await?;
+        if let Some(outcomes) = applied {
+            let removed_service =
+                vti_common::acl::holds_service_owner(&entry).then(|| entry.clone());
+            break (entry.entry_id.clone(), removed_service, outcomes);
         }
         if !retry.another() {
-            return Err(retry.exhausted(did));
+            return Err(retry.exhausted(did).into());
         }
     };
     // A removal of `context-secrets-release` the revocation recorded, audited
@@ -2263,8 +2778,25 @@ pub async fn delete_acl(
             .map(|entry| (entry, auth.did.as_str())),
     )
     .await;
+    // A service owner's removal ends every delegation written under it
+    // (VTI-CTX-045 item 2): audited naming the entry and its service root.
+    if let Some(owner) = removed_service.as_ref() {
+        super::acl_service::audit_service_change(audit, auth, Some(owner), None, channel).await;
+    }
+    // Every transfer and suspension, into the audit log (VTI-ACL-079); the
+    // storage pass is the backstop for any left behind.
+    let _ = crate::acl_sweeper::audit_departure_events(acl_ks, audit).await;
 
-    info!(channel, caller = %auth.did, did = %did, "ACL entry revoked; revocation record written");
+    let transferred = outcomes
+        .iter()
+        .filter(|o| matches!(o.outcome, vti_common::acl::Outcome::Transferred))
+        .count();
+    let suspended = outcomes.len() - transferred;
+    info!(
+        channel, caller = %auth.did, did = %did, transferred, suspended,
+        compromised = req.compromised,
+        "ACL entry revoked; revocation record written; dependants transferred or suspended"
+    );
     audit!(
         "acl.delete",
         actor = &auth.did,
@@ -2272,6 +2804,20 @@ pub async fn delete_acl(
         outcome = "success"
     );
     // VTI-AUD-001: the record's writing is audited with the removal.
+    let detail = format!(
+        "revoked; revocation record written (VTI-ACL-083); dependants: {transferred} \
+         transferred, {suspended} suspended (VTI-ACL-075){}{}{}",
+        match &req.disposition {
+            Disposition::Adopt(a) => format!("; adopter={a}"),
+            Disposition::Suspend => "; disposition=suspend".into(),
+            Disposition::Unstated => String::new(),
+        },
+        if req.compromised { "; compromised" } else { "" },
+        req.reason
+            .as_deref()
+            .map(|r| format!("; reason={r}"))
+            .unwrap_or_default(),
+    );
     audit::record_with_detail_best_effort(
         audit,
         "acl.delete",
@@ -2280,10 +2826,10 @@ pub async fn delete_acl(
         "success",
         Some(channel),
         None,
-        Some("revoked; revocation record written (VTI-ACL-083)"),
+        Some(&detail),
     )
     .await;
-    Ok(())
+    Ok(outcomes)
 }
 
 /// Atomic self-service key rotation. The authenticated caller (`auth.did` =
@@ -4042,6 +4588,501 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AppError::NotFound(_)), "got {err:?}");
+    }
+
+    // ── Services (VTI-CTX-039 – VTI-CTX-045) ────────────────────────
+
+    const OWNER: &str = "did:key:zServiceOwner";
+
+    /// A standing service owner of `svc`, holding `context-messaging-release`
+    /// besides, with its entry stored; and `svc`, `svc/a`, `other` seeded.
+    async fn service_fixture(acl_ks: &KeyspaceHandle, contexts_ks: &KeyspaceHandle) -> AuthClaims {
+        seed_contexts(contexts_ks, &["svc", "svc/a", "svc/a/b", "other"]).await;
+        store_acl_entry(
+            acl_ks,
+            &AclEntry::new(OWNER, Role::Initiator, "did:key:zRoot")
+                .with_contexts(vec!["svc".into()])
+                .with_capabilities(vec![
+                    Capability::ServiceOwner,
+                    Capability::ContextMessagingRelease,
+                ]),
+        )
+        .await
+        .unwrap();
+        AuthClaims {
+            did: OWNER.into(),
+            role: Role::Initiator,
+            allowed_contexts: vec!["svc".into()],
+            session_id: "test-session".into(),
+            ..Default::default()
+        }
+    }
+
+    fn delegation(did: &str, ctx: &str, caps: Vec<Capability>) -> CreateAclParams {
+        CreateAclParams {
+            attestation_grants: Vec::new(),
+            did: did.into(),
+            role: Role::Application,
+            allowed_contexts: vec![ctx.into()],
+            capabilities: caps,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_042_a_service_owner_delegates_what_it_holds_and_the_delegation_lapses_with_it()
+    {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&store),
+            &contexts_ks,
+            &owner,
+            delegation(sub, "svc/a", vec![Capability::ContextMessagingRelease]),
+            "test",
+        )
+        .await
+        .expect("a delegation carrying a release capability its writer holds");
+        let stored = get_acl_entry(&acl_ks, sub).await.unwrap().unwrap();
+        assert!(stored.sub_service, "marked as a sub-service delegation");
+        crate::auth::backend::current_authority(&acl_ks, sub)
+            .await
+            .expect("stands while its writer owns the service");
+
+        // The owner loses service-owner: the delegation ends with it
+        // (VTI-CTX-045 item 2, VTI-ACL-071).
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry {
+                capabilities: vec![Capability::ContextMessagingRelease],
+                ..get_acl_entry(&acl_ks, OWNER).await.unwrap().unwrap()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            crate::auth::backend::current_authority(&acl_ks, sub)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_042_a_delegation_never_exceeds_its_writer() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let refusals = [
+            (
+                "a capability the writer does not hold",
+                delegation(
+                    "did:key:z1",
+                    "svc/a",
+                    vec![Capability::ContextSecretsRelease],
+                ),
+            ),
+            (
+                "an additive capability no delegation carries",
+                delegation("did:key:z2", "svc/a", vec![Capability::PersonaHolder]),
+            ),
+            (
+                "a release capability at the service root itself",
+                delegation(
+                    "did:key:z3",
+                    "svc",
+                    vec![Capability::ContextMessagingRelease],
+                ),
+            ),
+            (
+                "outside its reach",
+                delegation("did:key:z4", "other", vec![]),
+            ),
+            (
+                "the administrator role",
+                CreateAclParams {
+                    role: Role::Admin,
+                    ..delegation("did:key:z5", "svc/a", vec![])
+                },
+            ),
+        ];
+        for (why, params) in refusals {
+            let err = create_acl(
+                &acl_ks,
+                &audit,
+                &keys_ks_of(&store),
+                &contexts_ks,
+                &owner,
+                params,
+                "test",
+            )
+            .await
+            .expect_err(why);
+            assert!(matches!(err, AppError::Forbidden(_)), "{why}: got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_039_service_owner_is_never_held_beside_administration() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["svc", "other"]).await;
+        let root = seeded(&acl_ks, super_admin("did:key:zRoot")).await;
+        let owner =
+            |did: &str, role: Role, ctxs: Vec<String>, caps: Vec<Capability>| CreateAclParams {
+                attestation_grants: Vec::new(),
+                did: did.into(),
+                role,
+                allowed_contexts: ctxs,
+                capabilities: caps,
+                ..Default::default()
+            };
+        let refusals = [
+            (
+                "the administrator role",
+                owner(
+                    "did:key:zA",
+                    Role::Admin,
+                    vec!["svc".into()],
+                    vec![Capability::ServiceOwner],
+                ),
+            ),
+            (
+                "two contexts",
+                owner(
+                    "did:key:zB",
+                    Role::Initiator,
+                    vec!["svc".into(), "other".into()],
+                    vec![Capability::ServiceOwner],
+                ),
+            ),
+            (
+                "no context",
+                owner(
+                    "did:key:zC",
+                    Role::Initiator,
+                    vec![],
+                    vec![Capability::ServiceOwner],
+                ),
+            ),
+        ];
+        for (why, params) in refusals {
+            create_acl(
+                &acl_ks,
+                &audit,
+                &keys_ks_of(&store),
+                &contexts_ks,
+                &root,
+                params,
+                "test",
+            )
+            .await
+            .expect_err(why);
+        }
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&store),
+            &contexts_ks,
+            &root,
+            owner(
+                "did:key:zD",
+                Role::Initiator,
+                vec!["svc".into()],
+                vec![Capability::ServiceOwner],
+            ),
+            "test",
+        )
+        .await
+        .expect("one context, initiator, granted under unrestricted act authority");
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_041_a_service_owner_modifies_entries_within_its_reach_only() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&store),
+            &contexts_ks,
+            &owner,
+            delegation(sub, "svc/a", vec![]),
+            "test",
+        )
+        .await
+        .unwrap();
+        update_acl(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &owner,
+            sub,
+            UpdateAclParams {
+                capabilities: Some(vec![Capability::ContextMessagingRelease]),
+                ..no_change()
+            },
+            "test",
+        )
+        .await
+        .expect("a service owner, though no administrator, updates its sub-service");
+        let err = update_acl(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &owner,
+            sub,
+            UpdateAclParams {
+                allowed_contexts: Some(vec!["other".into()]),
+                ..no_change()
+            },
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)), "got {err:?}");
+
+        seed_target(&acl_ks, "did:key:zOutside", &["other"]).await;
+        assert!(
+            update_acl(
+                &acl_ks,
+                &audit,
+                &contexts_ks,
+                &owner,
+                "did:key:zOutside",
+                UpdateAclParams {
+                    label: Some("x".into()),
+                    ..no_change()
+                },
+                "test",
+            )
+            .await
+            .is_err(),
+            "never an entry outside its reach"
+        );
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_039_an_initiator_without_service_owner_still_cannot_update() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["svc", "svc/a"]).await;
+        let caller = AuthClaims {
+            did: "did:key:zPlain".into(),
+            role: Role::Initiator,
+            allowed_contexts: vec!["svc".into()],
+            ..Default::default()
+        };
+        seed_caller(&acl_ks, &caller).await;
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry::new("did:key:zT", Role::Application, "seed")
+                .with_contexts(vec!["svc/a".into()]),
+        )
+        .await
+        .unwrap();
+        assert!(
+            update_acl(
+                &acl_ks,
+                &audit,
+                &contexts_ks,
+                &caller,
+                "did:key:zT",
+                UpdateAclParams {
+                    label: Some("x".into()),
+                    ..no_change()
+                },
+                "test",
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    /// Another service owner, of `root`, stored.
+    async fn second_owner(acl_ks: &KeyspaceHandle, did: &str, root: &str) {
+        store_acl_entry(
+            acl_ks,
+            &AclEntry::new(did, Role::Initiator, "did:key:zRoot")
+                .with_contexts(vec![root.into()])
+                .with_capabilities(vec![
+                    Capability::ServiceOwner,
+                    Capability::ContextMessagingRelease,
+                ]),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The fixture's owner writes the sub-service `sub` in `svc/a`, carrying
+    /// `context-messaging-release`.
+    async fn owner_writes_sub(
+        store: &Store,
+        acl_ks: &KeyspaceHandle,
+        audit: &vta_audit::SharedAuditSink,
+        contexts_ks: &KeyspaceHandle,
+        owner: &AuthClaims,
+        sub: &str,
+    ) {
+        create_acl(
+            acl_ks,
+            audit,
+            &keys_ks_of(store),
+            contexts_ks,
+            owner,
+            delegation(sub, "svc/a", vec![Capability::ContextMessagingRelease]),
+            "test",
+        )
+        .await
+        .unwrap();
+    }
+
+    fn adopt(did: &str) -> RevokeRequest {
+        RevokeRequest {
+            disposition: Disposition::Adopt(did.into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn vti_acl_075_another_service_owner_of_the_service_adopts_its_sub_services() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        owner_writes_sub(&store, &acl_ks, &audit, &contexts_ks, &owner, sub).await;
+        second_owner(&acl_ks, "did:key:zOwner2", "svc").await;
+        let root = seeded(&acl_ks, super_admin("did:key:zRoot")).await;
+
+        let outcomes = revoke_entry(
+            &acl_ks,
+            &audit,
+            &root,
+            OWNER,
+            adopt("did:key:zOwner2"),
+            None,
+            "t",
+        )
+        .await
+        .expect("revoked, naming another owner of the service");
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o.outcome, vti_common::acl::Outcome::Transferred))
+        );
+        let moved = get_acl_entry(&acl_ks, sub).await.unwrap().unwrap();
+        assert!(moved.sub_service, "still a sub-service, now of the adopter");
+        assert_eq!(moved.writer_subject.as_deref(), Some("did:key:zOwner2"));
+        crate::auth::backend::current_authority(&acl_ks, sub)
+            .await
+            .expect("stands under its adopter, so the service stays up");
+    }
+
+    #[tokio::test]
+    async fn vti_acl_075_a_service_owner_of_another_service_cannot_adopt() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        owner_writes_sub(&store, &acl_ks, &audit, &contexts_ks, &owner, sub).await;
+        second_owner(&acl_ks, "did:key:zElsewhere", "other").await;
+        let root = seeded(&acl_ks, super_admin("did:key:zRoot")).await;
+
+        revoke_entry(
+            &acl_ks,
+            &audit,
+            &root,
+            OWNER,
+            adopt("did:key:zElsewhere"),
+            None,
+            "t",
+        )
+        .await
+        .unwrap();
+        let left = get_acl_entry(&acl_ks, sub).await.unwrap().unwrap();
+        assert!(
+            left.is_suspended(),
+            "outside the adopter's reach: suspended"
+        );
+    }
+
+    #[tokio::test]
+    async fn vti_acl_075_an_administrator_adopting_a_sub_service_takes_it_as_its_own_grant() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        owner_writes_sub(&store, &acl_ks, &audit, &contexts_ks, &owner, sub).await;
+        let root = seeded(&acl_ks, super_admin("did:key:zRoot")).await;
+        seed_caller(&acl_ks, &super_admin("did:key:zAdopter")).await;
+
+        revoke_entry(
+            &acl_ks,
+            &audit,
+            &root,
+            OWNER,
+            adopt("did:key:zAdopter"),
+            None,
+            "t",
+        )
+        .await
+        .unwrap();
+        let moved = get_acl_entry(&acl_ks, sub).await.unwrap().unwrap();
+        assert!(!moved.is_suspended());
+        assert!(
+            !moved.sub_service,
+            "no longer a delegation within a service"
+        );
+        crate::auth::backend::current_authority(&acl_ks, sub)
+            .await
+            .expect("stands on the administrator's word");
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_045_removing_service_owner_suspends_its_sub_services_only() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let owner = service_fixture(&acl_ks, &contexts_ks).await;
+        let sub = "did:key:zSubService";
+        owner_writes_sub(&store, &acl_ks, &audit, &contexts_ks, &owner, sub).await;
+        // A plain entry the owner wrote at its root: not a sub-service.
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&store),
+            &contexts_ks,
+            &owner,
+            delegation("did:key:zPlain", "svc", vec![]),
+            "test",
+        )
+        .await
+        .unwrap();
+        let root = seeded(&acl_ks, super_admin("did:key:zRoot")).await;
+
+        update_acl(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &root,
+            OWNER,
+            UpdateAclParams {
+                capabilities: Some(vec![Capability::ContextMessagingRelease]),
+                ..no_change()
+            },
+            "test",
+        )
+        .await
+        .expect("service-owner removed");
+        let s = get_acl_entry(&acl_ks, sub).await.unwrap().unwrap();
+        assert!(
+            s.is_suspended(),
+            "a departure for what it wrote under the capability"
+        );
+        let p = get_acl_entry(&acl_ks, "did:key:zPlain")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!p.is_suspended(), "and for nothing else");
+        assert!(
+            get_acl_entry(&acl_ks, OWNER).await.unwrap().is_some(),
+            "the entry stays"
+        );
     }
 
     // ── Additive capability grants ──────────────────────────────────

@@ -125,18 +125,26 @@ pub async fn store_new_context(
 }
 
 fn provisioner_key(id: &str) -> String {
-    format!("ctx_provisioner:{id}")
+    format!("{LEGACY_PROVISIONER_PREFIX}{id}")
 }
+
+/// The key head of a creator record as written before it named an entry: the
+/// creator's DID alone, in this keyspace. Creator records are now kept in the
+/// ACL keyspace by entry (`vti_common::acl::CreatorRecord`, VTI-CTX-029); a
+/// legacy row is read only by [`migrate_legacy_creator_records`].
+pub const LEGACY_PROVISIONER_PREFIX: &str = "ctx_provisioner:";
 
 /// [`store_new_context`], recording in the same atomic write that
 /// `provisioner` created the context under the `context-create` capability
 /// rather than as an administrator.
 ///
-/// The record is what lets that provisioner later fill the context's unset
-/// DID, and nothing else: a provisioner may finish a context it created, never
-/// one an administrator created or another provisioner did. One batch, so a
-/// crash cannot leave a context without its provisioner (or a provisioner
-/// row without its context).
+/// Writes the legacy DID-keyed row, which confers nothing until the boot
+/// migration ([`migrate_legacy_creator_records`]) binds it to an entry.
+#[deprecated(
+    note = "a creator record names the creating entry (VTI-CTX-029): claim the context with \
+            `store_new_context`, then record the creator with \
+            `vti_common::acl::record_context_creator_if_unchanged`"
+)]
 pub async fn store_new_provisioned_context(
     ks: &KeyspaceHandle,
     record: &ContextRecord,
@@ -150,13 +158,153 @@ pub async fn store_new_provisioned_context(
     Ok(ks.apply_batch(batch).await?.is_applied())
 }
 
-/// The DID that created `id` under the `context-create` capability, or `None`
-/// when an administrator created it (or it predates the record).
+/// The DID a legacy row names as having created `id` under the
+/// `context-create` capability. A legacy row confers nothing: the creator is
+/// [`vti_common::acl::CreatorRecord`].
+#[deprecated(
+    note = "a creator record names the creating entry (VTI-CTX-029): read \
+            `vti_common::acl::get_creator_record_with_bytes`"
+)]
 pub async fn context_provisioner(
     ks: &KeyspaceHandle,
     id: &str,
 ) -> Result<Option<String>, AppError> {
     ks.get(provisioner_key(id)).await
+}
+
+/// What [`migrate_legacy_creator_records`] did.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct CreatorRecordMigration {
+    /// `(context, DID)`: bound to the entry stored under the DID.
+    pub bound: Vec<(String, String)>,
+    /// `(context, DID, why)`: recorded suspended, for an administrator to
+    /// re-establish or let be withdrawn (VTI-ACL-077, VTI-ACL-078).
+    pub suspended: Vec<(String, String, &'static str)>,
+    /// Legacy rows removed with nothing to record: their context no longer
+    /// exists, or a creator record already existed for it.
+    pub dropped: usize,
+    /// Legacy rows left for the next boot: unreadable, or a row changed while
+    /// they were migrated.
+    pub left: usize,
+}
+
+/// Move every legacy creator row (`ctx_provisioner:<id>` → DID) to a creator
+/// record that names an entry (VTI-CTX-029), at boot, before anything is
+/// served.
+///
+/// A legacy row names its creator by DID alone, which VTI-CTX-029 says is not
+/// enough. It is bound to the entry stored under that DID only when that entry
+/// can be the one that created the context: it has an entry id, has not
+/// expired, and was created strictly before the context. Anything else — no
+/// entry under the DID (the creator since removed or rotated away), an expired
+/// one, or one created at or after the context (the subject removed and
+/// enrolled again: a different entry) — is recorded **suspended**, so that it
+/// makes no entry the creator until an administrator who could have created
+/// the context re-establishes it, and is withdrawn after the review period.
+///
+/// The same residual risk as `bind_attestation_grant_writers`: an entry
+/// renewed after it expired keeps its `created_at`, and a rotation keeps it
+/// too, so another entry rotated onto the creator's former DID before this
+/// migration could be bound. Each write is conditional on the rows being as
+/// read; the legacy row is removed only after its record is written, so a
+/// crash leaves it for the next boot. Until it is migrated a legacy row makes
+/// no one the creator: the creator check reads only the ACL keyspace.
+pub async fn migrate_legacy_creator_records(
+    ks: &KeyspaceHandle,
+    acl: &KeyspaceHandle,
+    now: u64,
+) -> Result<CreatorRecordMigration, AppError> {
+    use vti_common::acl::{CreatorRecord, SuspensionCause};
+    const ACTOR: &str = "system:migration";
+    let mut report = CreatorRecordMigration::default();
+    for (key, raw) in ks.prefix_iter_raw(LEGACY_PROVISIONER_PREFIX).await? {
+        let key = String::from_utf8_lossy(&key).into_owned();
+        let id = key
+            .strip_prefix(LEGACY_PROVISIONER_PREFIX)
+            .unwrap_or_default()
+            .to_string();
+        let Ok(did) = serde_json::from_slice::<String>(&raw) else {
+            tracing::warn!(context = %id, "legacy creator row unreadable; it confers nothing");
+            report.left += 1;
+            continue;
+        };
+        let existing = vti_common::acl::get_creator_record_with_bytes(acl, &id).await?;
+        let Some(context) = get_context(ks, &id).await?.filter(|_| existing.is_none()) else {
+            ks.remove(provisioner_key(&id)).await?;
+            report.dropped += 1;
+            continue;
+        };
+        let context_secs = context
+            .created_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let creator = vti_common::acl::get_acl_entry_with_bytes(acl, &did).await?;
+        let refusal = match &creator {
+            None => Some("no stored entry has the creator's DID"),
+            Some((e, _)) if e.is_expired(now) => Some("the creator's entry has expired"),
+            Some((e, _)) if e.entry_id.is_none() => Some("the creator's entry has no entry id"),
+            Some((e, _)) if e.created_at >= context_secs => Some(
+                "the entry with the creator's DID was created at or after the context, so it is \
+                 not the entry that created it",
+            ),
+            Some(_) => None,
+        };
+        let creator_expired = matches!(&creator, Some((e, _)) if e.is_expired(now));
+        let applied = match (refusal, creator) {
+            (None, Some((entry, bytes))) => {
+                let record = CreatorRecord::new(&id, &context.base_path, &entry)?;
+                let applied = vti_common::acl::record_migrated_creator_if_absent(
+                    acl,
+                    &record,
+                    Some((&did, bytes)),
+                    ACTOR,
+                )
+                .await?;
+                if applied {
+                    report.bound.push((id.clone(), did.clone()));
+                }
+                applied
+            }
+            (why, _) => {
+                // The cause the departure had, as far as this node can tell
+                // (`acl/_shared/0.6` CONVENTIONS §15 item 8): `revoked` only
+                // where a revocation record shows one was made (VTI-ACL-083),
+                // `expired` for an entry past its expiry, and otherwise
+                // `removed` — never `revoked` for what was not a revocation.
+                let cause = if vti_common::acl::get_revocation_record(acl, &did)
+                    .await?
+                    .is_some()
+                {
+                    SuspensionCause::Revoked
+                } else if creator_expired {
+                    SuspensionCause::Expired
+                } else {
+                    SuspensionCause::Removed
+                };
+                let record =
+                    CreatorRecord::suspended_legacy(&id, &context.base_path, &did, cause, now);
+                let applied =
+                    vti_common::acl::record_migrated_creator_if_absent(acl, &record, None, ACTOR)
+                        .await?;
+                if applied {
+                    report.suspended.push((
+                        id.clone(),
+                        did.clone(),
+                        why.unwrap_or("no creating entry"),
+                    ));
+                }
+                applied
+            }
+        };
+        if applied {
+            ks.remove(provisioner_key(&id)).await?;
+        } else {
+            report.left += 1;
+        }
+    }
+    Ok(report)
 }
 
 /// A context record as stored, for a later [`store_context_if_unchanged`].
@@ -182,7 +330,9 @@ pub async fn store_context_if_unchanged(
     Ok(ks.apply_batch(batch).await?.is_applied())
 }
 
-/// Delete a context by ID, with its provisioner record if it has one.
+/// Delete a context by ID, with its legacy creator row if it has one. Its
+/// creator record, in the ACL keyspace, is removed first by the caller
+/// (`vti_common::acl::remove_creator_record`, VTI-CTX-029 item 4).
 pub async fn delete_context(ks: &KeyspaceHandle, id: &str) -> Result<(), AppError> {
     let mut batch = vti_common::store::Batch::new();
     batch.remove(ctx_key(id)).remove(provisioner_key(id));
@@ -419,6 +569,7 @@ mod tests {
     /// A provisioned create claims the id like any other: a taken id stores
     /// nothing, provisioner record included.
     #[tokio::test]
+    #[allow(deprecated)]
     async fn store_new_provisioned_context_never_overwrites() {
         let (ks, _dir) = temp_ks();
         let record = create_context(&ks, "taken", "Taken").await.unwrap();

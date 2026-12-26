@@ -112,6 +112,53 @@ pub fn allowed_keys_from_flags(
     }
 }
 
+/// What a granter must be shown before granting `service-owner`, or a
+/// release capability beside it (VTI-CTX-045 item 3): the grant reaches every
+/// context beneath the service root, those created later included, and a
+/// holder of a DID's messaging keys can read what is sent to it and send as
+/// it. `None` when the grant names neither.
+pub fn service_grant_notice(capabilities: &[String], contexts: &[String]) -> Option<String> {
+    let names = |n: &str| capabilities.iter().any(|c| c == n);
+    if !names("service-owner") {
+        return None;
+    }
+    let root = match contexts {
+        [one] => format!("`{one}`"),
+        _ => "its service root".to_string(),
+    };
+    let mut notice = format!(
+        "Granting service-owner: this entry will administer {root} and every context beneath \
+         it, including contexts created later, without further approval (VTI-CTX-040). It can \
+         create contexts there and write its sub-services' entries, never key-export or the \
+         administrator role (VTI-CTX-041)."
+    );
+    if names("context-messaging-release") || names("context-secrets-release") {
+        notice.push_str(
+            " With a release capability it can take the messaging keys of the DIDs of every \
+             context in reach: whoever holds them can read what is sent to those DIDs and send as \
+             them (VTI-CTX-044, VTI-KEY-152).",
+        );
+    }
+    Some(notice)
+}
+
+/// Show `notice` and confirm the grant (VTI-CTX-045 item 3): `--yes`
+/// proceeds (the notice is still printed), a terminal is asked `[y/N]`, and
+/// with neither the command is refused. `Ok(false)` when declined — the
+/// caller sends nothing.
+fn confirm_service_grant(
+    notice: &str,
+    subject: &str,
+    yes: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    eprintln!("{notice}");
+    let go = crate::confirm::confirm_grant(&format!("grant this to {subject}"), yes)?;
+    if !go {
+        eprintln!("Cancelled. Nothing was sent.");
+    }
+    Ok(go)
+}
+
 /// Resolve the two mutually-exclusive capability flags into the wire value.
 ///
 /// `None` leaves the narrowing unchanged; `Some(vec![])` clears it
@@ -604,6 +651,7 @@ pub async fn cmd_acl_create(
     claim_by: Option<u64>,
     purposes: Option<vta_sdk::acl::PurposeScope>,
     attestation_grants: Vec<String>,
+    yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_role(&role)?;
     if !attestation_grants.is_empty() && !role_admits_attestation_grant(&role) {
@@ -619,6 +667,7 @@ pub async fn cmd_acl_create(
     let subject = did.clone();
     let grants_echo = attestation_grants.clone();
     let role_echo = role.clone();
+    let contexts_echo = contexts.clone();
     let mut req = CreateAclRequest::new(did, role)
         .contexts(contexts)
         .attestation_grants(attestation_grants);
@@ -629,6 +678,11 @@ pub async fn cmd_acl_create(
         req = req.claim_by(secs);
     }
     if let Some(ref caps) = capabilities {
+        if let Some(notice) = service_grant_notice(caps, &contexts_echo)
+            && !confirm_service_grant(&notice, &subject, yes)?
+        {
+            return Ok(());
+        }
         req = req.capabilities(caps.clone());
     }
     if let Some(keys) = allowed_keys {
@@ -778,6 +832,7 @@ pub async fn cmd_acl_update(
     purposes: Option<vta_sdk::acl::PurposeScope>,
     attestation_grants: Option<Vec<String>>,
     reason: Option<&str>,
+    yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Role transitions moved to `acl change-role`, which carries the
     // compare-and-swap that makes a concurrent edit an error instead of a
@@ -814,6 +869,12 @@ pub async fn cmd_acl_update(
     }
     let approve_scope_echo = approve_scope.clone();
     let allowed_keys_echo = allowed_keys.clone();
+    if let Some(caps) = capabilities.as_deref()
+        && let Some(notice) = service_grant_notice(caps, contexts.as_deref().unwrap_or(&[]))
+        && !confirm_service_grant(&notice, did, yes)?
+    {
+        return Ok(());
+    }
     let req = UpdateAclRequest {
         label,
         allowed_contexts: contexts,
@@ -907,6 +968,7 @@ pub async fn cmd_acl_delete(
     client: &VtaClient,
     did: &str,
     reason: Option<&str>,
+    disposition: Option<vta_sdk::protocols::acl_management::revoke::RevokeDisposition>,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // What is about to go, so the confirmation is about a thing, not a string.
@@ -930,13 +992,68 @@ pub async fn cmd_acl_delete(
     if !crate::confirm::confirm_or_cancel(&format!("delete the ACL entry for {did}"), yes)? {
         return Ok(());
     }
-    client.delete_acl_with_reason(did, reason).await?;
+    // With a disposition, `acl/revoke/0.4`, which says what becomes of the
+    // entries and grants it wrote (VTI-ACL-076); without one, `acl/revoke/0.3`,
+    // which a VTA refuses for an entry that has any.
+    let Some(disposition) = disposition else {
+        client
+            .delete_acl_with_reason(did, reason)
+            .await
+            .map_err(name_the_disposition_flags)?;
+        if crate::render::is_json_output() {
+            crate::render::print_json(&serde_json::json!({ "ok": true, "deleted": did }))?;
+        } else {
+            println!("ACL entry deleted: {did}");
+        }
+        return Ok(());
+    };
+    let result = serde_json::to_value(
+        client
+            .revoke_acl_entry(did, Some(&disposition), false, reason)
+            .await?,
+    )?;
+    let dependants = result["dependants"].as_array().cloned().unwrap_or_default();
     if crate::render::is_json_output() {
-        crate::render::print_json(&serde_json::json!({ "ok": true, "deleted": did }))?;
+        crate::render::print_json(&serde_json::json!({
+            "ok": true,
+            "deleted": did,
+            "adopter": result.get("adopter"),
+            "dependants": dependants,
+        }))?;
     } else {
         println!("ACL entry deleted: {did}");
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or("-").to_string();
+        for d in &dependants {
+            let dep = &d["dependant"];
+            println!(
+                "  {} {}{}: {}",
+                text(&dep["kind"]),
+                text(&dep["subject"]),
+                dep["resource"]
+                    .as_str()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default(),
+                text(&d["outcome"])
+            );
+        }
     }
     Ok(())
+}
+
+/// A refusal of a removal that stated no disposition, with the flags that
+/// state one.
+fn name_the_disposition_flags(e: vta_sdk::error::VtaError) -> Box<dyn std::error::Error> {
+    let text = e.to_string();
+    if text.contains("dispositionRequired") {
+        format!(
+            "{text}\nThis entry wrote other entries or grants; say what becomes of them with \
+             --adopt <ADMIN-DID> (transfer to that administrator, acl/revoke/0.4) or \
+             --suspend-dependants."
+        )
+        .into()
+    } else {
+        Box::new(e)
+    }
 }
 
 #[cfg(test)]
@@ -1008,6 +1125,21 @@ mod tests {
         ] {
             assert!(explain(err).contains("Ask such an administrator"));
         }
+    }
+
+    #[test]
+    fn vti_ctx_045_granting_service_owner_shows_its_reach() {
+        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(service_grant_notice(&caps(&["sign"]), &caps(&["svc"])).is_none());
+        let n = service_grant_notice(&caps(&["service-owner"]), &caps(&["svc"])).unwrap();
+        assert!(n.contains("`svc`") && n.contains("created later"));
+        assert!(!n.contains("send as"));
+        let n = service_grant_notice(
+            &caps(&["service-owner", "context-messaging-release"]),
+            &caps(&["svc"]),
+        )
+        .unwrap();
+        assert!(n.contains("send as"));
     }
 
     // ── format_capabilities ────────────────────────────────────────
