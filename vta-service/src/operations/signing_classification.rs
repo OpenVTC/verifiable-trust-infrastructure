@@ -234,6 +234,13 @@ pub const REGISTRY: &[Classified] = &[
         "the person's election on a grant they confirmed, by a Management Client key, which any \
          DID may be, a VTA-held one included",
     ),
+    row(
+        "hcp/grants/vta-answer",
+        OWN_DEVICE,
+        "the VTA's word that the person said yes to a site's code, which starts a grant request: \
+         a caller of a signing door must not be able to say it for them, and nothing here sends \
+         one yet",
+    ),
     // ── Free: approval-shaped by name or schema, decided free ───────────────
     row(
         "auth/oob/respond",
