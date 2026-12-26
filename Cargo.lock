@@ -418,9 +418,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-delivery"
-version = "0.3.5"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee2273af523d887b367b57832a62d8cdefab2346b6789e62bad936ab90ae7793"
+checksum = "f999700017f4516cad5c96bb607070696e08955f8608cadffcc20b0626220060"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",
@@ -456,9 +456,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00723378d9674c0f67ccd2b2acb8cda1b2589aebce5360d8221d549152f5f281"
+checksum = "78eb8d068879b4b8617f50cbb1c6f8746c3c588e0f631a8e097b6499add6c852"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -520,9 +520,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-admin"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "973ec8f171b307081d68d83c062ffcb8096dda7b0fef00508b00c3b2c31dd14b"
+checksum = "b2c3e3cb5ff650accf1322747c40957a8070ced3072c3e27764cafa955461678"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -546,9 +546,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-common"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0b7b3cbd776c72f40c1faea2b7d29a75507a3fba808c23c5f24d42ab0e9d2c4"
+checksum = "f554b99cf260d2843c940fb0bdb55432490ccc4f8b66f7cb6c92c5bfb4c84d4f"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-messaging-mediator-config",
@@ -582,9 +582,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-config"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc432df95534fc007edaea6f0528ecf92a3276dae81d0e68c030a42e7b6fedee"
+checksum = "216501a93344942f904d29e4c18412be1ef0680d04210592c51f42b6ab70e818"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-mediator-types",
@@ -600,9 +600,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-tui"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aec6892f79d01702fcabfe7bfa897255a3a7d1add58f679e106931f1151a6b1e"
+checksum = "c0b6aabb5b31d9a404297ca1ca094253ba0b2c989691c923e16e0d844e55da6d"
 dependencies = [
  "affinidi-messaging-mediator-admin",
  "affinidi-time",
@@ -634,9 +634,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.59.4"
+version = "0.60.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34c4a895e3591ce89f74b554723630dc87847c29767d0593df194488bf570447"
+checksum = "d0f6ff5654677c6837ed0785d81614765b64ea08dfde5d389509337b1e190607"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -677,9 +677,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-test-mediator"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71f2517edc254fff9922e6063f0d8669544bd98dc0ff3a763576693a85e8e6cc"
+checksum = "778d56bf2e5d839d71dd43d33ddf4e3fc1840b1ba150d03a9a7537f0507048d1"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -857,9 +857,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.61.0"
+version = "0.62.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a7990e855d905d781c18b104b3f4deb84d05f79be9a0a2a3ed6ba989cd93ff4"
+checksum = "ff3d6dee4379b7a20d02326425ea1473a87b3d619b6ba3a950b36d0987be0654"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",

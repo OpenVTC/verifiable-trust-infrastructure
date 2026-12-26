@@ -5315,6 +5315,7 @@ impl MessagingConnect {
                 self.relationship_drop_counter.clone(),
                 app_state.did_resolver.as_ref(),
                 self.resolver_url.as_deref(),
+                crate::messaging::receipt_policy::VtaReceiptPolicy::shared(app_state),
             )
             .await?,
         );

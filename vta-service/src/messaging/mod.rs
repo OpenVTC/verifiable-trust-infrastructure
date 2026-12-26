@@ -29,6 +29,8 @@ pub mod push;
 /// the mediator authenticates us by resolving our DID whichever protocol we
 /// then speak on the socket.
 pub mod readiness;
+/// Who is sent the delivery receipts it asks for (VTI-TRN-061).
+pub mod receipt_policy;
 #[cfg(feature = "didcomm")]
 pub mod registry;
 #[cfg(feature = "didcomm")]
