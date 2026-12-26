@@ -33,8 +33,14 @@ deploy/nitro/docker-e2e/run.sh
 ```
 
 `ENCLAVE_IMAGE` names another image. The rendered config and the logs go to `OUT_DIR` (default
-a new temporary directory), outside the repository. CI runs it
-after the nitro image build in the `image` job of `.github/workflows/docker.yml`.
+a new temporary directory), outside the repository.
+
+CI runs it after the nitro image build in the `image` job of `.github/workflows/docker.yml`, on
+release PRs and on a manual dispatch only: main's Release PR (`release-plz-*`), a named
+release's PR (`release-prep/*`), or `gh workflow run docker.yml --ref <branch>`. The boot adds
+about 40 minutes to the leg, and the image ships only from a release. On every other pull
+request the nitro image is built but not booted; on a failure, the logs are the job's
+`nitro-docker-e2e-logs` artifact.
 
 First boot logs `KMS GenerateDataKey succeeded with Nitro attestation` and `external anchor
 counter initialized`; a later boot on the same volumes logs `KMS Decrypt succeeded with Nitro

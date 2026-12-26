@@ -13,7 +13,11 @@ name: Docker
 # `Clippy` / `Test` jobs in ci.yml, which compile the same crates.
 #
 # Two more triggers, for the reproducibility check only (see its job): weekly,
-# and by hand.
+# and by hand. By hand also builds both images and boots the Nitro one (see
+# `release-pr` below).
+#
+# Pull requests into a release branch trigger it too, for the named-release
+# PR alone (`release-prep/*`): the `image` job skips every other one.
 on:
   schedule:
     - cron: "0 4 * * 1"
@@ -33,7 +37,7 @@ on:
       - ".github/actions/add-swap/**"
       - ".github/actions/docker-image/**"
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
     paths:
       - "Dockerfile"
       - "Dockerfile.nitro"
@@ -80,11 +84,20 @@ jobs:
   # writer chooses. ci.yml decides it from the PR's author and from a diff
   # that moves versions and nothing else (VTI-B002, SEC-4254), and this asks
   # the same script: `--paths .` matches every changed file, so the answer is
-  # `false` only for that Release PR. A push (nightly) always builds.
+  # `false` only for that Release PR. A push (nightly) and a dispatch always
+  # build.
+  #
+  # `boot` says whether the nitro leg boots its image in Docker
+  # (deploy/nitro/docker-e2e). The boot adds ~40 minutes to the leg, and the
+  # image ships only from a release, so it runs on release PRs — main's
+  # Release PR (`release-plz-*`) and a named release's (`release-prep/*`) —
+  # and by hand, not on every PR. Here the branch name is enough: a writer
+  # who picks one buys a longer CI run, not a skipped check.
   release-pr:
     name: Is this the Release PR?
     if: >-
-      (github.event_name == 'pull_request' || github.event_name == 'push')
+      (github.event_name == 'pull_request' || github.event_name == 'push'
+       || github.event_name == 'workflow_dispatch')
       && github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -95,6 +108,10 @@ jobs:
       CI_AFFECTS_RELEASE_BOTS: ${{ vars.RELEASE_BOT_LOGINS }}
     outputs:
       build: ${{ steps.affects.outputs.run }}
+      boot: >-
+        ${{ github.event_name == 'workflow_dispatch'
+            || startsWith(github.head_ref, 'release-plz-')
+            || startsWith(github.head_ref, 'release-prep/') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,20 +123,27 @@ jobs:
 
   image:
     name: Docker image (${{ matrix.name }})
-    # Pull requests and pushes to nightly; main is `image-main` below. Not on
-    # the Release PR (the job above).
+    # Pull requests into main, pushes to nightly and dispatches; main is
+    # `image-main` below. On a release PR to boot the Nitro image, the Release
+    # PR included, though the job above would otherwise skip it. Into a
+    # release branch, on the named-release PR alone.
     needs: release-pr
-    if: needs.release-pr.outputs.build != 'false'
+    if: >-
+      needs.release-pr.outputs.boot == 'true'
+      || (needs.release-pr.outputs.build != 'false'
+          && !startsWith(github.base_ref, 'release/'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       # Read the cache. A fork's token cannot; its build is cold, not red.
       packages: read
     # A cold release build of the workspace runs ~15 min for the non-TEE image;
-    # the enclave build pulls the whole AWS SDK / TEE stack on top, and the
-    # nitro leg then boots it (below). The cap is there to kill a hang, not to
-    # bound the normal build.
-    timeout-minutes: 120
+    # the enclave build pulls the whole AWS SDK / TEE stack on top, and on a
+    # release PR the nitro leg then boots it (below). The cap is there to kill
+    # a hang, not to bound the normal build.
+    timeout-minutes: ${{ needs.release-pr.outputs.boot == 'true' && 120 || 90 }}
+    env:
+      NITRO_BOOT: ${{ needs.release-pr.outputs.boot }}
     strategy:
       # Report both images independently — knowing only the enclave build broke
       # is most of the diagnosis.
@@ -161,7 +185,7 @@ jobs:
       # not fit beside the preinstalled toolchains. Do NOT remove
       # $AGENT_TOOLSDIRECTORY.
       - name: Free disk space
-        if: matrix.name == 'nitro'
+        if: matrix.name == 'nitro' && env.NITRO_BOOT == 'true'
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           df -h /
@@ -190,9 +214,10 @@ jobs:
       # anti-rollback anchor. Checks first boot, an attested admin claim, a
       # restart, and that a wrong PCR0 keeps the VTA down. No Nitro hardware,
       # so PCR0 is a stand-in. A step of this leg, not its own job, so the
-      # image is built once. See deploy/nitro/docker-e2e.
+      # image is built once. Release PRs and dispatches only (`boot`, in the
+      # job above). See deploy/nitro/docker-e2e.
       - name: Boot it in Docker (attested KMS fake)
-        if: matrix.name == 'nitro'
+        if: matrix.name == 'nitro' && env.NITRO_BOOT == 'true'
         env:
           # Compose builds FROM the image just loaded into the daemon, which
           # the daemon's own builder sees and the buildx container builder
@@ -202,7 +227,7 @@ jobs:
         run: bash deploy/nitro/docker-e2e/run.sh
 
       - name: Upload boot logs
-        if: failure() && matrix.name == 'nitro'
+        if: failure() && matrix.name == 'nitro' && env.NITRO_BOOT == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nitro-docker-e2e-logs
