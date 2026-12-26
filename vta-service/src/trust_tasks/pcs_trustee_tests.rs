@@ -133,11 +133,14 @@ async fn proven(document: &Value) -> String {
     signer
 }
 
-/// `task` (`voting/<task>`) to the ballot box, signed by `key` as `issuer`.
+/// `task` (`voting/<task>`, with the type's fragment if it is to have one) to the ballot box,
+/// signed by `key` as `issuer`.
 async fn signed_by(key: &HolderKey, issuer: &str, task: &str, to: &str, payload: Value) -> Value {
+    let at = task.find('#').unwrap_or(task.len());
+    let (task, fragment) = task.split_at(at);
     let mut d: TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": format!("https://trusttasks.org/spec/voting/{task}/0.1"),
+        "type": format!("https://trusttasks.org/spec/voting/{task}/0.1{fragment}"),
         "issuer": issuer,
         "recipient": to,
         "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
@@ -198,7 +201,8 @@ async fn authorize(
     let doc = signed_by(
         &COMMUNITY_KEY.1,
         community(),
-        "trustees/authorize",
+        // As a community may name it (framework SPEC §4.4.1): the trustees decrypt all the same.
+        "trustees/authorize#request",
         box_did,
         payload,
     )

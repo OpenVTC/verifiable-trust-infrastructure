@@ -703,7 +703,9 @@ async fn authorized(
     now: SystemTime,
 ) -> Result<String> {
     let bad = |why: &str| PcsError::AuthorizationInvalid(why.to_string());
-    if authorization["type"].as_str() != Some(task_uri("authorize").as_str())
+    // No fragment and `#request` name the same document (framework SPEC §4.4.1).
+    let ty = authorization["type"].as_str().unwrap_or_default();
+    if ty.strip_suffix("#request").unwrap_or(ty) != task_uri("authorize")
         || authorization["issuer"].as_str() != Some(rec.community.as_str())
     {
         return Err(bad("not the community's voting/trustees/authorize"));
