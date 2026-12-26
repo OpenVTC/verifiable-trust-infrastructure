@@ -51,12 +51,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vti_specs::voting::{
     ballot::cast::v0_1 as cast, ballot::cast::v0_2 as cast_v0_2,
-    board::consistency::v0_1 as consistency, board::head::v0_1 as head,
-    board::inclusion::v0_1 as inclusion, board::read::v0_2 as read, board::read::v0_3 as read_v0_3,
-    election::cancel::v0_1 as cancel, election::close::v0_1 as close,
-    election::close::v0_2 as close_v0_2, election::register::v0_4 as register,
-    election::register::v0_5 as register_v0_5, election::show::v0_4 as show,
-    election::show::v0_5 as show_v0_5, result::show::v0_1 as result,
+    board::consistency::v0_1 as consistency, board::consistency::v0_2 as consistency_v0_2,
+    board::head::v0_1 as head, board::head::v0_2 as head_v0_2, board::inclusion::v0_1 as inclusion,
+    board::read::v0_2 as read, board::read::v0_3 as read_v0_3, election::cancel::v0_1 as cancel,
+    election::close::v0_1 as close, election::close::v0_2 as close_v0_2,
+    election::register::v0_4 as register, election::register::v0_5 as register_v0_5,
+    election::show::v0_4 as show, election::show::v0_5 as show_v0_5, result::show::v0_1 as result,
+    result::show::v0_2 as result_v0_2,
 };
 
 mod batches;
@@ -161,10 +162,12 @@ impl std::ops::AddAssign for Load {
 #[non_exhaustive]
 pub enum TaskVersion {
     /// `voting/ballot/cast/0.1`, `voting/election/close/0.1`, `voting/board/read/0.2`,
-    /// `voting/trustees/status/0.1`.
+    /// `voting/board/{head,consistency}/0.1`, `voting/result/show/0.1`,
+    /// `voting/trustees/{decrypt,status}/0.1`.
     Earlier,
     /// `voting/ballot/cast/0.2`, `voting/election/close/0.2`, `voting/board/read/0.3`,
-    /// `voting/trustees/status/0.2`.
+    /// `voting/board/{head,consistency}/0.2`, `voting/result/show/0.2`,
+    /// `voting/trustees/{decrypt,status}/0.2`.
     V0_5,
 }
 
@@ -1455,6 +1458,29 @@ impl BallotBox {
             })
     }
 
+    /// The time to run a request at that arrived at `arrived` and has the election to itself only
+    /// at `now`. For an election published in batches that is `now`, so that the hour's batch is
+    /// taken before the request appends to the board, and never holds an entry of the hour it opens
+    /// (VTI-VOT-054). It is `arrived` for any other, and where voting closed in between: a cast that
+    /// came in time is not refused for the wait.
+    #[must_use]
+    pub fn taken_at(
+        &self,
+        community: &str,
+        election_id: &str,
+        arrived: SystemTime,
+        now: SystemTime,
+    ) -> SystemTime {
+        let batched = self
+            .elections
+            .get(&(community.to_string(), election_id.to_string()))
+            .filter(|e| !e.rules.is_earlier());
+        match batched.map(|e| e.manifest.voting_closes_at.system_time()) {
+            Some(closes) if closes <= arrived || now < closes => now,
+            _ => arrived,
+        }
+    }
+
     /// What `community` has here that a registration quota bounds.
     #[must_use]
     pub fn load(&self, community: &str) -> Load {
@@ -1911,12 +1937,31 @@ impl BallotBox {
         payload: &Value,
         now: SystemTime,
     ) -> Result<Value, Failure> {
+        self.board_head_at(TaskVersion::Earlier, caller, payload, now)
+    }
+
+    /// [`Self::board_head`], answered in the form of `version`: the two are the same but for their
+    /// names. Which head it is, the last published or the board's own, is the election's rules'.
+    ///
+    /// # Errors
+    /// As [`Self::board_head`].
+    pub fn board_head_at(
+        &mut self,
+        version: TaskVersion,
+        caller: Caller<'_>,
+        payload: &Value,
+        now: SystemTime,
+    ) -> Result<Value, Failure> {
         let p: head::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
         if !e.readable_by(caller) {
             return Err(Failure::unknown());
         }
-        respond::<head::Response>(json!({ "head": e.head(e.published_size(), now) }))
+        let answer = json!({ "head": e.head(e.published_size(), now) });
+        match version {
+            TaskVersion::Earlier => respond::<head::Response>(answer),
+            TaskVersion::V0_5 => respond::<head_v0_2::Response>(answer),
+        }
     }
 
     /// `voting/board/read`.
@@ -2038,6 +2083,21 @@ impl BallotBox {
         payload: &Value,
         now: SystemTime,
     ) -> Result<Value, Failure> {
+        self.board_consistency_at(TaskVersion::Earlier, caller, payload, now)
+    }
+
+    /// [`Self::board_consistency`], answered in the form of `version`: the two are the same but for
+    /// their names.
+    ///
+    /// # Errors
+    /// As [`Self::board_consistency`].
+    pub fn board_consistency_at(
+        &mut self,
+        version: TaskVersion,
+        caller: Caller<'_>,
+        payload: &Value,
+        now: SystemTime,
+    ) -> Result<Value, Failure> {
         let p: consistency::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
         if !e.readable_by(caller) {
@@ -2049,11 +2109,15 @@ impl BallotBox {
             .board
             .consistency_proof(p.first_size.get() as usize, p.second_size.get() as usize)
             .map_err(|err| Failure::task("outOfRange", err.to_string()))?;
-        respond::<consistency::Response>(json!({
+        let answer = json!({
             "firstSize": p.first_size.get(),
             "secondSize": p.second_size.get(),
             "path": path.iter().map(hash_text).collect::<Vec<_>>(),
-        }))
+        });
+        match version {
+            TaskVersion::Earlier => respond::<consistency::Response>(answer),
+            TaskVersion::V0_5 => respond::<consistency_v0_2::Response>(answer),
+        }
     }
 
     /// `voting/result/show`: the result once tallied, or running totals for an open election
@@ -2064,6 +2128,21 @@ impl BallotBox {
     /// ticket count or text threshold keeps it closed.
     pub fn result(
         &mut self,
+        caller: Caller<'_>,
+        payload: &Value,
+        now: SystemTime,
+    ) -> Result<Value, Failure> {
+        self.result_at(TaskVersion::Earlier, caller, payload, now)
+    }
+
+    /// [`Self::result`], answered in the form of `version`: the two are the same but for their
+    /// names.
+    ///
+    /// # Errors
+    /// As [`Self::result`].
+    pub fn result_at(
+        &mut self,
+        version: TaskVersion,
         caller: Caller<'_>,
         payload: &Value,
         now: SystemTime,
@@ -2086,11 +2165,15 @@ impl BallotBox {
                 return Err(Failure::task("notTallied", why));
             }
         };
-        respond::<result::Response>(json!({
+        let answer = json!({
             "result": result,
             "provisional": provisional,
             "state": e.state.wire(),
-        }))
+        });
+        match version {
+            TaskVersion::Earlier => respond::<result::Response>(answer),
+            TaskVersion::V0_5 => respond::<result_v0_2::Response>(answer),
+        }
     }
 }
 

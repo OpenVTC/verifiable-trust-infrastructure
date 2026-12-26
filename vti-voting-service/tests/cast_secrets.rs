@@ -1,7 +1,7 @@
 //! The casts an open election registered under `voting/election/register/0.5` keeps back
 //! (VTI-VOT-061), in the files of a real journal: there while they are needed, and off the disk
-//! once nothing of the election is to be revealed. No task served here reaches such an election
-//! yet, so the ballot box is driven directly.
+//! once nothing of the election is to be revealed. The ballot box is driven directly, by a clock of
+//! the test's own; `crowd_floor.rs` runs such an election over HTTP.
 
 use std::{path::PathBuf, sync::Arc, time::SystemTime};
 

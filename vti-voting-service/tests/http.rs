@@ -506,9 +506,8 @@ async fn vti_vot_025_a_credential_roll_is_registered_and_shown_at_0_4_only() {
 }
 
 /// CONVENTIONS §10: an election registered under `voting/election/register/0.5`, found in the
-/// journal — no version of any task served here registers one — runs under its own rules for every
-/// older version of a task that names it, and what was not published stays so across the restart
-/// (VTI-VOT-054).
+/// journal, runs under its own rules for every older version of a task that names it, and what was
+/// not published stays so across the restart (VTI-VOT-054).
 #[tokio::test]
 async fn a_0_5_election_in_the_journal_keeps_its_rules_for_every_older_task() {
     use vti_voting::service::ElectionVersion;
