@@ -1382,7 +1382,11 @@ mod hybrid_replies {
         )
         .await;
         assert!(out.is_ok(), "{out:?}");
-        assert!(holders.ended() >= 1, "the replaced key's session is ended");
+        assert_eq!(
+            holders.ended(),
+            1,
+            "the replaced key's session is ended once"
+        );
         let doc = H::document_of(&h.state, &h.did).await;
         let ml_dsa = ml_dsa_65(&doc);
         assert!(
@@ -1415,7 +1419,11 @@ mod hybrid_replies {
         )
         .await;
         assert!(out.is_err(), "{out:?}");
-        assert!(holders.ended() >= 1, "the replaced key's session is ended");
+        assert_eq!(
+            holders.ended(),
+            1,
+            "the replaced key's session is ended once"
+        );
         assert!(crate::operations::own_key_switch::switch_owed(&h.did));
     }
 

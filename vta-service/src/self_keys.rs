@@ -484,7 +484,7 @@ pub async fn reply_pq_key(
 /// One read of the VTA's own document: its version and what replies'
 /// post-quantum proof is read from in it ([`reply_pq_key`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnDocumentState {
+pub(crate) struct OwnDocumentState {
     /// The SHA-256 (hex) of the document as read; `None` when it cannot be
     /// read (and for a `did:key`, which has none to change). Two reads with
     /// the same version read the same document.
@@ -498,7 +498,7 @@ pub struct OwnDocumentState {
 }
 
 /// [`OwnDocumentState`] from one read of the own document.
-pub async fn own_document_state(
+pub(crate) async fn own_document_state(
     vta_did: &str,
     webvh_ks: Option<&KeyspaceHandle>,
     webs_ks: Option<&KeyspaceHandle>,
@@ -541,7 +541,8 @@ pub async fn own_document_state(
 }
 
 /// Every id the running VTA holds an own secret of a method `document` lists
-/// (its `verificationMethod`s, and methods embedded in a relationship) under.
+/// (its `verificationMethod`s, and methods embedded in a verification
+/// relationship; never a `service` entry) under.
 fn listed_own_ids(
     vta_did: &str,
     document: &serde_json::Value,
@@ -553,9 +554,16 @@ fn listed_own_ids(
         .and_then(Value::as_array)
         .map(|a| a.iter().collect())
         .unwrap_or_default();
-    if let Some(object) = document.as_object() {
-        for value in object.values().filter_map(Value::as_array) {
-            methods.extend(value.iter().filter(|v| v.is_object()));
+    // Methods embedded in a verification relationship; never `service`.
+    for relationship in [
+        "authentication",
+        "assertionMethod",
+        "keyAgreement",
+        "capabilityInvocation",
+        "capabilityDelegation",
+    ] {
+        if let Some(entries) = document.get(relationship).and_then(Value::as_array) {
+            methods.extend(entries.iter().filter(|v| v.is_object()));
         }
     }
     for method in methods {

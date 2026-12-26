@@ -224,7 +224,10 @@ pub async fn load_own_live_keys(
     // restart.
     // A key the document lists that cannot be loaded is an error (the switch
     // fails closed), never left out as if unlisted; only material refused on
-    // purpose is (`server::load_own_pq_tsp_secrets_strict`).
+    // purpose is (`server::load_own_pq_tsp_secrets_strict`). All or nothing,
+    // on purpose: a listed key that cannot be loaded withholds successes (no
+    // ML-DSA proof can be made) rather than letting the switch go on and
+    // retire anything on the strength of a partial load.
     let pq_tsp = crate::self_keys::pq_tsp_keys(vta_did, stores.webvh_ks, stores.webs_ks).await;
     for secret in crate::server::load_own_pq_tsp_secrets_strict(
         vta_did,
@@ -359,6 +362,10 @@ async fn switch_to_own_document_ending(
                 .await
             {
                 Ok(next) => next,
+                // Intended fail-closed: a load error — also one in a raise's
+                // activation window, while its keys are not yet loadable —
+                // fails the switch closed. It stays owed and is retried
+                // (`retry_owed_switch`), never stored from a partial load.
                 Err(e) => {
                     refused = e;
                     break;
@@ -618,6 +625,8 @@ pub(crate) async fn hold_reply_pq_key(
     if every_holder_has_it {
         return;
     }
+    // All or nothing, on purpose: a listed key that cannot be loaded holds
+    // nothing, and successes stay withheld until the next pass loads it.
     let secrets = match crate::server::load_own_pq_tsp_secrets_strict(
         vta_did,
         &crate::self_keys::pq_tsp_keys(vta_did, stores.webvh_ks, stores.webs_ks).await,

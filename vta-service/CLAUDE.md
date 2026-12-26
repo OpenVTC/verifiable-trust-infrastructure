@@ -1073,7 +1073,11 @@ When adding a flow, add it here and a line to the root index.
   session); unchanged, the ids are stored with `reply_pq` from that read. A
   post-quantum key the document lists that cannot be loaded fails the switch
   (`server::load_own_pq_tsp_secrets_strict`), never left out as if unlisted;
-  `switch_after_replace` ends an owed session on any failure. The
+  `switch_after_replace` ends an owed session on any failure. Both are
+  intended fail-closed behaviour: a load error, also in a raise's activation
+  window, fails the switch closed and it stays owed and is retried; and the
+  strict load is all or nothing, so a listed key that cannot be loaded
+  withholds successes rather than letting the switch retire anything. The
   reconciler's completion of an own posture change (only that) runs the same
   post-raise steps, and the periodic own-key pass holds a named ML-DSA key a
   holder lacks (`own_key_switch::hold_reply_pq_key`) — and an unreadable
