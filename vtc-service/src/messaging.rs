@@ -231,6 +231,7 @@ async fn build_messaging(
     tsp_relationships_ks: KeyspaceHandle,
     did_resolver: Option<DIDCacheClient>,
     did_cache: &vti_common::config::DidCacheConfig,
+    receipt_policy: Arc<dyn affinidi_messaging_delivery::ReceiptPolicy>,
 ) -> Result<
     (
         Arc<MessagingService>,
@@ -338,19 +339,23 @@ async fn build_messaging(
         }
     };
     let outbox: Arc<dyn OutboxStore> = Arc::new(VtiOutboxStore::new(outbox_ks));
-    // Receipts are emitted for every message that asks for one, as the VTC's
-    // own DID (VTI-TRN-061); consumed ones settle the VTC's sends, only from
-    // the party each was addressed to (VTI-TRN-062). Clone transport + outbox
-    // before the constructor consumes them: the background loops need their
-    // own handles.
-    let service = Arc::new(MessagingService::with_receipts(
-        transport.clone(),
-        outbox.clone(),
-        Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-            (*atm).clone(),
-            profile.clone(),
-        )),
-    ));
+    // Receipts go, as the VTC's own DID, only to a sender with standing that
+    // asks for one, charged to its bound (VTI-TRN-061,
+    // `notifications::inbox::VtcReceiptPolicy`); consumed ones settle the
+    // VTC's sends, only from the party each was addressed to (VTI-TRN-062).
+    // Clone transport + outbox before the constructor consumes them: the
+    // background loops need their own handles.
+    let service = Arc::new(
+        MessagingService::with_receipts(
+            transport.clone(),
+            outbox.clone(),
+            Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
+                (*atm).clone(),
+                profile.clone(),
+            )),
+        )
+        .with_receipt_policy(receipt_policy),
+    );
     // Durable outbox: drain sends due entries + retries; outbox-drain confirms
     // Delivered on recipient pickup; confirmation sweep settles expired entries.
     tokio::spawn(affinidi_messaging_delivery::drain_loop(
@@ -596,6 +601,7 @@ pub async fn run_didcomm_service(
             state.tsp_relationships_ks.clone(),
             state.did_resolver.clone(),
             &config.did_cache,
+            crate::notifications::inbox::VtcReceiptPolicy::shared(&state),
         )
         .await
         {

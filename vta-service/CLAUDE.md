@@ -336,8 +336,15 @@ When adding a flow, add it here and a line to the root index.
   messaging service (main session, collector, watch addresses, transient
   handshake; the VTC's; `vta-sdk`'s `DIDCommSession`) is built
   `MessagingService::with_receipts` with an `AtmReceiptPacker` for its own
-  profile, so a message that asks is receipted to its authenticated sender
-  (VTI-TRN-061). The push engine (`vti_common::trust_task_push`) asks for a
+  profile and a receipt policy (delivery 0.4 sends none without one), so a
+  message that asks is receipted to its authenticated sender only when that
+  sender has standing (VTI-TRN-061): `messaging::receipt_policy::VtaReceiptPolicy`
+  (a live ACL entry by the sign-in rule, a membership or relationship credential
+  in any context, or `[notifications] accept_from` — never `accept_any`), the
+  VTC's `notifications::inbox::VtcReceiptPolicy` (VTI-NTF-034), the SDK
+  session's peer alone. Each charges the operation budget (VTI-TRN-029): the
+  credential lookup to the bound of senders without standing, the receipt to the
+  sender's own share. The transient handshake installs none (it pings itself). The push engine (`vti_common::trust_task_push`) asks for a
   receipt on every DIDComm and TSP attempt under the attempt's outbox key
   (`request_receipt`, `tsp_envelope`; VTI-TRN-060). Cross-mediator TSP is scoped
   `Relayed` (`TspPushTransport::delivery_scope`). The confirmation sweep runs
@@ -346,7 +353,9 @@ When adding a flow, add it here and a line to the root index.
   first; with none, `messaging::mediator_wake::request_wake` sends one
   `messaging/wake/request/0.1` to the recipient's mediator naming the first
   attempt's stored id (`trust_task_push::stored_message_id`).
-- **Invariants to preserve**: a receipt settles an entry only from the party it
+- **Invariants to preserve**: never install a policy that answers `true` for
+  every sender (VTI-TRN-061 forbids it), and never charge a receipt before
+  standing is decided. A receipt settles an entry only from the party it
   was addressed to (the delivery layer's rule, VTI-TRN-062) — never settle one
   from a payload DID. A `Relayed` attempt to a recipient not in `ReceiptReach`
   finishes `unconfirmable` and is **not** escalated (VTI-TRN-042 as amended,
@@ -359,7 +368,7 @@ When adding a flow, add it here and a line to the root index.
   is not asked again for an hour — never surface it as an error. `urgency` is
   constant, never chosen by task type (VTI-TRN-071).
 - **Code**: `vti-common/src/{trust_task_push,outbox_store}.rs`,
-  `vta-service/src/messaging/{mediator_wake,service,collector,watch_addresses,transient_handshake}.rs`,
+  `vta-service/src/messaging/{mediator_wake,receipt_policy,service,collector,watch_addresses,transient_handshake}.rs`,
   `vta-service/src/trust_tasks/step_up.rs` (`trigger_gateway_wake`),
   `vtc-service/src/messaging.rs`, `vta-sdk/src/didcomm_session.rs`.
 - **Docs**: `docs/02-vta/task-consent.md` (*Reaching the approver's device*),
