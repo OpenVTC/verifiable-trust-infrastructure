@@ -521,6 +521,34 @@ pub enum Capability {
     ///
     /// Appended last for the reason [`Capability::PcsTrustee`] gives.
     ServiceOwner,
+    /// Setting, on a context in a service's reach that has no primary DID, a
+    /// `did:webvh` or `did:scid` identity the node creates for that context in
+    /// the same operation as the context's primary DID (VTI-CTX-043).
+    ///
+    /// Registered as `context-did-create` *(additive)* in Appendix C. Without
+    /// it a gateway's per-agent context needs an administrator to name its
+    /// durable DID; with it the service names one, and only one it cannot
+    /// choose the keys of:
+    ///
+    /// - held only by a service owner or a sub-service, by a grant that named
+    ///   it or a delegation that carried it (item 1) — on any other entry it
+    ///   confers nothing, and a sub-service holds it only while every writer
+    ///   up to the service root still does
+    ///   ([`service::chain_holds`]);
+    /// - only for an identity the node mints in that operation, every key
+    ///   derived under the context's own base, never a named or existing one
+    ///   (item 2), with `messaging` keys distinct from every key that signs
+    ///   (item 3);
+    /// - audited as setting a primary DID (item 4).
+    ///
+    /// Changing or clearing that primary DID, and deactivating the identity,
+    /// stay administrative (VTI-CTX-028). Bound to its entry
+    /// ([`ENTRY_BOUND_CAPABILITIES`]) and delegable within a service
+    /// ([`service::DELEGABLE_IN_SERVICE`]). What it allows is `vta-service`'s
+    /// `operations::dids::primary::context_did_create_entry`.
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    ContextDidCreate,
 }
 
 /// An explicit grant of [`Capability::SignAttestation`] to an
@@ -630,6 +658,7 @@ pub const ADDITIVE_CAPABILITIES: &[Capability] = &[
     Capability::ContextSecretsRelease,
     Capability::ContextMessagingRelease,
     Capability::ServiceOwner,
+    Capability::ContextDidCreate,
 ];
 
 /// The capabilities that release a context DID's keys without `key-export`
@@ -662,6 +691,7 @@ pub const ENTRY_BOUND_CAPABILITIES: &[Capability] = &[
     Capability::ContextSecretsRelease,
     Capability::ContextMessagingRelease,
     Capability::ServiceOwner,
+    Capability::ContextDidCreate,
 ];
 
 /// Whether `entry`'s stored list names an [`ENTRY_BOUND_CAPABILITIES`] member.

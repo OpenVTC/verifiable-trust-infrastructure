@@ -139,6 +139,13 @@ pub fn service_grant_notice(capabilities: &[String], contexts: &[String]) -> Opt
              them (VTI-CTX-044, VTI-KEY-152).",
         );
     }
+    if names("context-did-create") {
+        notice.push_str(
+            " With context-did-create it can give any context in reach that has no DID a new \
+             did:webvh or did:scid identity of the VTA's minting as its primary DID; changing \
+             that DID later stays with an administrator (VTI-CTX-043).",
+        );
+    }
     Some(notice)
 }
 
@@ -1140,6 +1147,19 @@ mod tests {
         )
         .unwrap();
         assert!(n.contains("send as"));
+    }
+
+    #[test]
+    fn vti_ctx_043_the_notice_says_what_context_did_create_adds() {
+        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let n = service_grant_notice(
+            &caps(&["service-owner", "context-did-create"]),
+            &caps(&["svc"]),
+        )
+        .unwrap();
+        assert!(n.contains("VTI-CTX-043"), "{n}");
+        let without = service_grant_notice(&caps(&["service-owner"]), &caps(&["svc"])).unwrap();
+        assert!(!without.contains("VTI-CTX-043"));
     }
 
     // ── format_capabilities ────────────────────────────────────────
