@@ -484,6 +484,43 @@ pub enum Capability {
     ///
     /// Appended last for the reason [`Capability::PcsTrustee`] gives.
     ContextSecretsRelease,
+    /// Releasing, through `vta/contexts/secrets` 2.0, the private `messaging`
+    /// keys alone of the DID recorded on a context the entry reaches — never a
+    /// key that signs (VTI-CTX-044, VTI-CTX-045).
+    ///
+    /// Registered as `context-messaging-release` *(additive)* in Appendix C.
+    /// For a service that decrypts the traffic of a context's DID while it
+    /// signs as that DID through the VTA (VTI-VTA-002). Bound exactly as
+    /// [`Capability::ContextSecretsRelease`] is (VTI-CTX-044 applies VTI-CTX-031
+    /// to it): additive, granted by name under unrestricted act authority,
+    /// held only by an entry acting in one context (outside a service), never
+    /// carried by a hand-off, and every change to a holding entry held to the
+    /// grant's authority. See [`RELEASE_CAPABILITIES`].
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    ContextMessagingRelease,
+    /// Owning a **service**: the subtree beneath the one context the entry's
+    /// act scope names, its **service root** (VTI-CTX-039 – VTI-CTX-042).
+    ///
+    /// Registered as `service-owner` *(additive)* in Appendix C. Confers, over
+    /// the service root and every descendant (its reach, VTI-CTX-040), and over
+    /// nothing else: creating contexts beneath its reach without
+    /// `context-create`, writing its sub-services' entries (delegations,
+    /// VTI-CTX-042, marked [`AclEntry::sub_service`]) and modifying or removing
+    /// other entries whose reach lies wholly within its own (VTI-CTX-041).
+    ///
+    /// - **Never implied**: in [`ADDITIVE_CAPABILITIES`], granted by name under
+    ///   unrestricted act authority, or carried by a sub-service delegation
+    ///   from a service owner that holds it (VTI-CTX-042 item 2).
+    /// - **Never beside administration** (VTI-CTX-039 item 2): refused on an
+    ///   entry whose act scope is `all`, `none` or several contexts, whose role
+    ///   is `administrator`, or whose effective set holds `key-export`
+    ///   ([`validate_service_owner_entry`]).
+    /// - **Bound to its entry** as the release capabilities are (VTI-CTX-039
+    ///   item 3): see [`ENTRY_BOUND_CAPABILITIES`].
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    ServiceOwner,
 }
 
 /// An explicit grant of [`Capability::SignAttestation`] to an
@@ -591,7 +628,58 @@ pub const ADDITIVE_CAPABILITIES: &[Capability] = &[
     Capability::PersonaHolder,
     Capability::ContextCreate,
     Capability::ContextSecretsRelease,
+    Capability::ContextMessagingRelease,
+    Capability::ServiceOwner,
 ];
+
+/// The capabilities that release a context DID's keys without `key-export`
+/// (VTI-CTX-030, VTI-CTX-044). Each is bound to its entry and its context in
+/// the same way (VTI-CTX-031): the scope check, the change authority, the
+/// hand-off exclusion and the holder-of-record lifecycle treat them alike.
+pub const RELEASE_CAPABILITIES: &[Capability] = &[
+    Capability::ContextSecretsRelease,
+    Capability::ContextMessagingRelease,
+];
+
+/// Whether `entry`'s stored list names a release capability
+/// ([`RELEASE_CAPABILITIES`]). The list, not [`effective_capabilities`]: they
+/// are additive, so held exactly where the list names them.
+#[must_use]
+pub fn holds_release_capability(entry: &AclEntry) -> bool {
+    entry
+        .capabilities
+        .iter()
+        .any(|c| RELEASE_CAPABILITIES.contains(c))
+}
+
+/// The capabilities bound to the entry that holds them (VTI-CTX-031 items 2 to
+/// 5, applied to `service-owner` by VTI-CTX-039 item 3): a rotation moves them,
+/// no separately written entry holds one except by a grant of its own (never a
+/// hand-off's successor), they do not revive once the entry is removed, and a
+/// change to the entry's act scope, expiry, `stepUp` or key narrowing removes
+/// them in the same write or is made under the grant's authority.
+pub const ENTRY_BOUND_CAPABILITIES: &[Capability] = &[
+    Capability::ContextSecretsRelease,
+    Capability::ContextMessagingRelease,
+    Capability::ServiceOwner,
+];
+
+/// Whether `entry`'s stored list names an [`ENTRY_BOUND_CAPABILITIES`] member.
+#[must_use]
+pub fn holds_entry_bound_capability(entry: &AclEntry) -> bool {
+    entry
+        .capabilities
+        .iter()
+        .any(|c| ENTRY_BOUND_CAPABILITIES.contains(c))
+}
+
+/// Whether `entry`'s stored list names [`Capability::ServiceOwner`]. The list,
+/// not [`effective_capabilities`]: it is additive. Whether the entry *stands*
+/// as a service owner is [`service::delegation_stands`]'s question too.
+#[must_use]
+pub fn holds_service_owner(entry: &AclEntry) -> bool {
+    entry.capabilities.contains(&Capability::ServiceOwner)
+}
 
 /// Whether `cap` is granted on its own rather than derived from a role.
 #[must_use]
@@ -599,9 +687,49 @@ pub fn is_additive(cap: Capability) -> bool {
     ADDITIVE_CAPABILITIES.contains(&cap)
 }
 
+/// Refuse an entry that would hold [`Capability::ServiceOwner`] where
+/// VTI-CTX-039 item 2 forbids it: an act scope other than exactly one context,
+/// the `administrator` role, or `key-export` in its effective set. A write that
+/// removes the capability in the same change is not refused: the entry it
+/// writes no longer holds it.
+pub fn validate_service_owner_entry(entry: &AclEntry) -> Result<(), AppError> {
+    if !holds_service_owner(entry) {
+        return Ok(());
+    }
+    if entry.role == Role::Admin {
+        return Err(AppError::Validation(format!(
+            "`service-owner` is never held by an administrator (VTI-CTX-039 item 2); the entry \
+             for {} has the administrator role. Give it another role, or remove the capability \
+             in the same change",
+            entry.did
+        )));
+    }
+    if effective_capabilities(&entry.role, &entry.capabilities).contains(&Capability::KeyExport) {
+        return Err(AppError::Validation(format!(
+            "`service-owner` is never held beside `key-export` (VTI-CTX-039 item 2); the entry \
+             for {} would hold both. Remove one of them in the same change",
+            entry.did
+        )));
+    }
+    match entry.act_scope() {
+        ActScope::Contexts(cs) if cs.len() == 1 => Ok(()),
+        other => Err(AppError::Validation(format!(
+            "`service-owner` is held only by an entry whose act scope is exactly one context, \
+             its service root (VTI-CTX-039 item 2); the entry for {} would act in {}. Name the \
+             one context, or remove the capability in the same change",
+            entry.did,
+            match other {
+                ActScope::All => "every context".to_string(),
+                ActScope::None => "no context".to_string(),
+                ActScope::Contexts(cs) => format!("{} contexts", cs.len()),
+            }
+        ))),
+    }
+}
+
 /// Whether a hand-off rollover (VTI-ACL-054) may carry `cap` from the marked
 /// entry to its successor: the additive capabilities, which no role re-derives,
-/// except [`Capability::ContextSecretsRelease`].
+/// except the release capabilities ([`RELEASE_CAPABILITIES`]).
 ///
 /// A rollover writes a different entry, and VTI-CTX-031 item 4 binds that
 /// capability to the entry that holds it: it is never carried to a successor,
@@ -609,7 +737,7 @@ pub fn is_additive(cap: Capability) -> bool {
 /// for a grant of its own.
 #[must_use]
 pub fn is_carried_by_handoff(cap: Capability) -> bool {
-    is_additive(cap) && cap != Capability::ContextSecretsRelease
+    is_additive(cap) && !ENTRY_BOUND_CAPABILITIES.contains(&cap)
 }
 
 /// Refuse an entry that would hold [`Capability::ContextSecretsRelease`] with
@@ -625,18 +753,26 @@ pub fn is_carried_by_handoff(cap: Capability) -> bool {
 /// Reads the stored list, not [`effective_capabilities`]: the capability is
 /// additive, so it is held exactly where the list names it.
 pub fn validate_context_secrets_release_scope(entry: &AclEntry) -> Result<(), AppError> {
-    if !entry
+    // Every write of an entry reaches this check, so the service-owner rules
+    // (VTI-CTX-039 item 2) are held here too.
+    validate_service_owner_entry(entry)?;
+    let Some(held) = entry
         .capabilities
-        .contains(&Capability::ContextSecretsRelease)
-    {
+        .iter()
+        .find(|c| RELEASE_CAPABILITIES.contains(c))
+    else {
         return Ok(());
-    }
+    };
+    let name = serde_json::to_value(held)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "a release capability".to_string());
     match entry.act_scope() {
         ActScope::Contexts(cs) if cs.len() == 1 => Ok(()),
         other => Err(AppError::Validation(format!(
-            "`context-secrets-release` is held only by an entry whose act scope is exactly one \
-             context (VTI-CTX-031); the entry for {} would act in {}. Name the one context, or \
-             remove the capability in the same change",
+            "`{name}` is held only by an entry whose act scope is exactly one \
+             context (VTI-CTX-031, VTI-CTX-044); the entry for {} would act in {}. Name the one \
+             context, or remove the capability in the same change",
             entry.did,
             match other {
                 ActScope::All => "every context".to_string(),
@@ -1345,6 +1481,15 @@ pub struct AclEntry {
     /// [`depart_acl_entry_if_unchanged`] and [`reestablish_if_unchanged`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspension: Option<Suspension>,
+    /// Whether a service owner wrote this entry as a **sub-service** delegation
+    /// (VTI-CTX-042): act scope exactly one context, a strict descendant of
+    /// the writer's, recorded in [`Self::writer_entry`]. Such an entry confers
+    /// its authority only while that writer stands as a service owner whose
+    /// reach holds it ([`service::delegation_stands`]), and its additive
+    /// capabilities were carried without unrestricted act authority (VTI-CTX-042
+    /// item 2). Set only by a service owner's write; not on the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sub_service: bool,
 }
 
 /// A fresh, never-reused [`AclEntry::entry_id`].
@@ -1388,6 +1533,7 @@ impl AclEntry {
             writer_entry: None,
             writer_subject: None,
             suspension: None,
+            sub_service: false,
         }
     }
 
@@ -1625,6 +1771,7 @@ mod creator_record;
 mod departure;
 mod revocation;
 mod secrets_holder;
+pub mod service;
 pub use creator_record::{
     CREATOR_RECORD_PREFIX, CreatorRecord, creator_record_key, get_creator_record_with_bytes,
     list_creator_records, record_context_creator_if_unchanged, record_migrated_creator_if_absent,

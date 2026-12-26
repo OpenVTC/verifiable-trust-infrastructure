@@ -112,6 +112,36 @@ pub fn allowed_keys_from_flags(
     }
 }
 
+/// What a granter must be shown before granting `service-owner`, or a
+/// release capability beside it (VTI-CTX-045 item 3): the grant reaches every
+/// context beneath the service root, those created later included, and a
+/// holder of a DID's messaging keys can read what is sent to it and send as
+/// it. `None` when the grant names neither.
+pub fn service_grant_notice(capabilities: &[String], contexts: &[String]) -> Option<String> {
+    let names = |n: &str| capabilities.iter().any(|c| c == n);
+    if !names("service-owner") {
+        return None;
+    }
+    let root = match contexts {
+        [one] => format!("`{one}`"),
+        _ => "its service root".to_string(),
+    };
+    let mut notice = format!(
+        "Granting service-owner: this entry will administer {root} and every context beneath \
+         it, including contexts created later, without further approval (VTI-CTX-040). It can \
+         create contexts there and write its sub-services' entries, never key-export or the \
+         administrator role (VTI-CTX-041)."
+    );
+    if names("context-messaging-release") || names("context-secrets-release") {
+        notice.push_str(
+            " With a release capability it can take the messaging keys of the DIDs of every \
+             context in reach: whoever holds them can read what is sent to those DIDs and send as \
+             them (VTI-CTX-044, VTI-KEY-152).",
+        );
+    }
+    Some(notice)
+}
+
 /// Resolve the two mutually-exclusive capability flags into the wire value.
 ///
 /// `None` leaves the narrowing unchanged; `Some(vec![])` clears it
@@ -619,6 +649,7 @@ pub async fn cmd_acl_create(
     let subject = did.clone();
     let grants_echo = attestation_grants.clone();
     let role_echo = role.clone();
+    let contexts_echo = contexts.clone();
     let mut req = CreateAclRequest::new(did, role)
         .contexts(contexts)
         .attestation_grants(attestation_grants);
@@ -629,6 +660,9 @@ pub async fn cmd_acl_create(
         req = req.claim_by(secs);
     }
     if let Some(ref caps) = capabilities {
+        if let Some(notice) = service_grant_notice(caps, &contexts_echo) {
+            eprintln!("{notice}");
+        }
         req = req.capabilities(caps.clone());
     }
     if let Some(keys) = allowed_keys {
@@ -814,6 +848,11 @@ pub async fn cmd_acl_update(
     }
     let approve_scope_echo = approve_scope.clone();
     let allowed_keys_echo = allowed_keys.clone();
+    if let Some(caps) = capabilities.as_deref()
+        && let Some(notice) = service_grant_notice(caps, contexts.as_deref().unwrap_or(&[]))
+    {
+        eprintln!("{notice}");
+    }
     let req = UpdateAclRequest {
         label,
         allowed_contexts: contexts,
@@ -1064,6 +1103,21 @@ mod tests {
         ] {
             assert!(explain(err).contains("Ask such an administrator"));
         }
+    }
+
+    #[test]
+    fn vti_ctx_045_granting_service_owner_shows_its_reach() {
+        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(service_grant_notice(&caps(&["sign"]), &caps(&["svc"])).is_none());
+        let n = service_grant_notice(&caps(&["service-owner"]), &caps(&["svc"])).unwrap();
+        assert!(n.contains("`svc`") && n.contains("created later"));
+        assert!(!n.contains("send as"));
+        let n = service_grant_notice(
+            &caps(&["service-owner", "context-messaging-release"]),
+            &caps(&["svc"]),
+        )
+        .unwrap();
+        assert!(n.contains("send as"));
     }
 
     // ── format_capabilities ────────────────────────────────────────

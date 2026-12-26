@@ -387,10 +387,13 @@ pub(crate) fn check_restored_acl_row(
         Ok(entry) => vti_common::acl::validate_context_secrets_release_scope(&entry),
         // Unreadable, yet it names the capability: its scope cannot be
         // checked, so it is not restored.
-        Err(_) if value.windows(23).any(|w| w == b"context-secrets-release") => {
+        Err(_)
+            if value.windows(23).any(|w| w == b"context-secrets-release")
+                || value.windows(25).any(|w| w == b"context-messaging-release") =>
+        {
             Err(AppError::Validation(format!(
-                "backup row '{}' names context-secrets-release but cannot be read as an \
-                 entry, so its scope cannot be checked (VTI-CTX-031)",
+                "backup row '{}' names a release capability but cannot be read as an \
+                 entry, so its scope cannot be checked (VTI-CTX-031, VTI-CTX-044)",
                 String::from_utf8_lossy(key)
             )))
         }

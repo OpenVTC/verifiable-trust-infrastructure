@@ -36,6 +36,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const CHECK: &str = "require_context_secrets_release_change_authority(";
+/// The same check, through the wrapper that first lets a service owner change
+/// a sub-service it may write (VTI-CTX-042) and otherwise calls [`CHECK`].
+const CHECK_IN_SERVICE: &str = "require_entry_bound_change_authority(";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rule {
@@ -130,6 +133,13 @@ const WRITERS: &[(&str, &str, Rule)] = &[
         "create_acl",
         Exempt(
             "creates an entry: there is no grant before it to change; a create holding the capability is held to item 1 by the store and to grant authority where it is conferred",
+        ),
+    ),
+    (
+        "vta-service/src/operations/acl_service.rs",
+        "depart_sub_services",
+        Exempt(
+            "service-owner was removed from the entry by an update already held to item 2; this suspends the sub-services written under it (VTI-CTX-045 item 2), changing no field item 2 names on them and keeping their capabilities and holder rows, and leaves the entry as stored",
         ),
     ),
     (
@@ -294,7 +304,7 @@ fn vti_ctx_031_every_acl_entry_writer_is_held_to_the_grants_authority_or_listed(
                     .iter()
                     .find(|(f, n, _)| *f == rel && *n == name)
                     .map(|(_, _, r)| *r);
-                if listed == Some(Check) && !calls(body, CHECK) {
+                if listed == Some(Check) && !calls(body, CHECK) && !calls(body, CHECK_IN_SERVICE) {
                     missing_check.push(format!("{rel}::{name}"));
                 }
                 found.insert((rel.clone(), name.to_string()));
