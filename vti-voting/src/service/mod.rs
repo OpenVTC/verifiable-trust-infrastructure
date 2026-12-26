@@ -955,7 +955,7 @@ impl ElectionRecord {
         let (n, questions) = match &self.provisional {
             Some((at, n, questions)) if *at == size => (*n, questions.clone()),
             _ => {
-                let ballots: Vec<&cast::Ballot> = self.counted.values().map(|(_, b)| b).collect();
+                let ballots = self.counted_ballots();
                 let (n, questions) = tally::tally(&self.manifest, ballots, true)?;
                 let questions = serde_json::to_value(&questions)
                     .map_err(|e| Failure::standard("internalError", e.to_string()))?;
@@ -972,8 +972,15 @@ impl ElectionRecord {
         }))
     }
 
+    /// The counted ballots in board order, the order a result lists written answers in.
+    fn counted_ballots(&self) -> Vec<&cast::Ballot> {
+        let mut counted: Vec<_> = self.counted.values().collect();
+        counted.sort_unstable_by_key(|(a, _)| a.leaf);
+        counted.into_iter().map(|(_, b)| b).collect()
+    }
+
     fn tally_now(&self, provisional: bool, now: SystemTime) -> Result<Value, Failure> {
-        let ballots: Vec<&cast::Ballot> = self.counted.values().map(|(_, b)| b).collect();
+        let ballots = self.counted_ballots();
         let (n, questions) = tally::tally(&self.manifest, ballots, provisional)?;
         Ok(json!({
             "electionId": self.id(),
