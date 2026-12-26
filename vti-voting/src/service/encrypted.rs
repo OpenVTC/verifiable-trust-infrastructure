@@ -149,7 +149,7 @@ impl ElectionRecord {
         if self.state < State::Voting {
             self.enter_key()?;
         }
-        if self.state != State::Closed || self.result.is_some() {
+        if self.state != State::Closed || self.result.is_some() || !self.rules.is_earlier() {
             return Ok(());
         }
         let at = self
@@ -189,8 +189,11 @@ impl ElectionRecord {
     }
 
     /// Set up the decryption round on close, if the key formed. No board entry: the targets are
-    /// a function of the board.
+    /// a function of the board. None under 0.5, whose ticket count comes first and is not taken yet.
     pub(super) fn start_decryption(&mut self) {
+        if !self.rules.is_earlier() {
+            return;
+        }
         let Some(key) = self.ceremony.as_ref().and_then(|c| c.key()).cloned() else {
             return;
         };
@@ -512,6 +515,7 @@ impl ElectionRecord {
                 "voting is not open, or the election key is not formed",
             ));
         }
+        self.require_cast_rules()?;
         let cast_digest: [u8; 32] = Sha256::digest(jcs(cast_value)?).into();
         if let Some(a) = self.exact.get(&cast_digest) {
             return Ok(EncryptedCast::Resend(a.clone()));
@@ -784,6 +788,13 @@ impl BallotBox {
                 "voting has not closed, or the result is out",
             ));
         }
+        if !e.rules.is_earlier() {
+            return Err(Failure::task(
+                "notDecrypting",
+                "the board holds no ticket count, without which nothing is decrypted \
+                 (VTI-VOT-066)",
+            ));
+        }
         if e.authorization.is_none() {
             return Err(Failure::task(
                 "notDecrypting",
@@ -876,7 +887,8 @@ impl BallotBox {
     /// the board through its closing entry; appended as the request received.
     ///
     /// # Errors
-    /// `permissionDenied`, `electionUnknown`, `notClosed`, `targetsMismatch`, `alreadyAuthorized`.
+    /// `permissionDenied`, `electionUnknown`, `notClosed`, `belowCrowdFloor`, `targetsMismatch`,
+    /// `alreadyAuthorized`.
     pub fn trustees_authorize(
         &mut self,
         signer: &str,
@@ -892,6 +904,13 @@ impl BallotBox {
         let Some((closing_leaf, closed_at)) = e.closing.clone() else {
             return Err(Failure::task("notClosed", "voting has not closed"));
         };
+        if !e.rules.is_earlier() && e.ceremony.as_ref().is_some_and(|c| c.key().is_some()) {
+            return Err(Failure::task(
+                "belowCrowdFloor",
+                "the board holds no ticket count, without which nothing is decrypted \
+                 (VTI-VOT-066)",
+            ));
+        }
         let Some(d) = &e.decryption else {
             return Err(Failure::task(
                 "notClosed",
