@@ -2,6 +2,46 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.87.5](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.4...vta-service-v0.87.5) — 2026-12-26
+
+
+### Fixed
+
+- **vta-service**: Refuse approval-bearing documents at every signing door (fig) (#3511)
+
+## Why a direct PR to `release/fig`
+
+  This is the Fig counterpart of #3510, labelled `release-direct`. `release/fig`'s signing code differs from `main`'s: there is no `vault/sign-trust-task` 0.4 and no item 7a user verification. So #3510 doesn't cherry-pick, and this is a separate implementation of the same rule.
+
+  ## What
+
+  One crate-private table, `operations::signing_classification`, names the Trust Task slugs that carry a person's decision (VTI-KEY-089). It matches them by slug in every version, fragment and host:
+  - `auth/step-up/approve-response`
+  - `task-consent/decision`
+  - `auth/oob/grant`
+  - `auth/oob/identify`
+  - `auth/signing-key/authorize`
+  - `auth/step-up/approver/attest`
+  - `consent/decision`
+  - `confirm/response`
+  - `git-ns/right/ratify`
+
+  Each door reads it:
+  - **`keys/sign-document` and `keys/derive-and-sign-document`:** refuse every listed slug, and an expired or malformed `expiresAt`.
+  - **`vault/sign-trust-task`:** this release's versions can't carry user verification. So it signs `approve-response` and `task-consent/decision` only when they decline, as exactly the registry's request type. `auth/oob/grant` and `auth/oob/identify` go to the sign-in gate, also only as exactly the registry's type. Every other listed slug or spelling is refused.
+
+  ## Behaviour change
+
+  A client that had the vault sign an approving approve-response 0.7, an approving decision 0.2, or an `auth/signing-key/authorize` is refused. No public API changes.
+
+  ## Tests
+
+  Locally on this head, merged with current `release/fig`, using fig's own `ci.yml` set:
+  - workspace nextest: 7,771/7,771;
+  - VTC nextest: 3,831/3,831;
+  - doctests, clippy, fmt, check-docs, the feature combinations and the enclave checks.
+
+
 ## [0.87.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.3...vta-service-v0.87.4) — 2026-12-14
 
 
