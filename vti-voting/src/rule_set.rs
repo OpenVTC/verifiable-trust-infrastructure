@@ -316,3 +316,11 @@ pub(crate) fn asks_text(m: &Manifest) -> bool {
         .iter()
         .any(|q| matches!(q, Question::Text { .. }))
 }
+
+/// The manifest's `textReleaseThreshold` where it applies: `None` where no question asks for text
+/// (VTI-VOT-065). What a party that will not have the manifest later keeps of it, to pass to
+/// [`crate::disclosure::may_disclose_to`].
+#[must_use]
+pub fn text_threshold(m: &Manifest) -> Option<u64> {
+    asks_text(m).then(|| m.text_release_threshold.get())
+}
