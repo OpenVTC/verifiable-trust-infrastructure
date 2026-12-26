@@ -457,6 +457,7 @@ async fn reconcile(deps: &ProvisionIntegrationDeps) -> Vec<(String, Reconciled)>
         config: &config,
         did_resolver: deps.did_resolver.as_ref().unwrap(),
         didcomm_bridge: &deps.didcomm_bridge,
+        own_keys: None,
         #[cfg(feature = "tsp")]
         tsp: None,
     };

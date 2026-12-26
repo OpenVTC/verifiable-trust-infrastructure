@@ -36,11 +36,18 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "vta-service/src/operations/own_identity.rs",
-        2,
-        "own_secret itself: the door, refusing a retired own key before it reads; and \
+        3,
+        "own_secret itself: the door, refusing a retired own key before it reads; \
          held_secret, which reads a key a replacement or a switch is about to take out of the \
-         holders only to retire its material (RETIRED_OWN_SECRETS) — nothing is signed with \
-         what it reads",
+         holders only to retire its material (RETIRED_OWN_SECRETS); and \
+         hold_missing_own_secrets, which reads whether a holder already has a key only to \
+         leave it as it is — nothing is signed with what any of them reads",
+    ),
+    (
+        "vta-service/src/operations/own_key_switch.rs",
+        1,
+        "hold_reply_pq_key: whether every holder already has the ML-DSA key replies need, to \
+         load it where one lacks it; nothing is signed with what it reads",
     ),
     (
         "vta-service/src/server.rs",

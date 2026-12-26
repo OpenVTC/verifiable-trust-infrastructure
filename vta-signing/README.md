@@ -28,8 +28,11 @@ It holds everything that is the same wherever a key signs:
   (VTI-KEY-103): `prepare_proof_set` / `finish_proof_set` / `sign_proof_set`
   make one independent `assertionMethod` proof per key over the unsigned
   document, all with one `created`, written as a `proof` array — how a node
-  signs an attestation artefact with every `attestation` key. A document that
-  already carries a proof is refused, as for a single proof.
+  signs an attestation artefact with every `attestation` key.
+  `prepare_proof_set_for` makes the same set for another purpose: the VTA's
+  `authentication` set over a Trust Task reply once its DID lists an ML-DSA
+  authentication key. A document that already carries a proof is refused, as
+  for a single proof.
 - **SSHSIG** (`keys/sign-sshsig/0.1`) — the statement an SSH signature covers.
 - **HTTP message signatures** (`keys/sign-http-message/0.1`, `http_sig`) — the
   RFC 9421 signature base built from checked covered components and the
@@ -63,7 +66,9 @@ change rather than here:
 - **Certificate signing requests** (`keys/sign-csr/0.1`): the DER builders take
   the generated wire types and an X.509 encoder.
 - **Trust Task proofs, holder presentations and consent receipts**, which sign
-  through `affinidi-data-integrity` over its own key type.
+  through `affinidi-data-integrity` over its own key type — but for a hybrid
+  VTA's reply proof set, whose bytes this crate builds and the resident keys
+  sign.
 - **Room, voting and witness signatures**, and the `did:webvh` log updates.
 
 Part of the [Verifiable Trust Infrastructure](https://github.com/OpenVTC/verifiable-trust-infrastructure)

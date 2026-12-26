@@ -193,7 +193,7 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
     ),
     (
         "src/server.rs",
-        "load_own_pq_tsp_secrets",
+        "load_pq_tsp",
         "the VTA's own post-quantum TSP keys, for TSP messages it sends",
     ),
     (
@@ -237,6 +237,12 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
         "src/operations/credentials.rs",
         "load_vta_issuer_secret_from_store",
         "the VTA's VC-issuance key for the offline CLI's VCs",
+    ),
+    (
+        "src/operations/provision_integration/vta_keys.rs",
+        "build_did_signed_assertion",
+        "this VTA's own sealed-transfer producer assertion over bytes it builds; signs no \
+         document",
     ),
     (
         "src/operations/provision_integration/vta_keys.rs",
@@ -371,6 +377,17 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
         "this VTA's own responses and requests, as its own DID",
     ),
     (
+        "src/operations/room_issuance.rs",
+        "<outside fn> signer::Signer;",
+        "the trait `RoomKeySigner` and `VtaKeySigner` implement; each construction is \
+         found by its own pattern",
+    ),
+    (
+        "src/trust_tasks/mod.rs",
+        "sign_as_authentication_with",
+        "this VTA's own responses, as its own DID",
+    ),
+    (
         "src/trust_tasks/step_up.rs",
         "mint_pending_step_up",
         "this VTA's own auth/step-up/approve-request, as its own DID",
@@ -384,7 +401,17 @@ const PATTERNS: &[&str] = &[
     // Proof and signing-input builders, and the oracle's chokepoints.
     "DataIntegrityProof::sign(",
     "di::prepare_document(",
-    "prepare_proof_set(",
+    // `prepare_proof_set(` and `prepare_proof_set_for(` alike.
+    "prepare_proof_set",
+    // A raw signature by a resident key through a signer trait (`Signer::sign`
+    // on a `Secret`, as a proof set's members are made): the trait brought
+    // into scope however it is named — `as _`, a plain `use` at module level,
+    // or `vta_signing`'s own — and the qualified call.
+    "signer::Signer as _",
+    "signer::Signer;",
+    "signer::{",
+    "vta_signing::Signer",
+    "Signer::sign(",
     "prepare_jws(",
     "sign_payload_bytes(",
     "sign_payload_recorded(",
@@ -430,6 +457,131 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+/// Every `.rs` file under `dir` that is compiled outside tests: a file whose
+/// module is declared `#[cfg(test)] mod name;` — and every file under that
+/// module — is test code, read no more than a `#[cfg(test)]` item inside a
+/// file is. A module given a `#[path]` is not followed, so it stays scanned,
+/// and so does any file a `#[path]` attribute anywhere names: it may also be
+/// compiled under that other declaration.
+fn production_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    rust_files(dir, &mut files);
+    let named_by_path = path_attribute_targets(&files);
+    let test_only: Vec<PathBuf> = test_only_modules(&files)
+        .into_iter()
+        .filter(|m| {
+            !named_by_path
+                .iter()
+                .any(|n| n == m || n.starts_with(m.with_extension("")))
+        })
+        .collect();
+    files
+        .into_iter()
+        .filter(|f| {
+            !test_only
+                .iter()
+                .any(|m| f == m || f.starts_with(m.with_extension("")))
+        })
+        .collect()
+}
+
+/// Every file a `#[path = "…"]` attribute in `files` names, resolved against
+/// the declaring file's directory (and against its module directory, the
+/// other reading), with `..` and `.` folded.
+fn path_attribute_targets(files: &[PathBuf]) -> Vec<PathBuf> {
+    let fold = |p: PathBuf| {
+        let mut out = PathBuf::new();
+        for part in p.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    let mut out = Vec::new();
+    for path in files {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let module_dir = parent.join(path.file_stem().unwrap_or_default());
+        let mut rest = src.as_str();
+        while let Some(n) = rest.find("#[path") {
+            rest = &rest[n + "#[path".len()..];
+            let Some(open) = rest.find('"') else { break };
+            let Some(len) = rest[open + 1..].find('"') else {
+                break;
+            };
+            let target = &rest[open + 1..open + 1 + len];
+            out.push(fold(parent.join(target)));
+            out.push(fold(module_dir.join(target)));
+            rest = &rest[open + 1 + len..];
+        }
+    }
+    out
+}
+
+/// The files (`name.rs`, or a `name` directory's `mod.rs`) of every module
+/// declared `#[cfg(test)] mod name;` in `files`.
+fn test_only_modules(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in files {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let code = blank_comments_and_literals(&src);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let module_dir = if ["mod", "lib", "main"].contains(&stem) {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        let mut from = 0;
+        while let Some(n) = code[from..].find("#[cfg(test)]") {
+            from += n + "#[cfg(test)]".len();
+            let mut rest = code[from..].trim_start();
+            let mut has_path = false;
+            // Further attributes, then visibility.
+            while rest.starts_with("#[") {
+                has_path |= rest[2..].trim_start().starts_with("path");
+                let Some(close) = rest.find(']') else { break };
+                rest = rest[close + 1..].trim_start();
+            }
+            if let Some(after) = rest.strip_prefix("pub") {
+                rest = after.trim_start();
+                if rest.starts_with('(')
+                    && let Some(close) = rest.find(')')
+                {
+                    rest = rest[close + 1..].trim_start();
+                }
+            }
+            let Some(after) = rest.strip_prefix("mod ") else {
+                continue;
+            };
+            let name: String = after
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let declared = after.trim_start()[name.len()..].trim_start();
+            if name.is_empty() || has_path || !declared.starts_with(';') {
+                continue;
+            }
+            out.push(module_dir.join(format!("{name}.rs")));
+            out.push(module_dir.join(&name).join("mod.rs"));
+        }
+    }
+    out
 }
 
 /// `src` with comments and the contents of string and character literals
@@ -713,8 +865,7 @@ fn rel(crate_dir: &Path, path: &Path) -> String {
 /// `(file relative to the crate, innermost enclosing function)` for every
 /// pattern found in production code.
 fn signing_sites(crate_dir: &Path) -> BTreeSet<(String, String)> {
-    let mut files = Vec::new();
-    rust_files(&crate_dir.join("src"), &mut files);
+    let files = production_files(&crate_dir.join("src"));
     let mut sites = BTreeSet::new();
     for path in files {
         let Some(code) = production_code(&path) else {
@@ -762,8 +913,7 @@ fn signing_sites(crate_dir: &Path) -> BTreeSet<(String, String)> {
 
 /// The `impl … Signer for T` types in production code.
 fn signer_impls(crate_dir: &Path) -> BTreeSet<String> {
-    let mut files = Vec::new();
-    rust_files(&crate_dir.join("src"), &mut files);
+    let files = production_files(&crate_dir.join("src"));
     let mut types = BTreeSet::new();
     for path in files {
         let Some(code) = production_code(&path) else {
@@ -954,6 +1104,53 @@ fn a_test_only_field_hides_only_itself() {
             .unwrap();
         assert_eq!(name, want);
     }
+}
+
+/// A file whose module is declared `#[cfg(test)] mod name;` is test code and
+/// is not read, nor any file under it; a module declared without the
+/// attribute is.
+#[test]
+fn a_test_only_module_file_is_not_read() {
+    let dir = std::env::temp_dir().join(format!("door-census-mod-{}", std::process::id()));
+    let src = dir.join("src");
+    std::fs::create_dir_all(src.join("fixtures")).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "#[cfg(test)]\nmod sweep;\n#[cfg(test)]\n#[allow(dead_code)]\npub(crate) mod fixtures;\nmod live;\n",
+    )
+    .unwrap();
+    let signs = "fn f() { let _ = derive_record_key_offline(); }\n";
+    std::fs::write(src.join("sweep.rs"), signs).unwrap();
+    std::fs::write(src.join("fixtures/mod.rs"), "mod deep;\n").unwrap();
+    std::fs::write(src.join("fixtures/deep.rs"), signs).unwrap();
+    std::fs::write(src.join("live.rs"), signs).unwrap();
+    let found = signing_sites(&dir);
+    std::fs::remove_dir_all(&dir).ok();
+    let files: BTreeSet<&str> = found.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(files, BTreeSet::from(["src/live.rs"]), "{found:?}");
+}
+
+/// A test-only module file that a `#[path]` attribute also names is read: it
+/// may be compiled outside tests under that declaration.
+#[test]
+fn a_test_only_module_file_a_path_names_is_read() {
+    let dir = std::env::temp_dir().join(format!("door-census-path-{}", std::process::id()));
+    let src = dir.join("src");
+    std::fs::create_dir_all(src.join("other")).unwrap();
+    std::fs::write(src.join("lib.rs"), "#[cfg(test)]\nmod sweep;\nmod other;\n").unwrap();
+    std::fs::write(
+        src.join("other.rs"),
+        "#[path = \"../sweep.rs\"]\nmod again;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("sweep.rs"),
+        "fn f() { let _ = derive_record_key_offline(); }\n",
+    )
+    .unwrap();
+    let found = signing_sites(&dir);
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(found.iter().any(|(f, _)| f == "src/sweep.rs"), "{found:?}");
 }
 
 /// A pattern outside any function is listed, not skipped.

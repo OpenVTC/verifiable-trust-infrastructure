@@ -222,6 +222,34 @@ export to be gated by a capability separate from the one to *use* the key.
 Both are gated on `key-export`, which **only `admin` derives**. The signing
 oracle (`sign`) is the use-the-key path and needs only `sign`.
 
+The SDK binds every `vta/contexts/secrets` reply (1.0, 1.1 and 2.0) to the
+request it answers, on every transport, before reading it: its `threadId`
+must be the request's `id` and its `recipient` this client, so a VTA-signed
+refusal to another request or client — a `failedPrecondition` that would make
+a holder destroy its keys — cannot be replayed into this call. This holds for
+a caller using `dispatch_trust_task_document`, which never sees the request's
+id itself. A refusal is believed only from a signed `trust-task-error`: an
+unsigned reply carrying a `code` is `VtaError::UnsignedReply` even under
+`trusting_unsigned_replies`, and a `#response` whose payload reads as an error
+is refused. When the VTA's DID document lists an ML-DSA method under
+`authentication`, the reply's proof must include an ML-DSA proof by one of
+them; a classical proof alone is `VtaError::ClassicalReplyProof` (2.0
+producer item 4, applied to every version). Such a VTA signs every reply with
+a proof set — its operational key's proof and its ML-DSA key's (2.0
+Conformance item 10) — so an SDK client opens them unchanged; a verifier of
+VTA replies outside the SDK must accept a `proof` array and verify every
+member.
+
+**Compatibility before raising a VTA to `hybrid`.** Once a VTA's own DID lists
+an ML-DSA authentication key, every reply it sends carries a `proof` array whose
+ML-DSA member must verify. A client on `vta-sdk` before 0.113, or one without
+ML-DSA support, refuses every reply from that VTA — successes and refusals
+alike — so it can no longer talk to it at all. The browser plugin and
+`vta-mobile-core` need their own fixes, and services built on `vta-sdk` (cierge,
+vti-message-bridge, did-hosting) need a `vta-sdk` bump. Do not raise a VTA to
+`hybrid` until every client that talks to it is updated; a classical VTA keeps
+signing one proof and is unaffected.
+
 A commit signer needs neither. `keys/sign-sshsig/0.1` signs an SSHSIG statement
 — the VTA builds the bytes from a digest and a namespace — so its result verifies
 as an SSHSIG signature and as nothing else, and it is gated on its own narrow
@@ -404,6 +432,104 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > `secrets` array, as 2.0 requires; `failedPrecondition` is kept for a DID
 > whose every held key is withdrawn, because it tells the holder to stop
 > operating as the DID and destroy its keys.
+
+From the SDK (features `client` and `sealed-transfer`):
+
+> **Call `release.check_against(&did_document)` with the DID's resolved
+> document before installing any key** (producer item 6). It checks every
+> active key's `keyId` is a verification method of the DID and that each key's
+> public half, derived from the released private key, is that method's.
+> Opening the bundle does not resolve the DID.
+
+```rust,ignore
+use vta_sdk::client::ReleasedKeyState;
+use vta_sdk::error::VtaError;
+
+match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
+    // An empty release: no releasable key yet. An answer, not a failure.
+    Ok(release) if release.is_empty() => {}
+    Ok(release) => {
+        // Producer item 6, against the DID's resolved document.
+        release.check_against(&did_document)?;
+        for key in release.keys() {
+            match key.state() {
+                ReleasedKeyState::Active => { /* sign and decrypt */ }
+                ReleasedKeyState::Staged => { /* decrypt only, until told to switch */ }
+                ReleasedKeyState::Retiring { hold_until } => {
+                    /* decrypt only; destroy at hold_until */
+                }
+                _ => { /* a state this SDK does not know: do not install */ }
+            }
+        }
+    }
+    // `failedPrecondition`: stop operating as the DID and destroy its keys.
+    Err(VtaError::ContextKeysWithdrawn(_)) => {}
+    // `notReleasable`: the VTA releases this material to no caller.
+    Err(VtaError::KeysNotReleasable(_)) => {}
+    // A reply of another type carried keys in the clear: rotate them.
+    Err(VtaError::KeysExposed(_)) => {}
+    Err(e) => return Err(e.into()),
+}
+```
+
+Two duties stay with the holder, because the SDK does not keep your keys:
+
+- **A newer bundle supersedes the older one** (producer item 7). On loading a
+  release whose `bundle_version()` is higher than the one you hold, destroy at
+  once every key of the DID it shows to be withdrawn, and no other
+  (`release.shows_withdrawn(key_id, held_as)`), whatever `holdUntil` an earlier
+  bundle or a `vta/contexts/secrets/changed` notice gave: a withdrawn key is
+  refused for every use, decryption included. What a missing key shows depends
+  on whom the release was made to, which the answer does not say. One that
+  carries a `staged` or `retiring` key was made to the holder of record
+  (`shows_holder_of_record()`), and every key it leaves out is withdrawn, a
+  `retiring` key before its `holdUntil` included. Any other release shows only
+  which keys are `active`: a held `active` key it leaves out is withdrawn; a
+  held `staged` or `retiring` key is not, and a `retiring` key is kept, to
+  decrypt only, until its `holdUntil`. Never take a release to be one to the
+  holder of record because an earlier one was. `bundleVersion` counts the
+  DID's whole key set, not what any one caller is given, so it can rise while
+  your keys and `bundle_digest()` stay the same.
+- **Install, then drop** (producer item 8). Copy the keys into your key
+  storage and drop the release, which zeroizes its cleartext; never keep the
+  cleartext or write it anywhere else. `ContextSecretsSealed` implements
+  `Serialize` for the sealing side, and serializing one writes every private
+  key in the clear.
+
+Each call makes a fresh ML-KEM-1024 key pair, names its encapsulation key as
+`sealingKey`, keeps the decapsulation key in memory only until the answer is
+opened (destroyed and zeroized then), and sends the request over the client's
+own transport (TSP, DIDComm, or HTTPS for a `key-export` holder). The reply is
+bound to that request on every transport before anything in it is read: its
+`threadId` is the request's `id`, its `recipient` is this client, its type is
+the 2.0 `#response` or a `trust-task-error`, and it carries the VTA's proof. A
+reply of another type is a failure even when signed; one carrying keys in the
+clear (a 1.x response) is `VtaError::KeysExposed` once its proof verifies as
+the VTA's, and a protocol error before that. An unsigned reply,
+result or `vta/contexts/secrets:*` refusal, is `VtaError::UnsignedReply` even
+under `trusting_unsigned_replies`, since that proof is the sealed bundle's only
+anchor and the only thing that makes a `failedPrecondition` worth acting on; a
+VTA-signed reply to another request or another client is refused, so a
+refusal cannot be replayed into this one. The answer opens only as one sealed transfer v3
+bundle to that key: a v2 or v1 bundle, or one sealed to another key, is
+refused unopened. The SDK then refuses the whole bundle, installing nothing,
+unless its `did` and `bundleVersion` equal the response's, the DID is the one
+you name (pass `None` only when you do not know it yet), `bundleDigest` is the
+SHA-256 of the RFC 8785 form of the opened `secrets`, every `keyId` is a DID
+URL under the DID named once, and `holdUntil` is on exactly the `retiring`
+keys. `notFound` arrives as `VtaError::NotFound`,
+`permissionDenied` as `VtaError::Forbidden`, and `sealingKeyInvalid` and
+`responseTooLarge` as `VtaError::Rejected` with their code. A transport's
+resend carries the same document, so the same key; never wrap the call in a
+retry loop of your own, which would ask again with a new key.
+
+A caller that carries the documents itself (a mediator self-mediating its VTA)
+uses `DetachedTrustTasks::context_secrets_sealed_request`, whose returned
+request holds the sealing key, and `open_context_secrets_sealed_reply`, which
+opens the reply against it with the same checks. A reply shown to be the VTA's
+answer — a release or a refusal — ends the request and destroys the key, so a
+second answer to the same request is refused; one that is not (another
+request's, unsigned, another signer's) leaves the key for the genuine reply.
 
 - Granting it needs an unrestricted administrator, and it is held only by an
   entry acting in exactly one context. A later change to that entry's act

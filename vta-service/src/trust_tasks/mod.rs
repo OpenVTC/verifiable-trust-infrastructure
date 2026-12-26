@@ -1199,39 +1199,25 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
         return outcome;
     }
     let is_success = outcome.status.is_success();
-    let (Some(resolver), Some(vm_id)) = (
-        state.secrets_resolver.as_ref(),
-        state.own_keys.signing_vm_id(),
-    ) else {
-        return outcome;
-    };
     // A retired own key signs no reply, and no refusal of one either (#3284
     // fifth review, L18): the caller is told why, unsigned, as it is when the
-    // key is not resident.
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
-        Ok(Some(secret)) => secret,
-        Ok(None) => {
-            tracing::error!(%vm_id, "no resident secret for the signing key");
+    // key is not resident. So is a hybrid VTA's reply when its ML-DSA key
+    // cannot sign: never a classical-only reply in its place.
+    let keys = match own_reply_keys(state).await {
+        None => return outcome,
+        Some(Ok(keys)) => keys,
+        Some(Err(refusal)) => {
+            tracing::error!(vm_id = %refusal.vm_id, "{}", refusal.why);
             return if is_success {
-                cannot_sign(&vm_id, "its signing key is not resident")
-            } else {
-                outcome
-            };
-        }
-        Err(refused) => {
-            tracing::error!(%vm_id, "{refused}");
-            return if is_success {
-                cannot_sign(
-                    &vm_id,
-                    "its key is retired: a rotation of its DID is published and not yet completed",
-                )
+                cannot_sign(&refusal.vm_id, refusal.why)
             } else {
                 outcome
             };
         }
     };
+    let vm_id = keys[0].id.clone();
 
-    match attach_proof(&secret, &outcome.body).await {
+    match attach_proofs(&keys, &outcome.body).await {
         Some(body) => TrustTaskOutcome {
             status: outcome.status,
             body,
@@ -1241,7 +1227,7 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
             tracing::error!(%vm_id, "the signature would not attach");
             let refusal = cannot_sign(&vm_id, "its signature would not attach");
             // The refusal itself is signed where it can be.
-            match attach_proof(&secret, &refusal.body).await {
+            match attach_proofs(&keys, &refusal.body).await {
                 Some(body) => TrustTaskOutcome {
                     status: refusal.status,
                     body,
@@ -1255,6 +1241,115 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
             outcome
         }
     }
+}
+
+/// Why this VTA cannot sign a reply: the verification method that cannot
+/// sign, and the reason, in the words [`cannot_sign`] puts to the caller.
+pub(crate) struct ReplyKeyRefusal {
+    pub(crate) vm_id: String,
+    pub(crate) why: &'static str,
+}
+
+/// The keys every Trust Task reply this VTA signs is signed with: its
+/// operational key (`signing_vm_id`) alone when its DID is classical, and
+/// with the ML-DSA-65 key its DID lists under `authentication` beside it when
+/// there is one (`OwnKeyIds::reply_pq`, read with the ids, never per reply) — a proof set of both (`vta/contexts/secrets/2.0`
+/// *Conformance* item 10), because a client of a DID publishing an ML-DSA
+/// authentication key refuses a reply without an ML-DSA proof (producer item
+/// 4). The classical key is first.
+///
+/// Both are read through [`own_identity::own_secret`], so a retired or
+/// refused key signs nothing (VTI-KEY-125). `None` when this VTA has no
+/// signing key configured at all (it answers unsigned, as it always has);
+/// `Some(Err)` when it should sign and cannot: its operational key is not
+/// resident or is retired, or its DID lists an ML-DSA authentication key it
+/// holds no usable secret of. A hybrid VTA never answers with the classical
+/// proof alone: that reply would be refused by every client that checks.
+///
+/// [`own_identity::own_secret`]: crate::operations::own_identity::own_secret
+pub(crate) async fn own_reply_keys(
+    state: &AppState,
+) -> Option<Result<Vec<affinidi_secrets_resolver::secrets::Secret>, ReplyKeyRefusal>> {
+    use crate::operations::own_identity::ReplyPqKey;
+    // One snapshot: the operational id and what replies' post-quantum proof is
+    // read from, switched together, never a mix of before and after.
+    let ids = state.own_keys.snapshot();
+    let (Some(resolver), Some(vm_id)) = (state.secrets_resolver.as_ref(), ids.signing.clone())
+    else {
+        return None;
+    };
+    const RETIRED: &str =
+        "its key is retired: a rotation of its DID is published and not yet completed";
+    let classical = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            return Some(Err(ReplyKeyRefusal {
+                vm_id,
+                why: "its signing key is not resident",
+            }));
+        }
+        Err(refused) => {
+            tracing::error!(%vm_id, "{refused}");
+            return Some(Err(ReplyKeyRefusal {
+                vm_id,
+                why: RETIRED,
+            }));
+        }
+    };
+    let pq_id = match &ids.reply_pq {
+        ReplyPqKey::None => return Some(Ok(vec![classical])),
+        ReplyPqKey::MlDsa65(id) => id.clone(),
+        ReplyPqKey::NotSignable => {
+            return Some(Err(ReplyKeyRefusal {
+                vm_id,
+                why: "its DID lists an ML-DSA authentication key of a parameter set it does not \
+                      sign replies with, and a reply without that proof would be refused",
+            }));
+        }
+        // `ReplyPqKey::Unreadable`, and any reading a later build adds.
+        _ => {
+            return Some(Err(ReplyKeyRefusal {
+                vm_id,
+                why: "its own DID document could not be read, so whether a reply needs an \
+                      ML-DSA proof is unknown",
+            }));
+        }
+    };
+    match crate::operations::own_identity::own_secret(&**resolver, &pq_id).await {
+        Ok(Some(secret)) if is_ml_dsa(&secret) => Some(Ok(vec![classical, secret])),
+        Ok(Some(_)) => {
+            tracing::error!(
+                vm_id = %pq_id,
+                "the secret held for an ML-DSA authentication key is not an ML-DSA key"
+            );
+            Some(Err(ReplyKeyRefusal {
+                vm_id: pq_id,
+                why: "its DID lists an ML-DSA authentication key whose secret is not resident, \
+                      and a reply without its proof would be refused",
+            }))
+        }
+        Ok(None) => Some(Err(ReplyKeyRefusal {
+            vm_id: pq_id,
+            why: "its DID lists an ML-DSA authentication key whose secret is not resident, and \
+                  a reply without its proof would be refused",
+        })),
+        Err(refused) => {
+            tracing::error!(vm_id = %pq_id, "{refused}");
+            Some(Err(ReplyKeyRefusal {
+                vm_id: pq_id,
+                why: "its ML-DSA authentication key is retired, and its DID lists it, so a \
+                      reply without its proof would be refused",
+            }))
+        }
+    }
+}
+
+fn is_ml_dsa(secret: &affinidi_secrets_resolver::secrets::Secret) -> bool {
+    use affinidi_secrets_resolver::secrets::KeyType;
+    matches!(
+        secret.get_key_type(),
+        KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87
+    )
 }
 
 /// The answer when this agent is configured to sign and cannot.
@@ -1285,8 +1380,18 @@ fn cannot_sign(vm_id: &str, why: &str) -> TrustTaskOutcome {
 /// Separated from the state plumbing so the cryptographic path is testable
 /// without an `AppState` — the wiring above needs a booted agent, this needs a
 /// key and some bytes.
+#[cfg(test)]
 async fn attach_proof(
     secret: &affinidi_secrets_resolver::secrets::Secret,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    attach_proofs(std::slice::from_ref(secret), body).await
+}
+
+/// [`attach_proof`] with each of `keys`: one proof for one key, the proof set
+/// of all of them for more ([`sign_as_authentication_with`]).
+async fn attach_proofs(
+    keys: &[affinidi_secrets_resolver::secrets::Secret],
     body: &[u8],
 ) -> Option<Vec<u8>> {
     let mut doc: serde_json::Value = match serde_json::from_slice(body) {
@@ -1298,7 +1403,7 @@ async fn attach_proof(
             return None;
         }
     };
-    if !attach_proof_in_place(secret, &mut doc).await {
+    if !sign_as_authentication_with(keys, &mut doc, EnvelopeRole::Response).await {
         return None;
     }
     serde_json::to_vec(&doc)
@@ -1317,6 +1422,7 @@ async fn attach_proof(
 /// `false` when the signature will not attach; the caller decides what an
 /// unsigned answer means, because the two callers disagree — this agent
 /// refuses to send one, a harness has nothing to refuse with.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn attach_proof_in_place(
     secret: &affinidi_secrets_resolver::secrets::Secret,
     doc: &mut serde_json::Value,
@@ -1361,25 +1467,19 @@ pub(crate) async fn sign_outbound_request(state: &AppState, doc: &mut serde_json
 /// would be (the suite's question 78).
 #[cfg(feature = "hcp")]
 pub(crate) async fn sign_outbound_response(state: &AppState, doc: &mut serde_json::Value) -> bool {
-    let (Some(resolver), Some(vm_id)) = (
-        state.secrets_resolver.as_ref(),
-        state.own_keys.signing_vm_id(),
-    ) else {
-        tracing::warn!("no signing key configured; an outbound response cannot be signed");
-        return false;
-    };
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
-        Ok(Some(secret)) => secret,
-        Ok(None) => {
-            tracing::error!(%vm_id, "no resident secret for the signing key");
-            return false;
+    // Signed as every reply is: the proof set of a hybrid VTA, never the
+    // classical proof alone ([`own_reply_keys`]).
+    match own_reply_keys(state).await {
+        None => {
+            tracing::warn!("no signing key configured; an outbound response cannot be signed");
+            false
         }
-        Err(refused) => {
-            tracing::error!(%vm_id, "{refused}");
-            return false;
+        Some(Err(refusal)) => {
+            tracing::error!(vm_id = %refusal.vm_id, "{}", refusal.why);
+            false
         }
-    };
-    sign_as_authentication(&secret, doc, EnvelopeRole::Response).await
+        Some(Ok(keys)) => sign_as_authentication_with(&keys, doc, EnvelopeRole::Response).await,
+    }
 }
 
 /// The VTA's operational signing key — the resident secret named by
@@ -1426,6 +1526,126 @@ pub(crate) async fn sign_as_authentication(
     doc: &mut serde_json::Value,
     role: EnvelopeRole,
 ) -> bool {
+    if !may_sign_as_own(secret, role) {
+        return false;
+    }
+    let signer_did = secret.id.split('#').next().unwrap_or_default();
+    if let Err(e) = vti_common::trust_task::envelope::seal_envelope(doc, signer_did, role) {
+        tracing::error!(error = %e, ?role, "refusing to sign a document with an incomplete envelope");
+        return false;
+    }
+    attach_proof_in_place_with(
+        secret,
+        doc,
+        affinidi_data_integrity::SignOptions::new().with_proof_purpose("authentication"),
+    )
+    .await
+}
+
+/// [`sign_as_authentication`] with each of `keys`, in place: the one proof
+/// for one key, and for more the proof set of an `authentication` proof by
+/// each (W3C Data Integrity *Proof Sets*; `vta/contexts/secrets/2.0`
+/// *Conformance* item 10), every one over the document without `proof` and
+/// with one `created`, built by `vta_signing::di::prepare_proof_set_for` and
+/// finished by `finish_proof_set`, each signature made by the resident key.
+///
+/// Every key must be of one DID, and each passes the refusals
+/// [`sign_as_authentication`] applies (a refused DID, a retired key): if any
+/// fails, nothing is signed — a set is made whole or not at all.
+pub(crate) async fn sign_as_authentication_with(
+    keys: &[affinidi_secrets_resolver::secrets::Secret],
+    doc: &mut serde_json::Value,
+    role: EnvelopeRole,
+) -> bool {
+    use affinidi_data_integrity::signer::Signer as _;
+    match keys {
+        [] => return false,
+        [one] => return sign_as_authentication(one, doc, role).await,
+        _ => {}
+    }
+    let signer_did = keys[0].id.split('#').next().unwrap_or_default();
+    if keys
+        .iter()
+        .any(|k| k.id.split('#').next().unwrap_or_default() != signer_did)
+    {
+        tracing::error!(?role, "refusing a proof set whose keys are of two DIDs");
+        return false;
+    }
+    if !keys.iter().all(|k| may_sign_as_own(k, role)) {
+        return false;
+    }
+    if let Err(e) = vti_common::trust_task::envelope::seal_envelope(doc, signer_did, role) {
+        tracing::error!(error = %e, ?role, "refusing to sign a document with an incomplete envelope");
+        return false;
+    }
+    let Some(obj) = doc.as_object_mut() else {
+        return false;
+    };
+    // A set is made over the document without `proof`, never added to one.
+    obj.remove("proof");
+    let mut members = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(suite) = cryptosuite_of(key) else {
+            tracing::error!(vm_id = %key.id, ?role, "no cryptosuite signs with this key");
+            return false;
+        };
+        members.push(vta_signing::di::ProofSetMember::new(suite, &key.id));
+    }
+    let created =
+        crate::clock::rfc3339_secs(vta_sdk::tt_time::truncate_to_seconds(crate::clock::now()));
+    let input =
+        match vta_signing::di::prepare_proof_set_for(doc, &members, "authentication", &created) {
+            Ok(input) => input,
+            Err(e) => {
+                tracing::error!(error = ?e, ?role, "the proof set cannot be built");
+                return false;
+            }
+        };
+    let mut signatures = Vec::with_capacity(keys.len());
+    for (key, member) in keys.iter().zip(input.members()) {
+        match key.sign(member.bytes()).await {
+            Ok(signature) => signatures.push(signature),
+            Err(e) => {
+                tracing::error!(error = %e, vm_id = %key.id, ?role, "a proof of the set would not sign");
+                return false;
+            }
+        }
+    }
+    match vta_signing::di::finish_proof_set(input, &signatures) {
+        Ok(secured) => {
+            *doc = secured.document;
+            true
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, ?role, "the proof set cannot be finished");
+            false
+        }
+    }
+}
+
+/// The Data Integrity suite `key` signs under: `eddsa-jcs-2022` for Ed25519,
+/// the W3C suite of its parameter set for ML-DSA. `None` for any other key.
+fn cryptosuite_of(
+    key: &affinidi_secrets_resolver::secrets::Secret,
+) -> Option<vta_signing::di::Cryptosuite> {
+    use affinidi_secrets_resolver::secrets::KeyType;
+    let algorithm = match key.get_key_type() {
+        KeyType::Ed25519 => vta_signing::Algorithm::EdDsa,
+        KeyType::MlDsa44 => vta_signing::Algorithm::MlDsa44,
+        KeyType::MlDsa65 => vta_signing::Algorithm::MlDsa65,
+        KeyType::MlDsa87 => vta_signing::Algorithm::MlDsa87,
+        _ => return None,
+    };
+    vta_signing::di::Cryptosuite::for_algorithm(algorithm)
+}
+
+/// Whether `secret` may sign a document as this VTA now: not when the keys of
+/// its DID are refused, and not when it is a retired copy (VTI-KEY-125). Each
+/// refusal logged.
+fn may_sign_as_own(
+    secret: &affinidi_secrets_resolver::secrets::Secret,
+    role: EnvelopeRole,
+) -> bool {
     let signer_did = secret.id.split('#').next().unwrap_or_default();
     // A key of this VTA's own DID that its host has refused is retired: it
     // signs nothing, at any door (#3284 fifth review, L18). Every document
@@ -1452,16 +1672,7 @@ pub(crate) async fn sign_as_authentication(
         );
         return false;
     }
-    if let Err(e) = vti_common::trust_task::envelope::seal_envelope(doc, signer_did, role) {
-        tracing::error!(error = %e, ?role, "refusing to sign a document with an incomplete envelope");
-        return false;
-    }
-    attach_proof_in_place_with(
-        secret,
-        doc,
-        affinidi_data_integrity::SignOptions::new().with_proof_purpose("authentication"),
-    )
-    .await
+    true
 }
 
 /// VTA-originated push requests carry a proof by this VTA, bound to their

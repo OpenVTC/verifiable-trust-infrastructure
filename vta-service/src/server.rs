@@ -1258,7 +1258,8 @@ pub async fn build_app_state(
                 auth.signing_vm_id,
                 auth.ka_vm_id,
                 auth.held_ids,
-            ),
+            )
+            .with_reply_pq(auth.reply_pq),
         ),
         #[cfg(any(feature = "didcomm", feature = "tsp"))]
         didcomm_bridge: parts
@@ -3716,6 +3717,8 @@ struct AuthInit {
     ka_vm_id: Option<String>,
     /// Every id an own secret was inserted under (`OwnKeyIds::held`).
     held_ids: Vec<String>,
+    /// What replies' post-quantum proof is read from (`OwnKeyIds::reply_pq`).
+    reply_pq: crate::operations::own_identity::ReplyPqKey,
 }
 
 impl AuthInit {
@@ -3728,6 +3731,7 @@ impl AuthInit {
             signing_vm_id: None,
             ka_vm_id: None,
             held_ids: Vec::new(),
+            reply_pq: Default::default(),
         }
     }
 }
@@ -3955,6 +3959,7 @@ async fn init_auth(
     // Every id an own secret is inserted under, for the live ids a switch
     // later retires (`own_identity::OwnKeyIds::held`).
     let mut held_ids: Vec<String> = Vec::new();
+    let mut reply_pq = crate::operations::own_identity::ReplyPqKey::None;
 
     if vta_did.starts_with("did:key:") {
         // did:key uses fragment IDs like {did}#{ed_pub_mb} and {did}#{x_pub_mb},
@@ -4132,6 +4137,11 @@ async fn init_auth(
             held_ids.push(secret.id.clone());
             secrets_resolver.insert(secret).await;
         }
+        // Whether replies carry an ML-DSA proof beside the operational key's,
+        // read with the ids so no reply reads the store (2.0 Conformance
+        // item 10). An unreadable key-role document withholds successes
+        // rather than signing them classical-only.
+        reply_pq = crate::self_keys::reply_pq_key(&vta_did, webvh_ks, webs_ks).await;
     }
 
     // 3. The session-token key (random, not BIP-32 derived), read here from
@@ -4162,6 +4172,7 @@ async fn init_auth(
                     signing_vm_id,
                     ka_vm_id,
                     held_ids,
+                    reply_pq,
                     ..AuthInit::empty()
                 };
             }
@@ -4176,6 +4187,7 @@ async fn init_auth(
                 signing_vm_id,
                 ka_vm_id,
                 held_ids,
+                reply_pq,
                 ..AuthInit::empty()
             };
         }
@@ -4249,6 +4261,7 @@ async fn init_auth(
         signing_vm_id,
         ka_vm_id,
         held_ids,
+        reply_pq,
     }
 }
 
@@ -4760,24 +4773,95 @@ pub(crate) async fn load_own_pq_tsp_secrets(
     audit_sink: &vta_audit::SharedAuditSink,
     channel: &str,
 ) -> Vec<affinidi_tdk::secrets_resolver::secrets::Secret> {
+    load_pq_tsp(
+        vta_did,
+        keys,
+        contexts_ks,
+        keys_ks,
+        engine,
+        audit_sink,
+        channel,
+        false,
+    )
+    .await
+    .unwrap_or_default()
+}
+
+/// [`load_own_pq_tsp_secrets`] for a switch, or a load that holds a key its
+/// replies need: a key the document lists that cannot be loaded — its record
+/// unreadable or missing, of another type or inactive, underivable, or not
+/// the key it publishes — is an error, never left out, so the caller does not
+/// go on as if the document did not list it. Only material this VTA refuses
+/// on purpose (retired, withdrawn, or refused while a rotation is pending:
+/// `own_identity::own_material_refused`) is left out, as every door leaves it.
+pub(crate) async fn load_own_pq_tsp_secrets_strict(
+    vta_did: &str,
+    keys: &[crate::self_keys::SelfKey],
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Result<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>, String> {
+    load_pq_tsp(
+        vta_did,
+        keys,
+        contexts_ks,
+        keys_ks,
+        engine,
+        audit_sink,
+        channel,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_pq_tsp(
+    vta_did: &str,
+    keys: &[crate::self_keys::SelfKey],
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+    strict: bool,
+) -> Result<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>, String> {
     use vta_sdk::keys::KeyType;
+    // Strict: the failure is the caller's error. Otherwise logged, and the
+    // key left out.
+    macro_rules! fail {
+        ($key:expr, $($msg:tt)+) => {{
+            let why = format!($($msg)+);
+            if strict {
+                return Err(format!("post-quantum TSP key `{}`: {why}", $key));
+            }
+            warn!(key_id = %$key, "VTA post-quantum TSP key {why}; not loaded");
+            continue;
+        }};
+    }
     let mut out = Vec::new();
     for key in keys {
-        let record: Option<KeyRecord> = keys_ks
-            .get(crate::keys::store_key(&key.record_id))
-            .await
-            .ok()
-            .flatten();
+        let record: Option<KeyRecord> =
+            match keys_ks.get(crate::keys::store_key(&key.record_id)).await {
+                Ok(record) => record,
+                Err(e) => fail!(key.record_id, "record could not be read: {e}"),
+            };
         let Some(record) = record else {
-            warn!(key_id = %key.record_id, "VTA post-quantum TSP key record not found; not loaded");
-            continue;
+            fail!(key.record_id, "record not found");
         };
         if !matches!(record.key_type, KeyType::MlDsa65 | KeyType::MlKem768X25519) {
-            warn!(key_id = %key.record_id, "VTA post-quantum TSP record is of another key type; not loaded");
-            continue;
+            fail!(key.record_id, "record is of another key type");
         }
         if let Err(e) = require_active(&record) {
-            warn!(key_id = %key.record_id, "{e}");
+            fail!(key.record_id, "{e}");
+        }
+        if strict && crate::operations::own_identity::own_material_refused(&record.public_key) {
+            warn!(
+                key_id = %key.record_id,
+                "VTA post-quantum TSP key is material this VTA refuses (retired, withdrawn, or \
+                 a rotation is pending); not loaded"
+            );
             continue;
         }
         let built = crate::operations::key_custody::derive_record_key(
@@ -4806,9 +4890,9 @@ pub(crate) async fn load_own_pq_tsp_secrets(
                 error!(
                     security_alert = matches!(e, AppError::Forbidden(_)),
                     key_id = %key.record_id,
-                    "VTA post-quantum TSP key refused or underivable: {e}; not loaded"
+                    "VTA post-quantum TSP key refused or underivable: {e}"
                 );
-                continue;
+                fail!(key.record_id, "refused or underivable: {e}");
             }
         };
         match secret.get_public_keymultibase() {
@@ -4817,9 +4901,9 @@ pub(crate) async fn load_own_pq_tsp_secrets(
                 error!(
                     key_id = %key.vm_id,
                     "POST-QUANTUM TSP KEY MISMATCH: the runtime-derived key does not match the \
-                     one published; not loaded"
+                     one published"
                 );
-                continue;
+                fail!(key.vm_id, "does not match the key it publishes");
             }
         }
         for id in crate::operations::own_identity::self_secret_ids(vta_did, key.fragment()) {
@@ -4829,7 +4913,7 @@ pub(crate) async fn load_own_pq_tsp_secrets(
         }
         info!(key_id = %key.vm_id, key_type = %record.key_type, "post-quantum TSP key loaded");
     }
-    out
+    Ok(out)
 }
 
 /// The VTA loads only active records as its own identity: a revoked record

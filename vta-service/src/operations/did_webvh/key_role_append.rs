@@ -165,6 +165,10 @@ pub struct AppendDeps<'a> {
     pub config: &'a crate::config::AppConfig,
     pub did_resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
     pub didcomm_bridge: &'a std::sync::Arc<crate::didcomm_bridge::DIDCommBridge>,
+    /// The running VTA's live own key ids, which an in-place posture change
+    /// of its own identity updates (`OwnKeyIds::reply_pq`); `None` where no
+    /// VTA is running (an offline reconciler).
+    pub own_keys: Option<&'a crate::operations::own_identity::LiveOwnKeys>,
     #[cfg(feature = "tsp")]
     pub tsp: Option<crate::operations::outbound::TspSender>,
 }
@@ -208,6 +212,7 @@ impl<'a> AppendDeps<'a> {
             didcomm_bridge: &s.didcomm_bridge,
             #[cfg(not(any(feature = "didcomm", feature = "tsp")))]
             didcomm_bridge: crate::didcomm_bridge::DIDCommBridge::placeholder_ref(),
+            own_keys: Some(&s.own_keys),
             #[cfg(feature = "tsp")]
             tsp: crate::operations::outbound::TspSender::from_app_state(s),
         }

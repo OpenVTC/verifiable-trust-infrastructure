@@ -70,6 +70,7 @@ Parts of the SDK that are there only with a family:
 | `protocols::join_requests` (with `didcomm`) | `specs-vtc` |
 | `VtaClient`'s `hcp/*` methods and `client::HoldPolicy` | `specs-hcp` |
 | `VtaClient`'s `rooms/*` methods and the `client::Room*` helpers | `specs-rooms` + `specs-vtc` |
+| `VtaClient::fetch_context_secrets_sealed`, `DetachedTrustTasks::context_secrets_sealed_request`, `client::ContextSecretsRelease` and the rest of the `vta/contexts/secrets/2.0` client | `client` + `sealed-transfer` |
 
 `trust_tasks`' URI constants are always there, whichever families are on.
 `specs::schema_index` covers only the families that are on: a Type URI from a
@@ -150,6 +151,90 @@ let key = client.create_key(
 // Sign a payload
 let sig = client.sign(&key.key_id, b"hello", "EdDSA").await?;
 ```
+
+### A context's keys, sealed (`vta/contexts/secrets/2.0`)
+
+With `client` and `sealed-transfer`, `fetch_context_secrets_sealed` asks for
+the keys of a context's DID with a fresh ML-KEM-1024 key made for the one
+request, over the client's own Trust Task transport, and opens the answer only
+as a sealed transfer v3 bundle to that key (a v2 or v1 bundle, or one sealed to
+another key, is refused). The bundle must agree with the signed response
+(`did`, `bundleVersion`, `bundleDigest`), and with the DID you expect when you
+name one. The reply is bound to the request on every transport before anything
+in it is read: its `threadId` is the request's `id`, its `recipient` is this
+client, its type is the 2.0 `#response` or a `trust-task-error`, and it carries
+the VTA's proof — even under `trusting_unsigned_replies`. A reply of any other
+type is a failure even when signed; one that carries keys in the clear (a 1.x
+response) and whose proof verifies as the VTA's is `VtaError::KeysExposed`:
+install nothing, and rotate those keys. When the VTA's DID document lists an
+ML-DSA `authentication` method, its reply must carry an ML-DSA proof by one;
+a classical proof alone is `VtaError::ClassicalReplyProof`.
+
+> **Call `release.check_against(&did_document)` with the DID's resolved
+> document before installing any key** (producer item 6). It checks every
+> active key's `keyId` is a verification method of the DID and that each key's
+> public half, derived from the released private key, is its method's. Opening
+> the bundle does not resolve the DID.
+
+Two duties stay with the holder:
+
+- **A newer bundle supersedes the older one.** On loading a release whose
+  `bundle_version()` is higher than the one you hold, destroy at once every key
+  of the DID it shows to be withdrawn, and no other —
+  `release.shows_withdrawn(key_id, held_as)` (producer item 7). A release that
+  carries a `staged` or `retiring` key was made to the holder of record
+  (`shows_holder_of_record()`): every key it leaves out is withdrawn, a
+  `retiring` key before its `holdUntil` included. Any other release shows only
+  which keys are `active`: destroy a held `active` key it leaves out, and keep
+  a `staged` key, and a `retiring` key to decrypt until its `holdUntil`.
+  `bundleVersion` counts the DID's whole key set, so it can rise while your
+  keys and `bundle_digest()` stay the same.
+- **Install, then drop.** Copy the keys into your key storage
+  (`key.private_key_zeroizing()` gives a copy that is zeroized on drop, and
+  `key.sdk_key_type()` the type as `vta_sdk::keys::KeyType`) and drop the
+  release (it zeroizes); never keep the cleartext or write it anywhere else —
+  `ContextSecretsSealed`'s `Serialize` writes every private key in the clear
+  (producer item 8).
+
+`fetch_context_secrets_sealed_within` takes a timeout in place of the default
+30 seconds. For your own tests, `ContextSecretsRelease::from_cleartext_for_tests`
+(feature `test-support`) builds a release from a cleartext you make, held to
+the same cleartext rules.
+
+```rust,ignore
+use vta_sdk::client::ReleasedKeyState;
+
+match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
+    Ok(release) if release.is_empty() => { /* nothing releasable yet: not an error */ }
+    Ok(release) => {
+        // Producer item 6: against the DID's resolved document, before installing.
+        release.check_against(&did_document)?;
+        for key in release.keys() {
+            match key.state() {
+                ReleasedKeyState::Active => { /* sign and decrypt */ }
+                ReleasedKeyState::Staged => { /* decrypt only, until told to switch */ }
+                ReleasedKeyState::Retiring { hold_until } => { /* decrypt only; destroy at hold_until */ }
+                _ => { /* a state this build does not know: do not install */ }
+            }
+        }
+        // Item 7: a higher bundle_version() destroys every held key it omits.
+        // Item 8: `release` is zeroized when it drops; keep no copy of it.
+    }
+    // failedPrecondition: stop operating as the DID and destroy its keys.
+    Err(VtaError::ContextKeysWithdrawn(_)) => { /* … */ }
+    // notReleasable: the VTA releases this material to no one.
+    Err(VtaError::KeysNotReleasable(_)) => { /* … */ }
+    // A reply of another type carried keys in the clear: rotate them.
+    Err(VtaError::KeysExposed(_)) => { /* … */ }
+    Err(e) => return Err(e.into()),
+}
+```
+
+A caller that carries the documents itself uses
+`DetachedTrustTasks::context_secrets_sealed_request` and
+`open_context_secrets_sealed_reply`, which keep the sealing key with the
+request and destroy it once a reply shown to be the VTA's answer arrives (a
+second answer to the same request is refused).
 
 ### Human Context Protocol (`hcp/*`)
 
