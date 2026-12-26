@@ -947,11 +947,13 @@ impl Op<'_> {
 fn guidance(err: VtcError, op: Op<'_>) -> Box<dyn std::error::Error> {
     let bin = bin_name();
     let message = match err {
-        VtcError::Http { status: 401, .. } => "the VTC refused this command's token (401). It \
+        VtcError::Http { status: 401, .. } | VtcError::HttpStatus { status: 401, .. } => {
+            "the VTC refused this command's token (401). It \
              was minted moments ago, so the VTC has likely revoked the session or changed its \
              signing key; re-run the command."
-            .to_string(),
-        VtcError::Http { status: 403, .. } => format!(
+                .to_string()
+        }
+        VtcError::Http { status: 403, .. } | VtcError::HttpStatus { status: 403, .. } => format!(
             "this identity is not a community admin (403); vetting administration is admin-only.\n\
              `{bin} auth status` shows the DID it authenticates as (Client DID). Give it an admin \
              entry in the VTC's ACL. On the VTC host, with the daemon stopped:\n  \
@@ -1000,6 +1002,10 @@ fn guidance(err: VtcError, op: Op<'_>) -> Box<dyn std::error::Error> {
                 ),
                 (_, _) => format!("the VTC answered HTTP {status}: {detail}"),
             }
+        }
+        // An unsigned refusal: the status is believed, the body only shown.
+        VtcError::HttpStatus { status, body } => {
+            format!("the VTC answered HTTP {status} (unsigned): {body}")
         }
         VtcError::Transport(e) => format!(
             "could not reach the VTC: {e}.\nCheck the community is up and its URL resolves with \

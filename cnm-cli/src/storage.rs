@@ -29,7 +29,7 @@ use vti_specs::vtc::storage::credentials::recipient::{
 };
 use vti_specs::vtc::storage::credentials::set::v0_3 as set;
 
-use crate::git::{send_change, signing_key, terminal_safe};
+use crate::git::{is_parked, send_change, signing_key, terminal_safe};
 use crate::vtc::{self as vtc_target, VtcTarget};
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -387,7 +387,19 @@ async fn run_task(
                 "reason": reason,
             });
             let payload = serde_json::to_value(serde_json::from_value::<set::Payload>(payload)?)?;
-            let v = send_change(client, &target.base, SET, &payload, &did, &key).await?;
+            let v = match send_change(client, &target.base, SET, &payload, &did, &key).await {
+                Ok(v) => v,
+                // Parked for other administrators' approval: not a failure.
+                Err(e) if is_parked(&*e) => {
+                    println!(
+                        "{}\nIt takes effect when they agree. Follow it with `{} actions list`.",
+                        terminal_safe(&e.to_string()),
+                        bin_name()
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             if is_json_output() {
                 return Ok(print_json(&v)?);
             }
@@ -446,8 +458,9 @@ mod tests {
     }
 
     /// A forged refusal cannot step the seal down: an unsigned
-    /// `400 {"error":"unsupportedType"}` is refused as unverified, and nothing
-    /// older (`recipient/0.3`, `0.2`, whose answers carry weaker keys) is asked.
+    /// `400 {"error":"unsupportedType"}` is a bare status whose body nothing
+    /// reads, and nothing older (`recipient/0.3`, `0.2`, whose answers carry
+    /// weaker keys) is asked.
     #[tokio::test]
     async fn an_unsigned_unsupported_type_refusal_does_not_downgrade_the_seal() {
         let body = wiremock::ResponseTemplate::new(400)
@@ -455,12 +468,37 @@ mod tests {
         let (server, client, key) = answering(body).await;
         let err = ask_recipient(&client, &key).await.unwrap_err();
         assert!(
-            matches!(err, VtcError::UnverifiedReply { status: 400, .. }),
+            matches!(err, VtcError::HttpStatus { status: 400, .. }),
             "{err:?}"
         );
         assert!(!is_unsupported_type(&err));
         let asked = server.received_requests().await.unwrap();
         assert_eq!(asked.len(), 1, "nothing older is asked: {asked:?}");
+    }
+
+    /// The VTC's own throttle is unsigned JSON (it refuses before admission,
+    /// so it cannot sign). It reads as the `429` it is, and the operator gets
+    /// the rate-limit message, not a forgery report.
+    #[tokio::test]
+    async fn an_unsigned_429_from_the_vtcs_throttle_is_the_throttle() {
+        let body = wiremock::ResponseTemplate::new(429).set_body_raw(
+            r#"{"error":"rate_limited","limiter":"trust_tasks","message":"slow down","retry_after_secs":3}"#,
+            "application/json",
+        );
+        let (server, client, key) = answering(body).await;
+        let err = ask_recipient(&client, &key).await.unwrap_err();
+        assert!(
+            matches!(err, VtcError::HttpStatus { status: 429, .. }),
+            "{err:?}"
+        );
+        assert!(!is_unsupported_type(&err));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let shown =
+            crate::vtc::super_admin_call_error("VTC backup request", err, "did:key:z", "cnm");
+        assert!(
+            shown.starts_with("the VTC rate-limited VTC backup request (429)"),
+            "{shown}"
+        );
     }
 
     /// The same refusal as plain text (a proxy's page) is not the community's
@@ -470,7 +508,10 @@ mod tests {
         let body = wiremock::ResponseTemplate::new(400).set_body_string("unsupportedType");
         let (server, client, key) = answering(body).await;
         let err = ask_recipient(&client, &key).await.unwrap_err();
-        assert!(matches!(err, VtcError::Http { status: 400, .. }), "{err:?}");
+        assert!(
+            matches!(err, VtcError::HttpStatus { status: 400, .. }),
+            "{err:?}"
+        );
         assert!(!is_unsupported_type(&err));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }

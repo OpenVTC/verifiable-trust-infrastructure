@@ -49,8 +49,10 @@
 //! cryptosuite is one of [`ACCEPTED_SUITES`] (`eddsa-jcs-2022`, or a set with
 //! `mldsa44-jcs-2024`, `mldsa65-jcs-2024` or `mldsa87-jcs-2024` in which every
 //! member must verify). Anything else is [`VtcError::UnverifiedReply`], a
-//! refusal rather than a degraded read, and an error reply that is JSON is held
-//! to the same rule so a forged refusal cannot steer a fallback. The DID is resolved through the SDK's resolver
+//! refusal rather than a degraded read, and an error reply that carries a proof
+//! is held to the same rule so a forged refusal cannot steer a fallback. An
+//! error reply with no proof (a proxy's page, the VTC's own rate limiter) is
+//! [`VtcError::HttpStatus`]: its status, with a body no refusal reader parses. The DID is resolved through the SDK's resolver
 //! ([`VtcClient::with_reply_resolver`] supplies another). Before this check
 //! existed, **HTTPS replies were not verified**; the session transports always
 //! were, by `VtaClient`.
@@ -131,7 +133,7 @@ pub mod step_up;
 pub mod test_support;
 
 pub use connect::SessionIdentity;
-pub use reply::{ACCEPTED_SUITES, ReplyRefusal};
+pub use reply::{ACCEPTED_SUITES, ReplyRefusal, UnsignedBody};
 pub use send::{VtcTransport, supported_type_uris};
 
 /// The Trust Task type URI of each admin verb this client sends as a signed
@@ -347,8 +349,28 @@ pub enum VtcError {
     )]
     NotAuthenticated,
     /// The VTC returned a non-success HTTP status.
+    ///
+    /// Over HTTPS, `body` is a refusal document whose proof verified as the
+    /// community's (or this client's own description of a local failure);
+    /// a refusal with no proof is [`HttpStatus`](Self::HttpStatus) instead.
     #[error("VTC returned HTTP {status}: {body}")]
     Http { status: u16, body: String },
+    /// An HTTPS request was refused with a non-success status and a body that
+    /// is not a document the community signed: not JSON (a proxy's `502`), or
+    /// JSON with no proof (the VTC's own rate limiter's `429`, its
+    /// `client_address` `403` / `400`, which it cannot sign before admitting
+    /// the request).
+    ///
+    /// Only the status is believed. The body is kept for display and is never
+    /// read as a refusal: no code, step-up or `unsupportedType` is taken from
+    /// it, so whoever answers on the wire cannot steer a caller with it.
+    #[error("VTC returned HTTP {status} with an unsigned body (not read as its answer): {body}")]
+    HttpStatus {
+        /// The HTTP status.
+        status: u16,
+        /// The body, for display only.
+        body: UnsignedBody,
+    },
     /// A request URL could not be built.
     #[error("invalid request url: {0}")]
     Url(String),
@@ -478,6 +500,21 @@ pub enum VtcError {
         /// The VTC's own sentence, e.g. "Sent for approval — 1 of 2 …".
         message: String,
     },
+}
+
+impl VtcError {
+    /// The HTTP status of a refusal received over HTTPS: [`Self::Http`] (a
+    /// verified refusal, or a local decode failure) or [`Self::HttpStatus`]
+    /// (an unsigned one). `None` for every other error.
+    ///
+    /// For a caller that acts on the status alone (a `429` to wait on, a `403`
+    /// to explain), whichever of the two carried it.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } | Self::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
 }
 
 /// `trust-task-next-step/0.1` — what the VTC answers a parked operation with.

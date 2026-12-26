@@ -214,9 +214,11 @@ fn to_tool(e: VtcError) -> ToolError {
         | VtcError::NoRestTransport(_) => {
             ToolError::new("transport", message).with_next(NEXT_STATUS)
         }
-        VtcError::Http { status, .. } => ToolError::new("httpError", message)
-            .with_next(NEXT_STATUS)
-            .with_details(json!({ "status": status })),
+        VtcError::Http { status, .. } | VtcError::HttpStatus { status, .. } => {
+            ToolError::new("httpError", message)
+                .with_next(NEXT_STATUS)
+                .with_details(json!({ "status": status }))
+        }
         _ => ToolError::new("failed", message).with_next(NEXT_STATUS),
     }
 }

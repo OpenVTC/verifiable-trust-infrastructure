@@ -1,6 +1,10 @@
 //! A community that signs its replies, for tests of what this client does with
 //! them.
 //!
+//! **Test-only: never enable in production.** Every key here comes from a
+//! fixed, public seed, so anyone can sign as these communities; the
+//! `test-support` feature exists for dev-dependencies alone.
+//!
 //! Compiled for this crate's own tests and, behind the `test-support` feature,
 //! for the tests of crates that stand a fake community up on a loopback port: a
 //! client now believes an HTTPS answer only when it is signed as the community

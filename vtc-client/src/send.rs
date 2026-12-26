@@ -710,8 +710,9 @@ mod tests {
         }
     }
 
-    /// A refusal decides what a caller does next, so a forged one is refused
-    /// like a forged success: it must not become a typed `NotFound`.
+    /// A refusal decides what a caller does next, so an unsigned one is only
+    /// its status: it must not become a typed `NotFound`, and its code is
+    /// never read.
     #[tokio::test]
     async fn a_forged_https_refusal_is_not_believed() {
         let (_, key) = holder();
@@ -741,13 +742,52 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, VtcError::UnverifiedReply { status: 404, .. }),
+            matches!(err, VtcError::HttpStatus { status: 404, .. }),
+            "{err}"
+        );
+        assert_eq!(crate::git_ns::task_error(&err), None);
+    }
+
+    /// A git-ns or community-rooms change the community parks for approval
+    /// (a signed `trust-task-next-step/0.1`) is `VtcError::Parked`, never the
+    /// next-step payload passed off as the answer.
+    #[tokio::test]
+    async fn a_parked_git_ns_change_over_https_is_parked() {
+        let (_, key) = holder();
+        let (base, _) = serve_once(Box::new(|request| {
+            Box::pin(async move {
+                let vtc = FakeVtc::classical().await;
+                let mut next = vtc.reply(
+                    crate::NEXT_STEP_TYPE,
+                    request["id"].as_str().unwrap(),
+                    serde_json::json!({
+                        "message": "Sent for approval",
+                        "expects": [{ "hint": { "actionId": "act_1" } }]
+                    }),
+                );
+                next["type"] = crate::NEXT_STEP_TYPE.into();
+                (200, vtc.sign(next).await.to_string())
+            })
+        }))
+        .await;
+        let client = client_of(&base, key.clone()).await;
+        let type_uri = crate::git_ns::RESEAT_TYPE_URI;
+        let doc = client
+            .git_ns_sign(type_uri, &serde_json::json!({}), &key)
+            .await
+            .unwrap();
+        let err = client
+            .git_ns_send_signed::<Value>(type_uri, &doc)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, VtcError::Parked { action_id, .. } if action_id == "act_1"),
             "{err}"
         );
     }
 
-    /// A failure that is not a document, such as a proxy's `502`, stays the
-    /// plain HTTP error it was.
+    /// A failure that is not a document, such as a proxy's `502`, is the plain
+    /// HTTP status it was, with a body nothing reads.
     #[tokio::test]
     async fn a_non_document_failure_is_still_an_http_error() {
         let (_, key) = holder();
@@ -760,7 +800,10 @@ mod tests {
             .send_task(MEMBERS_LIST, serde_json::json!({}))
             .await
             .unwrap_err();
-        assert!(matches!(err, VtcError::Http { status: 502, .. }), "{err}");
+        assert!(
+            matches!(err, VtcError::HttpStatus { status: 502, .. }),
+            "{err}"
+        );
     }
 
     /// A one-request VTC that answers `status` with a refusal document, signed

@@ -81,7 +81,9 @@ const REPLY_PURPOSE: &str = "authentication";
 /// Why a reply received over HTTPS was not believed.
 ///
 /// [`Display`](std::fmt::Display) names the rule that failed; none of the detail
-/// strings carries key material.
+/// strings carries key material. A detail the reply itself supplied (a suite, a
+/// purpose, a signer, a verifier's message about it) is shown escaped and
+/// quoted, never as raw text a terminal would interpret.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReplyRefusal {
@@ -98,14 +100,14 @@ pub enum ReplyRefusal {
     Malformed,
     /// A proof is under a cryptosuite a VTC does not reply with
     /// ([`ACCEPTED_SUITES`]), or one this build cannot read.
-    #[error("its proof is under the cryptosuite `{0}`, which a reply is not accepted under")]
+    #[error("its proof is under the cryptosuite {0:?}, which a reply is not accepted under")]
     UnsupportedSuite(String),
     /// A proof is made for a relationship other than `authentication`.
-    #[error("its proof is made for `{0}`, not `authentication`")]
+    #[error("its proof is made for {0:?}, not `authentication`")]
     WrongPurpose(String),
     /// The proof, or one member of the set, was made by a DID other than the
     /// community's.
-    #[error("its proof is made by {signer}, not by the community's DID")]
+    #[error("its proof is made by {signer:?}, not by the community's DID")]
     WrongSigner {
         /// The DID the proof names.
         signer: String,
@@ -113,7 +115,7 @@ pub enum ReplyRefusal {
     /// The proof did not verify: a bad signature, a key the community's DID
     /// does not list under `authentication`, a set with a member that fails or
     /// one that was stripped of an algorithm the signer publishes.
-    #[error("its proof does not verify: {0}")]
+    #[error("its proof does not verify: {0:?}")]
     BadProof(String),
     /// The community's key could not be retrieved, so the proof was never
     /// checked. Not a verdict on the proof: but not believed either, and the
@@ -131,6 +133,51 @@ pub enum ReplyRefusal {
     },
 }
 
+/// The most characters of a string the reply supplied that a refusal keeps.
+const MAX_DETAIL_CHARS: usize = 200;
+
+/// `text`, cut to [`MAX_DETAIL_CHARS`] characters (with `…` when cut): a detail
+/// copied out of a reply into a refusal is bounded, so a hostile reply cannot
+/// fill an operator's screen or log through it.
+fn bounded(text: &str) -> String {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(MAX_DETAIL_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{kept}…")
+    } else {
+        kept
+    }
+}
+
+/// The body of an HTTPS refusal that is not a document the community signed:
+/// not JSON, or JSON with no proof (a rate limiter's `429`, a proxy's `502`, a
+/// VTC's own refusal before a request is admitted, which it cannot sign).
+///
+/// Held for display only. There is no accessor: nothing can read a code, a
+/// step-up or an "unsupported type" out of it, so whoever answers on the wire
+/// cannot steer a caller with it. [`Display`](std::fmt::Display) shows it
+/// escaped and cut to a bounded length.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UnsignedBody(String);
+
+impl UnsignedBody {
+    pub(crate) fn new(text: &str) -> Self {
+        Self(bounded(text))
+    }
+}
+
+impl std::fmt::Display for UnsignedBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.escape_debug())
+    }
+}
+
+impl std::fmt::Debug for UnsignedBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UnsignedBody({:?})", self.0)
+    }
+}
+
 /// The DID before the fragment (and before a `did:scid` locator's `?src=`).
 fn base_did(did_or_vm: &str) -> &str {
     let did = did_or_vm.split('#').next().unwrap_or(did_or_vm);
@@ -144,13 +191,13 @@ fn refusal(e: DiProofError) -> ReplyRefusal {
         DiProofError::NotDataIntegrity
         | DiProofError::NoDid
         | DiProofError::UnclassifiedVersion(_) => ReplyRefusal::Malformed,
-        DiProofError::ResolverFailed(detail) => ReplyRefusal::KeyUnavailable(detail),
+        DiProofError::ResolverFailed(detail) => ReplyRefusal::KeyUnavailable(bounded(&detail)),
         DiProofError::UnsupportedDidMethod { method } => ReplyRefusal::KeyUnavailable(format!(
             "did:{method} is not a method this client resolves"
         )),
-        DiProofError::VerifyFailed(detail) => ReplyRefusal::BadProof(detail),
+        DiProofError::VerifyFailed(detail) => ReplyRefusal::BadProof(bounded(&detail)),
         DiProofError::WrongPurpose { expected } => ReplyRefusal::WrongPurpose(expected.to_string()),
-        other => ReplyRefusal::BadProof(other.to_string()),
+        other => ReplyRefusal::BadProof(bounded(&other.to_string())),
     }
 }
 
@@ -180,16 +227,16 @@ pub(crate) async fn check_reply(
         let text = |name: &str| member.get(name).and_then(Value::as_str);
         let suite = text("cryptosuite").ok_or(ReplyRefusal::Malformed)?;
         if !ACCEPTED_SUITES.contains(&suite) {
-            return Err(ReplyRefusal::UnsupportedSuite(suite.to_string()));
+            return Err(ReplyRefusal::UnsupportedSuite(bounded(suite)));
         }
         let purpose = text("proofPurpose").ok_or(ReplyRefusal::Malformed)?;
         if purpose != REPLY_PURPOSE {
-            return Err(ReplyRefusal::WrongPurpose(purpose.to_string()));
+            return Err(ReplyRefusal::WrongPurpose(bounded(purpose)));
         }
         let method = text("verificationMethod").ok_or(ReplyRefusal::Malformed)?;
         if base_did(method) != community {
             return Err(ReplyRefusal::WrongSigner {
-                signer: base_did(method).to_string(),
+                signer: bounded(base_did(method)),
             });
         }
     }
@@ -198,7 +245,7 @@ pub(crate) async fn check_reply(
     if thread != Some(request_id) {
         return Err(ReplyRefusal::NotThisRequest {
             expected: request_id.to_string(),
-            got: thread.map(str::to_string),
+            got: thread.map(bounded),
         });
     }
 
@@ -208,7 +255,9 @@ pub(crate) async fn check_reply(
     // Every member already named the community's DID; the verifier's own answer
     // is the one that is believed.
     if base_did(&signer) != community {
-        return Err(ReplyRefusal::WrongSigner { signer });
+        return Err(ReplyRefusal::WrongSigner {
+            signer: bounded(&signer),
+        });
     }
     Ok(())
 }
@@ -244,24 +293,28 @@ pub(crate) enum HttpsReply {
     /// A Trust Task document whose proof verified as the community's, answering
     /// the request that was sent: a success, or a refusal.
     Verified(VerifiedReply),
-    /// A refusal (a status outside 2xx) whose body is not JSON at all: a proxy's
-    /// `502` page, a rate limiter's `429`. It says nothing a caller can act on
-    /// beyond the status, and is never read as a document.
+    /// A refusal (a status outside 2xx) whose body is not a document the
+    /// community signed: not JSON at all (a proxy's `502` page), or JSON with no
+    /// proof (the VTC's own rate limiter's `429`, its `client_address` refusals,
+    /// which it cannot sign before admission). It says nothing a caller can act
+    /// on beyond the status, and the body is never read as a document: it is
+    /// kept for display only.
     NonDocumentFailure {
         /// The HTTP status.
         status: u16,
-        /// The body, as text.
-        body: String,
+        /// The body, for display only.
+        body: UnsignedBody,
     },
 }
 
 impl HttpsReply {
     /// The verified document, or the non-document failure as the
-    /// [`VtcError::Http`] it is.
+    /// [`VtcError::HttpStatus`] it is: a status, with a body no refusal reader
+    /// parses.
     pub(crate) fn into_verified(self) -> Result<VerifiedReply, VtcError> {
         match self {
             Self::Verified(reply) => Ok(reply),
-            Self::NonDocumentFailure { status, body } => Err(VtcError::Http { status, body }),
+            Self::NonDocumentFailure { status, body } => Err(VtcError::HttpStatus { status, body }),
         }
     }
 }
@@ -337,15 +390,17 @@ impl VtcClient {
     /// Hold the reply `text` (HTTP `status`) to a document posted over HTTPS to
     /// the checks in the module documentation, and return what may be read.
     ///
-    /// - A body that is JSON, whatever the status, must be a Trust Task
-    ///   document that passes. A refusal decides what the caller does next (a
-    ///   step-up, a "not found" branch, a retry at an older version, a step
-    ///   down to an older sealing suite), so it has to be the community's own:
-    ///   a JSON body without a proof is refused, never passed on.
-    /// - A success (2xx) that is not JSON is refused.
-    /// - A refusal that is not JSON (a proxy's `502`, a rate limiter's `429`)
-    ///   says nothing a caller can act on beyond the status, and comes back as
-    ///   [`HttpsReply::NonDocumentFailure`].
+    /// - A success (2xx) must be a Trust Task document that passes, or it is
+    ///   refused, signed or not.
+    /// - A refusal (outside 2xx) that carries a proof must pass too: one that
+    ///   names another signer, does not verify or answers another request is
+    ///   refused. A refusal decides what the caller does next (a step-up, a
+    ///   "not found" branch, a retry at an older version, a step down to an
+    ///   older sealing suite), so only the community's own is read as one.
+    /// - A refusal with no proof (not JSON, a JSON body without one: a proxy's
+    ///   `502`, the VTC's own rate limiter's `429`) says nothing a caller can
+    ///   act on beyond the status, and comes back as
+    ///   [`HttpsReply::NonDocumentFailure`], its body kept for display only.
     ///
     /// `request_id` is the `id` of the document that was sent.
     pub(crate) async fn verify_https_reply(
@@ -360,14 +415,17 @@ impl VtcClient {
             reason,
         };
         let success = (200..300).contains(&status);
+        let status_only = || {
+            Ok(HttpsReply::NonDocumentFailure {
+                status,
+                body: UnsignedBody::new(text),
+            })
+        };
         let Ok(received) = serde_json::from_str::<Value>(text) else {
             return if success {
                 Err(unverified(ReplyRefusal::NotADocument))
             } else {
-                Ok(HttpsReply::NonDocumentFailure {
-                    status,
-                    body: text.to_string(),
-                })
+                status_only()
             };
         };
         let resolver = match &self.reply_resolver {
@@ -380,9 +438,17 @@ impl VtcClient {
                 vta_sdk::resolver::shared_did_resolver_from_env().await.ok(),
             ),
         };
-        check_reply(&received, &self.vtc_did, request_id, &resolver)
-            .await
-            .map_err(unverified)?;
+        match check_reply(&received, &self.vtc_did, request_id, &resolver).await {
+            Ok(()) => {}
+            // Unsigned is not forged: the VTC answers a request it has not
+            // admitted (its rate limiter, its `client_address` gate) with JSON
+            // it cannot sign. Only the status is believed, and the body is never
+            // read as a refusal. Both reasons are decided before any resolution.
+            Err(ReplyRefusal::Unsigned | ReplyRefusal::NotADocument) if !success => {
+                return status_only();
+            }
+            Err(reason) => return Err(unverified(reason)),
+        }
         Ok(HttpsReply::Verified(VerifiedReply {
             status,
             document: received,
@@ -495,28 +561,109 @@ mod tests {
         vtc.trusted_by(VtcClient::anonymous("https://vtc.invalid/v1", &vtc.did))
     }
 
-    /// A refusal that is JSON is held to the proof rule whatever its shape: an
-    /// unsigned `{"error":"unsupportedType"}` is not passed on to a caller that
-    /// might step down a version (or a sealing suite) on it.
+    /// An unsigned JSON refusal, whatever its shape, is a status and nothing
+    /// more: an `{"error":"unsupportedType"}` comes back as
+    /// [`VtcError::HttpStatus`], which no refusal reader parses, so a caller
+    /// that might step down a version (or a sealing suite) on a code finds none.
     #[tokio::test]
-    async fn an_unsigned_json_refusal_of_any_shape_is_refused() {
+    async fn an_unsigned_json_refusal_of_any_shape_is_only_a_status() {
         let vtc = FakeVtc::classical().await;
         let client = client_of(&vtc);
         for body in [
             r#"{"error":"unsupportedType"}"#,
-            r#"{"type":"https://trusttasks.org/spec/trust-task-error/0.6","payload":{"code":"unsupportedType"}}"#,
+            r#"{"type":"https://trusttasks.org/spec/trust-task-error/0.6","payload":{"code":"unsupportedType","details":{"stepUpRequest":{}}}}"#,
             r#"["unsupportedType"]"#,
             r#""unsupportedType""#,
         ] {
             let err = client
                 .verify_https_reply(THREAD, 400, body)
                 .await
+                .unwrap()
+                .into_verified()
                 .unwrap_err();
             assert!(
-                matches!(err, VtcError::UnverifiedReply { status: 400, .. }),
+                matches!(err, VtcError::HttpStatus { status: 400, .. }),
                 "{body}: {err:?}"
             );
+            assert_eq!(crate::git_ns::task_error(&err), None, "{body}");
+            assert_eq!(crate::git_ns::step_up_request(&err), None, "{body}");
         }
+    }
+
+    /// The VTC's own throttle is unsigned JSON (it refuses before admission,
+    /// so it cannot sign): it reads as the `429` it is, not as a forgery.
+    #[tokio::test]
+    async fn the_vtcs_unsigned_throttle_is_a_429() {
+        let vtc = FakeVtc::classical().await;
+        let body = r#"{"error":"rate_limited","limiter":"trust_tasks","message":"slow down","retry_after_secs":3}"#;
+        let err = client_of(&vtc)
+            .verify_https_reply(THREAD, 429, body)
+            .await
+            .unwrap()
+            .into_verified()
+            .unwrap_err();
+        assert!(
+            matches!(err, VtcError::HttpStatus { status: 429, .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.http_status(), Some(429));
+    }
+
+    /// A refusal that carries a proof is held to it: one by another DID is
+    /// refused, not demoted to a status.
+    #[tokio::test]
+    async fn a_signed_refusal_by_another_did_is_refused() {
+        let vtc = FakeVtc::classical().await;
+        let other = FakeVtc::classical_seeded(0x77).await;
+        let forged = other.answer(TYPE, THREAD, json!({})).await.to_string();
+        let err = client_of(&vtc)
+            .verify_https_reply(THREAD, 400, &forged)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VtcError::UnverifiedReply {
+                    status: 400,
+                    reason: ReplyRefusal::WrongSigner { .. },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A success that is JSON but unsigned is refused, never believed.
+    #[tokio::test]
+    async fn an_unsigned_json_success_is_refused() {
+        let vtc = FakeVtc::classical().await;
+        let bare = vtc.reply(TYPE, THREAD, json!({ "items": [] })).to_string();
+        let err = client_of(&vtc)
+            .verify_https_reply(THREAD, 200, &bare)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VtcError::UnverifiedReply {
+                    status: 200,
+                    reason: ReplyRefusal::Unsigned,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A detail the reply supplied is shown escaped and bounded.
+    #[test]
+    fn a_detail_from_the_reply_is_escaped_and_bounded() {
+        let shown = ReplyRefusal::UnsupportedSuite("x\u{1b}[2J".into()).to_string();
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+        let long = bounded(&"a".repeat(1000));
+        assert_eq!(long.chars().count(), MAX_DETAIL_CHARS + 1);
+        let body = UnsignedBody::new("line\u{1b}[2J").to_string();
+        assert!(!body.contains('\u{1b}'), "{body}");
     }
 
     /// A refusal that is not JSON (a proxy's page) is passed on as what it is,
@@ -535,7 +682,7 @@ mod tests {
         ));
         assert!(matches!(
             reply.into_verified().unwrap_err(),
-            VtcError::Http { status: 502, .. }
+            VtcError::HttpStatus { status: 502, .. }
         ));
         let err = client
             .verify_https_reply(THREAD, 200, "ok")

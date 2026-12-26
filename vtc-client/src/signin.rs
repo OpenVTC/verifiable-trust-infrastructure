@@ -218,9 +218,11 @@ impl VtcClient {
                 body: e.to_string(),
             })?;
         if !(200..300).contains(&status) {
-            return Err(VtcError::Http {
+            // The config is an unsigned GET: a refusal of it is a status, its
+            // body kept for display and never read as the community's code.
+            return Err(VtcError::HttpStatus {
                 status,
-                body: String::from_utf8_lossy(&bytes).into_owned(),
+                body: crate::UnsignedBody::new(&String::from_utf8_lossy(&bytes)),
             });
         }
         let cfg: SignInConfig = serde_json::from_slice(&bytes).map_err(|e| VtcError::Http {

@@ -256,6 +256,10 @@ impl VtcClient {
     /// payload goes in the document the session signs — the same DID, which
     /// must be the one `doc` names as `issuer`, addressed to the same
     /// community, so it is the same operation with the same payload digest.
+    ///
+    /// An operation the community parks for other administrators' approval
+    /// (`trust-task-next-step/0.1`, VTI-APV-017) is [`VtcError::Parked`], never
+    /// the next-step payload as though it were the answer.
     pub async fn git_ns_send_signed<R: DeserializeOwned>(
         &self,
         type_uri: &str,
@@ -342,6 +346,17 @@ impl VtcClient {
             });
         }
         let payload = reply.get("payload").cloned().unwrap_or(Value::Null);
+        // Parked for other administrators' approval (VTI-APV-017): not an
+        // answer, and not a refusal.
+        if let Some(parked) = crate::parked_from_next_step(
+            reply
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            &payload,
+        ) {
+            return Err(parked);
+        }
         serde_json::from_value(payload).map_err(|e| VtcError::Http {
             status: 200,
             body: format!("{type_uri} response does not fit its schema: {e}"),
@@ -375,6 +390,12 @@ impl VtcClient {
         let doc = reply.trust_task()?;
         if doc.type_uri.slug() == "trust-task-error" || !reply.is_success() {
             return Err(reply.into_refusal());
+        }
+        // Parked for other administrators' approval (VTI-APV-017), read only
+        // off a verified document: not an answer, and not a refusal.
+        if let Some(parked) = crate::parked_from_next_step(&doc.type_uri.to_string(), &doc.payload)
+        {
+            return Err(parked);
         }
         serde_json::from_value(doc.payload).map_err(|e| VtcError::Http {
             status,

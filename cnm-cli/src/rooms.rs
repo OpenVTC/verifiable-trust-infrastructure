@@ -35,7 +35,7 @@ use vtc_client::{HolderKey, VtcClient, VtcError};
 
 use vta_sdk::session::TransportChoice;
 
-use crate::git::{did_arg, send_change, signing_key, terminal_safe};
+use crate::git::{did_arg, is_parked, send_change, signing_key, terminal_safe};
 use crate::vtc::{self as vtc_target, VtcTarget};
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -559,6 +559,9 @@ async fn change_on_room(
     change(client, base, type_uri, payload, did, key)
         .await
         .map_err(|e| {
+            if is_parked(&*e) {
+                return e;
+            }
             let text = e.to_string();
             let fix = refused_code(&text).and_then(|code| {
                 let message = text.split_once("): ").map(|(_, m)| m).unwrap_or_default();
@@ -806,6 +809,8 @@ async fn change(
 ) -> CliResult<Value> {
     match send_change(client, base, type_uri, &payload, did, key).await {
         Ok(v) => Ok(v),
+        // Parked for approval: not a refusal, and kept typed for the caller.
+        Err(e) if is_parked(&*e) => Err(e),
         Err(e) => {
             let text = e.to_string();
             let code = refused_code(&text).unwrap_or_default();
@@ -959,11 +964,6 @@ fn print_signal_delay(v: &Value) {
         Some(_) => println!("  {DIM}signals sent after a short random wait{RESET}"),
         None => {}
     }
-}
-
-/// Whether a refusal's text is the VTC's "sent for approval" (`VtcError::Parked`).
-fn is_parked(text: &str) -> bool {
-    text.contains("sent for approval as action")
 }
 
 /// Whether `grace` days from `now` is sooner than the community's minimum — an expedited
@@ -1501,13 +1501,13 @@ async fn run_task(
                 .await
             {
                 Ok(v) => v,
-                Err(e) if is_parked(&e.to_string()) => {
+                Err(e) if is_parked(&*e) => {
                     println!(
                         "{}
 The removal is scheduled at the community's minimum, and brought \
                          forward when another administrator agrees. Follow it with `{} actions \
                          list`; `{} rooms get {}` shows the schedule.",
-                        e,
+                        terminal_safe(&e.to_string()),
                         bin_name(),
                         bin_name(),
                         terminal_safe(&room)
@@ -1642,10 +1642,11 @@ The removal is scheduled at the community's minimum, and brought \
                 let type_uri = <spec::removal::settings::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
                 let v = match change(client, &target.base, type_uri, payload, &did, &key).await {
                     Ok(v) => v,
-                    Err(e) if is_parked(&e.to_string()) => {
+                    Err(e) if is_parked(&*e) => {
                         println!(
-                            "{e}\nLowering the minimum takes another administrator's agreement; \
+                            "{}\nLowering the minimum takes another administrator's agreement; \
                              it takes effect when they agree. Follow it with `{} actions list`.",
+                            terminal_safe(&e.to_string()),
                             bin_name()
                         );
                         return Ok(());
@@ -2163,11 +2164,37 @@ mod tests {
         // A pending lowering's stored default below the minimum in force: the minimum.
         let pending = json!({ "minimumGraceDays": 7, "defaultGraceDays": 2 });
         assert!(!expedited(None, &pending, None, now));
-        assert!(is_parked(
-            "sent for approval as action act_1: Sent for approval"
-        ));
+        let parked: Box<dyn std::error::Error> = Box::new(VtcError::Parked {
+            action_id: "act_1".into(),
+            message: "Sent for approval".into(),
+        });
+        assert!(is_parked(&*parked));
         assert!(
             hint("vtc/rooms/community/remove:graceBelowMinimum").contains("removal-settings show")
         );
+    }
+
+    /// Only a typed `VtcError::Parked` is a parked operation. A failure whose
+    /// text says "sent for approval as action" (a body an attacker wrote, a
+    /// refusal quoting it) is still the failure, and the command fails.
+    #[test]
+    fn text_that_reads_as_parked_is_not_parked() {
+        let phrase = "sent for approval as action act_1: Sent for approval";
+        let as_text: Box<dyn std::error::Error> = phrase.into();
+        assert!(!is_parked(&*as_text));
+        let in_a_body: Box<dyn std::error::Error> = Box::new(VtcError::Http {
+            status: 500,
+            body: format!("{{\"error\":\"{phrase}\"}}"),
+        });
+        assert!(
+            in_a_body
+                .to_string()
+                .contains("sent for approval as action")
+        );
+        assert!(!is_parked(&*in_a_body));
+        let refused: Box<dyn std::error::Error> = Box::new(VtcError::Refused {
+            document: phrase.into(),
+        });
+        assert!(!is_parked(&*refused));
     }
 }
