@@ -902,7 +902,7 @@ When adding a flow, add it here and a line to the root index.
   or `MemberOnly` — `WalletSignIn` (`auth/oob/{identify,grant}`,
   `auth/signing-key/authorize`) or `OwnDevice` (`auth/step-up/approver/attest`,
   `consent/decision`, `confirm/response`, `git-ns/right/ratify`,
-  `hcp/entries/confirm`, `hcp/grants/elect`) — by slug in any version, fragment
+  `hcp/entries/confirm`, `hcp/grants/elect`, `hcp/grants/vta-answer`) — by slug in any version, fragment
   or host, nor a registry type it does not classify (an unpinned slug).
   `keys/derive-and-sign-document`, `rooms/keys/act` and `rooms/keys/seal` apply
   the same refusal. In `vault/sign-trust-task` (`vault_gate`, inside

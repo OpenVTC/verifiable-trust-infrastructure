@@ -958,6 +958,9 @@ const MUTATING_VERBS: &[&str] = &[
     // `hcp/grants/issued`: a provider pushes a grant to the site whose request
     // it fetched; the site takes the grant and its token into use.
     "issued",
+    // `hcp/grants/vta-answer`: a person's VTA names itself to the site whose code
+    // they scanned, which then asks it for a grant.
+    "vta-answer",
     // `hcp/grants/fetch-request`: the provider fetches a site's grant request
     // and holds it for the person's consent.
     "fetch-request",
@@ -1680,7 +1683,7 @@ mod tests {
         let hcp: Vec<&str> = vti_specs::schema_index::type_uris()
             .filter(|u| !u.contains('#') && u.starts_with("https://trusttasks.org/spec/hcp/"))
             .collect();
-        assert_eq!(hcp.len(), 56, "the fifty-six pinned hcp/* task versions");
+        assert_eq!(hcp.len(), 57, "the fifty-seven pinned hcp/* task versions");
         for uri in hcp {
             assert!(never_bridged(uri).is_some(), "{uri}");
             assert!(

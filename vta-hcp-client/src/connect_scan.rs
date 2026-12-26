@@ -43,6 +43,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
+use vta_sdk::specs::hcp::grants::vta_answer::v0_1 as vta_answer;
 use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 
 use crate::client::{GrantStatus, HcpClient};
@@ -653,11 +654,8 @@ impl ConnectScan {
         }
         let payload_ok = doc
             .get("payload")
-            .and_then(Value::as_object)
-            .filter(|p| p.len() == 1)
-            .and_then(|p| p.get("requestId"))
-            .and_then(Value::as_str)
-            .is_some_and(|id| same_id(id, &self.request_id));
+            .and_then(|p| serde_json::from_value::<vta_answer::Payload>(p.clone()).ok())
+            .is_some_and(|p| same_id(&p.request_id, &self.request_id));
         if !payload_ok {
             return Ignored("the payload is not exactly this code's requestId");
         }

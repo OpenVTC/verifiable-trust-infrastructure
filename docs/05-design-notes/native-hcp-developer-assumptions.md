@@ -61,8 +61,8 @@ serves both; token end and revocation checks already fail closed (`instant_passe
 
 ## Step 3 and G3: the connect scan in `vta-hcp-client`
 
-Specification drafts, not yet published: the task `hcp/grants/vta-answer/0.1` (a draft against
-`dtgwg-trust-tasks-tf` `origin/main` `51283b1a7`) and the flows `vta-ask`, `hcp-connect` and
+The task `hcp/grants/vta-answer/0.1` was a draft when this was built; it is published and pinned
+now. Specification drafts, not yet published: the flows `vta-ask`, `hcp-connect` and
 `hcp-fetch` (VTI-LNK-132 to 149, a draft against `dtgwg-vti-spec` `origin/main` `ffa0648`;
 `hcp-fetch`, VTI-LNK-132 to 139, is registered in `dtgwg-vti-spec` PR 193).
 
@@ -118,7 +118,8 @@ screen. Nothing in this step is needed for it.
 
 **A3.1. The task is `hcp/grants/vta-answer` 0.1, a new slug, and its URI is a literal.**
 Reason: it is a new Trust Task, and nothing can pin it yet. Done: `uris::VTA_ANSWER`, with a test
-that fails when `vti_specs` pins it. Fallback: a rename is one constant.
+that failed once `vti_specs` pinned it. It is pinned now, and the URI and payload are the generated
+type's. Fallback: a rename is one constant.
 
 **A3.2. The VTA is the document's `issuer`, with its own proof; the payload is `{ requestId }`
 only.** Reason: a second statement of the DID in the payload could disagree with the proven one.
