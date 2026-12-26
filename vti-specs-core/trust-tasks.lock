@@ -30,55 +30,79 @@ digest = "sha256:0b99efcbe3c646a6895c10271f3de13ff0e3c4b56be9eaf7de9104cac9a7b14
 slug = "acl/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/acl/list/0.3"
-digest = "sha256:36eb181fdd2020cf6260238146824e53d2eaed88c78427e6e1fe302c69b16d82"
+digest = "sha256:908f32da3abcc6a3a94d740f12813ae142c33cc5742a102fbd6983afb2d984ba"
 
 [[task]]
 slug = "acl/list"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/acl/list/0.4"
-digest = "sha256:b5a276edef82fe6165a3097ee3cfe3255fdfabd4f6395587533ebc78714dd716"
+digest = "sha256:507af0934b8dc825079b647bfdc23a4622936a2f3e9835f56a4390571f1907e9"
+
+[[task]]
+slug = "acl/list"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/acl/list/0.7"
+digest = "sha256:c38501ade0f7165e584d13d834073ebdddce942cabd3db993933a1a7b46c0a15"
 
 [[task]]
 slug = "acl/revoke"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/acl/revoke/0.2"
-digest = "sha256:7056d1fd58107da21472fff2e7ccf6ba32f282f2cb5ca4630831f653622fd5ea"
+digest = "sha256:25db079784ce5ee1829baf3b47c2f57c5c3d0ae6fb1e427326b13e8e4ab1e014"
 
 [[task]]
 slug = "acl/revoke"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/acl/revoke/0.3"
-digest = "sha256:9948b3648528f9c9c1a38144767d946f42de7bdd80d323b2473b4720a595f1a0"
+digest = "sha256:3925b421738fad3d4f81d724807f2fb980df32ad0e1ca8216122d88d93255f2f"
 
 [[task]]
 slug = "acl/revoke"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/acl/revoke/0.4"
-digest = "sha256:43b74568ffec5ead579b3ddb62ff3eb3b732c080f7c0985841f865968687e1a9"
+digest = "sha256:32fbdaa1f126977763dd059e1fa987767752fdbdfee8bfbf92126c84bc471f7f"
+
+[[task]]
+slug = "acl/revoke"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/acl/revoke/0.5"
+digest = "sha256:0693fee7249f26a9d004565f3935789a8e4c2a5c960b747869ca28cf5dc727b7"
 
 [[task]]
 slug = "acl/show"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/acl/show/0.2"
-digest = "sha256:7d66b77911bd83d5e2c0f25602e6a0eb86cc76dc915a166235e1bb6a49d4f420"
+digest = "sha256:2a4ebe6345c02d250df350c386ee7add727cdb9f08b7d4efc0d2d63a31c61464"
 
 [[task]]
 slug = "acl/show"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/acl/show/0.3"
-digest = "sha256:a6e49238f083f52d6422f45376cb3c5eb71c5c312440d893bf20449eea479b92"
+digest = "sha256:106c66a5b8eda1c968e2439f291c2c395cd6547b3f6c0fc3c074159c8ff98cc4"
 
 [[task]]
 slug = "acl/show"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/acl/show/0.5"
-digest = "sha256:e20d55558e5998d1206cf3ac41c5bb3e7dbf214222f9d0f45654db2612f37345"
+digest = "sha256:585924085dd5813d3c91cfb13f971af8bbb1348cc8674f4e3dd39ac2bd472969"
+
+[[task]]
+slug = "acl/show"
+version = "0.6"
+type_uri = "https://trusttasks.org/spec/acl/show/0.6"
+digest = "sha256:8577c1ff7f28640c1b9ef40b8859e4dee6043a0518fc645766b7f5c8e219c3f0"
 
 [[task]]
 slug = "acl/suspended/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/acl/suspended/list/0.1"
-digest = "sha256:6c554a2d030150ed831c5ba31ad32c3f766657d0ecd156a8e6c46c603c4b292d"
+digest = "sha256:662cbdcf17696b7388f3b2e68a00ed708ec94f173ab2a18c5069e5d024094ed9"
+
+[[task]]
+slug = "acl/suspended/list"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/acl/suspended/list/0.2"
+digest = "sha256:a11ec82693b9a8d0c2b9bb54740eda45ec2dac35fbc0b1610be54bccf42f424e"
 
 [[task]]
 slug = "acl/suspended/re-establish"
@@ -90,7 +114,7 @@ digest = "sha256:5c8a6b488800d76cf2724a3bdd3251fbecdf99545ecb80080389f7d73f4f0b9
 slug = "acl/swap-key"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/acl/swap-key/0.1"
-digest = "sha256:6b3ccd9b9c57a47d4a31e9b85a63088cd52280a61ab44d5a9d06718ffa1f5df9"
+digest = "sha256:6921059e0d3c96ff814f7381fa33c44c52b08f41ba2ebfb37b446c87fa7f18a1"
 
 [[task]]
 slug = "acl/update"

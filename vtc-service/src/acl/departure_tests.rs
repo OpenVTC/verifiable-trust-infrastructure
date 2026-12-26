@@ -525,3 +525,113 @@ async fn a_member_entry_without_authority_is_unaffected() {
     assert!(d.departure_refusal().is_none());
     assert!(!d.confers_nothing_by_departure());
 }
+
+/// Every departure event row in the keyspace.
+async fn event_rows(ks: &KeyspaceHandle) -> Vec<DepartureEvent> {
+    ks.prefix_iter_raw(DEPARTURE_EVENT_PREFIX.as_bytes().to_vec())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, v)| serde_json::from_slice(&v).unwrap())
+        .collect()
+}
+
+/// VTI-ACL-078, CONVENTIONS §15 item 8: the community's one mapping from a
+/// departure to its cause. Only a revocation states `revoked`.
+#[test]
+fn vti_acl_078_each_departure_states_its_own_cause() {
+    let cases = [
+        (
+            DepartureKind::Revocation { compromised: false },
+            false,
+            SuspensionCause::Revoked,
+        ),
+        (
+            DepartureKind::Revocation { compromised: false },
+            true,
+            SuspensionCause::AdopterIneligible,
+        ),
+        (
+            DepartureKind::Revocation { compromised: true },
+            true,
+            SuspensionCause::Compromised,
+        ),
+        (DepartureKind::Removal, false, SuspensionCause::Removed),
+        (DepartureKind::Lapse, false, SuspensionCause::Expired),
+        (
+            DepartureKind::Withdrawal {
+                keep_membership: true,
+            },
+            false,
+            SuspensionCause::Withdrawn,
+        ),
+    ];
+    for (kind, adopter_named, cause) in cases {
+        assert_eq!(kind.suspension_cause(adopter_named), cause, "{kind:?}");
+    }
+}
+
+/// VTI-ACL-074, VTI-ACL-078: a removal that is not a revocation — a member's
+/// removal, an invitation's withdrawal — suspends every dependant `removed`,
+/// and the event the audit log receives says the same.
+#[tokio::test]
+async fn vti_acl_078_a_removal_suspends_removed_not_revoked() {
+    let (ks, _d) = seeded().await;
+    let out = depart_if_unchanged(
+        &ks,
+        &[],
+        Departure::new(A, bytes(&ks, A).await, DepartureKind::Removal, B),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!out.is_empty());
+    for o in &out {
+        match &o.outcome {
+            Outcome::Suspended(s) => assert_eq!(s.cause, SuspensionCause::Removed),
+            other => panic!("suspended, got {other:?}"),
+        }
+    }
+    let s = read(&ks, D).await.lineage.suspension.expect("suspended");
+    assert_eq!(s.cause, SuspensionCause::Removed);
+    let events = event_rows(&ks).await;
+    assert!(events.iter().any(|e| e.event == "suspend"), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.event == "suspend")
+            .all(|e| e.cause == Some(SuspensionCause::Removed)),
+        "{events:?}"
+    );
+}
+
+/// An operator's offline removal (`vtc acl remove`) is a removal too.
+#[tokio::test]
+async fn vti_acl_078_an_offline_removal_suspends_removed() {
+    let (ks, _d) = seeded().await;
+    let out = remove_offline(&ks, A, "vtc:acl-cli").await.unwrap();
+    assert!(!out.is_empty());
+    let s = read(&ks, D).await.lineage.suspension.expect("suspended");
+    assert_eq!(s.cause, SuspensionCause::Removed);
+}
+
+/// A suspension stored before AclEntry 0.6 — a removal recorded `revoked` —
+/// still reads, under the cause it was stored with.
+#[tokio::test]
+async fn a_suspension_stored_before_0_6_still_reads() {
+    let (ks, _d) = seeded().await;
+    // Written as the row was stored, not through a write path (which keeps
+    // the prior row's suspension).
+    let mut row: serde_json::Value = serde_json::from_slice(&bytes(&ks, D).await).unwrap();
+    row["dependantSuspension"] = serde_json::json!({
+        "departed": A,
+        "cause": "revoked",
+        "suspendedAt": 1,
+        "withdrawAfter": 4_000_000_000u64,
+    });
+    ks.insert_raw(acl_key(D).into_bytes(), serde_json::to_vec(&row).unwrap())
+        .await
+        .unwrap();
+    let s = read(&ks, D).await.lineage.suspension.expect("suspended");
+    assert_eq!(s.cause, SuspensionCause::Revoked);
+}

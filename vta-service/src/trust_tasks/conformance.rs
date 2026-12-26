@@ -911,6 +911,22 @@ fn suspended_entry_v0_5() -> serde_json::Value {
     crate::operations::acl_departure::render_v0_5(&suspended_entry(), &Default::default())
 }
 
+/// A stored entry suspended because its writer was removed other than by a
+/// revocation (`removed`, AclEntry 0.6), as AclEntry 0.6.
+fn removed_entry_v0_6() -> serde_json::Value {
+    let mut e = suspended_entry();
+    e.suspension = Some(
+        serde_json::from_value(json!({
+            "departed": "did:key:z6MkDeparted",
+            "cause": "removed",
+            "suspended_at": 1_780_000_000u64,
+            "withdraw_after": 1_782_592_000u64,
+        }))
+        .expect("a suspension"),
+    );
+    crate::operations::acl_departure::render_v0_5(&e, &Default::default())
+}
+
 /// One entry per URI in [`resolved_uris`] — the coverage assertion below
 /// holds the two in lockstep, in both directions.
 ///
@@ -1365,6 +1381,61 @@ fn table() -> Vec<(&'static str, Conformance)> {
                             .with_contexts(vec!["ctx-a".into()]),
                         &Default::default(),
                     ),
+                })
+            ),
+        ),
+        // ─── AclEntry 0.6: a suspension may be `removed` (VTI-ACL-078) ──
+        (
+            uris::TASK_ACL_REVOKE_0_5,
+            checked!(
+                specs::acl::revoke::v0_5::Payload,
+                specs::acl::revoke::v0_5::Response,
+                json!({
+                    "subject": SUBJECT,
+                    "revocation": {"kind": "act", "act": {"scope": "contexts", "contexts": ["ctx-a"]}},
+                    "reason": "narrowed",
+                }),
+                json!({ "entry": removed_entry_v0_6() })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SHOW_0_6,
+            checked!(
+                specs::acl::show::v0_6::Payload,
+                specs::acl::show::v0_6::Response,
+                json!({ "subject": SUBJECT }),
+                json!({ "entry": removed_entry_v0_6() })
+            ),
+        ),
+        (
+            uris::TASK_ACL_LIST_0_7,
+            checked!(
+                specs::acl::list::v0_7::Payload,
+                specs::acl::list::v0_7::Response,
+                json!({
+                    "role": "admin",
+                    "context": "ctx-a",
+                    "direction": "subtree",
+                    "limit": 50,
+                }),
+                json!({
+                    "entries": [removed_entry_v0_6(), suspended_entry_v0_5()],
+                    "nextCursor": "cur-2",
+                })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SUSPENDED_LIST_0_2,
+            checked!(
+                specs::acl::suspended::list::v0_2::Payload,
+                specs::acl::suspended::list::v0_2::Response,
+                json!({ "departed": "did:key:z6MkDeparted", "kind": "entry", "limit": 10 }),
+                json!({
+                    "dependants": [{
+                        "dependant": {"kind": "entry", "subject": SUBJECT},
+                        "suspension": removed_entry_v0_6()["suspension"].clone(),
+                        "entry": removed_entry_v0_6(),
+                    }],
                 })
             ),
         ),
@@ -13124,6 +13195,16 @@ fn cal_receipt() -> Value {
 /// Coverage: the witness table and the derived census agree exactly, in both
 /// directions. A sibling stream rebinding a URI onto a published spec lands
 /// here first — that is the point.
+#[test]
+#[allow(deprecated)]
+fn a_removed_suspension_is_not_an_acl_entry_0_5() {
+    // Why the 0.5-era answers omit it rather than render it (CONVENTIONS
+    // §17): their schemas refuse the cause, and no other may stand in.
+    let removed = json!({ "entry": removed_entry_v0_6() });
+    assert!(serde_json::from_value::<specs::acl::show::v0_5::Response>(removed.clone()).is_err());
+    assert!(serde_json::from_value::<specs::acl::show::v0_6::Response>(removed).is_ok());
+}
+
 #[test]
 fn every_published_dispatched_uri_has_a_witness() {
     let expected = resolved_uris();

@@ -35,19 +35,26 @@ entry wrote, and a subject removed and enrolled again is a new writer.
 | Lapse at `expiresAt` / `claimBy` | `vta_sweepers::acl_sweeper::sweep_expired` | Suspend all (`expired` / `claimLapsed`). |
 | Withdrawal of a suspended entry past `withdraw_after` | same | Remove it (no revocation record) and suspend its own dependants (`withdrawn`): the cascade. |
 | Withdrawal of a suspended grant past its deadline | same | Removed from its carrier. |
-| A context's deletion taking an entry's last context | `contexts::drop_context_from_entry` → `acl::remove_entry_departing` | Suspend all (`revoked`); no revocation record. |
-| A deleted `did:webvh`'s cascade | `did_webvh::delete_did_webvh_with` → `remove_entry_departing` | Suspend all (`revoked`). |
-| A provisioning admin rollover retiring the ephemeral entry | `provision_integration::retire_ephemeral_after_rollover` → `remove_entry_departing` | Transfer to the admin entry where it could write them, suspend the rest. |
+| A context's deletion taking an entry's last context | `contexts::drop_context_from_entry` → `acl::remove_entry_departing` | Suspend all (`removed`); no revocation record. |
+| A deleted `did:webvh`'s cascade | `did_webvh::delete_did_webvh_with` → `remove_entry_departing` | Suspend all (`removed`). |
+| A provisioning admin rollover retiring the ephemeral entry | `provision_integration::retire_ephemeral_after_rollover` → `remove_entry_departing` | Transfer to the admin entry where it could write them, suspend the rest (`removed`). |
 
 The rollbacks of an entry written moments before (`routes/bootstrap.rs`'s
 lost carve-out race, `bootstrap_cli`'s and `vta acl create`'s undo of an
 unaudited create) remain plain deletes: nothing can have been written by an
 entry in that window.
 
-The wire vocabulary of suspension causes has no value for a removal that is
-not a revocation, so those dependants carry `revoked`; their audit rows name
-the operation (`system:context-delete`, `system:did-delete`,
-`system:provision-rollover`).
+A removal that is not a revocation suspends `removed` (AclEntry 0.6,
+`acl/_shared/0.6` CONVENTIONS §15 item 8), never `revoked`: no revocation was
+made and no revocation record written (VTI-ACL-083). Their audit rows carry
+the same cause and name the operation (`system:context-delete`,
+`system:did-delete`, `system:provision-rollover`). The mapping from a
+departure to its cause is one function,
+`vti_common::acl::DepartureKind::suspension_cause`.
+
+Suspensions stored before AclEntry 0.6 keep the `revoked` they were written
+with: the stored rows and their audit events do not say which removal it was,
+so they are not rewritten.
 
 An entry renewed by `acl/update` after it expired gets a new `entryId`; if it
 has dependants the renewal is refused until the sweep has performed its
@@ -134,8 +141,9 @@ dependant of the entry (VTI-ACL-074).
   (`vta_support::contexts::migrate_legacy_creator_records`) binds it to the
   entry stored under that DID only where that entry has an entry id, has not
   expired and was created strictly before the context; anything else is
-  recorded suspended (`departed`: the DID, cause `revoked`), for an
-  administrator to re-establish. The residual risk is the one
+  recorded suspended (`departed`: the DID; cause `revoked` where a revocation
+  record for the DID shows one was made, `expired` for an expired entry, and
+  `removed` otherwise), for an administrator to re-establish. The residual risk is the one
   `bind_attestation_grant_writers` states: a rotation, or a renewal after
   expiry, keeps `created_at`.
 
@@ -162,12 +170,23 @@ the entry holds is removed.
 
 AclEntry 0.3 cannot say why an entry confers nothing, so `acl/show/0.3`
 answers a suspended entry as not found and `acl/list/0.4` omits it
-(`acl/_shared/0.5` CONVENTIONS §16). `acl/show/0.5` renders it with its
-`suspension` and `writer`.
+(`acl/_shared/0.5` CONVENTIONS §16). `acl/show/0.5` and `0.6` render it with
+its `suspension` and `writer`, and `acl/list/0.7` lists it.
+
+AclEntry 0.5 cannot state `removed` or `authorityRemoved`, and a 0.5 reader
+must never be shown either under another cause (`acl/_shared/0.6`
+CONVENTIONS §17). To a 0.5-era task such an entry is one that does not exist
+(`operations::acl_departure::Reader`): `acl/show/0.5` answers `entry: null`,
+`acl/suspended/list/0.1` omits the dependant (and the `entry` of a carrier it
+cannot render), `acl/suspended/re-establish/0.1` omits the optional `entry`,
+and an `acl/revoke/0.4` narrowing of it is refused `subjectNotPresent` before
+anything changes. `acl/show/0.6`, `acl/list/0.7`, `acl/suspended/list/0.2`
+and `acl/revoke/0.5` show it under its own cause.
 
 ## Re-establishment and withdrawal
 
-`acl/suspended/list/0.1` lists the suspended dependants the caller's stored
+`acl/suspended/list/0.2` (and, less what §17 omits, `0.1`) lists the
+suspended dependants the caller's stored
 act scope covers, earliest `withdrawAfter` first. `acl/suspended/re-establish/0.1`
 lets a caller that could write the dependant adopt it unchanged; it is refused
 for an expired dependant (`dependantExpired`) and a subject holding an
@@ -187,8 +206,11 @@ suspended, never standing.
 
 ## Not yet done
 
-- `acl/list/0.6`, `acl/grant/0.5`, `acl/update/0.6` and `acl/swap-key/0.3`
-  (AclEntry 0.5 delegations, `expectedVersion`) are not served.
+- `acl/grant/0.5`, `acl/update/0.6` (AclEntry 0.5 delegations,
+  `expectedVersion`) and `acl/swap-key/0.3` / `0.4` (a single-use,
+  audience-bound `linkProof`, `claimLapsed`) are not served. `acl/list/0.7`
+  is served without 0.6: this VTA writes no delegation, so its entries render
+  as ordinary ones.
 - Between the creator check and the write of a provisioned primary DID the
   creator record is not bound to the write (the context row is in another
   keyspace): a departure landing in that window does not stop the write. The

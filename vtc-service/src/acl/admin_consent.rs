@@ -2318,6 +2318,7 @@ mod tests {
             (Act::GrantUnrestricted, tt::admin_tasks::INVITES_CREATE_TYPE),
             (Act::ReduceUnrestricted, tt::ACL_REVOKE_TYPE),
             (Act::ReduceUnrestricted, tt::ACL_REVOKE_V0_4_TYPE),
+            (Act::ReduceUnrestricted, tt::ACL_REVOKE_V0_5_TYPE),
             (Act::ReduceUnrestricted, tt::ACL_CHANGE_ROLE_TYPE),
             (
                 Act::ReduceUnrestricted,

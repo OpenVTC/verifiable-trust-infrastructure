@@ -500,7 +500,8 @@ pub enum DepartureKind {
     Revocation { compromised: bool },
     /// Removed by another operation — a member's removal or leaving, an
     /// invitation's withdrawal, an operator's offline removal. Nobody states a
-    /// disposition, so every dependant is suspended (`revoked`).
+    /// disposition, so every dependant is suspended (`removed`: no revocation
+    /// was made, VTI-ACL-078).
     Removal,
     /// Lapsed at its `expiresAt`: the entry stays (it confers nothing), and
     /// every dependant is suspended (`expired`).
@@ -510,6 +511,26 @@ pub enum DepartureKind {
     /// administrative authority its departed writer wrote — and its own
     /// dependants suspended (`withdrawn`).
     Withdrawal { keep_membership: bool },
+}
+
+impl DepartureKind {
+    /// The `Suspension.cause` of every dependant this departure suspends
+    /// rather than transfers (`acl/_shared/0.6` CONVENTIONS §15 item 8):
+    /// `adopter_named` says whether a revocation names an adopting entry.
+    ///
+    /// The community's one mapping from a departure to its cause; the node's
+    /// own is `vti_common::acl::DepartureKind::suspension_cause`. Only a
+    /// revocation states `revoked` (VTI-ACL-083).
+    pub fn suspension_cause(&self, adopter_named: bool) -> SuspensionCause {
+        match self {
+            Self::Revocation { compromised: true } => SuspensionCause::Compromised,
+            Self::Revocation { .. } if adopter_named => SuspensionCause::AdopterIneligible,
+            Self::Revocation { .. } => SuspensionCause::Revoked,
+            Self::Removal => SuspensionCause::Removed,
+            Self::Lapse => SuspensionCause::Expired,
+            Self::Withdrawal { .. } => SuspensionCause::Withdrawn,
+        }
+    }
 }
 
 /// One departure, for [`depart_if_unchanged`].
@@ -611,15 +632,7 @@ pub async fn depart_if_unchanged(
         }
         _ => None,
     };
-    let cause = match &departure.kind {
-        DepartureKind::Revocation { compromised: true } => SuspensionCause::Compromised,
-        DepartureKind::Revocation { .. } if departure.adopter.is_some() => {
-            SuspensionCause::AdopterIneligible
-        }
-        DepartureKind::Revocation { .. } | DepartureKind::Removal => SuspensionCause::Revoked,
-        DepartureKind::Lapse => SuspensionCause::Expired,
-        DepartureKind::Withdrawal { .. } => SuspensionCause::Withdrawn,
-    };
+    let cause = departure.kind.suspension_cause(departure.adopter.is_some());
     let suspension = |expires_at: Option<u64>| DepartureSuspension {
         departed: departing.did.clone(),
         departed_entry: id.clone(),

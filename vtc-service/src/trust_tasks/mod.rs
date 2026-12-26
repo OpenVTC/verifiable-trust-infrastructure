@@ -979,8 +979,14 @@ pub(crate) const ACL_REVOKE_TYPE: &str =
 
 /// `acl/revoke/0.4` — remove an entry stating what becomes of its dependants
 /// (VTI-ACL-076).
+#[allow(deprecated)] // superseded by 0.5, still served
 pub(crate) const ACL_REVOKE_V0_4_TYPE: &str =
     <vti_specs::acl::revoke::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `acl/revoke/0.5` — 0.4 on AclEntry 0.6, whose suspension may be `removed`
+/// (VTI-ACL-078).
+pub(crate) const ACL_REVOKE_V0_5_TYPE: &str =
+    <vti_specs::acl::revoke::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `auth/step-up/approve-response/0.7` — the answer to an operation-bound
 /// step-up: a passkey assertion (`webauthn`) — unsigned from the admin

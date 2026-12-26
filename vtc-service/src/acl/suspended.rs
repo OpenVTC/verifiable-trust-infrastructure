@@ -282,9 +282,28 @@ async fn withdraw_due_bindings(state: &AppState, now: u64) -> Result<usize, AppE
     Ok(n)
 }
 
-// ─── acl/suspended/list/0.1 ──────────────────────────────────────────────
+// ─── acl/suspended/list/0.1 and 0.2 ──────────────────────────────────────
 
-/// The filters of an `acl/suspended/list/0.1` request.
+/// The AclEntry a suspended-dependant listing is read as: `acl/suspended/list`
+/// 0.1 is on AclEntry 0.5, 0.2 on 0.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// `acl/suspended/list/0.1`. A suspension whose cause 0.5 cannot state
+    /// (`removed`, `authorityRemoved`) is omitted, never shown under another
+    /// cause (`acl/_shared/0.6` CONVENTIONS §17).
+    AclEntry0_5,
+    /// `acl/suspended/list/0.2`: every suspension, under its own cause.
+    AclEntry0_6,
+}
+
+impl Reader {
+    /// Whether this reader can be shown `s` under its own cause.
+    pub fn shows(self, s: &DepartureSuspension) -> bool {
+        self == Self::AclEntry0_6 || s.cause.in_acl_entry_0_5()
+    }
+}
+
+/// The filters of an `acl/suspended/list` request.
 #[derive(Debug, Clone, Default)]
 pub struct SuspendedQuery {
     pub departed: Option<String>,
@@ -398,12 +417,14 @@ async fn adopting(state: &AppState, did: &str) -> Result<Option<(VtcAclEntry, Ve
         .filter(|(e, _)| holds_adopting_role(e)))
 }
 
-/// `acl/suspended/list/0.1`: the suspended dependants the caller covers,
-/// earliest deadline first. A caller that may adopt nothing gets an empty list.
+/// `acl/suspended/list`: the suspended dependants the caller covers, earliest
+/// deadline first, as `reader` can be shown them. A caller that may adopt
+/// nothing gets an empty list.
 pub async fn list_suspended(
     state: &AppState,
     caller: &str,
     q: &SuspendedQuery,
+    reader: Reader,
 ) -> Result<Value, SuspendedError> {
     let binding = query_binding(q);
     let offset = match &q.cursor {
@@ -423,6 +444,7 @@ pub async fn list_suspended(
     let mut found: Vec<Found> = covered(state, &me)
         .await?
         .into_iter()
+        .filter(|f| reader.shows(&f.suspension))
         .filter(|f| {
             q.departed
                 .as_deref()

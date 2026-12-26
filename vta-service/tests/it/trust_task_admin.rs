@@ -2845,3 +2845,253 @@ async fn vti_acl_075_a_creator_record_transfers_only_to_an_adopter_that_could_cr
         "{body}"
     );
 }
+
+// ── A removal is not a revocation (VTI-ACL-078, AclEntry 0.6) ─────────
+
+/// `acl/revoke/0.5` (`{kind: entry}`) with suspension states `revoked`, as
+/// 0.4 does: only a revocation does.
+#[tokio::test]
+async fn vti_acl_078_revoke_0_5_still_suspends_revoked() {
+    let (app, ctx) = TestApp::new().await;
+    let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
+    let writer = ctx.login(SEED_WRITER, "admin", vec![]).await;
+    let dep_did = did_for_seed(SEED_DEPENDANT).0;
+    grant_admin_of_ctx1(&app, &ctx, &writer, &dep_did).await;
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_REVOKE_0_5,
+            json!({"subject": writer.did,
+                   "revocation": {"kind": "entry", "disposition": {"kind": "suspend"}}}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(
+        body["dependants"][0]["suspension"]["cause"], "revoked",
+        "{body}"
+    );
+    let stored = vti_common::acl::get_acl_entry(ctx.acl_ks(), &dep_did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.suspension.map(|s| s.cause),
+        Some(vti_common::acl::SuspensionCause::Revoked)
+    );
+}
+
+/// VTI-ACL-074, VTI-ACL-078, CONVENTIONS §15 item 8 and §17: a context's
+/// deletion removes the entry scoped to it, and what that entry wrote is
+/// suspended `removed` — stored, audited and disclosed under that cause on
+/// AclEntry 0.6 (`acl/show/0.6`, `acl/list/0.7`, `acl/suspended/list/0.2`,
+/// `acl/revoke/0.5`), and never shown to a 0.5-era reader under another: to
+/// `acl/show/0.5`, `acl/suspended/list/0.1` and `acl/revoke/0.4` it is an
+/// entry that does not exist.
+#[tokio::test]
+async fn vti_acl_078_a_context_deletion_suspends_removed_and_0_5_readers_never_see_it() {
+    let (app, ctx) = TestApp::new().await;
+    let sup = ctx.login(SEED_SUPER, "admin", vec![]).await;
+    for id in ["rm-a", "rm-b", "rm-c"] {
+        let (status, body) = app
+            .task(
+                &ctx,
+                &sup,
+                vta_sdk::trust_tasks::TASK_CONTEXTS_CREATE_1_0,
+                json!({"id": id, "name": id}),
+            )
+            .await;
+        assert!(status.is_success(), "{body}");
+    }
+    let all = vec!["rm-a".to_string(), "rm-b".into(), "rm-c".into()];
+    let writer = ctx.login(SEED_WRITER, "admin", all.clone()).await;
+    let dep_did = did_for_seed(SEED_DEPENDANT).0;
+    let (status, body) = app
+        .task(
+            &ctx,
+            &writer,
+            vta_sdk::trust_tasks::TASK_ACL_GRANT_0_3,
+            json!({"entry": {
+                "purposes": {"scope": "any"},
+                "subject": dep_did, "role": "admin",
+                "act": {"scope": "contexts", "contexts": all},
+                "keys": {"scope": "all"}, "capabilities": {"scope": "ceiling"},
+            }}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    // The writer is narrowed to `rm-a` (not a departure), so the deletion of
+    // `rm-a` takes its last context and removes it.
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_REVOKE_0_3,
+            json!({"subject": writer.did, "revocation": {"kind": "act",
+                   "act": {"scope": "contexts", "contexts": ["rm-a"]}}}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_CONTEXTS_DELETE_1_2,
+            json!({"id": "rm-a", "force": true}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+
+    // Stored `removed`, with no revocation record for the writer.
+    assert!(
+        vti_common::acl::get_acl_entry(ctx.acl_ks(), &writer.did)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let stored = vti_common::acl::get_acl_entry(ctx.acl_ks(), &dep_did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.suspension.as_ref().map(|s| s.cause),
+        Some(vti_common::acl::SuspensionCause::Removed),
+        "{stored:?}"
+    );
+    assert!(
+        vti_common::acl::get_revocation_record(ctx.acl_ks(), &writer.did)
+            .await
+            .unwrap()
+            .is_none(),
+        "a removal writes no revocation record (VTI-ACL-083)"
+    );
+
+    // AclEntry 0.6 readers see it under its own cause.
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_6,
+            json!({"subject": dep_did}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["entry"]["suspension"]["cause"], "removed", "{body}");
+    assert_eq!(
+        body["entry"]["suspension"]["departed"], writer.did,
+        "{body}"
+    );
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_LIST_0_7,
+            json!({}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let listed = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["subject"] == dep_did)
+        .cloned()
+        .unwrap_or_else(|| panic!("listed with its suspension: {body}"));
+    assert_eq!(listed["suspension"]["cause"], "removed", "{body}");
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_LIST_0_2,
+            json!({}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(
+        body["dependants"][0]["dependant"]["subject"], dep_did,
+        "{body}"
+    );
+    assert_eq!(
+        body["dependants"][0]["suspension"]["cause"], "removed",
+        "{body}"
+    );
+
+    // 0.5-era readers: as for an entry that does not exist (§17).
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_5,
+            json!({"subject": dep_did}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert!(body["entry"].is_null(), "{body}");
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_SUSPENDED_LIST_0_1,
+            json!({}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["dependants"], json!([]), "{body}");
+    let (_, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_LIST_0_4,
+            json!({}),
+        )
+        .await;
+    assert!(!body.to_string().contains(&dep_did), "{body}");
+    let narrow = json!({"subject": dep_did, "revocation": {"kind": "act",
+                        "act": {"scope": "contexts", "contexts": ["rm-b"]}}});
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_REVOKE_0_4,
+            narrow.clone(),
+        )
+        .await;
+    assert!(!status.is_success(), "{body}");
+    assert_eq!(body["code"], "acl/revoke:subjectNotPresent", "{body}");
+    assert!(!body.to_string().contains("\"revoked\""), "{body}");
+    let unchanged = vti_common::acl::get_acl_entry(ctx.acl_ks(), &dep_did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.allowed_contexts, stored.allowed_contexts);
+
+    // `acl/revoke/0.5` narrows it, and answers under its own cause.
+    let (status, body) = app
+        .task(
+            &ctx,
+            &sup,
+            vta_sdk::trust_tasks::TASK_ACL_REVOKE_0_5,
+            narrow,
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["entry"]["suspension"]["cause"], "removed", "{body}");
+
+    // VTI-ACL-079: the suspension's event, which the storage pass moves into
+    // the audit log as `cause=removed`, carries the same cause.
+    let events = vti_common::acl::list_departure_events(ctx.acl_ks())
+        .await
+        .unwrap();
+    let suspends: Vec<_> = events
+        .iter()
+        .filter_map(|(_, e)| e.as_ref().ok())
+        .filter(|e| e.event == vti_common::acl::DepartureEventKind::Suspend)
+        .collect();
+    assert!(!suspends.is_empty(), "{events:?}");
+    assert!(
+        suspends
+            .iter()
+            .all(|e| e.cause == Some(vti_common::acl::SuspensionCause::Removed)),
+        "{suspends:?}"
+    );
+}

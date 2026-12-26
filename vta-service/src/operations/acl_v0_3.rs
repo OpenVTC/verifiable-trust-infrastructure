@@ -985,9 +985,21 @@ impl ListQuery {
     }
 }
 
-/// What a cursor binds: the caller and every filter (list item 5).
-fn list_binding(auth: &AuthClaims, q: &ListQuery) -> Vec<u8> {
-    serde_json::json!({
+/// Which `acl/list` version a listing answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListVersion {
+    /// `acl/list/0.4`, AclEntry 0.3: a suspended entry is not listed
+    /// (`acl/_shared/0.5` CONVENTIONS §16).
+    V0_4,
+    /// `acl/list/0.7`, AclEntry 0.6: every entry, a suspended one with its
+    /// `suspension` under its own cause, `removed` included.
+    V0_7,
+}
+
+/// What a cursor binds: the caller and every filter (list item 5), and for
+/// 0.7 the version, so that neither version resumes the other's listing.
+fn list_binding(auth: &AuthClaims, q: &ListQuery, version: ListVersion) -> Vec<u8> {
+    let mut binding = serde_json::json!({
         "caller": auth.did,
         "role": q.role,
         "context": q.context,
@@ -995,9 +1007,11 @@ fn list_binding(auth: &AuthClaims, q: &ListQuery) -> Vec<u8> {
         "resource": q.resource,
         "direction": q.direction.map(|d| d.as_str()),
         "subjectPrefix": q.subject_prefix,
-    })
-    .to_string()
-    .into_bytes()
+    });
+    if version == ListVersion::V0_7 {
+        binding["version"] = serde_json::json!("0.7");
+    }
+    binding.to_string().into_bytes()
 }
 
 /// `acl/list/0.4`.
@@ -1006,6 +1020,18 @@ pub async fn list(
     auth: &AuthClaims,
     q: &ListQuery,
     channel: &str,
+) -> Result<Value, V03Error> {
+    list_as(acl_ks, auth, q, channel, ListVersion::V0_4).await
+}
+
+/// `acl/list/0.4` or `0.7`: the same filters and paging, answered in the
+/// version's AclEntry.
+pub async fn list_as(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    q: &ListQuery,
+    channel: &str,
+    version: ListVersion,
 ) -> Result<Value, V03Error> {
     auth.require_manage()?;
     // List item 2: a hierarchical filter needs a direction, and a direction
@@ -1042,7 +1068,7 @@ pub async fn list(
     let cursor_key = vti_common::pagination::CursorKey::new(acl_ks.clone())
         .get()
         .await?;
-    let binding = list_binding(auth, q);
+    let binding = list_binding(auth, q, version);
     let resume_after = match q.cursor.as_deref() {
         Some(wire) => Some(
             vti_common::pagination::Cursor::decode_bound(wire, &cursor_key, &binding)?.last_key,
@@ -1057,8 +1083,9 @@ pub async fn list(
         // AclEntry 0.3 cannot say why a suspended entry confers nothing, so it
         // is not rendered to a 0.3 client as though it were in force
         // (`acl/_shared/0.5` CONVENTIONS §16): `acl/suspended/list/0.1` and
-        // `acl/show/0.5` show it.
-        .filter(|e| !e.is_suspended())
+        // `acl/show/0.5` show it. `acl/list/0.7` lists it with its
+        // suspension.
+        .filter(|e| version == ListVersion::V0_7 || !e.is_suspended())
         .filter(|e| match &role {
             None => true,
             Some(None) => false,
@@ -1114,9 +1141,17 @@ pub async fn list(
         more,
         "ACL listed"
     );
-    let mut body = serde_json::json!({
-        "entries": matching.iter().map(render_json).collect::<Vec<_>>(),
-    });
+    let entries: Vec<Value> = match version {
+        ListVersion::V0_4 => matching.iter().map(render_json).collect(),
+        ListVersion::V0_7 => {
+            let subjects = super::acl_departure::subjects_by_entry_id(acl_ks).await?;
+            matching
+                .iter()
+                .map(|e| super::acl_departure::render_v0_5(e, &subjects))
+                .collect()
+        }
+    };
+    let mut body = serde_json::json!({ "entries": entries });
     if let Some(c) = next_cursor {
         body["nextCursor"] = Value::String(c);
     }
