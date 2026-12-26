@@ -2,6 +2,198 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.95.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.94.0...vti-common-v0.95.0) — 2026-12-26
+
+
+### Added
+
+- **acl**: Transfer or suspend what a departing writer wrote (VTI-ACL-074 – 079) ([#3515](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3515))
+
+* build(vti-specs-core): pin acl/revoke 0.4, acl/show 0.5 and acl/suspended/* 0.1
+
+  The When-a-writer-departs tasks (trustoverip/dtgwg-trust-tasks-tf#1663),
+  fetched from the published registry with `trust-tasks update` for these
+  slugs only. The registry also marks the older acl/list, acl/revoke and
+  acl/show bundles superseded; those bundles are refreshed in place.
+
+  acl/list 0.6, acl/grant 0.5, acl/update 0.6 and acl/swap-key 0.3 are not
+  pinned: they need AclEntry 0.5 delegations and expectedVersion, which this
+  VTA does not yet serve.
+
+- **vta-service**: Context-secrets-release, the authorization layer for vta/contexts/secrets 2.0 (VTI-CTX-030 – 037) ([#3476](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3476))
+
+Serves `vta/contexts/secrets/2.0` (trustoverip/dtgwg-trust-tasks-tf#1659, pinned here) and adds the additive capability `context-secrets-release` (trustoverip/dtgwg-vti-spec#211, VTI-CTX-030 – 037). With the capability, a provisioner can fetch the keys of one context's DID for the service that runs as that DID, without being an administrator and without `key-export`.
+
+  This replaces the original "creator = owner" design.
+
+  ## What 2.0 does
+
+  - **Sealed keys.** The keys are sealed with sealed transfer v3 (ML-KEM-1024, HKDF-SHA384, AES-256-GCM) to the fresh `sealingKey` the request names, under `PinnedOnly`. They never travel in the clear. The response carries `did`, `bundleVersion`, `bundleDigest` (SHA-256 of the RFC 8785 form of the sealed `secrets`) and `sealedSecrets`.
+  - **Recipient order (Conformance items 1 – 7).**
+    1. The signer is checked first: a caller whose DID document lists ML-DSA authentication methods must sign with one of them. Then the `sealingKey` (FIPS 203 §7.2 check, single use).
+    2. Entitlement and binding.
+    3. `notFound`, `failedPrecondition`, `notReleasable`.
+    4. The capability's own conditions.
+    5. `responseTooLarge`, bounded from the planned keys' types before any key is loaded. If a key can't be measured, that is an internal error, not `responseTooLarge`.
+  - **Single-use `sealingKey`.** Its SHA-256 is recorded (`sealing-key:` in `sealed_nonces`) against the first document `id` it arrives with. Any other document presenting the same key gets `sealingKeyInvalid`. The record also lists the bundle ids sealed to the key. The record and the matching `sealed-nonce:` rows are kept until the document can no longer be accepted (its `expiresAt`, or the freshness window, plus the skew), then the storage thread sweeps them.
+  - **Duplicates.** A duplicate is dispatched again (`reissued_on_redelivery`). It re-checks entitlement and answers from the DID's current keys, sealed to the same key. No response is kept (`Discloses::Secret`).
+  - **`bundleVersion`.**
+    - The decision proposes a version, read-only.
+    - It is raised only after the size check and the seal succeed.
+    - At that point the DID's key state is read again and must match the state the decision read. The raise is a compare-and-set against the row that was read, so an older state can never take a higher version.
+    - A release that loses the compare-and-set is discarded as an internal error, and the producer retries.
+  - **Cleartext handling.** The cleartext (`ContextSecretsSealed`) zeroizes every private key when dropped. Each key is copied into it exactly once and moved into the seal, never cloned. The canonical form the digest is computed over is held in `Zeroizing`.
+  - **Policy gate.** 2.0 goes through the policy gate, so an approval rule on its URI applies on top of the entry's `stepUp`.
+
+  ## Two authorities (VTI-CTX-030 item 3)
+
+  - **An entry `key-export` entitles for the context** gets a VTI-VTA-003 export over 2.0. This holds whether or not the entry also holds the capability.
+    - Its scope must cover the context, and the task's own refusals apply in order.
+    - Each key passes the export door, which checks `key-export` again. Each key's audit row and the summary row name `authority=key-export`.
+    - The DID is recorded as exported, as 1.0 records it. No holder of record is recorded by the entry.
+    - It gets the DID's `active` keys only.
+    - It is not refused over HTTPS: the seal protects the keys (2.0 *Security*).
+  - **An entry holding only `context-secrets-release`** is decided under the capability.
+
+  ## The capability
+
+  ### Granting and keeping it (VTI-CTX-031)
+  - Granting it needs unrestricted act authority. No role, no `context-create` and no creator record implies it.
+  - It is held only by an entry acting in exactly one context. A later change to that entry's act scope, expiry, `stepUp`, key narrowing or role also needs unrestricted authority, unless the change drops the capability.
+  - It follows a rotation of the entry. A hand-off never carries it, and a new entry for the same DID does not get it back.
+
+  ### Authorization (VTI-CTX-034 order)
+  1. **Entitlement, before the context is looked up.** The check reads the stored entry. It must be live and identified, hold the capability and name exactly the context asked for. The request must be 2.0, and the binding must be end to end (TSP or DIDComm). Then the entry's `stepUp` applies.
+  2. **The task's refusals.**
+     - `notFound`.
+     - `failedPrecondition`: no DID, the DID is deactivated, or every key is withdrawn.
+     - `notReleasable`: a never-exportable, internal or non-exportable key, or the log's update authority.
+  3. **The capability's conditions (VTI-CTX-033).** Each one is answered with the same `permissionDenied`, carrying the text of the caller's own `key-export` refusal.
+     - The DID is durable (`did:webvh` or `did:scid`), its log is held by this node, and it is not the node's own DID.
+     - Each key backs a method in this node's records, with the published public key.
+     - Each key is derived strictly under this context's own base (VTI-CTX-037).
+     - Each key is in force and within the entry's key narrowing.
+     - No identifier of the DID or of any key is an ACL subject.
+
+  The reason for every refusal goes only to the audit trail (`key.secret_export`, `denied`, `condition=…`) and the log.
+
+  ### Accepted residual risk
+  A released level-1 key is one of the head entry's `updateKeys`. It can't extend the log, but it could sign a replacement for the head. This is recorded in vti-spec, which recommends witnesses for a released DID.
+
+  ### Holder of record (VTI-CTX-032, VTI-CTX-035)
+  - Before any key is loaded, the entry is recorded as a holder of record by its `entryId`, beside any other holders. Staged keys go only to a holder of record, as `state: staged`.
+  - Every write that removes the entry or the capability (update, delete, revocation, expiry, context deletion, hand-off) removes these records in the same batch. It also records the removal, which reaches the audit trail as `acl.context_secrets_release.removed`, and raises an alert recommending rotation.
+  - The held-key guard counts these records. `prune_holders` is the backstop.
+
+  ### 1.x
+  1.x carries keys in the clear, so it is refused to an entry that holds the capability without `key-export`.
+
+  ## Not done
+
+  - **Decryption hold (VTI-KEY-236, VTI-CTX-033 item 4; trust-tasks-tf #1666, vti-spec #226).** A removed `messaging` key a holder of record holds stays `retiring` until the removing entry's cache horizon. The activation that retires its record records `role_hold:<key id>` (its `holdUntil` and the holders' entryIds at publication) in the same batch. Until `holdUntil` it goes to a holder of record named there, as `state: retiring`, for decryption only; never after, never to a later holder, never under `key-export`; a revoked key never. A rotation's `messaging` predecessor past its switch carries its planned hold (`overlapUntil` + horizon) until removal is published. Retiring signing keys and keys under a `retire_pending:` mark stay withheld. Custody admits the hold only under `InForce::DecryptionHoldToHolder`, pinned by `tests/it/decryption_hold_census.rs`. `vta/contexts/secrets/changed/0.2` is pinned but no notice is sent yet (phased change not implemented); `role_keys::decryption_hold` is the value its `retire` notice will state.
+  - **Restore.** A restore rolls back `bundleVersion`, the holder-of-record records and the sealing-key records. The module docs say so and recommend rotating the keys of every DID released since the backup was taken.
+  - **SHOULD items left out.** The SHOULD warning when a later ACL entry names a released key or DID identifier (VTI-CTX-033) is not implemented. Second-party consent on the grant is left to approval rules.
+
+  ## Tests
+
+  `vta-service/src/trust_tasks/context_secrets_release_tests.rs`, run against real identities:
+  - **Every condition above**, through the decision and delivery layers.
+  - **The 2.0 handler:**
+    - the seal and digest;
+    - the `sealingKey` checks and single use;
+    - the declared codes;
+    - HTTPS refused under the capability;
+    - `key-export`-only and both-authority answers;
+    - staged keys going to the holder of record only;
+    - `responseTooLarge` after entitlement, with nothing loaded and no version raised;
+    - the ML-DSA signer refused before the key is decoded;
+    - sealing-key and nonce rows swept after acceptance;
+    - a key state that changes before the commit raising nothing.
+  - **Through the dispatch spine:** a duplicate dispatched again and answered from the current keys, with nothing kept in the accepted-document record; a denying policy rule applied before the handler.
+
+  Results at b04f466cc:
+  - **Workspace nextest:** 11214 of 11216 pass. Two tests timed out under full-suite load, `restore_tests::every_backed_up_keyspace_survives_a_round_trip` and `audit_coverage::every_consequential_task_records_an_audit_entry`. Both pass when run alone (63 s and 80 s).
+  - **VTC:** 4353 of 4353 pass.
+  - **Also clean:** doctests, clippy `-D warnings`, fmt, `check-docs`, and `cargo check -p vta-service --no-default-features --features rest,didcomm`.
+
+  A held `messaging` key is not destroyed when its `holdUntil` passes; the divergence from `vta/dids/keys/retire` 1.5 Conformance item 4 is recorded in Appendix F (trustoverip/dtgwg-vti-spec#229).
+
+- **acl**: Replace the withdrawn hand-off with claimBy bootstrap entries (VTI-ACL-004/053/059, CLT-014/029) ([#3503](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3503))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+
+
+### Fixed
+
+- **approvals**: Scoped approval rules, approver authority, witness-change caps (VTI-APV-001/006/009, KEY-182, KEY-199) ([#3502](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3502))
+
+* fix(key-assurance)!: cap level 3 on an unauthorized witness change (VTI-KEY-199 items 3, 5)
+
+  VTI-KEY-199 item 3 caps a level-3 version at level 2 where the witness set was
+  altered or the witness threshold lowered from the previous version's, unless
+  the previous recovery key (t members, for a threshold custodian) authorized it
+  or it carries verifiable evidence of the VTI-KEY-181 quorum. Item 5 keeps every
+  later version at most level 2, and disregards approvals from witnesses that
+  change admitted, until a version the recovery key authorizes restores the set.
+  Neither was implemented: a compromised VTA could swap in its own witness and
+  stay at level 3.
+
+  - `VersionFacts` gains `witness_set`, `witness_approvals` and
+    `quorum_evidence`; `Cap` gains `WitnessChangeUnauthorized` and
+    `WitnessChangeUnrestored`.
+  - `establish_levels` applies the condition between consecutive versions that
+    both declare level 3, carries the cap forward, and judges "witnessed" (item 3
+    `NotWitnessed` and the commitment-change condition) without the admitted
+    witnesses while it holds. Only the recovery key in force before the change
+    restores, so a commitment the admitted witness let through cannot.
+  - The did:webvh adapter reports the configured witness set and each governing
+    witness whose proof on the entry, or a later one, verifies; it reports no
+    quorum evidence, which a did:webvh log does not carry.
+
+  VTI-KEY-201 is unchanged: an artefact still takes the lowest level among the
+  versions binding its key, which now reflects the new caps.
+
+- **vta**: Harden ACL bootstrap, step-up writes and auth challenges (VTI-ACL-059, ACL-053, SES-005/007, AUD-001, LNK-145) ([#3499](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3499))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+
+
 ## [0.94.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.93.0...vti-common-v0.94.0) — 2026-12-23
 
 

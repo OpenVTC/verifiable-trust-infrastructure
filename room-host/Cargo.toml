@@ -21,7 +21,7 @@ path = "src/main.rs"
 vti-rooms = { path = "../vti-rooms", version = "0.65" }
 # The store and AppError, and (`rate-limit`) the client-address rule the door's per-address
 # limit is keyed by (`limits`).
-vti-common = { path = "../vti-common", version = "0.94", features = ["rate-limit"] }
+vti-common = { path = "../vti-common", version = "0.95", features = ["rate-limit"] }
 # The door's per-address limiter (`limits`).
 affinidi-rate-limit = { workspace = true }
 # `--trust-xff-cidrs`: the reverse proxies whose `X-Forwarded-For` that limit reads.
@@ -82,7 +82,7 @@ affinidi-messaging-core = { workspace = true, optional = true }
 vti-secrets = { path = "../vti-secrets", version = "0.67", optional = true }
 # The session store behind `onboarding` — which backend is an operator's choice,
 # exactly as `[secrets]` is.
-vta-sdk = { path = "../vta-sdk", version = "0.118", optional = true }
+vta-sdk = { path = "../vta-sdk", version = "0.119", optional = true }
 # Reading the `[secrets]` table out of a config file.
 toml = { workspace = true, optional = true }
 serde_ignored = { workspace = true, optional = true }
