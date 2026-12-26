@@ -47,6 +47,8 @@ toml = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+# Signs the fake communities' replies; a client refuses an unsigned one.
+vtc-client = { path = "../vtc-client", features = ["test-support"] }
 tempfile = { workspace = true }
 # Drives `--listen` end to end as an MCP host would.
 reqwest = { workspace = true }

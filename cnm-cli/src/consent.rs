@@ -265,7 +265,7 @@ mod tests {
     use super::*;
     use vta_sdk::task_consent::decision;
     use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, MockServer};
 
     fn did_key_from_seed(seed_byte: u8) -> (String, String) {
         let seed = [seed_byte; 32];
@@ -302,18 +302,22 @@ mod tests {
     /// all.
     #[tokio::test]
     async fn the_decision_reaches_the_vtc_as_a_signed_document_not_a_bearer_session() {
-        let (vtc_did, _) = did_key_from_seed(0x10);
+        // The mock community signs as this DID; the client believes only its answers.
+        let vtc_did = vtc_client::test_support::CLASSICAL_DID.to_string();
         let (approver_did, approver_key) = did_key_from_seed(0x11);
         let (decision, digest) = approve_decision();
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/trust-tasks"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "id": "urn:uuid:11111111-1111-1111-1111-111111111111",
-                "type": "https://trusttasks.org/spec/task-consent/decision/0.2#response",
-                "payload": { "status": "granted", "payloadDigest": digest },
-            })))
+            .respond_with(crate::signed_replies::Signed::new(
+                200,
+                serde_json::json!({
+                    "id": "urn:uuid:11111111-1111-1111-1111-111111111111",
+                    "type": "https://trusttasks.org/spec/task-consent/decision/0.2#response",
+                    "payload": { "status": "granted", "payloadDigest": digest },
+                }),
+            ))
             .mount(&server)
             .await;
 

@@ -38,6 +38,10 @@ use vtc_client::rooms::sealed::SealedRoom;
 use vtc_client::rooms::{CleartextContent, RoomSession, SealedContent, Visibility};
 use vti_rooms_dtg::test_support::RoomFixture;
 
+// What signs the host's answers, so the client below believes them.
+#[path = "../src/test_signer.rs"]
+mod test_signer;
+
 fn say(step: &str, detail: &str) {
     println!("\n\x1b[1m{step}\x1b[0m\n  {detail}");
 }
@@ -64,8 +68,11 @@ fn why(e: &impl std::fmt::Display) -> String {
 async fn main() -> anyhow::Result<()> {
     println!("\n\x1b[1;4mA data room, end to end\x1b[0m");
 
-    let (addr, state, _dir) = start_host().await?;
-    let client = VtcClient::anonymous(&format!("http://{addr}"), "did:key:zHost");
+    let host = test_signer::DidKeySigner::from_seed(0x51);
+    let host_did = host.did().to_string();
+    let (addr, state, _dir) = start_host(host).await?;
+    // A client believes only an answer proved to come from the host it was told of.
+    let client = VtcClient::anonymous(&format!("http://{addr}"), &host_did);
 
     act_one(&client).await?;
     act_two(&client).await?;
@@ -734,7 +741,9 @@ fn session(f: &RoomFixture, as_agent: bool) -> RoomSession {
 /// be demonstrating the network.
 ///
 /// The returned `TempDir` must outlive the run: dropping it deletes every room.
-async fn start_host() -> anyhow::Result<(
+async fn start_host(
+    host: test_signer::DidKeySigner,
+) -> anyhow::Result<(
     SocketAddr,
     std::sync::Arc<room_host::HostState>,
     tempfile::TempDir,
@@ -748,6 +757,7 @@ async fn start_host() -> anyhow::Result<(
     let state = room_host::open_state(dir.path())?;
     // The example registers its room as a freshly minted owner.
     state.set_room_creation(room_host::creation::RoomCreation::any_creator());
+    state.set_answer_signer(host.shared());
     let app = room_host::router(state.clone());
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;

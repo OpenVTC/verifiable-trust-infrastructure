@@ -71,6 +71,8 @@ reqwest = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# Signs the mock community's replies; a client refuses an unsigned one.
+vtc-client = { path = "../vtc-client", features = ["test-support"] }
 # The bootstrap tests generate a small web of trust with rPGP, whose key
 # generation takes a rand 0.8 RNG (the workspace is on 0.10). A seeded StdRng
 # keeps the keys, and so the fingerprints, the same on every run.

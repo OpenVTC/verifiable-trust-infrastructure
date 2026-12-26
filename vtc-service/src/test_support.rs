@@ -1056,6 +1056,53 @@ impl TestVtc {
         self._dir.path()
     }
 
+    /// A resolver that knows this VTC's own DID document, for a client that
+    /// verifies the proofs on the VTC's replies
+    /// (`vtc_client::VtcClient::with_reply_resolver`).
+    ///
+    /// The test VTC's DID is not published anywhere, so nothing else can say
+    /// which key signs its replies: the document lists the signer's
+    /// authentication key under `authentication`, as a real VTC's does, and is
+    /// seeded into a resolver that fetches nothing. Needs
+    /// [`with_signers`](TestVtcBuilder::with_signers), or there is no key to
+    /// list.
+    pub async fn reply_resolver(&self) -> vta_sdk::trust_task_proof::TrustTaskVmResolver {
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+        let signer = self
+            .state
+            .credential_signer
+            .as_deref()
+            .expect("a test VTC that signs its replies: build it with `with_signers(true)`");
+        let did = signer.issuer_did().to_string();
+        let method = signer.authentication_method_id().to_string();
+        let public: [u8; 32] = signer
+            .authentication_public_bytes()
+            .try_into()
+            .expect("an Ed25519 authentication key");
+        let document = serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+            "id": did,
+            "verificationMethod": [{
+                "id": method,
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": vta_sdk::did_key::ed25519_multibase_pubkey(&public),
+            }],
+            "authentication": [method],
+            "assertionMethod": [method],
+        });
+        let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("a DID resolver");
+        cache
+            .add_did_document(
+                &did,
+                serde_json::from_value(document).expect("a DID document"),
+            )
+            .await;
+        vta_sdk::trust_task_proof::TrustTaskVmResolver::new(cache)
+    }
+
     /// Mint a bearer token for `did` with `role`, creating the backing
     /// `Authenticated` session row so the `AuthClaims` extractor (which
     /// re-checks session state on every request) accepts it.
