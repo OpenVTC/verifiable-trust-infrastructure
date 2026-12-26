@@ -116,9 +116,10 @@ jobs:
       # Read the cache. A fork's token cannot; its build is cold, not red.
       packages: read
     # A cold release build of the workspace runs ~15 min for the non-TEE image;
-    # the enclave build pulls the whole AWS SDK / TEE stack on top. The cap is
-    # there to kill a hang, not to bound the normal build.
-    timeout-minutes: 90
+    # the enclave build pulls the whole AWS SDK / TEE stack on top, and the
+    # nitro leg then boots it (below). The cap is there to kill a hang, not to
+    # bound the normal build.
+    timeout-minutes: 120
     strategy:
       # Report both images independently — knowing only the enclave build broke
       # is most of the diagnosis.
@@ -156,6 +157,15 @@ jobs:
       # .github/actions/add-swap.
       - uses: ./.github/actions/add-swap
 
+      # The nitro leg's boot adds pnm and enclave-proxy build trees, which do
+      # not fit beside the preinstalled toolchains. Do NOT remove
+      # $AGENT_TOOLSDIRECTORY.
+      - name: Free disk space
+        if: matrix.name == 'nitro'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to ghcr (read the build cache)
@@ -173,6 +183,31 @@ jobs:
           cache-ref: ghcr.io/openvtc/vti-buildcache:${{ matrix.cache }}
           binary: ${{ matrix.binary }}
           expect-non-root: ${{ matrix.expect_non_root }}
+
+      # The Nitro image as built, booted in plain Docker: an LD_PRELOAD shim
+      # carries vsock and the NSM ioctl over TCP to an NSM emulator, a KMS fake
+      # that answers only an attested Recipient, and DynamoDB Local for the
+      # anti-rollback anchor. Checks first boot, an attested admin claim, a
+      # restart, and that a wrong PCR0 keeps the VTA down. No Nitro hardware,
+      # so PCR0 is a stand-in. A step of this leg, not its own job, so the
+      # image is built once. See deploy/nitro/docker-e2e.
+      - name: Boot it in Docker (attested KMS fake)
+        if: matrix.name == 'nitro'
+        env:
+          # Compose builds FROM the image just loaded into the daemon, which
+          # the daemon's own builder sees and the buildx container builder
+          # above does not.
+          BUILDX_BUILDER: default
+          OUT_DIR: ${{ runner.temp }}/nitro-docker-e2e
+        run: bash deploy/nitro/docker-e2e/run.sh
+
+      - name: Upload boot logs
+        if: failure() && matrix.name == 'nitro'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nitro-docker-e2e-logs
+          path: ${{ runner.temp }}/nitro-docker-e2e
+          retention-days: 14
 
   image-main:
     name: Docker image (${{ matrix.name }})
