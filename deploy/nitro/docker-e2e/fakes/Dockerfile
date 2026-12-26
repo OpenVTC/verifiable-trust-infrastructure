@@ -1,5 +1,5 @@
 # NSM emulator, KMS fake, anchor-table init and TLS front: one image, one script each.
-FROM python:3.13-alpine@sha256:8451adc2cf05f2fb0c76ef80e3a9f9b6866b1d20137f6d39e9dc955c41cb7f56
+FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
 COPY requirements.txt /tmp/
 # requirements.txt: `uv pip compile --generate-hashes --python-version 3.13 --python-platform linux`
 # over `cbor2` and `cryptography`.
