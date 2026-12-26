@@ -84,9 +84,9 @@ has.
 |---|---|---|
 | `acl/revoke/0.4` `{kind: entry}` | `acl::ops::remove_entry` | Stated: `adopt` (with `adopter`) or `suspend`; `compromised: true` suspends all. No disposition with dependants: `dispositionRequired`. A named adopter with no live, unsuspended administrative entry, or that is the revoked entry or one of its dependants: `adopterNotEntry`. |
 | `acl/revoke/0.2` `{kind: entry}` | same | Cannot state one: refused (a conflict naming `acl/revoke/0.4`) when the entry has dependants. |
-| A member's removal (`vtc/members/admin-remove`, leaving, a ceremony) | `ceremony::execute` | Suspend all (`revoked`). |
-| An unclaimed invitation's withdrawal | `install::ops::invites::withdraw_invite_grant` | Suspend all (`revoked`). |
-| `vtc acl remove`, the emergency bootstrap (offline) | `departure::remove_offline` | Suspend all (`revoked`); the events reach the audit log at the daemon's next sweep. Bindings are found by the rows they provisioned. |
+| A member's removal (`vtc/members/admin-remove`, leaving, a ceremony) | `ceremony::execute` | Suspend all (`removed`). |
+| An unclaimed invitation's withdrawal | `install::ops::invites::withdraw_invite_grant` | Suspend all (`removed`). |
+| `vtc acl remove`, the emergency bootstrap (offline) | `departure::remove_offline` | Suspend all (`removed`); the events reach the audit log at the daemon's next sweep. Bindings are found by the rows they provisioned. |
 | Lapse at `expiresAt` | `suspended::sweep` (every minute, with the admin-action sweeper) | The entry stays (it confers nothing); suspend all (`expired`). |
 | Withdrawal of a suspended entry past `withdrawAfter` | same | A member keeps membership and loses the administrative authority; anything else is removed. Its own dependants are suspended (`withdrawn`): the cascade. |
 | Withdrawal of a suspended appointment or grant | same | Removed from the entry carrying it. |
@@ -164,10 +164,19 @@ change and are covered by tests.
 
 ## Re-establishment and withdrawal
 
-`acl/suspended/list/0.1` lists the suspended dependants the caller could
+A removal that is not a revocation suspends `removed` (AclEntry 0.6,
+`acl/_shared/0.6` CONVENTIONS §15 item 8), and its `AclDependant` audit rows
+say the same; only `acl/revoke` suspends `revoked`. The one mapping is
+`acl::departure::DepartureKind::suspension_cause`. Suspensions stored before
+this keep the cause they were written with.
+
+`acl/suspended/list/0.2` lists the suspended dependants the caller could
 adopt: entries its act scope covers, appointments and grants whose covering
 capability it holds at the resource, bindings on groups it manages; earliest
 `withdrawAfter` first, with a cursor bound to the filters.
+`acl/suspended/list/0.1`, on AclEntry 0.5, omits a dependant suspended
+`removed` or `authorityRemoved` rather than show it under another cause
+(CONVENTIONS §17). `acl/revoke/0.5` is served beside `0.4`, for removals.
 
 `acl/suspended/re-establish/0.1` lets such a caller adopt one, unchanged but
 for its writer. It is refused for a dependant past its own expiry
@@ -193,8 +202,9 @@ re-pointed after the batch; provisioning reads the binder record.
 
 ## Not done
 
-- `acl/revoke/0.4` `{kind: act}` is not served: it answers with an AclEntry
-  0.5, which the VTC does not render. Narrowing stays `acl/revoke/0.2`.
-- `acl/suspended/list/0.1` omits `entry` (an AclEntry 0.5) from each item.
+- `acl/revoke/0.4` and `0.5` `{kind: act}` are not served: they answer with
+  an AclEntry 0.5 or 0.6, which the VTC does not render. Narrowing stays
+  `acl/revoke/0.2`.
+- `acl/suspended/list/0.1` and `0.2` omit `entry` from each item.
 - Re-establishment is not raised as a consent action.
 - Creator and owner records are not dependants at the VTC.

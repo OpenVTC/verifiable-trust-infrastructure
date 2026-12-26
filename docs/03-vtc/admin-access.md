@@ -841,12 +841,14 @@ these is, in the same write:
   **re-establishes** it.
 
 Removing an entry that has dependants needs a stated disposition:
-`acl/revoke/0.4` with `disposition: {kind: "adopt", adopter: <DID>}` or
-`{kind: "suspend"}`; `compromised: true` suspends everything. `acl/revoke/0.2`
-cannot state one, so it is refused for such an entry. A member's removal and
-the offline paths suspend everything.
+`acl/revoke/0.4` or `0.5` with `disposition: {kind: "adopt", adopter: <DID>}`
+or `{kind: "suspend"}`; `compromised: true` suspends everything.
+`acl/revoke/0.2` cannot state one, so it is refused for such an entry. A
+member's removal and the offline paths suspend everything, with the cause
+`removed` rather than `revoked`: they are not revocations.
 
-`acl/suspended/list/0.1` lists the suspended dependants you could adopt,
+`acl/suspended/list/0.2` lists the suspended dependants you could adopt (0.1
+omits those suspended `removed`, which it cannot state),
 earliest deadline first; `acl/suspended/re-establish/0.1` adopts one. One
 that nobody re-establishes is **withdrawn** 30 days after the departure (or
 at its own expiry, if sooner): an appointment is removed, a binding goes, a
