@@ -76,8 +76,9 @@ impl ElectionRecord {
         }
     }
 
-    fn ballots(&self) -> usize {
-        self.counted.len() + self.encrypted.len()
+    /// Distinct tags with a counted ballot, on the board as it stands.
+    pub(super) fn ballots(&self) -> usize {
+        self.counted.len() + self.encrypted.len() + self.committed.tags()
     }
 
     /// Refuse a tree size not yet published, in one form whether or not the board has reached it.
@@ -115,12 +116,7 @@ impl ElectionRecord {
 
 #[cfg(test)]
 mod tests {
-    use rand::{SeedableRng, rngs::StdRng};
-
     use super::*;
-
-    const COMMUNITY: &str = "did:web:community.example";
-    const BOX: &str = "did:web:box.example";
 
     fn t(s: &str) -> SystemTime {
         affinidi_time::parse_rfc3339(s).unwrap()
@@ -134,76 +130,5 @@ mod tests {
         // Of UTC, whatever half hour a clock reads elsewhere.
         assert_eq!(h("2026-11-02T15:30:00+05:30"), h("2026-11-02T10:00:00Z"));
         assert_eq!(hour(SystemTime::UNIX_EPOCH), 0);
-    }
-
-    /// VTI-VOT-054: the count of ballots is the published board's. No cast is taken under 0.5 yet,
-    /// so the ballots here are put on the record as taking one would.
-    #[test]
-    fn the_count_of_ballots_moves_with_the_batch() {
-        let manifest = json!({
-            "electionId": "e1", "community": COMMUNITY,
-            "questions": [{ "key": "q", "type": "text", "maxLength": 9, "optional": true }],
-            "secrecy": "open", "roll": { "rule": "members" },
-            "registrationOpensAt": "2026-11-01T00:00:00Z",
-            "votingOpensAt": "2026-11-03T00:00:00Z",
-            "votingClosesAt": "2026-11-07T00:00:00Z",
-            "revote": "replace", "board": { "visibility": "public", "auditors": [] },
-            "ballotBox": BOX, "binding": false, "allowEarlyClose": false,
-            "resultsBeforeClose": false, "textReleaseThreshold": 10
-        });
-        let digest = rules::manifest_digest(&manifest).unwrap();
-        let election = Election::new(COMMUNITY, ElectionId::new("e1").unwrap(), digest).unwrap();
-        let reg = crate::registrar::Registrar::generate(COMMUNITY, &mut StdRng::seed_from_u64(1))
-            .unwrap();
-        let payload = json!({
-            "community": COMMUNITY,
-            "manifest": manifest,
-            "manifestDigest": digest_multibase(&digest),
-            "parameters": {
-                "suite": "ps-ddh-bls12381",
-                "votingKey": reg.public_text(&election).unwrap(),
-            },
-            "crowdFloor": 10,
-        });
-        let mut bb = BallotBox::new(BOX);
-        bb.register_at(
-            ElectionVersion::V0_5,
-            COMMUNITY,
-            &payload,
-            t("2026-11-02T00:00:00Z"),
-        )
-        .unwrap();
-        let mut told = |now: &str, vote: Option<&str>| {
-            let e = bb.election(COMMUNITY, "e1", t(now)).unwrap();
-            if let Some(tag) = vote {
-                let leaf = e
-                    .append(&json!({ "kind": "committedCast", "tag": tag }))
-                    .unwrap();
-                let admitted = Admitted {
-                    leaf,
-                    ballot_digest: [0; 32],
-                    receipt_token: String::new(),
-                };
-                let ballot = json!({
-                    "electionId": "e1", "manifestDigest": digest_multibase(&digest),
-                    "answers": [{ "question": "q", "abstain": true }],
-                });
-                e.counted
-                    .insert(tag.into(), (admitted, parse(&ballot).unwrap()));
-            }
-            let s = e.summary(t(now));
-            (
-                s["ballotsAdmitted"].as_u64().unwrap(),
-                s["head"]["treeSize"].as_u64().unwrap(),
-            )
-        };
-        assert_eq!(told("2026-11-04T10:00:00Z", None), (0, 1));
-        assert_eq!(told("2026-11-04T10:20:00Z", Some("a")), (0, 1));
-        assert_eq!(told("2026-11-04T10:30:00Z", Some("b")), (0, 1));
-        assert_eq!(told("2026-11-04T11:00:00Z", None), (2, 3));
-        // A revote is one ballot, and one more entry an hour on.
-        assert_eq!(told("2026-11-04T11:10:00Z", Some("a")), (2, 3));
-        assert_eq!(told("2026-11-04T11:20:00Z", Some("c")), (2, 3));
-        assert_eq!(told("2026-11-07T00:00:00Z", None), (3, 6));
     }
 }

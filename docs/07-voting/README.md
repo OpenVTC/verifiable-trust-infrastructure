@@ -106,6 +106,7 @@ mediator_did = "did:webvh:Qm…:mediator.example"
 allowed        = ["did:webvh:Qm…:vtc.example.org"]
 # allow_any    = true             # an open box: any community's elections (never with allowed)
 # max_unfinished = 20             # default
+# max_awaiting_count = 100        # default
 
 # trust_xff_cidrs = ["10.0.0.0/8"] # the TLS proxy, whose X-Forwarded-For the limits read; none by default
 
@@ -118,7 +119,7 @@ allowed        = ["did:webvh:Qm…:vtc.example.org"]
 
 | Key | Meaning |
 |---|---|
-| `data_dir` | The journal: one directory per election, named by a digest of the community and election (no caller-supplied string becomes a path). Back it up; it **is** the boards. With `[identity]`, `data_dir/store` also keeps the service's TSP relationships, so a restart does not forget the communities it talks to. |
+| `data_dir` | The journal: one directory per election, named by a digest of the community and election (no caller-supplied string becomes a path). Back it up; it **is** the boards. Encrypt the backups and let them expire: they may hold votes that were never to be revealed (["What it keeps"](#what-it-keeps)). With `[identity]`, `data_dir/store` also keeps the service's TSP relationships, so a restart does not forget the communities it talks to. |
 | `listen` | Where the HTTPS binding is served. Terminate TLS in front of it, at the host `https_url` names. |
 | `operator_vta_did` | The VTA that minted the identity. The service never answers as it. |
 | `resolver_url` | Optional DID resolver sidecar. |
@@ -126,7 +127,7 @@ allowed        = ["did:webvh:Qm…:vtc.example.org"]
 | `[identity]` | The provisioned DID and its mediator. Without it the service runs as a test `did:key` over HTTPS only, which no community can reach. |
 | `[rate_limits]` | How many requests the HTTPS door takes, refused before the body is read. Per client address a burst of `address_burst`, then one every `address_interval_ms` (the VTC's per-address ceiling on its own door), refused `429` with `Retry-After`; then across every client `total_per_sec`, bursts of `total_burst`, refused as the retryable `unavailable`. Each is at least 1. The client is the TCP peer (an IPv6 client's `/64`), or, when that peer is a proxy named in `trust_xff_cidrs`, the client its `X-Forwarded-For` names. The health reads are not limited. |
 | `trust_xff_cidrs` | The reverse proxies in front of `listen`, by CIDR, whose `X-Forwarded-For` the per-address limit reads, as the VTA's and VTC's. **Empty by default**, and then every voter behind the TLS proxy is charged to the proxy's address and shares one budget: name the proxy here. The header is read only when the TCP peer is inside a listed range, walked from the right past each listed proxy, so a client cannot pick its own bucket; an unreadable chain from a listed proxy is refused `400`. A range covering every address (`0.0.0.0/0`, `::/0`) is a load error. Name only proxies that overwrite or append to the header, never a layer-4 (TCP) forwarder. |
-| `[communities]` | Whose elections it registers: the community DIDs in `allowed`, or any with `allow_any = true`. **Without it, none**: a box anyone can register with is a store anyone can fill. `max_unfinished` bounds each community's elections not yet tallied or cancelled; a registration past it is answered `unavailable`, and the VTC delivers it again until one finishes. |
+| `[communities]` | Whose elections it registers: the community DIDs in `allowed`, or any with `allow_any = true`. **Without it, none**: a box anyone can register with is a store anyone can fill. `max_unfinished` bounds each community's elections not yet tallied or cancelled, and `max_awaiting_count`, apart from it, those that have closed and wait for the community to state how many tickets it issued, for which there is no deadline. A registration past either is answered `unavailable`, and the VTC delivers it again until an election finishes or a count arrives. Nothing is deleted to make room. |
 
 Every key is checked: an unknown one is a load error, never a silently ignored setting.
 
@@ -261,7 +262,7 @@ And when it reads a cast: an encrypted form whose ciphertexts are already on the
 another tag (a copied ballot).
 
 **Limits.** A registration from a community not in `[communities]` is `permissionDenied`, and
-one past `max_unfinished` is `unavailable`. A cast's costly checks — the attestation's pairing
+one past `max_unfinished` or `max_awaiting_count` is `unavailable`. A cast's costly checks — the attestation's pairing
 and a tallied ballot's proofs — run on blocking threads, at most one per core, without the lock
 over the boxes, so a flood of casts never holds up another community's registration, read or
 trustee step. A `voting/board/read` page carries at most 256 KiB of entries (always at least
@@ -303,6 +304,8 @@ it:
 arrived from. It never sees a member DID: casts are signed by one-time keys, and their tags
 link nothing across elections.
 
+<a id="what-it-keeps"></a>
+
 **What it keeps:** the registration, the board and the receipt tokens, durably, and for an
 election published in hourly batches (VTI-VOT-054) the last batch, so that a restart shows
 neither more of its board nor less. A crash part way
@@ -311,6 +314,24 @@ a decryption whose result it had not yet written. A community or
 an auditor holding a signed head holds the service to the board it showed them
 (`voting/board/consistency`). The community checkpoints heads while voting is open, and
 certification proves the final board extends every one.
+
+**What it keeps secret, and deletes:** in an open election registered under
+`voting/election/register/0.5` the board shows only a commitment to each cast until close
+(VTI-VOT-061). The cast and the random value that opens the commitment are kept in the election's
+`secrets.log`, which only the service's own user can read, and are never logged. They are written
+before the board entry. If one is lost or damaged the election can never be counted, so it is not
+served, and the service's log names the entry at fault.
+
+They stay until the community states how many tickets it issued, however long that takes. Once the
+outcome is on the board they are deleted: at once when the election is cancelled, when the count
+is below the crowd floor, or when there are too few ballots to release text; and after a full
+reveal, when they are public. A crash before the deletion is made good at the next start.
+
+**What deletion does not reach:** backups and snapshots taken while the file existed, and the old
+blocks of an SSD or a copy-on-write file system. Whoever holds one of those can read how each
+pseudonymous tag voted. Encrypt the volume and its backups, and keep the backups no longer than
+you need. A backup restored without `secrets.log` leaves every election that still needs it
+unserved.
 
 ## Code
 
