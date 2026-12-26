@@ -2047,3 +2047,7 @@ mod import_wrapping_key_tests {
 #[cfg(test)]
 #[path = "sign_document_tests.rs"]
 mod sign_document_tests;
+
+#[cfg(test)]
+#[path = "sign_document_classification_tests.rs"]
+mod sign_document_classification_tests;

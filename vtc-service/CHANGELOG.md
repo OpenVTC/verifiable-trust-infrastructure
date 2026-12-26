@@ -2,6 +2,152 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.58.0...vtc-service-v0.59.0) — 2026-12-26
+
+
+### Added
+
+- **vtc**: Carry out writer departure for entries, appointments and group bindings (VTI-VTC-055, VTI-ACL-074 – 079) ([#3522](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3522))
+
+* feat(vtc-audit): record a departed writer's dependant transferred, suspended, re-established or withdrawn
+
+- **vtc**: Serve auth/step-up/requests/show 0.2 (VTI-LNK-129) ([#3501](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3501))
+
+* fix(vtc): answer a step-up hand-off only to its subject, without spending it on anyone else (VTI-LNK-126, VTI-LNK-129)
+
+  `auth/step-up/requests/show/0.1` answered a handle to whoever signed the
+  reading first, typically a fresh `did:key`, and spent it doing so: anyone who
+  saw the `step-up` link could read the operation and deny the person their
+  read.
+
+  A handle is now answered only to a reading issued and signed by the step-up's
+  subject, with a proof made for `authentication`, and never by a key this
+  community records as acting for someone (`acts_for_approver`, VTI-KEY-235).
+  Every other reading gets the same `notFound` as an unknown handle and leaves
+  the handle live: `take_handoff` looks the row up, compares its subject with
+  the verified signer, and only then takes it, so the take stays the one atomic
+  spend the subject's own reads race for. A reading refused before the lookup
+  is logged as a security event, without the handle.
+
+  Nothing here depends on a new task version: the wire is 0.1's, and a wallet
+  that reads as the subject (VTI-LNK-129) is answered as before.
+
+- **acl**: Replace the withdrawn hand-off with claimBy bootstrap entries (VTI-ACL-004/053/059, CLT-014/029) ([#3503](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3503))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+- An optional OIDC provider for wallet sign-in (vti-oidc-provider) ([#3449](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3449))
+
+* docs(oidc): propose an optional OIDC provider for wallet sign-in
+
+  A design note and build plan for an optional sidecar that is an auth/oob relying party on one side and an ordinary OpenID Connect provider on the other, so an existing web app can offer wallet sign-in by configuration alone. Admission is an allow list of DIDs, closed by default; apps receive a pairwise subject and never a verified email.
+
+  The plan breaks the work into steps, each its own commit in this branch: shared-crate prerequisites (inbound cookies, the Ed25519 JWS algorithm name), the provider crate, safe identity linking, conformance, operations, back-channel logout and admission from VTC membership.
+
+- **vti-oob-server**: Serve auth/oob/redeem 0.7 ([#3482](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3482))
+
+The VTC serves `auth/oob/redeem` 0.7 beside 0.2, and the member portal and
+  admin console starter speaks 0.7.
+
+  Under 0.7 a request not yet decided is a 202 next step (`resubmit`, naming
+  `redeem/0.7`, with a `PendingHint`); a declined or cancelled request is the
+  `{state}` response; `reason` is sent only beside `declined`, only as the one
+  value 0.7 declares (`notAdministrator`), and only for a decline decided after
+  the approver approved. A failed membership re-check at redeem is `declined`
+  with no reason; an expired, consumed or lapsed request is `requestExpired`.
+  A long poll whose hold ends re-dispatches on what the request became, so a
+  deadline passing or an approval landing during the hold is answered by its
+  state, never as an internal error.
+
+  0.2's wire is unchanged. `vtc-client` (and so `vtc-mcp` sign-in) still sends
+  0.2 for communities that serve only 0.2; moving it needs a version fallback.
+  The F.2 register row for redeem stays open until 0.2 is retired.
+
+
+
+### Fixed
+
+- **vtc-service**: Keep the administrators' notes card hidden until the notes are read ([#3520](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3520))
+- **vtc-service**: An unanswered early close keeps ticket issuing stopped until the ballot box says, and tickets are counted once each (VTI-VOT-024, VTI-VOT-072) ([#3513](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3513))
+
+An early close cleared its in-flight mark on any failure. When the ballot
+  box had closed and only its answer was lost, the community went on issuing
+  tickets nobody could use until votingClosesAt, and a repeated close was
+  refused notOpen without the close being recorded.
+
+  The mark now stays until the ballot box's state is known, read with
+  voting/election/show. The elections sweeper does this by itself, after a
+  restart too: a close that took effect is recorded with the final head, and
+  issuing resumes only once voting is open and the unanswered close is too old
+  for the ballot box to accept (about 12 minutes). A repeated close after a
+  lost answer now succeeds. A close also stops issuing inside the critical
+  section tickets are issued in, so none is recorded while it is sent; the
+  section is not held while the ballot box is asked.
+
+  The count of tickets issued was written separately after each ticket, so a
+  failure between the two left it short for good and could refuse an honest
+  certification. It is now counted from the ticket records, one per distinct
+  request, so a record a DID rotation copied counts once. Existing elections
+  need no migration.
+
+  ElectionRecord gains close_sent_at.
+
+- **vtc**: Community privacy and booking conformance (VTI-EVT-250/262/296/005, BDG-033, RES-014/020, BKG-051) ([#3497](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3497))
+
+* fix(vtc-events): refuse a listed roll on an event whose roster is not visible
+
+  A board whose audience is an event enfranchises an accepted idea by roll
+  rule `listed`, and a meeting motion does the same with those present. A
+  listed roll is shown to every party it lists (VTI-VOT-015), so on a
+  `hidden` roster it exposed the registrants, and an `anonymous` registrant
+  has no identifier to list at all. Accepting an idea on such a board and
+  opening a motion at such a meeting are now refused (VTI-EVT-250,
+  VTI-BRD-030, VTI-EVT-262): the idea stays proposed with the refusal
+  recorded, the motion is not recorded. Neither task version declares a code
+  for it, so both answer `electionRefused` with the local code
+  `rosterNotListable` in `details`.
+
+  The roll of an event board's election now names the event's hosts as well
+  as its registrants going, as VTI-EVT-250 states (`attachments::host_dids`).
+
+- **vtc**: Answer a step-up hand-off only to its subject, without spending it on anyone else (VTI-LNK-126, VTI-LNK-129) ([#3500](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3500))
+
+`auth/step-up/requests/show/0.1` answered a handle to whoever signed the
+  reading first, typically a fresh `did:key`, and spent it doing so: anyone who
+  saw the `step-up` link could read the operation and deny the person their
+  read.
+
+  A handle is now answered only to a reading issued and signed by the step-up's
+  subject, with a proof made for `authentication`, and never by a key this
+  community records as acting for someone (`acts_for_approver`, VTI-KEY-235).
+  Every other reading gets the same `notFound` as an unknown handle and leaves
+  the handle live: `take_handoff` looks the row up, compares its subject with
+  the verified signer, and only then takes it, so the take stays the one atomic
+  spend the subject's own reads race for. A reading refused before the lookup
+  is logged as a security event, without the handle.
+
+  Nothing here depends on a new task version: the wire is 0.1's, and a wallet
+  that reads as the subject (VTI-LNK-129) is answered as before.
+
+
+
 ## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.57.0...vtc-service-v0.58.0) — 2026-12-23
 
 

@@ -298,6 +298,7 @@ fn admitted_entry(
         resource_grants: prior_grants,
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     }
 }
@@ -778,14 +779,21 @@ async fn depart(
     if current.is_some() {
         let mut retry = crate::acl::AclWriteRetry::privilege_reducing();
         while let Some(read) = current.as_ref() {
+            // A departure (VTI-ACL-074): what the entry wrote — entries,
+            // appointments, group bindings — is suspended in the batch that
+            // removes it; a member's removal states no adopter (VTI-ACL-075).
             if let Some(bytes) = crate::acl::bytes_if_still(&state.acl_ks, read).await?
-                && crate::acl::delete_acl_entry_if_unchanged(
-                    &state.acl_ks,
-                    subject_did,
-                    &bytes,
-                    None,
+                && crate::acl::departure::depart(
+                    state,
+                    crate::acl::departure::Departure::new(
+                        subject_did,
+                        bytes,
+                        crate::acl::departure::DepartureKind::Removal,
+                        actor_did,
+                    ),
                 )
                 .await?
+                .is_some()
             {
                 break;
             }

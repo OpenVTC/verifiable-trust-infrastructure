@@ -310,7 +310,7 @@ The `keys import` command accepts `--private-key <multibase>` or `--private-key-
 | ------------------------------------------------------------------- | --------------------------------------- |
 | `contexts list`                                                     | List application contexts               |
 | `contexts get <id>`                                                 | Get a context by ID                     |
-| `contexts create --id ID --name NAME [--description DESC]`          | Create a context                        |
+| `contexts create --id ID --name NAME [--description DESC] [--admin-did DID [--admin-expires DUR] [--admin-claim-by DUR]]` | Create a context (and, optionally, its first admin) |
 | `contexts update <id> [--name ...] [--did ...] [--description ...]` | Update a context                        |
 | `contexts delete <id>`                                              | Delete a context                        |
 | `contexts bootstrap --id ID --name NAME [--admin-label LABEL]`      | Create context + first admin credential |
@@ -321,12 +321,20 @@ The `keys import` command accepts `--private-key <multibase>` or `--private-key-
 | ------------------------------------------------------------------------- | ----------------------- |
 | `acl list [--context ID]`                                                 | List ACL entries        |
 | `acl get <did>`                                                           | Get an ACL entry by DID |
-| `acl create --did DID --role ROLE [--label LABEL] [--contexts ctx1,ctx2] [--expires N[s\|m\|h\|d\|w]]` | Create an ACL entry     |
+| `acl create --did DID --role ROLE [--label LABEL] [--contexts ctx1,ctx2] [--expires N[s\|m\|h\|d\|w]] [--claim-by N[s\|m\|h\|d\|w]]` | Create an ACL entry     |
 | `acl update <did> [--role ROLE] [--label LABEL] [--contexts ctx1,ctx2]`   | Update an ACL entry     |
 | `acl delete <did>`                                                        | Delete an ACL entry     |
 
 Roles: `admin`, `initiator`, `application`. An admin with no contexts listed
 has unrestricted access across all contexts.
+
+`--claim-by` (and `contexts create --admin-claim-by`) grants a **bootstrap
+entry** (VTI-CLT-014): until its subject rotates it with `acl/swap-key` onto a
+key its client minted, it may not write entries for anyone else
+(VTI-ACL-053) and it lapses at the deadline. The rotation clears the deadline
+and keeps everything else, expiry included — so for a standing admin set up
+by a short-lived setup key, use `--claim-by 1h` with **no** `--expires`. The
+old `--handoff` / `--admin-handoff` are deprecated aliases for it.
 
 ### Auth Credentials
 

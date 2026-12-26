@@ -1210,9 +1210,13 @@ pub async fn renewable(state: &AppState, claim: &ClaimRecord) -> Result<bool, Ap
     }
     let now_unix = u64::try_from(crate::clock::now_secs()).unwrap_or_default();
     Ok(
-        vti_common::acl::get_acl_entry(&state.acl_ks, &claim.claimant)
-            .await?
-            .is_some_and(|e| !e.is_expired(now_unix) && e.can_act_in(&claim.context_id)),
+        match vti_common::acl::get_acl_entry(&state.acl_ks, &claim.claimant).await? {
+            Some(e) => {
+                e.can_act_in(&claim.context_id)
+                    && vti_common::acl::entry_stands(&state.acl_ks, &e, now_unix).await
+            }
+            None => false,
+        },
     )
 }
 

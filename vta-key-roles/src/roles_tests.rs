@@ -71,6 +71,9 @@ fn single(doc: Value, next: Option<Vec<&str>>, witness: WitnessFact) -> History 
             next_key_hashes: next.map(|v| v.into_iter().map(String::from).collect()),
             witness,
             authorizing_commitments: vec![],
+            witness_set: None,
+            witness_approvals: None,
+            quorum_evidence: false,
         }],
         threshold_stands_in_for_witness: false,
     }

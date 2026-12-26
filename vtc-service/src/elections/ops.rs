@@ -17,7 +17,7 @@ use vti_voting::{
     steps::ProvenRequests,
 };
 
-use super::link::{BoxAnswer, LinkError};
+use super::link::{BallotBoxChannel, BoxAnswer, LinkError};
 use super::presentation::{Check, Outcome};
 use super::roll;
 use super::store::{
@@ -359,6 +359,7 @@ pub async fn create(
         action_id,
         issuance_stopped: false,
         close_in_flight: false,
+        close_sent_at: None,
         issuance_closed_by_restore: None,
         tickets_issued: 0,
         delivery: Some(Delivery {
@@ -418,6 +419,39 @@ fn delivery_backoff(attempts: u32) -> Duration {
     )
 }
 
+/// Send `task`, whose request or answer carries `rec`'s manifest (`voting/election/register`,
+/// `voting/election/show`), at the newest version the ballot box serves: 0.4 first. A ballot box
+/// from before it refuses it by version; 0.3 carries the same manifest wherever the roll is not a
+/// credential roll (voting/_shared/0.4, VTI-VOT-025), and 0.2 wherever the threshold is also 10
+/// or more (VTI-VOT-065). A manifest neither can carry keeps the refusal. Each is a different
+/// request on a definite refusal, not a retry: the sweeper stays the one retry owner.
+async fn exchange_with_manifest(
+    link: &dyn BallotBoxChannel,
+    rec: &ElectionRecord,
+    task: &str,
+    payload: &Value,
+) -> Result<BoxAnswer, LinkError> {
+    let mut answer = link
+        .exchange(&rec.ballot_box, &format!("{SPEC}{task}/0.4"), payload)
+        .await;
+    for (version, fits) in [
+        ("0.3", fits_register_0_3(&rec.manifest)),
+        ("0.2", fits_register_0_2(&rec.manifest)),
+    ] {
+        let refused_by_version = matches!(
+            &answer,
+            Ok(BoxAnswer::Refused { code, .. }) if code == "unsupportedVersion"
+        );
+        if !(refused_by_version && fits) {
+            break;
+        }
+        answer = link
+            .exchange(&rec.ballot_box, &format!("{SPEC}{task}/{version}"), payload)
+            .await;
+    }
+    answer
+}
+
 /// Send `voting/election/register` for `rec`, signed as the community, and record what came of
 /// it. Registration is idempotent at the ballot box for the same manifest (CONVENTIONS §8.2), so
 /// a repeat delivery is safe.
@@ -437,39 +471,7 @@ pub async fn deliver_registration(
     });
     let answer = match state.elections.link() {
         Some(link) => {
-            // voting/election/register/0.4 first. A ballot box from before it refuses it by
-            // version; 0.3 carries the same manifest wherever the roll is not a credential roll
-            // (voting/_shared/0.4, VTI-VOT-025), and 0.2 wherever the threshold is also 10 or
-            // more (VTI-VOT-065). A manifest neither can carry keeps the refusal. Each is a
-            // different request on a definite refusal, not a retry: the sweeper stays the one
-            // owner of redelivery.
-            let mut answer = link
-                .exchange(
-                    &rec.ballot_box,
-                    &format!("{SPEC}voting/election/register/0.4"),
-                    &payload,
-                )
-                .await;
-            for (version, fits) in [
-                ("0.3", fits_register_0_3(&rec.manifest)),
-                ("0.2", fits_register_0_2(&rec.manifest)),
-            ] {
-                let refused_by_version = matches!(
-                    &answer,
-                    Ok(BoxAnswer::Refused { code, .. }) if code == "unsupportedVersion"
-                );
-                if !(refused_by_version && fits) {
-                    break;
-                }
-                answer = link
-                    .exchange(
-                        &rec.ballot_box,
-                        &format!("{SPEC}voting/election/register/{version}"),
-                        &payload,
-                    )
-                    .await;
-            }
-            answer
+            exchange_with_manifest(link.as_ref(), &rec, "voting/election/register", &payload).await
         }
         None => Err(LinkError::Unavailable(
             "this VTC has no messaging link to ballot boxes yet".into(),
@@ -689,7 +691,7 @@ pub async fn issue_ticket(
     // Item 3: unknown and unseen are the same answer (VTI-VOT-015, VTI-VOT-017). A member-party
     // election is seen by anyone else only on this request's own presentation, decided before
     // its state or manifest is compared.
-    let Some(mut rec) = store::get(ks, ask.election_id).await? else {
+    let Some(rec) = store::get(ks, ask.election_id).await? else {
         return Err(IssueError::ElectionUnknown);
     };
     let seen = may_see(state, &rec, ask.signer, ask.manager).await?
@@ -784,11 +786,15 @@ pub async fn issue_ticket(
     }
     // An automatic badge may count the elections a member took a ticket in (VTI-BDG-015).
     crate::groups::dynamic::kick();
-    rec.tickets_issued = rec.tickets_issued.saturating_add(1);
-    store::update(ks, &rec.election_id, |cur| {
+    // The ticket is issued once its record is written: a running count that then cannot be is not
+    // the party's failure, and `store::tickets_issued` counts the ticket without it.
+    if let Err(e) = store::update(ks, &rec.election_id, |cur| {
         cur.tickets_issued = cur.tickets_issued.saturating_add(1);
     })
-    .await?;
+    .await
+    {
+        tracing::warn!(election = %rec.election_id, error = %e, "could not write the running count of tickets issued; the tickets themselves are counted");
+    }
     Ok(Issued {
         pre_credential: pre,
         resend: false,
@@ -815,7 +821,145 @@ impl From<AppError> for EndError {
     }
 }
 
+/// How long an unanswered close may still take effect: the ballot box accepts a document this
+/// long after it was issued, with each side's clock skew and the time the community had to send
+/// it. Until then "voting is open" does not mean the close failed: it may still be on its way.
+fn close_may_act_for() -> Duration {
+    let w = vti_common::trust_task::acceptance::VTI_ACCEPTANCE_WINDOW;
+    w.max_age + w.clock_skew * 2 + super::link::REPLY_TIMEOUT
+}
+
+/// Longer than [`close`] can take from sending to recording what came of it (one request, and a
+/// read of the state at up to three versions): the sweeper leaves a close that long to it.
+const CLOSE_RUNS_FOR: Duration = clock::minutes(2);
+
+/// What the ballot box says of an election the community asked it to close.
+enum AtBox {
+    /// Voting is over: its state, `closed` or `tallied`.
+    Ended(String),
+    Cancelled,
+    /// Voting is open, or has yet to open by the ballot box's clock.
+    Open,
+    /// It did not say.
+    Unknown,
+}
+
+/// Read `rec`'s state from its ballot box (`voting/election/show`), as the close specification
+/// tells a community that lost the answer to do.
+async fn state_at_box(state: &AppState, rec: &ElectionRecord, now: SystemTime) -> AtBox {
+    let id = rec.election_id.as_str();
+    let payload = json!({ "community": community_did(state).await, "electionId": id });
+    let answer = match box_link(state, &rec.ballot_box).await {
+        Ok(link) => {
+            exchange_with_manifest(link.as_ref(), rec, "voting/election/show", &payload).await
+        }
+        Err(e) => Err(e),
+    };
+    heard_from_box(state, id, &answer, now).await;
+    let Ok(BoxAnswer::Success { payload, .. }) = answer else {
+        return AtBox::Unknown;
+    };
+    let e = &payload["election"];
+    if e["electionId"] != id || e["manifestDigest"] != rec.manifest_digest.as_str() {
+        tracing::warn!(election = id, ballot_box = %rec.ballot_box, "the ballot box answered with the state of another election");
+        return AtBox::Unknown;
+    }
+    match e["state"].as_str().unwrap_or_default() {
+        s @ ("closed" | "tallied") => AtBox::Ended(s.to_string()),
+        "cancelled" => AtBox::Cancelled,
+        "registered" | "registration" | "voting" => AtBox::Open,
+        _ => AtBox::Unknown,
+    }
+}
+
+/// Record that `election_id` ended as the community asked, unless it already has. Returns
+/// whether this call did.
+async fn record_ended(
+    state: &AppState,
+    election_id: &str,
+    standing: Standing,
+) -> Result<bool, AppError> {
+    let ended = store::update(state.elections.ks(), election_id, |cur| {
+        cur.close_in_flight = false;
+        cur.close_sent_at = None;
+        let first = cur.standing == Standing::Registered;
+        if first {
+            cur.standing = standing;
+        }
+        first
+    })
+    .await?;
+    Ok(ended.unwrap_or(false))
+}
+
+/// Issue tickets again: the close sent at `sent` came to nothing. Not when another was sent
+/// since, which may yet close the election.
+async fn resume_issuing(
+    state: &AppState,
+    election_id: &str,
+    sent: Option<SystemTime>,
+) -> Result<(), AppError> {
+    store::update(state.elections.ks(), election_id, |cur| {
+        if cur.close_sent_at == sent {
+            cur.close_in_flight = false;
+            cur.close_sent_at = None;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+/// Find out what came of a close the ballot box never answered, or refused without the community
+/// learning whether voting is open: record the close if it took effect, and issue tickets again
+/// only once voting is open and no close sent can still end it. Until the ballot box says, nothing
+/// changes. The elections sweeper calls it on every pass; it sends no close. Returns the change
+/// recorded, for the audit.
+///
+/// # Errors
+/// A store failure.
+pub async fn resolve_close(
+    state: &AppState,
+    election_id: &str,
+    now: SystemTime,
+) -> Result<Option<&'static str>, AppError> {
+    let Some(rec) = store::get(state.elections.ks(), election_id).await? else {
+        return Ok(None);
+    };
+    // Once voting is over by the clock nothing is issued, whatever came of the close.
+    if rec.standing != Standing::Registered || !rec.close_in_flight || now >= rec.voting_closes {
+        return Ok(None);
+    }
+    let sent_for = rec.close_sent_at.map(|at| clock::since(now, at));
+    if sent_for.is_some_and(|d| d < CLOSE_RUNS_FOR) {
+        return Ok(None);
+    }
+    match state_at_box(state, &rec, now).await {
+        AtBox::Ended(_) => {
+            let first = record_ended(state, election_id, Standing::Closed).await?;
+            checkpoint(state, election_id, true).await;
+            Ok(first.then_some("closedEarly"))
+        }
+        // Only the community cancels, and it stops issuing before it asks.
+        AtBox::Cancelled if rec.issuance_stopped => {
+            let first = record_ended(state, election_id, Standing::Cancelled).await?;
+            Ok(first.then_some("cancelled"))
+        }
+        AtBox::Open if sent_for.is_none_or(|d| d >= close_may_act_for()) => {
+            resume_issuing(state, election_id, rec.close_sent_at).await?;
+            tracing::info!(
+                election = election_id,
+                "an early close did not take effect; tickets are issued again"
+            );
+            Ok(None)
+        }
+        AtBox::Open | AtBox::Cancelled | AtBox::Unknown => Ok(None),
+    }
+}
+
 /// Close `election_id` early (close items 2 – 5). Returns the ballot box's state.
+///
+/// No ticket is issued from before the close is sent until the community knows what came of it.
+/// Where this call cannot tell, [`resolve_close`] does later.
 ///
 /// # Errors
 /// As the close specification lists.
@@ -835,23 +979,43 @@ pub async fn close(
     if !rec.manifest["allowEarlyClose"].as_bool().unwrap_or(false) {
         return Err(EndError::EarlyCloseNotAllowed);
     }
-    // Item 4: no ticket while the close is in flight.
-    store::update(ks, election_id, |cur| cur.close_in_flight = true).await?;
+    // A close that cannot be sent stops nothing.
+    if let Err(e) = box_link(state, &rec.ballot_box).await {
+        return Err(EndError::BallotBoxUnavailable(e.to_string()));
+    }
+    // Item 4: no ticket while the close is in flight. Stopped inside the critical section a
+    // ticket is issued in, so one being issued is recorded before the close is sent; the section
+    // is left before anything is sent (R1.3).
+    let (sent, stopped) = {
+        let _issuing = state.elections.issue_lock.lock().await;
+        // The wait above may have been long, and the close is not sent before now.
+        let sent = now.max(SystemTime::now());
+        let stopped = store::update(ks, election_id, |cur| {
+            if cur.state(now) != "voting" {
+                return None;
+            }
+            // Whether this close is the only one that can still take effect.
+            let only = !cur.close_in_flight
+                || cur
+                    .close_sent_at
+                    .is_none_or(|at| clock::since(now, at) >= close_may_act_for());
+            cur.close_in_flight = true;
+            cur.close_sent_at = Some(sent);
+            Some(only)
+        })
+        .await?;
+        (sent, stopped)
+    };
+    let Some(only_close) = stopped.ok_or(EndError::ElectionUnknown)? else {
+        return Err(EndError::NotOpen);
+    };
     let mut payload = json!({ "community": community_did(state).await, "electionId": election_id });
     if let Some(r) = reason {
         payload["reason"] = json!(r);
     }
-    let answer = exchange(state, &rec.ballot_box, "voting/election/close", &payload).await;
-    let closed = matches!(answer, Ok(BoxAnswer::Success { .. }));
-    store::update(ks, election_id, |cur| {
-        cur.close_in_flight = false;
-        if closed {
-            cur.standing = Standing::Closed;
-        }
-    })
-    .await?;
-    match answer {
+    match exchange(state, &rec.ballot_box, "voting/election/close", &payload).await {
         Ok(BoxAnswer::Success { payload, .. }) => {
+            record_ended(state, election_id, Standing::Closed).await?;
             // Item 5: keep the final head.
             checkpoint(state, election_id, true).await;
             Ok(payload["election"]["state"]
@@ -859,10 +1023,29 @@ pub async fn close(
                 .unwrap_or("closed")
                 .to_string())
         }
+        // A refusal alone does not say voting is open: `notOpen` is also the answer to a repeat
+        // of a close that took effect, which the box tells its community to read from `show`.
         Ok(BoxAnswer::Refused { code, message }) => {
+            match state_at_box(state, &rec, now).await {
+                AtBox::Ended(at_box) => {
+                    record_ended(state, election_id, Standing::Closed).await?;
+                    checkpoint(state, election_id, true).await;
+                    return Ok(at_box);
+                }
+                AtBox::Open if only_close => {
+                    resume_issuing(state, election_id, Some(sent)).await?;
+                }
+                AtBox::Open | AtBox::Cancelled | AtBox::Unknown => {}
+            }
             Err(EndError::BallotBoxRefused { code, message })
         }
-        Err(e) => Err(EndError::BallotBoxUnavailable(e.to_string())),
+        Err(e) => {
+            // With no transport in common nothing was sent.
+            if only_close && matches!(e, LinkError::NoMatchingProtocol(_)) {
+                resume_issuing(state, election_id, Some(sent)).await?;
+            }
+            Err(EndError::BallotBoxUnavailable(e.to_string()))
+        }
     }
 }
 
@@ -1361,7 +1544,7 @@ pub async fn verify(
         head: final_head,
         checkpoints: &checkpoints,
         result: &result,
-        tickets_issued: rec.tickets_issued,
+        tickets_issued: store::tickets_issued(state.elections.ks(), rec).await?,
         proven: &proven,
     })
     .map_err(|f| match f {
@@ -1834,12 +2017,11 @@ pub async fn ask_box_again(
     }
 }
 
-async fn exchange(
-    state: &AppState,
+/// The link to `ballot_box`, where a request can be sent to it at all.
+async fn box_link<'a>(
+    state: &'a AppState,
     ballot_box: &str,
-    task: &str,
-    payload: &Value,
-) -> Result<BoxAnswer, LinkError> {
+) -> Result<&'a Arc<dyn BallotBoxChannel>, LinkError> {
     // Every request to a ballot box goes to one this community still trusts (VTI-VOT-082): a box
     // dropped from the list after an election was created is sent nothing more.
     if state
@@ -1854,19 +2036,25 @@ async fn exchange(
             "{ballot_box} is no longer a ballot box this community trusts"
         )));
     }
-    match state.elections.link() {
-        Some(link) => {
-            link.exchange(
-                ballot_box,
-                &format!("{SPEC}{task}/{}", box_version(task)),
-                payload,
-            )
-            .await
-        }
-        None => Err(LinkError::Unavailable(
-            "this VTC has no messaging link to ballot boxes".into(),
-        )),
-    }
+    state.elections.link().ok_or_else(|| {
+        LinkError::Unavailable("this VTC has no messaging link to ballot boxes".into())
+    })
+}
+
+async fn exchange(
+    state: &AppState,
+    ballot_box: &str,
+    task: &str,
+    payload: &Value,
+) -> Result<BoxAnswer, LinkError> {
+    box_link(state, ballot_box)
+        .await?
+        .exchange(
+            ballot_box,
+            &format!("{SPEC}{task}/{}", box_version(task)),
+            payload,
+        )
+        .await
 }
 
 /// Whether `manifest` can be registered under `voting/election/register/0.3`, whose manifest
@@ -1886,8 +2074,8 @@ fn fits_register_0_2(manifest: &Value) -> bool {
 
 /// The version of a ballot-box task the community sends: `voting/board/read` at 0.2, whose
 /// lifecycle entries name their instant `occurredAt` (voting/_shared/0.2), every other task this
-/// path sends at 0.1, its current version. `voting/election/register` is sent at 0.4 directly
-/// ([`deliver_registration`]).
+/// path sends at 0.1, its current version. `voting/election/register` and
+/// `voting/election/show` carry the manifest and go through [`exchange_with_manifest`].
 fn box_version(task: &str) -> &'static str {
     match task {
         "voting/board/read" => "0.2",

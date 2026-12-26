@@ -461,6 +461,7 @@ async fn a_tsp_service_gets_the_mlkem768x25519_key_and_its_secret_is_provisioned
         imported_ks: &h.state.imported_ks,
         audit: &h.state.audit_sink,
         acl_ks: &h.state.acl_ks,
+        plans_ks: &h.state.dids_plans_ks,
         #[cfg(feature = "webvh")]
         webvh_ks: &h.state.webvh_ks,
         webs_ks: &h.state.webs_ks,
@@ -577,6 +578,7 @@ async fn a_peer_seals_hybrid_tsp_to_a_raised_identity_and_its_holder_opens_it() 
         imported_ks: &h.state.imported_ks,
         audit: &h.state.audit_sink,
         acl_ks: &h.state.acl_ks,
+        plans_ks: &h.state.dids_plans_ks,
         #[cfg(feature = "webvh")]
         webvh_ks: &h.state.webvh_ks,
         webs_ks: &h.state.webs_ks,
@@ -1277,3 +1279,8 @@ async fn the_vtas_own_identity_stays_classical_while_its_config_withholds_the_pr
         "the refusal names the setting: {b}"
     );
 }
+
+// ── `vta/contexts/secrets/1.0` under `context-secrets-release` (VTI-CTX-030 – 036) ──
+
+#[path = "context_secrets_release_tests.rs"]
+mod context_secrets_release;

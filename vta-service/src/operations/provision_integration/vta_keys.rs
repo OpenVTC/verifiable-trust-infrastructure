@@ -111,8 +111,8 @@ async fn attest_deps<'a>(
 /// `vta_sdk::provision_client::grant::SUPER_ADMIN_GRANT_RISK`, which this
 /// crate's library cannot name (the SDK's `provision-client` feature is a
 /// dev-dependency here); the test below holds the two equal.
-const SUPER_ADMIN_GRANT_RISK: &str = "Until it hands off or expires, this setup key is a \
-    super-admin of the whole VTA: run the setup promptly, on a trusted host.";
+const SUPER_ADMIN_GRANT_RISK: &str = "Until it is claimed or its claim deadline passes, \
+    this setup key is a super-admin of the whole VTA: run the setup promptly, on a trusted host.";
 
 /// The operator's way past a level-2 provisioning refusal: provisioning
 /// signs the authorization credential as this VTA's own identity, which needs
@@ -133,7 +133,7 @@ fn provisioning_refusal(
                  not. Run the provisioning from a super-admin's session; for a setup DID \
                  scoped to one context, replace its grant with the super-admin form (no \
                  --contexts): `pnm acl delete {did}` then `pnm acl create --did {did} --role \
-                 admin --expires 1h --handoff`; or have a super-admin restore the capability \
+                 admin --claim-by 1h`; or have a super-admin restore the capability \
                  to an entry it narrowed: `pnm acl update {did} --capabilities-all`. \
                  {SUPER_ADMIN_GRANT_RISK}",
                 auth.did,
@@ -1343,13 +1343,13 @@ mod tests {
         }
     }
 
-    /// VTI-ACL-112, VTI-ACL-054 – 056: a grant follows its writer through a
-    /// hand-off rollover to the successor, and lapses when the successor does
-    /// not hold `sign-attestation` for the identity.
+    /// VTI-ACL-112, VTI-CLT-029: a grant follows its writer through a claim
+    /// rotation to the successor (the same entry, `entryId` kept), and lapses
+    /// when the successor does not hold `sign-attestation` for the identity.
     #[tokio::test]
-    async fn vti_acl_112_a_grant_follows_its_writer_through_a_handoff_rollover() {
-        use crate::acl::{AclEntry, AttestationGrant, HandOff, HandOffBound, Role};
-        use crate::operations::acl::{HandOffSuccessor, exercise_handoff};
+    async fn vti_acl_112_a_grant_follows_its_writer_through_a_claim_rotation() {
+        use crate::acl::{AclEntry, AttestationGrant, Role};
+        use crate::operations::acl::{ClaimSuccessor, rotate_claim_onto};
         use crate::operations::did_attest::{AttestRefusal, HeldBy};
         let (ts, deps, did, _) = own_key_role_webs_vta().await;
         let door = attest_deps(&deps, &did).await;
@@ -1359,18 +1359,7 @@ mod tests {
             let marked_did = format!("did:key:z6MkMarked{n}");
             let marked = AclEntry::new(&marked_did, Role::Admin, "did:key:zRoot")
                 .with_expires_at(Some(far))
-                .with_handoff(Some(HandOff {
-                    granted_by: "did:key:zRoot".into(),
-                    granted_at: 0,
-                    bound: HandOffBound {
-                        role: Role::Admin,
-                        allowed_contexts: vec![],
-                        capabilities: vec![],
-                        approve_scope: Default::default(),
-                        allowed_keys: None,
-                        expires_at: Some(far),
-                    },
-                }));
+                .with_claim_by(Some(far - 60));
             crate::acl::store_acl_entry(&deps.acl_ks, &marked)
                 .await
                 .unwrap();
@@ -1398,13 +1387,13 @@ mod tests {
                 role: Role::Admin,
                 ..Default::default()
             };
-            let written = exercise_handoff(
+            let written = rotate_claim_onto(
                 &deps.acl_ks,
                 &deps.audit,
                 &deps.keys_ks,
                 &deps.contexts_ks,
                 &marked_auth,
-                HandOffSuccessor {
+                ClaimSuccessor {
                     did: successor_did.clone(),
                     role: Role::Admin,
                     label: None,
@@ -1421,7 +1410,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(successor.entry_id, marked.entry_id);
-            assert_eq!(successor.handoff_bounds.len(), 1);
+            assert_eq!(successor.claim_by, None);
 
             let held = attest_as(&door, &ts, &auth, &did).await;
             if successor_caps.is_empty() {

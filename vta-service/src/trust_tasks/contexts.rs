@@ -218,6 +218,23 @@ pub(super) async fn handle_get(
     }
 }
 
+/// What `vta/contexts/secrets` reads, every version: the key, context, ACL
+/// and DID-log keyspaces, the audit sink and the key engine.
+pub(super) fn export_deps(state: &AppState) -> operations::export::ExportDeps<'_> {
+    operations::export::ExportDeps {
+        keys_ks: &state.keys_ks,
+        contexts_ks: &state.contexts_ks,
+        imported_ks: &state.imported_ks,
+        audit: &state.audit_sink,
+        acl_ks: &state.acl_ks,
+        plans_ks: &state.dids_plans_ks,
+        #[cfg(feature = "webvh")]
+        webvh_ks: &state.webvh_ks,
+        webs_ks: &state.webs_ks,
+        engine: &state.key_engine,
+    }
+}
+
 /// Handler for `spec/vta/contexts/secrets/1.0` — the private keys of a context's own DID.
 ///
 /// **`KeyExport`, and only for a context the caller may act in** (VTI-VTA-003). Releasing a
@@ -240,17 +257,7 @@ pub(super) async fn handle_secrets(
             Ok(r) => r,
             Err(resp) => return resp,
         };
-    let deps = operations::export::ExportDeps {
-        keys_ks: &state.keys_ks,
-        contexts_ks: &state.contexts_ks,
-        imported_ks: &state.imported_ks,
-        audit: &state.audit_sink,
-        acl_ks: &state.acl_ks,
-        #[cfg(feature = "webvh")]
-        webvh_ks: &state.webvh_ks,
-        webs_ks: &state.webs_ks,
-        engine: &state.key_engine,
-    };
+    let deps = export_deps(state);
     let channel = super::keys::export_channel();
     match operations::export::get_context_secrets(&deps, auth, &req.id, channel).await {
         // The spec's response is lowerCamelCase (SPEC §4.10); `DidSecretsBundle` is the

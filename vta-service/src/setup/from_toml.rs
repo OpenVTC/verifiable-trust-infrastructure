@@ -2855,7 +2855,7 @@ pub(crate) const LEVEL_TWO_PEER_WARNING: &str = "  \
     Note: this VTA's credentials and attestations carry an ML-DSA-44 + Ed25519 proof set,\n  \
     which a peer verifies only with vta-sdk 0.112.0 or later (#3328). Its mediator must\n  \
     run such an SDK too. Provisioning an integration from a level-2 VTA needs a\n  \
-    super-admin (pnm acl create --did <did> --role admin --expires 1h --handoff, with\n  \
+    super-admin (pnm acl create --did <did> --role admin --claim-by 1h, with\n  \
     no --contexts), and the VTC does not support a level-2 VTA yet. Leaving\n  \
     key_assurance_level out (in the wizard: Level 1) keeps the single-key layout every\n  \
     peer verifies.";

@@ -517,6 +517,23 @@ pub fn prepare_proof_set(
     members: &[ProofSetMember],
     created: &str,
 ) -> Result<ProofSetSigningInput, FormatRefusal> {
+    prepare_proof_set_for(document, members, PROOF_SET_PURPOSE, created)
+}
+
+/// [`prepare_proof_set`] for proofs made for `proof_purpose` rather than
+/// [`PROOF_SET_PURPOSE`]: every proof of the set for that one purpose, with
+/// the same `created`, under the same rules.
+///
+/// For a document a node signs with each of its keys of another relationship:
+/// a Trust Task reply from a node whose DID lists an ML-DSA `authentication`
+/// key carries an `authentication` proof by its classical operational key and
+/// one by that ML-DSA key (`vta/contexts/secrets/2.0` *Conformance* item 10).
+pub fn prepare_proof_set_for(
+    document: &Value,
+    members: &[ProofSetMember],
+    proof_purpose: &str,
+    created: &str,
+) -> Result<ProofSetSigningInput, FormatRefusal> {
     if document.get("proof").is_some() {
         return Err(FormatRefusal::ProofPresent);
     }
@@ -534,7 +551,7 @@ pub fn prepare_proof_set(
                 m.suite,
                 document,
                 verification_method,
-                PROOF_SET_PURPOSE,
+                proof_purpose,
                 created,
                 None,
                 None,
@@ -1391,6 +1408,39 @@ mod tests {
 
         assert_eq!(in_phases, sign_set(&ed, &ml));
         assert_eq!(sign_set(&ed, &ml), sign_set(&ed, &ml));
+    }
+
+    /// A set made for another purpose (a Trust Task reply's `authentication`
+    /// set) is the same set with that purpose in every proof, each proof still
+    /// the one its key would make alone for it, and verifying.
+    #[test]
+    fn a_proof_set_for_another_purpose_names_it_in_every_proof() {
+        let (ed, ml) = attestation_keys();
+        let members = [
+            ProofSetMember::new(Cryptosuite::EddsaJcs2022, ED_VM),
+            ProofSetMember::new(Cryptosuite::MlDsa44Jcs2024, ML_VM),
+        ];
+        let input =
+            prepare_proof_set_for(&document(), &members, "authentication", CREATED).unwrap();
+        for member in input.members() {
+            assert_eq!(member.config()["proofPurpose"], "authentication");
+        }
+        let signatures: Vec<Vec<u8>> = input
+            .members()
+            .iter()
+            .zip([&ed, &ml])
+            .map(|(member, key)| key.sign_message(member.bytes()))
+            .collect();
+        let set = finish_proof_set(input, &signatures).unwrap();
+        for (proof, key) in set.proofs.iter().zip([&ed, &ml]) {
+            let mut alone = document();
+            alone["proof"] = proof.clone();
+            verify_document(&alone, &key.public_key()).expect("each proof verifies alone");
+        }
+        assert_eq!(
+            prepare_proof_set(&document(), &members, CREATED).unwrap(),
+            prepare_proof_set_for(&document(), &members, PROOF_SET_PURPOSE, CREATED).unwrap(),
+        );
     }
 
     /// VTI-KEY-103: a set is made whole over an unsigned document, never added

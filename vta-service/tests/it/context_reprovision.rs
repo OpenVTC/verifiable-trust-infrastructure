@@ -4,9 +4,9 @@
 //!
 //! VTI-CLT-001 / VTI-CLT-002: a client mints its own key and the private key
 //! never leaves it. By default the recipient's own request key becomes the
-//! admin, provisionally and as a hand-off, and the bundle carries no admin
-//! private key; the recipient rolls the entry over to a long-term key of its
-//! own (VTI-CLT-017). With `--mint-admin-key` the CLI mints the key, so the
+//! admin in a bootstrap entry (`claimBy`), and the bundle carries no admin
+//! private key; the recipient rotates the entry onto a long-term key of its
+//! own with `acl/swap-key` (VTI-CLT-025). With `--mint-admin-key` the CLI mints the key, so the
 //! VTA must end up holding no record of it and must never be asked for its
 //! secret; only the public `did:key` reaches it, as an admin entry acting in
 //! that context.
@@ -244,9 +244,10 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// VTI-CLT-001/002, VTI-CLT-014, VTI-ACL-054: by default the recipient's own
-/// request key is the admin. Its entry acts in this context alone, lapses in
-/// 24 hours and is a hand-off; nothing is minted or exported at the VTA.
+/// VTI-CLT-001/002, VTI-CLT-014: by default the recipient's own request key is
+/// the admin. Its entry acts in this context alone and is a bootstrap entry
+/// whose claim deadline is 24 hours away, with no expiry of its own; nothing
+/// is minted or exported at the VTA.
 #[tokio::test]
 async fn vti_clt_014_default_reprovision_enrols_the_recipient_key_provisionally() {
     let (mock, client) = setup().await;
@@ -264,8 +265,11 @@ async fn vti_clt_014_default_reprovision_enrols_the_recipient_key_provisionally(
     assert_eq!(entry.role, "admin");
     assert_eq!(entry.allowed_contexts, vec![CONTEXT.to_string()]);
     assert_eq!(entry.label.as_deref(), Some(REPROVISION_ADMIN_LABEL));
-    assert!(entry.handoff(), "the provisional entry is a hand-off");
-    let expires = entry.expires_at.expect("the provisional entry expires");
+    assert_eq!(entry.expires_at, None, "no expiry: the rotated key stands");
+    let expires = entry
+        .claim_by()
+        .unwrap()
+        .expect("the bootstrap entry has a claim deadline");
     let day = vta_cli_common::commands::contexts::REPROVISION_PROVISIONAL_SECS;
     assert!(expires > now() + day - 120 && expires <= now() + day + 5);
 
@@ -280,11 +284,12 @@ async fn vti_clt_014_default_reprovision_enrols_the_recipient_key_provisionally(
 }
 
 /// The default bundle carries no admin private key, and the recipient takes
-/// it up with the key it already holds: the provisional entry is rolled over
-/// (VTI-CLT-017, VTI-ACL-056) to a long-term key minted on its side, which
-/// is permanent, keeps the context and the label, and is no hand-off.
+/// it up with the key it already holds: the bootstrap entry is rotated with
+/// `acl/swap-key` (VTI-CLT-025, VTI-CLT-029) onto a long-term key minted on its
+/// side, which is permanent, keeps the context and the label, and carries no
+/// claim deadline.
 #[tokio::test]
-async fn vti_clt_017_the_grant_carries_no_private_key_and_is_taken_up_by_rollover() {
+async fn vti_clt_025_the_grant_carries_no_private_key_and_is_taken_up_by_rotation() {
     let (mock, client) = setup().await;
     let dir = tempfile::tempdir().unwrap();
     let (created, recipient) = request_recipient(dir.path());
@@ -367,7 +372,7 @@ async fn vti_clt_017_the_grant_carries_no_private_key_and_is_taken_up_by_rollove
     assert_eq!(entry.allowed_contexts, vec![CONTEXT.to_string()]);
     assert_eq!(entry.label.as_deref(), Some(REPROVISION_ADMIN_LABEL));
     assert_eq!(entry.expires_at, None, "the successor outlives the grant");
-    assert!(!entry.handoff());
+    assert_eq!(entry.claim_by(), Ok(None), "the rotation clears claimBy");
 
     let written: vta_sdk::credentials::CredentialBundle =
         serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
@@ -535,7 +540,7 @@ async fn an_undeclared_request_gets_a_minted_key_and_grant_refuses_it() {
         added[0].expires_at, None,
         "a minted key's entry is permanent"
     );
-    assert!(!added[0].handoff());
+    assert_eq!(added[0].claim_by(), Ok(None));
     assert_eq!(
         key_records(&mock).await,
         keys_before,
@@ -761,7 +766,7 @@ async fn a_live_admin_credential_at_out_is_refused_and_nothing_is_sent() {
     assert!(
         entry_of(&client, &second.request.client_did)
             .await
-            .is_some_and(|e| e.handoff()),
+            .is_some_and(|e| e.claim_by().is_ok_and(|c| c.is_some())),
         "the provisional entry is untouched"
     );
     assert!(entry_of(&client, &old_admin).await.is_some());

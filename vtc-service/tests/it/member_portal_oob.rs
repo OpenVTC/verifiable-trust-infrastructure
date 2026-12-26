@@ -106,6 +106,7 @@ async fn enrol_as(vtc: &TestVtc, did: &str, label: Option<&str>, role: VtcRole) 
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -1147,6 +1148,7 @@ async fn enrol_admin(vtc: &TestVtc, did: &str, label: Option<&str>) {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )

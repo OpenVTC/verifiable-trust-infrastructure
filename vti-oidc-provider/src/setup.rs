@@ -69,7 +69,7 @@ impl OperatorMessages for ProviderMessages {
     fn pnm_admin_command_hint(&self, context_id: &str, setup_did: &str) -> String {
         format!(
             "pnm contexts create --id {context_id} --name \"OIDC provider\" \\\n  \
-             --admin-did {setup_did} --admin-expires 1h --admin-handoff"
+             --admin-did {setup_did} --admin-expires 1h"
         )
     }
 }

@@ -325,7 +325,7 @@ async fn authorize_step_up_signer(
         // (super-admin covers all). Expired approver entries can't ratify.
         let now = now_epoch();
         let issuer_entry = match get_acl_entry(&state.acl_ks, issuer).await {
-            Ok(Some(e)) if !e.is_expired(now) => e,
+            Ok(Some(e)) if vti_common::acl::entry_stands(&state.acl_ks, &e, now).await => e,
             _ => {
                 return Err(reject_with(
                     doc,
@@ -753,7 +753,7 @@ pub(super) async fn handle_approve_response(
 }
 
 /// Target assurance level and lifetime for a minted step-up challenge.
-pub(super) const STEP_UP_TARGET_ACR: &str = "aal2";
+pub(crate) const STEP_UP_TARGET_ACR: &str = "aal2";
 pub(super) const STEP_UP_TTL_SECS: u64 = 300;
 /// How long a step-up elevation stays in force on the elevated session, after
 /// which the raised `acr` lapses back to `aal1`. Matches the REST access-token
@@ -3260,7 +3260,9 @@ pub(crate) async fn wake_devices_in_context(state: &AppState, context: &str) {
             let Some(device) = entry.device.as_ref() else {
                 continue;
             };
-            if !device.push_capable() || entry.is_expired(now) || !entry.act_scope().covers(context)
+            if !device.push_capable()
+                || !entry.act_scope().covers(context)
+                || !vti_common::acl::entry_stands(&state.acl_ks, &entry, now).await
             {
                 continue;
             }

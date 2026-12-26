@@ -104,7 +104,173 @@ pub async fn derive_record_key(
         Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
         None => None,
     };
-    derive_with_base(keys_ks, engine, audit_sink, actor, record, base, channel).await
+    derive_with_base(
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::Strict,
+    )
+    .await
+}
+
+/// [`derive_record_key`] for the one door that may take a planned rotation's
+/// `staged` successor: delivering it to the identity's holder of record under
+/// `vta/contexts/secrets/2.0` (CONVENTIONS §10.2, §22.3: the holder holds the
+/// successor before the switch, so a holder restarting before it fetches it
+/// again, as `state: staged`). Every other condition of [`derive_record_key`]
+/// holds, and a key in any other scheduled state — `retiring`, `retired` — is
+/// refused as there. Crate-private: reached only through
+/// `keys::release_under_context_secrets_release`, after the release decision
+/// established that the requester is the holder of record.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn derive_staged_record_key_for_holder(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    record: &KeyRecord,
+    channel: &str,
+) -> Result<RecordKey, AppError> {
+    let base = match record.context_id.as_deref() {
+        Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
+        None => None,
+    };
+    derive_with_base(
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::StagedSuccessorToHolder,
+    )
+    .await
+}
+
+/// [`derive_record_key`] for the one door that may take a `messaging` key in
+/// its **decryption hold** (VTI-KEY-236; CONVENTIONS §8): delivering it to a
+/// holder of record of its identity under `vta/contexts/secrets/2.0`, as
+/// `state: retiring`, for decryption only. Admitted is a `messaging` key that
+/// is either a planned rotation's predecessor past its switch whose removal
+/// is not yet published, or a key a published entry removed whose recorded
+/// hold ([`crate::operations::dids::role_keys::DecryptionHold`]) still stands
+/// for the same material. Every other condition of [`derive_record_key`]
+/// holds; a revoked key, a key past its hold, a signing key, and a key a
+/// change being published removes are refused as there. Crate-private:
+/// reached only through `keys::release_under_context_secrets_release`, after
+/// the release decision established that the requester is a holder of record
+/// the hold names.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn derive_held_record_key_for_holder(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    record: &KeyRecord,
+    channel: &str,
+) -> Result<RecordKey, AppError> {
+    let base = match record.context_id.as_deref() {
+        Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
+        None => None,
+    };
+    derive_with_base(
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::DecryptionHoldToHolder,
+    )
+    .await
+}
+
+/// Which keys a derivation takes as in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InForce {
+    /// Every rule of [`require_key_in_force`].
+    Strict,
+    /// As `Strict`, except that a planned rotation's successor before its
+    /// switch (`staged`) is admitted: only for delivery to the identity's
+    /// holder of record (see [`derive_staged_record_key_for_holder`]).
+    StagedSuccessorToHolder,
+    /// As `Strict`, except that a `messaging` key in its decryption hold is
+    /// admitted (see [`in_decryption_hold`]): only for delivery to a holder of
+    /// record the hold names, as `retiring`, for decryption only
+    /// (VTI-KEY-236; see [`derive_held_record_key_for_holder`]). The one
+    /// exception to "a retired or revoked key is refused for every use".
+    DecryptionHoldToHolder,
+}
+
+/// Whether `record` is a `messaging` key standing in its **decryption hold**
+/// at `now` (VTI-KEY-236; CONVENTIONS §8 "The hold"):
+///
+/// - its record is out of force (a published entry removed it) and its
+///   recorded hold ([`crate::operations::dids::role_keys::DecryptionHold`])
+///   is for this identity and this material and has not reached `holdUntil`;
+///   or
+/// - its record is active and it is a planned rotation's predecessor past its
+///   switch (`retiring`, or past its planned hold while its removal is not
+///   published, which §8 "`holdUntil`" item 3 says is still in its hold),
+///   with no change removing it being published.
+///
+/// Never a key with no `messaging` custodian record (a signing key has nothing
+/// to decrypt), never one a revocation for compromise took out (no hold row is
+/// recorded for it), never one of a retiring room, and never one whose rows
+/// cannot be read. Read by [`key_out_of_force_as`] under
+/// [`InForce::DecryptionHoldToHolder`] alone.
+pub(crate) async fn in_decryption_hold(
+    keys_ks: &KeyspaceHandle,
+    record: &KeyRecord,
+    now: i64,
+) -> bool {
+    use crate::operations::dids::role_keys;
+    let key_id = record.key_id.as_str();
+    let Ok(Some(binding)) = role_keys::binding(keys_ks, key_id).await else {
+        return false;
+    };
+    if binding.role != "messaging" {
+        return false;
+    }
+    if crate::operations::room_retirement::key_refusal(keys_ks, key_id)
+        .await
+        .is_some()
+    {
+        return false;
+    }
+    if record.status != vta_sdk::keys::KeyStatus::Active {
+        return matches!(
+            role_keys::decryption_hold(keys_ks, key_id).await,
+            Ok(Some(hold)) if hold.stands_at(now)
+                && hold.key_id == key_id
+                && hold.did == binding.did
+                && hold.public_key == record.public_key
+        );
+    }
+    if !matches!(
+        role_keys::retirement_pending(keys_ks, key_id).await,
+        Ok(false)
+    ) {
+        return false;
+    }
+    matches!(
+        role_keys::schedule(keys_ks, key_id).await,
+        Ok(Some(s)) if s.did == binding.did
+            && s.side == vta_key_roles::rotate::ScheduleSide::Predecessor
+            && matches!(
+                s.state_at(now),
+                vta_key_roles::rotate::ScheduledState::Retiring
+                    | vta_key_roles::rotate::ScheduledState::Retired
+            )
+    )
 }
 
 /// One key's context as key custody reads it for a signature: the effective
@@ -184,7 +350,17 @@ pub async fn derive_record_key_in(
         .await;
     };
     let base = context.base_path.clone();
-    derive_with_base(keys_ks, engine, audit_sink, actor, record, base, channel).await
+    derive_with_base(
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::Strict,
+    )
+    .await
 }
 
 /// [`derive_record_key`] for an offline command: the daemon stopped and the
@@ -229,6 +405,7 @@ pub async fn derive_record_key_offline(
 }
 
 /// Rule 6 against a base path key custody itself read.
+#[allow(clippy::too_many_arguments)]
 async fn derive_with_base(
     keys_ks: &KeyspaceHandle,
     engine: &KeyEngine,
@@ -237,6 +414,7 @@ async fn derive_with_base(
     record: &KeyRecord,
     base: Option<String>,
     channel: &str,
+    in_force: InForce,
 ) -> Result<RecordKey, AppError> {
     let authorized = match custody::authorize_record_derivation(record, base.as_deref()) {
         Ok(a) => a,
@@ -258,13 +436,24 @@ async fn derive_with_base(
     // material passes here, whatever door asked for it. The record in hand is
     // read as well as the stored one, so neither a stale copy nor one not yet
     // stored passes.
-    if record.status != vta_sdk::keys::KeyStatus::Active {
+    if record.status != vta_sdk::keys::KeyStatus::Active
+        && !(in_force == InForce::DecryptionHoldToHolder
+            && in_decryption_hold(keys_ks, record, crate::clock::now_secs()).await)
+    {
         return Err(AppError::Forbidden(format!(
             "{KEY_ROLE_REFUSAL_PREFIX}key `{}` has been retired or revoked and is used for nothing",
             record.key_id
         )));
     }
-    require_key_in_force(keys_ks, audit_sink, actor, &record.key_id, channel).await?;
+    require_key_in_force_as(
+        keys_ks,
+        audit_sink,
+        actor,
+        &record.key_id,
+        channel,
+        in_force,
+    )
+    .await?;
     authorized.load(keys_ks, engine).await
 }
 
@@ -447,8 +636,27 @@ pub async fn require_referenced_key_in_scope(
 pub struct CustodyContexts(Vec<crate::contexts::ContextRecord>);
 
 impl CustodyContexts {
-    fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+    /// Each context's id and base, for an owner test run outside this module
+    /// (`context_secrets_release`'s VTI-CTX-037 check over the same set).
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0.iter().map(|c| (c.id.as_str(), c.base_path.as_str()))
+    }
+
+    /// The base of the context `id`, when it is in the set.
+    pub(crate) fn base_of(&self, id: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.base_path.as_str())
+    }
+
+    /// `true` when every context's base parses. `owning_context` skips a base
+    /// it cannot parse, so a caller that must *establish* attribution
+    /// (VTI-CTX-033 item 3) checks this first and refuses otherwise.
+    pub(crate) fn every_base_parses(&self) -> bool {
+        self.0
+            .iter()
+            .all(|c| vta_keys::custody::parse_path(&c.base_path).is_ok())
     }
 }
 
@@ -1423,7 +1631,19 @@ pub async fn require_key_in_force(
     key_id: &str,
     channel: &str,
 ) -> Result<(), AppError> {
-    let reason = match key_out_of_force(keys_ks, key_id).await {
+    require_key_in_force_as(keys_ks, audit_sink, actor, key_id, channel, InForce::Strict).await
+}
+
+/// [`require_key_in_force`] under `in_force` (see [`InForce`]).
+pub(crate) async fn require_key_in_force_as(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+    in_force: InForce,
+) -> Result<(), AppError> {
+    let reason = match key_out_of_force_as(keys_ks, key_id, in_force).await {
         Some(reason) => reason,
         None => match own_refused_material(keys_ks, key_id).await {
             None => return Ok(()),
@@ -2126,10 +2346,40 @@ pub async fn refuse_retired_path(
 
 /// Why `key_id` is out of force, if it is (see [`require_key_in_force`]).
 pub async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
-    match keys_ks
+    key_out_of_force_as(keys_ks, key_id, InForce::Strict).await
+}
+
+/// [`key_out_of_force`] under `in_force` (see [`InForce`]).
+async fn key_out_of_force_as(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+    in_force: InForce,
+) -> Option<String> {
+    let stored = keys_ks
         .get::<KeyRecord>(crate::keys::store_key(key_id))
-        .await
-    {
+        .await;
+    // The one exception to "a retired or revoked key is refused for every
+    // use" (VTI-KEY-236): a `messaging` key in its decryption hold, for
+    // delivery to a holder of record the hold names and for nothing else. The
+    // hold is checked whole here, so no other rule below is skipped for any
+    // key outside it.
+    if in_force == InForce::DecryptionHoldToHolder {
+        return match stored {
+            Ok(Some(record))
+                if in_decryption_hold(keys_ks, &record, crate::clock::now_secs()).await =>
+            {
+                None
+            }
+            Ok(_) => Some(format!(
+                "key `{key_id}` is not a messaging key in its decryption hold, and is released to \
+                 no one as one"
+            )),
+            Err(_) => Some(format!(
+                "the record of key `{key_id}` cannot be read; the key is not used while it stands"
+            )),
+        };
+    }
+    match stored {
         Ok(Some(record)) if record.status != vta_sdk::keys::KeyStatus::Active => {
             return Some(format!(
                 "key `{key_id}` has been retired or revoked and is used for nothing"
@@ -2167,6 +2417,13 @@ pub async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<
     }
     match crate::operations::dids::role_keys::schedule(keys_ks, key_id).await {
         Ok(None) => None,
+        Ok(Some(schedule))
+            if in_force == InForce::StagedSuccessorToHolder
+                && schedule.state_at(crate::clock::now_secs())
+                    == vta_key_roles::rotate::ScheduledState::Staged =>
+        {
+            None
+        }
         Ok(Some(schedule)) => vta_key_roles::rotate::check_schedule(
             &schedule,
             vta_key_roles::key_use::KeyUse::GeneralSigning,

@@ -598,7 +598,7 @@ sources, most secure first:
 
 | Flag | Admin identity | Private key in the bundle | ACL entry |
 |---|---|---|---|
-| `--grant` | the recipient's own request key (`client_did`) | **none** | provisional (24 h, `--admin-expires`), hand-off |
+| `--grant` | the recipient's own request key (`client_did`) | **none** | bootstrap: `claimBy` 24 h (`--admin-expires`), no expiry |
 | `--mint-admin-key` | a key minted by the reprovisioning command, outside the keystore | yes, sealed | permanent |
 | `--admin-key <id>` | an existing VTA-held key (`pnm`: no id = pick from the context's admin credential keys) | yes, exported (`keys/export-secret`) | permanent (written if absent) |
 
@@ -622,8 +622,9 @@ a producer too old to read it (such a producer refuses the request as
 names an Ed25519 `did:key` the recipient minted and holds — the key
 the bundle is sealed to (a v2 request's X-Wing key is signed by it). The
 reprovision enrols that `did:key` as an admin acting in the context
-alone, with a short expiry (VTI-CLT-012, VTI-CLT-014) and a hand-off
-marker (VTI-ACL-054), and seals a `ContextAdminGrant`: the context,
+alone, as a bootstrap entry: a claim deadline (`claimBy`) 24 h out, or
+`--admin-expires`, and no expiry (VTI-CLT-012, VTI-CLT-014), and seals a
+`ContextAdminGrant`: the context,
 the VTA's DID and URL, the enrolled DID, the entry's expiry and label,
 and the DID material — no admin private key. The recipient takes it up
 with:
@@ -637,35 +638,35 @@ which checks that the grant names this request's own key, mints a
 fresh long-term `did:key` and keeps it in `pnm`'s bootstrap secret
 store beside the request seed, bound to the bundle id
 (`bootstrap-secrets/<bundle_id>.successor.key`, 0600; VTI-CLT-033),
-signs in as the request key, and rolls the provisional entry over to
-the long-term key (`acl/grant` with the hand-off rollover, VTI-CLT-017,
-VTI-ACL-055 – 057). The successor acts in the same context, keeps the
-label, and is bounded by the granter's authority and expiry rather than
-the provisional entry's — the reason this is a rollover, not
-`acl/swap-key`, which keeps an expiry exactly (VTI-CLT-029). `pnm` then
-confirms, whatever the rollover answered: it signs in as the long-term
+signs in as the request key, and rotates the bootstrap entry onto the
+long-term key with `acl/swap-key` (VTI-CLT-025 – 030). The rotation
+clears `claimBy` and keeps everything else exactly — role, context,
+label, and the absent expiry — so the long-term admin is standing; until
+it is claimed the entry may write no entry for another subject
+(VTI-ACL-053) and lapses at `claimBy`. `pnm` then
+confirms, whatever the rotation answered: it signs in as the long-term
 key and, as that key, checks that it is an admin of the context and
 that the request key's entry is gone (VTI-CLT-031). Only then does it
 write `--out` and delete the staged key and the request seed
 (VTI-CLT-034), and report success.
 
 An interrupted take-up is resumed by running the same command again
-before the entry lapses (VTI-CLT-035): the request seed and the staged
+before the entry lapses at `claimBy` (VTI-CLT-035): the request seed and the staged
 key are kept on any failure, and the retry uses that same key — to the
-same `--out` path or another one. If the rollover went through but
+same `--out` path or another one. If the rotation went through but
 `--out` could not be written, `pnm` says so, names the new admin DID,
 and the retry writes it.
 
 `--out` must not exist. The take-up never uses a key it finds in an
 existing file — a credential left by an earlier provisioning, still an
-admin or since revoked, is not this grant's, and rolling the grant over
-to it would re-enrol it (#3248). An existing `--out` is refused before
+admin or since revoked, is not this grant's, and rotating the grant onto
+it would re-enrol it (#3248). An existing `--out` is refused before
 anything is sent, unless it holds exactly the staged key (this take-up
 wrote it and was stopped before cleaning up); `--force` replaces it,
 once the take-up has succeeded, with the staged or a freshly minted
 key. A provisional entry that is never taken up — an undelivered
 bundle, or a crash between the ACL write and the bundle write — lapses
-by itself.
+by itself at its `claimBy`.
 
 The take-up needs the VTA running and reachable at its public URL.
 Confirm the recipient's `did:key` with them over a channel other than
@@ -952,13 +953,13 @@ sealed it is kept for an hour, and the same request sent again in that time
 again; after the hour the request is refused and the holder signs a new one.
 A request reusing an earlier one's nonce for another context, template,
 variables or recipient key is refused `vta/dids:previewStale`, never answered
-with the earlier identity. With an admin rollover the holder's hand-off to
-the long-term admin (an `--expires --handoff` grant), or its retirement,
-happens only once the answer is recorded: the hand-off is checked before the
+with the earlier identity. With an admin rollover the holder's claim
+rotation onto the long-term admin (a `--claim-by` grant), or its retirement,
+happens only once the answer is recorded: the rotation is checked before the
 bundle is sealed and written after, so a holder whose response was lost still
 authenticates, sends the request again, gets the same bundle, and the
-hand-off completes then, once. A response lost after the hand-off cannot be
-fetched again: the hand-off consumes the holder's entry. A rollover that fails
+rotation completes then, once. A response lost after the rotation cannot be
+fetched again: the rotation moves the holder's entry off its key. A rollover that fails
 is retried by the reconciler from its record; one nobody attempted is
 performed after five minutes. An expired answer's nonce is spent before the
 answer is dropped. A request that is never sent again leaves its creation to
@@ -1102,50 +1103,55 @@ How it works:
    VTA-minted admin DID, not `client_did`.
 5. The ACL row is written for the VTA-minted admin DID, and the
    ephemeral `client_did`'s own row (if the operator granted one) is
-   retired. No transient ACL row is created for `client_did` by the
+   retired — or, when the ephemeral is the caller and holds a bootstrap
+   entry, that entry is rotated onto the admin DID (see below). No transient ACL row is created for `client_did` by the
    VTA — if bundle open fails, there's nothing to clean up.
 
-### Who writes the long-term row: the one-time hand-off
+### Who writes the long-term row: the claim rotation
 
-The long-term admin row has no expiry. When an **operator** (or a
-relayer) runs provision-integration, that row is an ordinary grant,
-bounded by the operator's own entry (VTI-ACL-053).
+When an **operator** (or a relayer) runs provision-integration, the
+long-term admin row is an ordinary grant, bounded by the operator's own
+entry (VTI-ACL-053).
 
 When the **ephemeral itself** is the authenticated caller — the usual
-online flow, where the operator granted it a time-boxed row with
-`--admin-expires 1h` — the long-term row would outlive the entry that
-writes it, and VTI-ACL-053 refuses it. The operator therefore grants the
-ephemeral a **one-time hand-off** at creation:
+online flow — the VTA does not write a new row for the long-term admin;
+it *rotates* the ephemeral's own entry onto the VTA-minted admin DID (a
+**claim rotation**, audited as `acl.swap`). Rotation keeps an entry's
+expiry exactly (VTI-CLT-029), so the ephemeral must be granted as a
+**bootstrap entry**: a short claim deadline (`claimBy`, VTI-CLT-014)
+and no expiry, rather than a short expiry:
 
 ```sh
 pnm contexts create --id <ctx> --name "…" \
-    --admin-did <ephemeral> --admin-expires 1h --admin-handoff
+    --admin-did <ephemeral> --admin-claim-by 1h
 # or, for an existing context:
 pnm acl create --did <ephemeral> --role admin --contexts <ctx> \
-    --expires 1h --handoff
+    --claim-by 1h
 ```
 
-(`cnm contexts create --admin-handoff` and the offline
-`vta contexts create --admin-handoff` do the same.) The marker
-(`org.openvtc.handoff` on the wire, VTI-ACL-054 – 058):
+(`cnm contexts create --admin-claim-by` and the offline
+`vta contexts create --admin-claim-by` do the same.) `claimBy`
+(VTI-ACL-002, VTI-ACL-004; carried as `ext["org.openvtc.claim-by"]` on
+the acl 0.3 wire):
 
-- is set **only by the granter, only at creation**, only on an entry with
-  an expiry, and only by a granter whose own entry carries no marker. An
-  update naming it is refused, and `acl/swap-key` drops it;
-- records the granter's authority at that moment. The successor may not
-  exceed it, nor the ephemeral's own entry, on role, contexts,
-  capabilities, key filter or approve scope, and it takes the
-  **granter's** expiry (permanent only if the granter's entry is);
-- is exercised **once**, while the ephemeral's entry is live: the
-  successor is written and the ephemeral's row removed in one atomic
-  step, and of two concurrent rollovers exactly one succeeds;
-- is audited (`acl.handoff`, naming the granter) **before** the commit,
-  and the rollover is abandoned if that record cannot be written.
+- is set **only by the writer, at grant time**, and is earlier than any
+  `expiresAt`; no update sets, moves or clears it;
+- until the entry is claimed, bars it from creating or modifying an entry
+  for any other subject (`writerUnclaimed`, VTI-ACL-053), and the entry
+  lapses at `claimBy` — a removal, not a revocation (VTI-ACL-083);
+- is cleared by the rotation, which keeps everything else exactly: role,
+  contexts, capabilities, keys, approve scope, purposes, `expiresAt`,
+  entry id and creator (VTI-CLT-025 – 030). The claim rotation may
+  narrow the entry to the template's admin, never widen it.
 
-Without the marker, an ephemeral with an expiring entry cannot roll
-over: the refusal names VTI-ACL-058, the ephemeral keeps its row, and
-the operator re-grants it with `--admin-handoff` (or runs the
-provisioning itself).
+An expiring ephemeral entry with no `claimBy` is refused, with a hint
+to re-grant it with `--claim-by 1h` (or have the operator run the
+provisioning itself). The old `--handoff` / `--admin-handoff` flags
+remain only as hidden, deprecated aliases: the `--expires` /
+`--admin-expires` value becomes the claim deadline and the entry gets no
+expiry. The one-time hand-off marker and its rollover (VTI-ACL-054 –
+058, VTI-CLT-017) are withdrawn; a grant still asking for either is
+refused with a validation error pointing at `claimBy`.
 
 Absent `adminTemplate`, behaviour is unchanged: VC subject =
 `client_did`, ACL row for `client_did`.
@@ -1262,7 +1268,7 @@ impl OperatorMessages for MyAppMessages {
     fn pnm_admin_command_hint(&self, ctx: &str, did: &str) -> String {
         format!(
             "pnm contexts create --id {ctx} --name \"MyApp\" \\\n  \
-             --admin-did {did} --admin-expires 1h --admin-handoff"
+             --admin-did {did} --admin-claim-by 1h"
         )
     }
 }

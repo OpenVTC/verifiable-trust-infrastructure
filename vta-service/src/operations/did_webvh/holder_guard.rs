@@ -94,8 +94,11 @@ pub const CODES: [&str; 5] = [
     "vta/webvh:wouldStrandTransport",
 ];
 
-/// The stores the guard reads.
+/// The stores the guard reads. Built by [`GuardStores::from_app_state`];
+/// `#[non_exhaustive]`, so a store the guard comes to read is not a breaking
+/// change again.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct GuardStores<'a> {
     pub webvh_ks: &'a KeyspaceHandle,
     pub collection_ks: &'a KeyspaceHandle,
@@ -103,6 +106,9 @@ pub struct GuardStores<'a> {
     pub audit: &'a vta_audit::SharedAuditSink,
     /// The DID of the mediator this VTA connects through, if any.
     pub mediator_did: Option<&'a str>,
+    /// The ACL keyspace, where holders of record under
+    /// `context-secrets-release` are kept beside their entries (VTI-CTX-035).
+    pub acl_ks: &'a KeyspaceHandle,
 }
 
 impl<'a> GuardStores<'a> {
@@ -118,6 +124,7 @@ impl<'a> GuardStores<'a> {
             audit_ks: &state.audit_ks,
             audit: &state.audit_sink,
             mediator_did,
+            acl_ks: &state.acl_ks,
         }
     }
 }
@@ -235,6 +242,28 @@ pub async fn holding(
             break;
         }
     }
+    // A holder of record a release under `context-secrets-release` recorded,
+    // by its entry (VTI-CTX-035). Removed with the entry or the capability
+    // (VTI-CTX-032), so a change never waits on a holder that is gone.
+    if !evidence
+        .iter()
+        .any(|e| matches!(e, Evidence::SecretsExported(_)))
+    {
+        for f in &forms {
+            if let Some(h) = vti_common::acl::secrets_holders(stores.acl_ks, f)
+                .await?
+                .into_iter()
+                .next()
+            {
+                evidence.push(Evidence::SecretsExported(format!(
+                    "{} entry {}",
+                    crate::operations::context_secrets_release::AUTHORITY,
+                    h.entry
+                )));
+                break;
+            }
+        }
+    }
     if !evidence
         .iter()
         .any(|e| matches!(e, Evidence::Provisioned | Evidence::SecretsExported(_)))
@@ -250,6 +279,17 @@ async fn audited_export(audit_ks: &KeyspaceHandle, forms: &[&str]) -> Result<boo
         crate::operations::audit::successful_rows(audit_ks, "key.secret_export")
             .await?
             .iter()
+            // A release under `context-secrets-release` is evidenced by its
+            // holder-of-record record alone, which goes with its entry
+            // (VTI-CTX-032); its rows must not hold the DID for ever.
+            .filter(|row| {
+                !row.detail.as_deref().is_some_and(|d| {
+                    d.contains(&format!(
+                        "authority={}",
+                        crate::operations::context_secrets_release::AUTHORITY
+                    ))
+                })
+            })
             .filter_map(|row| row.resource.as_deref())
             .filter_map(|key_id| key_id.split_once('#').map(|(d, _)| d))
             .any(|d| forms.iter().any(|f| same_identity(f, d))),

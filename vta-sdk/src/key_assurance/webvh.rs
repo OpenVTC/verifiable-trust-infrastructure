@@ -8,6 +8,13 @@
 //!   where a witness configuration with a threshold governs it; the log must
 //!   have been validated, witness proofs included, for that to mean anything,
 //!   which is why [`history`] refuses a state that is not validated.
+//! - **Witness set**: the witness configuration the entry's parameters put
+//!   in force, each witness by its `did:key`; **witness approvals**: each
+//!   witness governing the entry whose proof on it, or on a later published
+//!   entry (which approves every earlier one), verifies here. Neither is taken
+//!   from the resolver's verdict, which counts proofs only up to the threshold.
+//! - **Quorum evidence**: a did:webvh log carries none, so a change of the
+//!   witness set or threshold counts as authorized only by the recovery key.
 //! - **Authorizing commitments**: the commitment of every key in the entry's
 //!   update keys in force **whose proof on the entry verifies here**. The
 //!   method accepts an entry on any one proof; a threshold recovery needs t
@@ -17,10 +24,10 @@
 use affinidi_data_integrity::DataIntegrityProof;
 use affinidi_secrets_resolver::secrets::Secret;
 use didwebvh_rs::DIDWebVHState;
-use didwebvh_rs::witness::Witnesses;
+use didwebvh_rs::witness::{WitnessVerifyOptions, Witnesses};
 use serde_json::Value;
 
-use super::{History, VersionFacts, WitnessFact};
+use super::{History, VersionFacts, WitnessApprovals, WitnessFact, WitnessSet};
 
 /// Why a did:webvh log could not be read as a history.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -42,7 +49,7 @@ pub fn history(state: &DIDWebVHState) -> Result<History, WebvhHistoryError> {
         return Err(WebvhHistoryError::NotValidated);
     }
     let mut versions = Vec::with_capacity(state.log_entries().len());
-    for entry in state.log_entries() {
+    for (index, entry) in state.log_entries().iter().enumerate() {
         let version_id = entry.get_version_id().to_string();
         let params = &entry.validated_parameters;
         let next_key_hashes = params
@@ -68,17 +75,74 @@ pub fn history(state: &DIDWebVHState) -> Result<History, WebvhHistoryError> {
             .into_iter()
             .filter_map(|k| Secret::base58_hash_string(&k).ok())
             .collect();
+        let witness_set = match params.witness.as_deref() {
+            Some(Witnesses::Value {
+                threshold,
+                witnesses,
+            }) => Some(WitnessSet {
+                threshold: u64::from(*threshold),
+                witnesses: witnesses.iter().map(|w| w.as_did()).collect(),
+            }),
+            _ => None,
+        };
+        let witness_approvals = witness_approvals(state, index);
         versions.push(VersionFacts {
             version_id,
             document: entry.get_state().clone(),
             next_key_hashes: Some(next_key_hashes),
             witness,
             authorizing_commitments,
+            witness_set,
+            witness_approvals,
+            quorum_evidence: false,
         });
     }
     Ok(History {
         versions,
         threshold_stands_in_for_witness: false,
+    })
+}
+
+/// The witnesses governing log entry `index` whose proof on it, or on a later
+/// published entry, verifies; `None` where no witnesses govern it.
+fn witness_approvals(state: &DIDWebVHState, index: usize) -> Option<WitnessApprovals> {
+    let entries = state.log_entries();
+    let Some(Witnesses::Value {
+        threshold,
+        witnesses,
+    }) = entries
+        .get(index)?
+        .get_active_witnesses()
+        .as_deref()
+        .cloned()
+    else {
+        return None;
+    };
+    let options = WitnessVerifyOptions::new();
+    let approved = witnesses
+        .iter()
+        .filter(|w| {
+            let vms = [w.as_did_key(), w.as_legacy_did_key()];
+            entries[index..].iter().any(|later| {
+                state
+                    .witness_proofs()
+                    .get_proofs(later.get_version_id())
+                    .is_some_and(|p| {
+                        p.proof.iter().any(|proof| {
+                            vms.contains(&proof.verification_method)
+                                && later
+                                    .log_entry
+                                    .validate_witness_proof(proof, &options)
+                                    .unwrap_or(false)
+                        })
+                    })
+            })
+        })
+        .map(|w| w.as_did())
+        .collect();
+    Some(WitnessApprovals {
+        threshold: u64::from(threshold),
+        witnesses: approved,
     })
 }
 
@@ -222,6 +286,47 @@ mod tests {
             establish_levels(&h)[0].level(),
             KeyAssuranceLevel::Recoverable
         );
+        // VTI-KEY-199 items 3 and 5 read the witness set and who approved.
+        let w_did = format!("did:key:{}", w.get_public_keymultibase().unwrap());
+        assert_eq!(
+            h.versions[0].witness_set,
+            Some(WitnessSet {
+                threshold: 1,
+                witnesses: vec![w_did.clone()],
+            })
+        );
+        assert_eq!(
+            h.versions[0].witness_approvals,
+            Some(WitnessApprovals {
+                threshold: 1,
+                witnesses: vec![w_did],
+            })
+        );
+        assert!(!h.versions[0].quorum_evidence);
+    }
+
+    /// A witness approves only by a proof that verifies: one whose signature
+    /// does not is no approval.
+    #[tokio::test]
+    async fn vti_key_199_a_witness_approval_counts_only_when_its_proof_verifies() {
+        let (u, r1, k, w) = (key(), key(), key(), key());
+        let mut state = genesis(&u, &r1, &k, &w).await;
+        let vid = state.log_entries()[0].get_version_id().to_string();
+        let mut proofs = state.witness_proofs().clone();
+        let mut tampered = serde_json::to_value(&proofs).unwrap();
+        let sig = tampered[0]["proof"][0]["proofValue"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut bytes: Vec<char> = sig.chars().collect();
+        let last = bytes.len() - 2;
+        bytes[last] = if bytes[last] == 'a' { 'b' } else { 'a' };
+        tampered[0]["proof"][0]["proofValue"] = json!(bytes.into_iter().collect::<String>());
+        proofs = serde_json::from_value(tampered).unwrap();
+        state.set_witness_proofs(proofs);
+        assert!(state.witness_proofs().get_proofs(&vid).is_some());
+        let approvals = witness_approvals(&state, 0).expect("witnesses govern the entry");
+        assert!(approvals.witnesses.is_empty(), "{approvals:?}");
     }
 
     /// The recovery key rotates the commitment to `k2`: the entry is signed

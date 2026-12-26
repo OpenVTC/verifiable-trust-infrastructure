@@ -178,8 +178,9 @@ The purpose is read where it matters most: no ACL entry is written for a
 `did:key` whose key is a `didVerificationMethod` or `didUpdate` key the VTA
 holds, in any status and whatever role is asked for
 (`operations::acl_subject::refuse_a_did_documents_key`). Every writer asks it
-first — `acl/grant` (and the v1 create it calls), the hand-off rollover, the
-`acl/swap-key` new subject, provision-integration's admin grant, and offline
+first — `acl/grant` (and the v1 create it calls), the
+`acl/swap-key` new subject (including provision-integration's claim
+rotation), provision-integration's admin grant, and offline
 `vta acl create`, `vta import-did`, `vta bootstrap-admin`,
 `vta contexts create --admin-did`, `vta contexts reprovision --admin-key` and
 `vta setup --from`. A refusal is logged with `security_alert = true`, audited

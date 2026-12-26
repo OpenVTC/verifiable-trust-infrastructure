@@ -382,6 +382,7 @@ pub async fn run_acl_delete(
     config_path: Option<PathBuf>,
     did: String,
     skip_confirm: bool,
+    suspend_dependants: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
@@ -390,6 +391,20 @@ pub async fn run_acl_delete(
     let (entry, bytes) = vti_common::acl::get_acl_entry_with_bytes(&acl_ks, &did)
         .await?
         .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    // VTI-ACL-076: a removal states what becomes of the entries and grants the
+    // entry wrote. Offline there is no adopter to name, so the one disposition
+    // is suspension, and it is stated by flag.
+    let dependants = vti_common::acl::acl_dependants_of(&acl_ks, &entry).await?;
+    if !dependants.is_empty() && !suspend_dependants {
+        return Err(format!(
+            "{did} stands behind {} dependant(s) — entries or grants it wrote — and its removal \
+             must say what becomes of them (VTI-ACL-076). Rerun with --suspend-dependants to \
+             suspend them, or revoke it against the running VTA naming an adopting \
+             administrator. Nothing was deleted.",
+            dependants.len()
+        )
+        .into());
+    }
 
     eprintln!("About to delete:\n");
     print_entry_details(&entry);
@@ -398,6 +413,26 @@ pub async fn run_acl_delete(
          lifted (`vta acl lift-revocation`).\n",
         vti_common::acl::Reach::of_entry(&entry)
     );
+    if !dependants.is_empty() {
+        eprintln!(
+            "  It wrote {} dependant(s); each is suspended, confers nothing until an \
+             administrator re-establishes it, and is withdrawn after the review period \
+             (VTI-ACL-075, VTI-ACL-078):",
+            dependants.len()
+        );
+        for d in &dependants {
+            eprintln!(
+                "    {} {}{}",
+                d.kind.as_str(),
+                d.subject.as_deref().unwrap_or("-"),
+                d.resource
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default()
+            );
+        }
+        eprintln!();
+    }
 
     if !skip_confirm
         && !Confirm::new()
@@ -437,7 +472,18 @@ pub async fn run_acl_delete(
         .ok_or("the revocation record just written is missing")?;
     // The undo puts the entry and the record back only while nothing has
     // changed either since.
+    let suspended_any = !dependants.is_empty();
     cs.audit_or_undo("acl.delete", &did, None, || async {
+        // The dependants were suspended in the removal's batch: putting the
+        // entry back does not lift their suspension, so the removal is not
+        // undone. Each suspension's own event row is in the keyspace and
+        // reaches the audit log when the VTA starts (VTI-ACL-079).
+        if suspended_any {
+            return Err(vti_common::error::AppError::Conflict(format!(
+                "{did}'s dependants were suspended with it; re-establish them with \
+                 acl/suspended/re-establish once the VTA is running"
+            )));
+        }
         if vti_common::acl::undo_revocation(&acl_ks, &entry, record_before, record_written).await? {
             Ok(())
         } else {

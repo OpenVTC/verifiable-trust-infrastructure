@@ -4,6 +4,7 @@
 //! [`InternalAuthority`]: crate::operations::internal_authority::InternalAuthority
 
 use super::*;
+use crate::operations::key_custody::InForce;
 
 /// How the channel a released private key travels over protects it — stated
 /// by the caller of [`get_key_secret`], because only the transport knows.
@@ -290,7 +291,104 @@ pub async fn export_key_secret_in(
         auth,
         key_id,
         channel.audit_channel(),
+        None,
         contexts,
+        InForce::Strict,
+    )
+    .await
+}
+
+/// Release one key of a context's DID under `context-secrets-release`
+/// (VTI-CTX-030 – VTI-CTX-036): the per-key step of
+/// [`crate::operations::context_secrets_release`], which has already checked
+/// the capability, its one context, the channel and every condition of
+/// VTI-CTX-033 over the whole set before calling this for any key.
+///
+/// Everything [`release_key_secret`] holds still applies — scope, the
+/// revoked, out-of-force, role-bound, internal and non-exportable refusals,
+/// custody's base check and the durable audit row — and `detail` puts the
+/// authority (this capability, as distinct from `key-export`) and the entry in
+/// that row (VTI-CTX-036). Crate-private: no transport reaches it but
+/// `vta/contexts/secrets`, through that module.
+#[cfg(feature = "webvh")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn release_under_context_secrets_release(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    channel: &str,
+    detail: &str,
+    contexts: &crate::operations::key_custody::CustodyContexts,
+    state: crate::operations::context_secrets_release::ReleaseState,
+) -> Result<GetKeySecretResultBody, KeyExportError> {
+    use crate::operations::context_secrets_release::ReleaseState;
+    release_key_secret(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        channel,
+        Some(detail),
+        Some(contexts),
+        match state {
+            ReleaseState::Active => InForce::Strict,
+            // A planned rotation's `staged` successor goes to the holder of
+            // record alone, which the release decision established
+            // (CONVENTIONS §10.2, §22.3); every other door refuses it.
+            ReleaseState::Staged => InForce::StagedSuccessorToHolder,
+            // A `messaging` key in its decryption hold goes to a holder of
+            // record the hold names alone, for decryption only, which the
+            // release decision established (VTI-KEY-236); every other door
+            // refuses it.
+            ReleaseState::Retiring { .. } => InForce::DecryptionHoldToHolder,
+        },
+    )
+    .await
+}
+
+/// Release one key of a context's DID to a `vta/contexts/secrets/2.0` request
+/// answered under `key-export` (VTI-CTX-030 item 3, VTI-VTA-003): the export
+/// door as [`export_key_secret_in`] passes it — `key-export` checked again on
+/// the caller's entry, then everything [`release_key_secret`] holds — with
+/// `detail` naming the authority in the key's audit row. The bundle is sealed
+/// before it leaves, so the audit `channel` is recorded as given and a binding
+/// confidential hop by hop is not refused here (2.0 *Security*). Crate-private:
+/// reached only through `context_secrets_release`.
+#[cfg(feature = "webvh")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn release_under_key_export(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    channel: &str,
+    detail: &str,
+    contexts: &crate::operations::key_custody::CustodyContexts,
+) -> Result<GetKeySecretResultBody, KeyExportError> {
+    ensure_may_export(acl_ks, auth, "vta/contexts/secrets").await?;
+    release_key_secret(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        channel,
+        Some(detail),
+        Some(contexts),
+        InForce::Strict,
     )
     .await
 }
@@ -332,7 +430,9 @@ pub(crate) async fn release_key_secret(
     auth: &AuthClaims,
     key_id: &str,
     channel: &str,
+    detail: Option<&str>,
     contexts: Option<&crate::operations::key_custody::CustodyContexts>,
+    in_force: InForce,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
     // From here on, the key as stored: a name the caller gave may have resolved
@@ -343,14 +443,25 @@ pub(crate) async fn release_key_secret(
     // A revoked key is refused like a missing one would be to its owner: its
     // record is kept for history (and a rotation's retired and staging records
     // are revoked by construction), not so its private half can still leave.
-    if record.status != KeyStatus::Active {
+    // The one exception (VTI-KEY-236): a `messaging` key in its decryption
+    // hold, under `InForce::DecryptionHoldToHolder`, which only the
+    // `vta/contexts/secrets/2.0` release to a holder of record passes.
+    if record.status != KeyStatus::Active
+        && !(in_force == InForce::DecryptionHoldToHolder
+            && crate::operations::key_custody::in_decryption_hold(
+                keys_ks,
+                &record,
+                crate::clock::now_secs(),
+            )
+            .await)
+    {
         return Err(KeyExportError::Other(AppError::Forbidden(format!(
             "key `{key_id}` is not active and its private half is not released"
         ))));
     }
     // Nor one a planned rotation holds out of use (VTI-KEY-122, VTI-KEY-125).
-    crate::operations::key_custody::require_key_in_force(
-        keys_ks, audit, &auth.did, key_id, channel,
+    crate::operations::key_custody::require_key_in_force_as(
+        keys_ks, audit, &auth.did, key_id, channel, in_force,
     )
     .await?;
 
@@ -456,16 +567,44 @@ pub(crate) async fn release_key_secret(
                 )
                 .await?;
             }
-            let key = crate::operations::key_custody::derive_record_key(
-                contexts_ks,
-                keys_ks,
-                engine,
-                audit,
-                &auth.did,
-                &record,
-                channel,
-            )
-            .await?;
+            let key = match in_force {
+                InForce::DecryptionHoldToHolder => {
+                    crate::operations::key_custody::derive_held_record_key_for_holder(
+                        contexts_ks,
+                        keys_ks,
+                        engine,
+                        audit,
+                        &auth.did,
+                        &record,
+                        channel,
+                    )
+                    .await?
+                }
+                InForce::StagedSuccessorToHolder => {
+                    crate::operations::key_custody::derive_staged_record_key_for_holder(
+                        contexts_ks,
+                        keys_ks,
+                        engine,
+                        audit,
+                        &auth.did,
+                        &record,
+                        channel,
+                    )
+                    .await?
+                }
+                InForce::Strict => {
+                    crate::operations::key_custody::derive_record_key(
+                        contexts_ks,
+                        keys_ks,
+                        engine,
+                        audit,
+                        &auth.did,
+                        &record,
+                        channel,
+                    )
+                    .await?
+                }
+            };
             let (public, private) = key.multibase_pair()?;
             (public, (*private).clone())
         }
@@ -473,7 +612,7 @@ pub(crate) async fn release_key_secret(
 
     // Durable before the material is returned, and refusing on failure — see
     // "The audit row is a precondition of the release" above.
-    if let Err(e) = audit::record(
+    if let Err(e) = vta_audit::record_with_detail(
         audit,
         "key.secret_export",
         &auth.did,
@@ -481,6 +620,7 @@ pub(crate) async fn release_key_secret(
         "success",
         Some(channel),
         record.context_id.as_deref(),
+        detail,
     )
     .await
     {

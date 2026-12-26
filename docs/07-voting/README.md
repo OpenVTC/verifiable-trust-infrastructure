@@ -52,7 +52,7 @@ vti-voting-service setup --setup-key-out /secrets/voting-setup-key.json   # --co
 
 ```sh
 pnm contexts create --id voting --name "Voting service" \
-  --admin-did did:key:z6Mk… --admin-expires 1h --admin-handoff
+  --admin-did did:key:z6Mk… --admin-expires 1h
 ```
 
 **3. Provision** the identity from a setup file:
@@ -136,7 +136,11 @@ Every key is checked: an unknown one is a load error, never a silently ignored s
 vti-voting-service run --config /etc/vti-voting/config.toml
 ```
 
-`run` restores every election from the journal, then:
+`run` restores every election from the journal. One that cannot be read (a damaged file, or a
+record written by a later release) is named in an error log line, by its directory under
+`data_dir/journal`, and the rest are served. Every request about it, a new registration included,
+is answered `unavailable`, so it is never started again over the record that is there. Restore that
+directory from a backup, or go back to the release that wrote it, and restart. Then `run`:
 
 - **Opens the identity's mediator session.** It waits until the DID resolves over the network,
   connects with capped, jittered backoff, and supervises the session as the witness does.
@@ -299,7 +303,9 @@ it:
 arrived from. It never sees a member DID: casts are signed by one-time keys, and their tags
 link nothing across elections.
 
-**What it keeps:** the registration, the board and the receipt tokens, durably. A crash part way
+**What it keeps:** the registration, the board and the receipt tokens, durably, and for an
+election published in hourly batches (VTI-VOT-054) the last batch, so that a restart shows
+neither more of its board nor less. A crash part way
 through writing a record loses only that record, whose answer was never sent; a restart finishes
 a decryption whose result it had not yet written. A community or
 an auditor holding a signed head holds the service to the board it showed them

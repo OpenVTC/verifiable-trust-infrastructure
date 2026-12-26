@@ -41,13 +41,13 @@ pub struct ContextProvisionBundle {
 /// Produced by `pnm contexts reprovision` / `vta contexts reprovision` by
 /// default. The recipient's bootstrap request already names an Ed25519
 /// `did:key` the recipient minted and holds (`BootstrapRequest::client_did`,
-/// VTI-CLT-001); the producer enrols that DID as an admin of the context
-/// with a short expiry and a one-time hand-off marker (VTI-CLT-014,
-/// VTI-ACL-054), and seals this record to the same key. The private key never
+/// VTI-CLT-001); the producer enrols that DID as an admin of the context in a
+/// bootstrap entry whose claim deadline (`claimBy`) is [`Self::expires_at`]
+/// (VTI-CLT-014), and seals this record to the same key. The private key never
 /// leaves the recipient (VTI-CLT-002). The recipient takes the grant up by
-/// rolling the provisional entry over to a long-term key it mints
-/// (VTI-CLT-017, VTI-CLT-022); if it never does, the entry lapses at
-/// [`Self::expires_at`].
+/// rotating the entry onto a long-term key it mints with `acl/swap-key`
+/// (VTI-CLT-022, VTI-CLT-025); if it never does, the entry lapses at
+/// [`Self::expires_at`] (VTI-ACL-004).
 ///
 /// Sealed as [`crate::sealed_transfer::SealedPayloadV1::ContextAdminGrant`],
 /// a variant of its own rather than a change to [`ContextProvisionBundle`],
