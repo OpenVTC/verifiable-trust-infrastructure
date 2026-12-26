@@ -56,12 +56,23 @@ use vta_sdk::trust_task_proof::{DiProofError, TrustTaskVmResolver, verify_trust_
 use crate::VtcClient;
 use crate::VtcError;
 
-/// The Data Integrity cryptosuites a reply from a VTC may carry: `eddsa-jcs-2022`
-/// for a classical community and `mldsa44-jcs-2024` as the second member of the
-/// hybrid set a community on a hybrid posture signs with. A proof under any
-/// other suite refuses the reply, including a suite the SDK would verify
-/// elsewhere: a client accepts what its community is known to send.
-pub const ACCEPTED_SUITES: [&str; 2] = ["eddsa-jcs-2022", "mldsa44-jcs-2024"];
+/// The Data Integrity cryptosuites a reply from a VTC may carry:
+/// `eddsa-jcs-2022` for a classical community, and `mldsa44-jcs-2024`,
+/// `mldsa65-jcs-2024` or `mldsa87-jcs-2024` as a member of the proof set a
+/// community on a hybrid or post-quantum posture signs with (a hybrid signer of
+/// `vta/contexts/secrets/2.0` uses ML-DSA-65). The same four the mobile agent
+/// accepts on a reply (`vta-mobile-core`'s `REPLY_CRYPTOSUITES`).
+///
+/// A proof under any other suite refuses the reply before any DID is resolved.
+/// This list is only that pre-check: which of these a given signer must use,
+/// and whether a set is complete for the posture its DID declares, is decided
+/// by [`verify_trust_task_proof_value`].
+pub const ACCEPTED_SUITES: &[&str] = &[
+    "eddsa-jcs-2022",
+    "mldsa44-jcs-2024",
+    "mldsa65-jcs-2024",
+    "mldsa87-jcs-2024",
+];
 
 /// The relationship a reply's proof is made for and its key is resolved under
 /// (VTI-KEY-106: every response is signed for `authentication`).
@@ -224,19 +235,117 @@ pub(crate) fn request_id_of_text(document: &str) -> Result<String, VtcError> {
     request_id(&parsed)
 }
 
+/// An HTTPS reply once [`VtcClient::verify_https_reply`] has held it to the
+/// checks in the module documentation. Nothing else constructs one, so a call
+/// site reads an answer only through the check: one that skipped it would hold
+/// text, not this.
+#[derive(Debug)]
+pub(crate) enum HttpsReply {
+    /// A Trust Task document whose proof verified as the community's, answering
+    /// the request that was sent: a success, or a refusal.
+    Verified(VerifiedReply),
+    /// A refusal (a status outside 2xx) whose body is not JSON at all: a proxy's
+    /// `502` page, a rate limiter's `429`. It says nothing a caller can act on
+    /// beyond the status, and is never read as a document.
+    NonDocumentFailure {
+        /// The HTTP status.
+        status: u16,
+        /// The body, as text.
+        body: String,
+    },
+}
+
+impl HttpsReply {
+    /// The verified document, or the non-document failure as the
+    /// [`VtcError::Http`] it is.
+    pub(crate) fn into_verified(self) -> Result<VerifiedReply, VtcError> {
+        match self {
+            Self::Verified(reply) => Ok(reply),
+            Self::NonDocumentFailure { status, body } => Err(VtcError::Http { status, body }),
+        }
+    }
+}
+
+/// A Trust Task document received over HTTPS whose proof verified as the
+/// community's and whose `threadId` is the request's `id`. Constructed only by
+/// [`VtcClient::verify_https_reply`].
+#[derive(Debug)]
+pub(crate) struct VerifiedReply {
+    status: u16,
+    document: Value,
+    text: String,
+}
+
+impl VerifiedReply {
+    /// The HTTP status the document came with.
+    pub(crate) fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Whether the status is a success (2xx). A `trust-task-error` document
+    /// may still come with one.
+    pub(crate) fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The document, as received.
+    pub(crate) fn document(&self) -> &Value {
+        &self.document
+    }
+
+    /// The document as the text it arrived as.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether the document is a `trust-task-error`.
+    pub(crate) fn is_error_document(&self) -> bool {
+        self.document
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("/trust-task-error/"))
+    }
+
+    /// The document read as a Trust Task document.
+    pub(crate) fn trust_task(&self) -> Result<trust_tasks_rs::TrustTask<Value>, VtcError> {
+        serde_json::from_value(self.document.clone()).map_err(|e| VtcError::Http {
+            status: self.status,
+            body: format!("not a Trust Task document ({e}): {}", self.text),
+        })
+    }
+
+    /// The document's `payload` (`null` when it has none).
+    pub(crate) fn into_payload(self) -> Value {
+        match self.document {
+            Value::Object(mut object) => object.remove("payload").unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    }
+
+    /// This document as a refusal: [`VtcError::Http`] carrying it as its
+    /// body, which [`crate::git_ns::task_error`] reads the community's code
+    /// from. Only a verified document is ever a refusal with a code.
+    pub(crate) fn into_refusal(self) -> VtcError {
+        VtcError::Http {
+            status: self.status,
+            body: self.text,
+        }
+    }
+}
+
 impl VtcClient {
     /// Hold the reply `text` (HTTP `status`) to a document posted over HTTPS to
-    /// the checks in the module documentation.
+    /// the checks in the module documentation, and return what may be read.
     ///
-    /// - A success (2xx) must be a Trust Task document that passes: anything
-    ///   else is refused.
-    /// - A refusal (any other status) that is a document — it has a `type`, a
-    ///   `payload` or a `code` — must pass too: a refusal decides what the
-    ///   caller does next (a step-up, a "not found" branch, a retry at an older
-    ///   version), so it has to be the community's own.
-    /// - A refusal that is not a document (a proxy's `502`, a rate limiter's
-    ///   `429`) says nothing a caller can act on beyond the status and is left
-    ///   to the caller's own error.
+    /// - A body that is JSON, whatever the status, must be a Trust Task
+    ///   document that passes. A refusal decides what the caller does next (a
+    ///   step-up, a "not found" branch, a retry at an older version, a step
+    ///   down to an older sealing suite), so it has to be the community's own:
+    ///   a JSON body without a proof is refused, never passed on.
+    /// - A success (2xx) that is not JSON is refused.
+    /// - A refusal that is not JSON (a proxy's `502`, a rate limiter's `429`)
+    ///   says nothing a caller can act on beyond the status, and comes back as
+    ///   [`HttpsReply::NonDocumentFailure`].
     ///
     /// `request_id` is the `id` of the document that was sent.
     pub(crate) async fn verify_https_reply(
@@ -244,27 +353,21 @@ impl VtcClient {
         request_id: &str,
         status: u16,
         text: &str,
-    ) -> Result<(), VtcError> {
+    ) -> Result<HttpsReply, VtcError> {
         let unverified = |reason| VtcError::UnverifiedReply {
             vtc_did: self.vtc_did.clone(),
             status,
             reason,
         };
         let success = (200..300).contains(&status);
-        let received: Option<Value> = serde_json::from_str(text).ok();
-        let looks_like_a_document = received
-            .as_ref()
-            .and_then(Value::as_object)
-            .is_some_and(|o| {
-                ["type", "payload", "code"]
-                    .iter()
-                    .any(|member| o.contains_key(*member))
-            });
-        let Some(received) = received.filter(|_| looks_like_a_document) else {
+        let Ok(received) = serde_json::from_str::<Value>(text) else {
             return if success {
                 Err(unverified(ReplyRefusal::NotADocument))
             } else {
-                Ok(())
+                Ok(HttpsReply::NonDocumentFailure {
+                    status,
+                    body: text.to_string(),
+                })
             };
         };
         let resolver = match &self.reply_resolver {
@@ -279,7 +382,12 @@ impl VtcClient {
         };
         check_reply(&received, &self.vtc_did, request_id, &resolver)
             .await
-            .map_err(unverified)
+            .map_err(unverified)?;
+        Ok(HttpsReply::Verified(VerifiedReply {
+            status,
+            document: received,
+            text: text.to_string(),
+        }))
     }
 
     /// Resolve the keys a reply's proof names through `resolver`, in place of
@@ -339,6 +447,123 @@ mod tests {
             .collect();
         assert_eq!(suites, ["eddsa-jcs-2022", "mldsa44-jcs-2024"]);
         check(&vtc, &vtc.did, &reply).await.unwrap();
+    }
+
+    /// The suites of `reply`'s proof set, in order.
+    fn suites(reply: &Value) -> Vec<String> {
+        reply["proof"]
+            .as_array()
+            .expect("a set")
+            .iter()
+            .map(|p| p["cryptosuite"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A hybrid signer of `vta/contexts/secrets/2.0` signs with ML-DSA-65
+    /// (#3508): its replies are believed.
+    #[tokio::test]
+    async fn an_ed25519_and_ml_dsa_65_proof_set_by_the_community_is_accepted() {
+        let vtc = FakeVtc::hybrid_ml_dsa_65().await;
+        let reply = answer(&vtc).await;
+        assert_eq!(suites(&reply), ["eddsa-jcs-2022", "mldsa65-jcs-2024"]);
+        check(&vtc, &vtc.did, &reply).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ed25519_and_ml_dsa_87_proof_set_by_the_community_is_accepted() {
+        let vtc = FakeVtc::hybrid_ml_dsa_87().await;
+        let reply = answer(&vtc).await;
+        assert_eq!(suites(&reply), ["eddsa-jcs-2022", "mldsa87-jcs-2024"]);
+        check(&vtc, &vtc.did, &reply).await.unwrap();
+    }
+
+    #[test]
+    fn the_accepted_suites_are_the_ones_a_reply_is_signed_with() {
+        assert_eq!(
+            ACCEPTED_SUITES,
+            [
+                "eddsa-jcs-2022",
+                "mldsa44-jcs-2024",
+                "mldsa65-jcs-2024",
+                "mldsa87-jcs-2024"
+            ]
+        );
+    }
+
+    /// A client of `vtc` over HTTPS, checking replies against its keys.
+    fn client_of(vtc: &FakeVtc) -> VtcClient {
+        vtc.trusted_by(VtcClient::anonymous("https://vtc.invalid/v1", &vtc.did))
+    }
+
+    /// A refusal that is JSON is held to the proof rule whatever its shape: an
+    /// unsigned `{"error":"unsupportedType"}` is not passed on to a caller that
+    /// might step down a version (or a sealing suite) on it.
+    #[tokio::test]
+    async fn an_unsigned_json_refusal_of_any_shape_is_refused() {
+        let vtc = FakeVtc::classical().await;
+        let client = client_of(&vtc);
+        for body in [
+            r#"{"error":"unsupportedType"}"#,
+            r#"{"type":"https://trusttasks.org/spec/trust-task-error/0.6","payload":{"code":"unsupportedType"}}"#,
+            r#"["unsupportedType"]"#,
+            r#""unsupportedType""#,
+        ] {
+            let err = client
+                .verify_https_reply(THREAD, 400, body)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, VtcError::UnverifiedReply { status: 400, .. }),
+                "{body}: {err:?}"
+            );
+        }
+    }
+
+    /// A refusal that is not JSON (a proxy's page) is passed on as what it is,
+    /// and never read as a document; a success that is not JSON is refused.
+    #[tokio::test]
+    async fn only_a_refusal_that_is_not_json_passes_unverified() {
+        let vtc = FakeVtc::classical().await;
+        let client = client_of(&vtc);
+        let reply = client
+            .verify_https_reply(THREAD, 502, "<html>Bad Gateway</html>")
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply,
+            HttpsReply::NonDocumentFailure { status: 502, .. }
+        ));
+        assert!(matches!(
+            reply.into_verified().unwrap_err(),
+            VtcError::Http { status: 502, .. }
+        ));
+        let err = client
+            .verify_https_reply(THREAD, 200, "ok")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            VtcError::UnverifiedReply {
+                reason: ReplyRefusal::NotADocument,
+                ..
+            }
+        ));
+    }
+
+    /// A signed answer comes back verified, its payload readable only from
+    /// the verified form.
+    #[tokio::test]
+    async fn a_signed_answer_is_returned_verified() {
+        let vtc = FakeVtc::classical().await;
+        let text = answer(&vtc).await.to_string();
+        let reply = client_of(&vtc)
+            .verify_https_reply(THREAD, 200, &text)
+            .await
+            .unwrap()
+            .into_verified()
+            .unwrap();
+        assert!(reply.is_success() && !reply.is_error_document());
+        assert_eq!(reply.into_payload(), json!({ "items": [] }));
     }
 
     #[tokio::test]

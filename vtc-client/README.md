@@ -20,10 +20,14 @@ Pass the **full** API base including the mount (default `/v1`), e.g.
 Every reply to a signed document posted over HTTPS must carry a proof that
 verifies, made with the `authentication` key of the community DID the client was
 built with, answering the document it sent (`threadId` equals the request `id`).
-`eddsa-jcs-2022` alone and the hybrid set (`eddsa-jcs-2022` with
-`mldsa44-jcs-2024`, every member verifying) are accepted; anything else is
-`VtcError::UnverifiedReply`, naming a `ReplyRefusal`. Error replies are held to
-the same rule. The signer's DID is resolved with the SDK's resolver; use
+Proofs under `eddsa-jcs-2022`, `mldsa44-jcs-2024`, `mldsa65-jcs-2024` and
+`mldsa87-jcs-2024` are accepted (alone, or as a set in which every member
+verifies; which a signer must carry for its posture is the SDK's rule); anything
+else is `VtcError::UnverifiedReply`, naming a `ReplyRefusal`. Error replies are
+held to the same rule: any reply body that is JSON must be a verified document,
+and only a non-JSON error body (a proxy's page) is passed on as
+`VtcError::Http`. A community that answers unsigned, such as one not yet
+provisioned, is refused over HTTPS. The signer's DID is resolved with the SDK's resolver; use
 `VtcClient::with_reply_resolver` to supply another. Not yet checked: the role
 the signing key holds (VTI-KEY-087/088), and replies that are not documents
 (`member/sign-in/config`).

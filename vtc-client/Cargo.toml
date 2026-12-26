@@ -39,8 +39,7 @@ tsp = ["didcomm", "vta-sdk/tsp"]
 # answer only when it is signed as the community, so an unsigned fake no longer
 # does. Off by default; not for production builds.
 test-support = [
-  "dep:affinidi-data-integrity",
-  "dep:affinidi-secrets-resolver",
+  "dep:vta-signing",
   "dep:affinidi-did-resolver-cache-sdk",
   "dep:uuid",
 ]
@@ -80,8 +79,7 @@ thiserror = { workspace = true }
 url = { workspace = true }
 affinidi-time = { workspace = true }
 # Only with the `test-support` feature (see there).
-affinidi-data-integrity = { workspace = true, optional = true }
-affinidi-secrets-resolver = { workspace = true, optional = true }
+vta-signing = { path = "../vta-signing", version = "0.4", optional = true }
 affinidi-did-resolver-cache-sdk = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 # A room read waits out a short `Retry-After` before asking again (`rooms::room_task`).
@@ -90,9 +88,9 @@ tokio = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 # The fake community that signs replies in tests (`reply` tests): a
-# `did:key` for the classical case, a seeded DID document for the hybrid one.
-affinidi-data-integrity = { workspace = true }
-affinidi-secrets-resolver = { workspace = true }
+# `did:key` for the classical case, a seeded DID document for the hybrid one,
+# every proof made by `vta-signing`.
+vta-signing = { path = "../vta-signing", version = "0.4" }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 uuid = { workspace = true }
 

@@ -274,18 +274,14 @@ impl VtcClient {
                 body: e.to_string(),
             })?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        self.verify_https_reply(&request_id, status, &text).await?;
-        let body: Value = serde_json::from_str(&text).map_err(|_| VtcError::Http {
-            status,
-            body: text.clone(),
-        })?;
-        let is_error = body["type"]
-            .as_str()
-            .is_some_and(|t| t.contains("/trust-task-error/"));
-        if (200..300).contains(&status) && !is_error {
-            return Ok(Ok(body["payload"].clone()));
+        let reply = self
+            .verify_https_reply(&request_id, status, &text)
+            .await?
+            .into_verified()?;
+        if reply.is_success() && !reply.is_error_document() {
+            return Ok(Ok(reply.into_payload()));
         }
-        let payload = &body["payload"];
+        let payload = &reply.document()["payload"];
         let code = payload["code"]
             .as_str()
             .map(str::to_string)

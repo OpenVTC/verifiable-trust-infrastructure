@@ -682,6 +682,11 @@ mod tests {
             (
                 "not a document",
                 ReplyRefusal::NotADocument,
+                Box::new(|_| Box::pin(async { (200, "[]".to_string()) })),
+            ),
+            (
+                "an object with no proof",
+                ReplyRefusal::Unsigned,
                 Box::new(|_| Box::pin(async { (200, "{}".to_string()) })),
             ),
         ];

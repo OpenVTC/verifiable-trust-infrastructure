@@ -100,7 +100,7 @@ Layer 5 (longest internal chain 5):
   vta-hcp                        → vta-audit, vta-keyspaces, vta-sdk,
                                    vti-common, vti-specs-hcp
   vta-sweepers                   → vta-audit, vta-sdk, vta-vault, vti-common
-  vtc-client                     → vta-sdk, vti-rooms, vti-specs
+  vtc-client                     → vta-sdk, vta-signing, vti-rooms, vti-specs
   vti-oob-server                 → vti-common, vti-specs-core,
                                    vti-trust-task-server
   vti-rooms-dtg                  → vta-sdk, vti-common, vti-rooms

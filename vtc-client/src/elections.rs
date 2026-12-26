@@ -244,20 +244,14 @@ impl VtcClient {
             .await?;
         let status = resp.status();
         let text = resp.text().await?;
-        self.verify_https_reply(&request_id, status.as_u16(), &text)
-            .await?;
-        if !status.is_success() {
-            return Err(VtcError::Http {
-                status: status.as_u16(),
-                body: text,
-            });
+        let reply = self
+            .verify_https_reply(&request_id, status.as_u16(), &text)
+            .await?
+            .into_verified()?;
+        if !reply.is_success() {
+            return Err(reply.into_refusal());
         }
-        let doc: trust_tasks_rs::TrustTask<Value> =
-            serde_json::from_str(&text).map_err(|e| VtcError::Http {
-                status: status.as_u16(),
-                body: format!("not a Trust Task document: {e}: {text}"),
-            })?;
-        Ok(doc.payload)
+        Ok(reply.trust_task()?.payload)
     }
 }
 

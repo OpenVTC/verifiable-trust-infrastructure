@@ -46,11 +46,11 @@
 //! says how it can fail): every proof in it verifies, it was made with the
 //! `authentication` key of **this client's own community DID** (not another
 //! DID's), its `threadId` is the id of the document this client sent, and its
-//! cryptosuite is one of [`ACCEPTED_SUITES`] (`eddsa-jcs-2022` alone, or that
-//! with `mldsa44-jcs-2024` as a set in which every member must verify). Anything
-//! else is [`VtcError::UnverifiedReply`], a refusal rather than a degraded read,
-//! and an error reply is held to the same rule so a forged refusal cannot steer a
-//! fallback. The DID is resolved through the SDK's resolver
+//! cryptosuite is one of [`ACCEPTED_SUITES`] (`eddsa-jcs-2022`, or a set with
+//! `mldsa44-jcs-2024`, `mldsa65-jcs-2024` or `mldsa87-jcs-2024` in which every
+//! member must verify). Anything else is [`VtcError::UnverifiedReply`], a
+//! refusal rather than a degraded read, and an error reply that is JSON is held
+//! to the same rule so a forged refusal cannot steer a fallback. The DID is resolved through the SDK's resolver
 //! ([`VtcClient::with_reply_resolver`] supplies another). Before this check
 //! existed, **HTTPS replies were not verified**; the session transports always
 //! were, by `VtaClient`.
@@ -1231,21 +1231,16 @@ impl VtcClient {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         // Before anything in the body is read: over HTTPS nothing else says the
         // community wrote it (see `reply`).
-        self.verify_https_reply(&request_id, status, &text).await?;
-        let response_doc: trust_tasks_rs::TrustTask<serde_json::Value> =
-            match serde_json::from_str(&text) {
-                Ok(d) => d,
-                Err(e) if (200..300).contains(&status) => {
-                    return Err(VtcError::Http {
-                        status,
-                        body: format!(
-                            "unexpected response (not a Trust Task document): {e}: {text}"
-                        ),
-                    });
-                }
-                Err(_) => return Err(VtcError::Http { status, body: text }),
-            };
-        if (200..300).contains(&status) {
+        let reply = self
+            .verify_https_reply(&request_id, status, &text)
+            .await?
+            .into_verified()?;
+        let response_doc = match reply.trust_task() {
+            Ok(d) => d,
+            Err(e) if reply.is_success() => return Err(e),
+            Err(_) => return Err(reply.into_refusal()),
+        };
+        if reply.is_success() {
             if let Some(parked) =
                 parked_from_next_step(&response_doc.type_uri.to_string(), &response_doc.payload)
             {
@@ -1254,9 +1249,9 @@ impl VtcClient {
             return Ok(response_doc.payload);
         }
         Err(document_error(
-            status,
+            reply.status(),
             &response_doc.payload,
-            text,
+            reply.text().to_string(),
             declared,
         ))
     }

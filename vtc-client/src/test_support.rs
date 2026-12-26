@@ -6,17 +6,22 @@
 //! client now believes an HTTPS answer only when it is signed as the community
 //! (see the crate's `reply` module), so such a fake has to sign.
 //!
-//! Two shapes, as a deployment has them: a classical community, whose DID is a
-//! `did:key` and whose one key signs `eddsa-jcs-2022`; and a hybrid one, whose DID
-//! document lists an Ed25519 and an ML-DSA-44 key under `authentication` and which
-//! signs a proof set of the two (`eddsa-jcs-2022` + `mldsa44-jcs-2024`).
+//! Three shapes, as a deployment has them: a classical community, whose DID is a
+//! `did:key` and whose one key signs `eddsa-jcs-2022`; a hybrid one, whose DID
+//! document lists an Ed25519 and an ML-DSA key under `authentication` and which
+//! signs a proof set of the two (`eddsa-jcs-2022` + `mldsa44-jcs-2024`, `-65` or
+//! `-87`); and one with any DID whose document is seeded. Every proof is made
+//! by `vta-signing`, as a VTA or VTC makes its own.
 
-use affinidi_data_integrity::signer::Signer;
-use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
-use affinidi_secrets_resolver::secrets::Secret;
 use serde_json::{Value, json};
 use vta_sdk::trust_task_proof::TrustTaskVmResolver;
+use vta_signing::Algorithm;
+use vta_signing::di::{
+    Cryptosuite, ProofSetMember, finish_document, finish_proof_set, prepare_document,
+    prepare_proof_set_for,
+};
+use vta_signing::{Signer, SigningSecret};
 
 use crate::VtcClient;
 
@@ -24,12 +29,17 @@ use crate::VtcClient;
 /// resolver at all. A test that fixes its community's DID as a constant uses this.
 pub const CLASSICAL_DID: &str = "did:key:z6MkuEUybFgDhSyrmvPMUbezRNH8hHdv8PYpg6PsTcrLXswS";
 
+/// The `created` of every proof the fake makes: a reply's proof carries no
+/// freshness rule of its own.
+const CREATED: &str = "2026-12-22T00:00:00Z";
+
 /// A community with a key of its own, and the resolver that knows its DID.
 pub struct FakeVtc {
     /// The community's DID.
     pub did: String,
-    ed: Secret,
-    pq: Option<Secret>,
+    /// Each signing key and the verification method it is listed under, the
+    /// classical key first.
+    keys: Vec<(SigningSecret, String)>,
     /// Resolves the community's DID, and nothing else.
     pub resolver: TrustTaskVmResolver,
 }
@@ -42,15 +52,13 @@ impl FakeVtc {
 
     /// [`classical`](Self::classical) with another key: a different community.
     pub async fn classical_seeded(seed: u8) -> Self {
-        let mut ed = Secret::generate_ed25519(None, Some(&[seed; 32]));
-        let public: [u8; 32] = ed.get_public_bytes().try_into().expect("32 bytes");
-        let key = vta_sdk::did_key::ed25519_multibase_pubkey(&public);
-        let did = format!("did:key:{key}");
-        ed.id = format!("{did}#{key}");
+        let ed = SigningSecret::ed25519([seed; 32]);
+        let public = ed.public_key();
+        let did = public.to_did_key();
+        let vm = public.to_did_key_vm();
         Self {
             did,
-            ed,
-            pq: None,
+            keys: vec![(ed, vm)],
             resolver: TrustTaskVmResolver::did_key_only(),
         }
     }
@@ -58,27 +66,44 @@ impl FakeVtc {
     /// A community with the DID `did` — any method — whose one Ed25519 key is
     /// listed under `authentication` in a document seeded into the resolver.
     pub async fn published(did: &str) -> Self {
-        let ed = Secret::generate_ed25519(Some(&format!("{did}#key-0")), Some(&[0x44; 32]));
-        let resolver = seeded_resolver(did, &[&ed]).await;
+        let keys = vec![(SigningSecret::ed25519([0x44; 32]), format!("{did}#key-0"))];
+        let resolver = seeded_resolver(did, &keys).await;
         Self {
             did: did.to_string(),
-            ed,
-            pq: None,
+            keys,
             resolver,
         }
     }
 
-    /// A community on a hybrid posture: `did:web:fake-vtc.test`, its document
-    /// seeded into a resolver so nothing is fetched.
+    /// A community on a hybrid posture, Ed25519 + ML-DSA-44:
+    /// `did:web:fake-vtc.test`, its document seeded into a resolver so nothing
+    /// is fetched.
     pub async fn hybrid() -> Self {
+        Self::hybrid_with(Algorithm::MlDsa44).await
+    }
+
+    /// [`hybrid`](Self::hybrid) whose second key is ML-DSA-65, as a hybrid
+    /// signer of `vta/contexts/secrets/2.0` has.
+    pub async fn hybrid_ml_dsa_65() -> Self {
+        Self::hybrid_with(Algorithm::MlDsa65).await
+    }
+
+    /// [`hybrid`](Self::hybrid) whose second key is ML-DSA-87.
+    pub async fn hybrid_ml_dsa_87() -> Self {
+        Self::hybrid_with(Algorithm::MlDsa87).await
+    }
+
+    async fn hybrid_with(algorithm: Algorithm) -> Self {
         let did = "did:web:fake-vtc.test".to_string();
-        let ed = Secret::generate_ed25519(Some(&format!("{did}#key-0")), Some(&[0x42; 32]));
-        let pq = Secret::generate_ml_dsa_44(Some(&format!("{did}#key-1")), Some(&[0x43; 32]));
-        let resolver = seeded_resolver(&did, &[&ed, &pq]).await;
+        let pq = SigningSecret::ml_dsa_from_seed(algorithm, &[0x43; 32]).expect("an ML-DSA key");
+        let keys = vec![
+            (SigningSecret::ed25519([0x42; 32]), format!("{did}#key-0")),
+            (pq, format!("{did}#key-1")),
+        ];
+        let resolver = seeded_resolver(&did, &keys).await;
         Self {
             did,
-            ed,
-            pq: Some(pq),
+            keys,
             resolver,
         }
     }
@@ -96,28 +121,34 @@ impl FakeVtc {
     }
 
     /// `doc` signed as this community for `purpose`: one proof object when
-    /// classical, the Ed25519 and ML-DSA-44 proofs as an array when hybrid.
+    /// classical, a proof set of every key (the classical one first) when
+    /// hybrid.
     pub async fn sign_for(&self, doc: Value, purpose: &str) -> Value {
-        let options = || SignOptions::new().with_proof_purpose(purpose);
-        let mut signed = doc.clone();
-        signed["proof"] = match &self.pq {
-            None => serde_json::to_value(
-                DataIntegrityProof::sign(&doc, &self.ed, options())
-                    .await
-                    .expect("sign"),
-            )
-            .unwrap(),
-            Some(pq) => {
-                let signers: Vec<&dyn Signer> = vec![&self.ed, pq];
-                serde_json::to_value(
-                    DataIntegrityProof::sign_multi(&doc, &signers, options())
-                        .await
-                        .expect("sign set"),
-                )
-                .unwrap()
-            }
+        let suite = |secret: &SigningSecret| {
+            Cryptosuite::for_algorithm(secret.algorithm()).expect("a suite for the key")
         };
-        signed
+        if let [(secret, vm)] = self.keys.as_slice() {
+            let input = prepare_document(suite(secret), &doc, vm, purpose, CREATED, None, None)
+                .expect("a document to sign");
+            let signature = secret.sign(input.bytes()).expect("sign");
+            return finish_document(input, &signature).document;
+        }
+        let members: Vec<ProofSetMember> = self
+            .keys
+            .iter()
+            .map(|(secret, vm)| ProofSetMember::new(suite(secret), vm.clone()))
+            .collect();
+        let input =
+            prepare_proof_set_for(&doc, &members, purpose, CREATED).expect("a document to sign");
+        let signatures: Vec<Vec<u8>> = input
+            .members()
+            .iter()
+            .zip(&self.keys)
+            .map(|(member, (secret, _))| secret.sign(member.bytes()).expect("sign"))
+            .collect();
+        finish_proof_set(input, &signatures)
+            .expect("one signature per proof")
+            .document
     }
 
     /// `doc` signed the way a VTC signs every answer: for `authentication`.
@@ -140,8 +171,8 @@ impl FakeVtc {
     /// `body`, a reply a fake server was about to write, as this community
     /// would have sent it: threaded to the request in `request` and signed.
     ///
-    /// A body that is not a Trust Task document (a plain status page) is
-    /// returned as it is, which is what a client reads those as.
+    /// A body that is not a JSON object (a plain status page) is returned as
+    /// it is, which is what a client reads those as.
     pub async fn seal(&self, request: &[u8], body: &str) -> String {
         let Ok(mut doc) = serde_json::from_str::<Value>(body) else {
             return body.to_string();
@@ -149,12 +180,6 @@ impl FakeVtc {
         let Some(object) = doc.as_object_mut() else {
             return body.to_string();
         };
-        if !["type", "payload", "code"]
-            .iter()
-            .any(|member| object.contains_key(*member))
-        {
-            return body.to_string();
-        }
         object.remove("proof");
         if let Some(id) = serde_json::from_slice::<Value>(request)
             .ok()
@@ -167,20 +192,20 @@ impl FakeVtc {
 }
 
 /// A resolver whose only DID is `did`, its document listing each of `keys`
-/// (named by their ids) under `authentication`.
-async fn seeded_resolver(did: &str, keys: &[&Secret]) -> TrustTaskVmResolver {
+/// (named by their verification methods) under `authentication`.
+async fn seeded_resolver(did: &str, keys: &[(SigningSecret, String)]) -> TrustTaskVmResolver {
     let methods: Vec<Value> = keys
         .iter()
-        .map(|secret| {
+        .map(|(secret, vm)| {
             json!({
-                "id": secret.id,
+                "id": vm,
                 "type": "Multikey",
                 "controller": did,
-                "publicKeyMultibase": secret.get_public_keymultibase().expect("multibase"),
+                "publicKeyMultibase": secret.public_key().to_multibase(),
             })
         })
         .collect();
-    let ids: Vec<&str> = keys.iter().map(|s| s.id.as_str()).collect();
+    let ids: Vec<&str> = keys.iter().map(|(_, vm)| vm.as_str()).collect();
     let document = json!({
         "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
         "id": did,

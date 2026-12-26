@@ -12449,9 +12449,7 @@ dependencies = [
 name = "vtc-client"
 version = "0.74.0"
 dependencies = [
- "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
- "affinidi-secrets-resolver",
  "affinidi-time",
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
@@ -12467,6 +12465,7 @@ dependencies = [
  "url",
  "uuid",
  "vta-sdk",
+ "vta-signing",
  "vti-rooms",
  "vti-specs",
 ]
