@@ -35,7 +35,7 @@ use std::{
 };
 
 use rand::RngCore;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vti_specs::voting::{
@@ -55,6 +55,7 @@ use crate::{
     board::{Board, Hash},
     ceremony::{Ceremony, Decryption},
     election::{Election, ElectionId},
+    rule_set::{CrowdRules, RuleSet},
     rules::{self, RuleError, digest_multibase},
     scheme::{Hvk, VotingParams},
     tally,
@@ -213,12 +214,100 @@ impl State {
     }
 }
 
-/// A registration as received: everything a restored election is rebuilt from, beside its
-/// board.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+/// A registration as received, and the rules it was made under: everything a restored election is
+/// rebuilt from, beside its board.
+///
+/// Stored as `{manifest, parameters}` under [`RuleSet::Earlier`], as it always has been, and
+/// otherwise as `{rules, registration: {manifest, parameters}}`. The second has no top-level
+/// `manifest`, so a release that knows nothing of `rules` fails to read it, rather than running
+/// the election under the earlier ones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "StoredForm", into = "StoredForm")]
 pub struct StoredElection {
     pub manifest: Value,
     pub parameters: Value,
+    pub rules: RuleSet,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRegistration {
+    manifest: Value,
+    parameters: Value,
+}
+
+/// The two stored forms' members; [`StoredElection`] takes exactly one form's.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredForm {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parameters: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules: Option<RuleSet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration: Option<StoredRegistration>,
+}
+
+impl From<StoredElection> for StoredForm {
+    fn from(e: StoredElection) -> Self {
+        if e.rules.is_earlier() {
+            return Self {
+                manifest: Some(e.manifest),
+                parameters: Some(e.parameters),
+                ..Self::default()
+            };
+        }
+        Self {
+            rules: Some(e.rules),
+            registration: Some(StoredRegistration {
+                manifest: e.manifest,
+                parameters: e.parameters,
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+impl TryFrom<StoredForm> for StoredElection {
+    type Error = String;
+    fn try_from(f: StoredForm) -> Result<Self, String> {
+        match f {
+            StoredForm {
+                manifest: Some(manifest),
+                parameters: Some(parameters),
+                rules: None,
+                registration: None,
+            } => Ok(Self {
+                manifest,
+                parameters,
+                rules: RuleSet::Earlier,
+            }),
+            StoredForm {
+                manifest: None,
+                parameters: None,
+                rules: Some(rules),
+                registration: Some(r),
+            } => {
+                // The manifest says whether it is a small group vote's; the rules kept beside it
+                // must be the ones it was registered under.
+                if let RuleSet::V0_5(kept) = rules
+                    && CrowdRules::registered(&r.manifest, kept.crowd_floor()) != Ok(kept)
+                {
+                    return Err("the stored rules are not the stored manifest's".into());
+                }
+                Ok(Self {
+                    manifest: r.manifest,
+                    parameters: r.parameters,
+                    rules,
+                })
+            }
+            _ => Err(
+                "a stored registration is {manifest, parameters} or {rules, registration}".into(),
+            ),
+        }
+    }
 }
 
 /// One election as a journal returns it for [`BallotBox::restore`].
@@ -972,6 +1061,13 @@ impl BallotBox {
                 reason: format!("election {named}: {}", f.reason),
                 ..f
             };
+            // Read so that it is refused by name: nothing here runs an election under these yet.
+            if !stored.rules.is_earlier() {
+                return Err(journal_failure(format!(
+                    "election {named}: registered under rules this release does not run \
+                     (voting/election/register/0.5); run the release that registered it"
+                )));
+            }
             // A key that decoded when the election was registered and does not now was written
             // in an earlier format: say so, rather than as a malformed request nobody sent.
             if let Some(key) = stored.parameters.get("votingKey").and_then(Value::as_str)
@@ -1230,6 +1326,7 @@ impl BallotBox {
                 &StoredElection {
                     manifest: manifest_value,
                     parameters,
+                    rules: RuleSet::Earlier,
                 },
             )
             .map_err(journal_failure)?;
