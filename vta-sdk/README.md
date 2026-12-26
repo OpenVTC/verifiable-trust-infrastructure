@@ -179,13 +179,16 @@ a classical proof alone is `VtaError::ClassicalReplyProof`.
 Two duties stay with the holder:
 
 - **A newer bundle supersedes the older one.** On loading a release whose
-  `bundle_version()` is higher than the one you hold, destroy every key of the
-  DID it does not carry, at once — whatever `holdUntil` an earlier bundle or a
-  `vta/contexts/secrets/changed` notice gave (producer item 7).
-  The answer does not say whether you are the DID's holder of record: only
-  the holder of record is sent `staged` and `retiring` keys, so applied to an
-  answer made to another caller, this rule destroys a held `retiring` key
-  before its `holdUntil`.
+  `bundle_version()` is higher than the one you hold, destroy at once every key
+  of the DID it shows to be withdrawn, and no other —
+  `release.shows_withdrawn(key_id, held_as)` (producer item 7). A release that
+  carries a `staged` or `retiring` key was made to the holder of record
+  (`shows_holder_of_record()`): every key it leaves out is withdrawn, a
+  `retiring` key before its `holdUntil` included. Any other release shows only
+  which keys are `active`: destroy a held `active` key it leaves out, and keep
+  a `staged` key, and a `retiring` key to decrypt until its `holdUntil`.
+  `bundleVersion` counts the DID's whole key set, so it can rise while your
+  keys and `bundle_digest()` stay the same.
 - **Install, then drop.** Copy the keys into your key storage
   (`key.private_key_zeroizing()` gives a copy that is zeroized on drop, and
   `key.sdk_key_type()` the type as `vta_sdk::keys::KeyType`) and drop the

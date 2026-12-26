@@ -444,7 +444,7 @@ digest = "sha256:1a9f7abdc95e12577c06b1acdd1abd4ca953db409624efe9d314434a95a1651
 slug = "vta/contexts/secrets"
 version = "2.0"
 type_uri = "https://trusttasks.org/spec/vta/contexts/secrets/2.0"
-digest = "sha256:7ea9da092e2c66fc5c83adb4855c97b7b5e64f74e3aa06fa8a278cbb467f5bc9"
+digest = "sha256:30b0d27b1cd8eae758c53a6420f8ce6ed152fdf6a7dc0338f7b3fd138a6b2029"
 
 [[task]]
 slug = "vta/contexts/secrets/adopted"

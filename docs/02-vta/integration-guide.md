@@ -475,11 +475,21 @@ match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
 Two duties stay with the holder, because the SDK does not keep your keys:
 
 - **A newer bundle supersedes the older one** (producer item 7). On loading a
-  release whose `bundle_version()` is higher than the one you hold, destroy
-  every key of the DID it does not carry, at once, whatever `holdUntil` an
-  earlier bundle or a `vta/contexts/secrets/changed` notice gave: a key the VTA
-  no longer releases is withdrawn, and refused for every use, decryption
-  included.
+  release whose `bundle_version()` is higher than the one you hold, destroy at
+  once every key of the DID it shows to be withdrawn, and no other
+  (`release.shows_withdrawn(key_id, held_as)`), whatever `holdUntil` an earlier
+  bundle or a `vta/contexts/secrets/changed` notice gave: a withdrawn key is
+  refused for every use, decryption included. What a missing key shows depends
+  on whom the release was made to, which the answer does not say. One that
+  carries a `staged` or `retiring` key was made to the holder of record
+  (`shows_holder_of_record()`), and every key it leaves out is withdrawn, a
+  `retiring` key before its `holdUntil` included. Any other release shows only
+  which keys are `active`: a held `active` key it leaves out is withdrawn; a
+  held `staged` or `retiring` key is not, and a `retiring` key is kept, to
+  decrypt only, until its `holdUntil`. Never take a release to be one to the
+  holder of record because an earlier one was. `bundleVersion` counts the
+  DID's whole key set, not what any one caller is given, so it can rise while
+  your keys and `bundle_digest()` stay the same.
 - **Install, then drop** (producer item 8). Copy the keys into your key
   storage and drop the release, which zeroizes its cleartext; never keep the
   cleartext or write it anywhere else. `ContextSecretsSealed` implements

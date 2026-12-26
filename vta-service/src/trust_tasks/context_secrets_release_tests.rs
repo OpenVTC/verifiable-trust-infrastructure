@@ -2233,6 +2233,12 @@ async fn vti_ctx_034_v2_a_staged_key_goes_to_the_holder_of_record_only() {
         "key-export takes active keys: {got:?}"
     );
     assert!(got.values().all(|s| s == "active"), "{got:?}");
+    // 2.0 `bundleVersion` (tf#1686): kept over the DID's whole key set, so a
+    // caller given the active keys alone is told the holder's version.
+    assert_eq!(
+        b["payload"]["bundleVersion"], second["payload"]["bundleVersion"],
+        "{b}"
+    );
 }
 
 /// 2.0 Conformance item 7 through the handler, after entitlement: a DID whose

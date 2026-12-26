@@ -230,18 +230,19 @@ impl std::fmt::Debug for ReleasedKey<'_> {
 /// resolved document** (2.0 producer item 6): opening checks only that each
 /// `keyId` is a DID URL under the DID, named once. Then the holder's own
 /// duties: on a higher [`Self::bundle_version`] than the one it holds, destroy
-/// every key of the DID this release does not carry (item 7); install the keys
-/// in key storage and drop this, never keeping or writing the cleartext
-/// elsewhere (item 8).
+/// every key of the DID this release shows to be withdrawn, and no other
+/// (item 7, [`Self::shows_withdrawn`]); install the keys in key storage and
+/// drop this, never keeping or writing the cleartext elsewhere (item 8).
 ///
 /// **Holder of record.** The answer does not say whether this caller is the
 /// DID's holder of record: the VTA releases `staged` and `retiring` keys to the
 /// holder of record only, and `active` keys alone to any other entitled caller.
 /// A release carrying a `staged` or `retiring` key was made to the holder of
-/// record; one carrying only `active` keys may have been made to either. So
-/// item 7 applied to an answer made to a caller that is not (or is no longer)
-/// the holder of record destroys any key it held that is no longer `active` —
-/// a `retiring` key included, before its `holdUntil`.
+/// record ([`Self::shows_holder_of_record`]), and every key it does not carry
+/// is withdrawn; one carrying only `active` keys, or none, may have been made
+/// to either, and shows only which keys are `active`. `bundleVersion` is kept
+/// over the DID's whole key set, so it can rise while this caller's keys and
+/// `bundleDigest` stay the same.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ContextSecretsRelease {
@@ -289,6 +290,34 @@ impl ContextSecretsRelease {
     /// Whether the VTA released no key: an answer, not an error.
     pub fn is_empty(&self) -> bool {
         self.secrets.is_empty()
+    }
+
+    /// Whether this release shows it was made to the DID's holder of record
+    /// (2.0 producer item 7): it carries a `staged` or `retiring` key, which the
+    /// VTA releases to no one else. `false` says nothing either way — an
+    /// all-`active` or empty release may have been made to anyone entitled —
+    /// and no earlier release or `vta/contexts/secrets/changed` notice makes it
+    /// `true`.
+    pub fn shows_holder_of_record(&self) -> bool {
+        self.states
+            .iter()
+            .any(|s| !matches!(s, ReleasedKeyState::Active))
+    }
+
+    /// Whether this release — newer than the one the key was loaded from (a
+    /// higher [`Self::bundle_version`]; the caller compares) — shows the key
+    /// `key_id`, held as `held_as`, to be withdrawn, so the holder destroys it
+    /// at once (2.0 producer item 7). A key it carries is not. A key it does
+    /// not carry is withdrawn when the release was made to the holder of record
+    /// ([`Self::shows_holder_of_record`]) — a `retiring` key before its
+    /// `holdUntil` included — and otherwise only when held as `active`: a
+    /// `staged` or `retiring` key missing from such a release shows nothing,
+    /// and a `retiring` key is kept, to decrypt only, until its `holdUntil`.
+    pub fn shows_withdrawn(&self, key_id: &str, held_as: ReleasedKeyState) -> bool {
+        if self.keys().any(|k| k.key_id() == key_id) {
+            return false;
+        }
+        self.shows_holder_of_record() || matches!(held_as, ReleasedKeyState::Active)
     }
 
     /// The released keys, in the order sealed, each with its state.
@@ -780,6 +809,52 @@ mod tests {
             keys[0].private_key_multibase()
         );
         assert_eq!(keys[0].sdk_key_type(), Some(crate::keys::KeyType::Ed25519));
+    }
+
+    /// 2.0 producer item 7 (tf#1686): a newer release shows withdrawn only
+    /// what it can. One carrying a `staged` or `retiring` key was made to the
+    /// holder of record, so every key it does not carry is withdrawn — a
+    /// `retiring` key before its hold included. An all-`active` (or empty)
+    /// release shows only which keys are `active`: a held `active` key it
+    /// leaves out is withdrawn; a held `staged` or `retiring` one is not.
+    #[tokio::test]
+    async fn item_7_destroys_only_what_a_newer_release_shows_withdrawn() {
+        let hold_until = affinidi_time::parse_rfc3339("2027-01-31T00:00:00Z").unwrap();
+        let retiring = ReleasedKeyState::Retiring { hold_until };
+        let gone = format!("{DID}#key-9");
+
+        let key = ContextSecretsSealingKey::generate();
+        let secrets = json!([
+            entry("key-0", "active", None),
+            entry("key-1", "staged", None),
+        ]);
+        let response = response_to(recipient_of(&key), DID, 5, secrets).await;
+        let to_holder = open_with(&key, response, Some(DID)).expect("opens");
+        assert!(to_holder.shows_holder_of_record());
+        for held_as in [ReleasedKeyState::Active, ReleasedKeyState::Staged, retiring] {
+            assert!(to_holder.shows_withdrawn(&gone, held_as), "{held_as:?}");
+        }
+        assert!(!to_holder.shows_withdrawn(&format!("{DID}#key-1"), ReleasedKeyState::Staged));
+
+        let key = ContextSecretsSealingKey::generate();
+        let secrets = json!([entry("key-0", "active", None)]);
+        let response = response_to(recipient_of(&key), DID, 6, secrets).await;
+        let active_only = open_with(&key, response, Some(DID)).expect("opens");
+        assert!(!active_only.shows_holder_of_record());
+        assert!(active_only.shows_withdrawn(&gone, ReleasedKeyState::Active));
+        assert!(!active_only.shows_withdrawn(&gone, ReleasedKeyState::Staged));
+        assert!(
+            !active_only.shows_withdrawn(&gone, retiring),
+            "a retiring key is kept until its holdUntil"
+        );
+        assert!(!active_only.shows_withdrawn(&format!("{DID}#key-0"), ReleasedKeyState::Active));
+
+        let key = ContextSecretsSealingKey::generate();
+        let response = response_to(recipient_of(&key), DID, 7, json!([])).await;
+        let empty = open_with(&key, response, Some(DID)).expect("opens");
+        assert!(!empty.shows_holder_of_record());
+        assert!(empty.shows_withdrawn(&gone, ReleasedKeyState::Active));
+        assert!(!empty.shows_withdrawn(&gone, retiring));
     }
 
     /// Every key type the 2.0 schema names reads as the SDK's own

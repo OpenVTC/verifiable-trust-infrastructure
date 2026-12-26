@@ -142,6 +142,12 @@
 //!
 //! # `bundleVersion`
 //!
+//! Kept over the DID's whole key set, not over what any one caller is given:
+//! raised whenever a key of the DID is added, changes state or is withdrawn,
+//! `staged` and `retiring` keys included, so every entitled caller asking at
+//! the same moment is told the same version (2.0 `bundleVersion`). The key
+//! state `scan_keys` reads is the same whoever asks.
+//!
 //! Proposed by the decision, read only ([`propose_bundle_version`]), and
 //! raised by [`commit`] only after the response is known to fit and the bundle
 //! is sealed, so a refused or failed release leaves no gap. [`commit`] reads the
