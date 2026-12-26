@@ -188,6 +188,10 @@ pub mod x509_issuer;
 // needs the network (a verified agent name) is behind `agent-names`.
 #[cfg(feature = "client")]
 pub mod didcomm_light;
+/// The DIDComm wrappings a VTI node accepts, `anoncrypt(sign)` included
+/// (VTI-KEY-152).
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+pub mod didcomm_policy;
 #[cfg(feature = "session")]
 pub mod didcomm_session;
 // A `DIDCommSession`'s inbound pump: its one subscriber, read all the time.

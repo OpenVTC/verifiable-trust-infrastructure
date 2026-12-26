@@ -33,13 +33,22 @@
 //!   proof a third party can check, it uses a Data Integrity proof on the
 //!   document itself (a Trust Task proof, a VC), not the transport.
 //!
-//! # If a flow ever needs a non-repudiable DIDComm message
+//! # Where a sender's authentication must resist a quantum adversary
 //!
-//! Use `anoncrypt(sign(plaintext))` — `pack_encrypted(message, to, None,
-//! Some(signer))` — the form DIDComm v2.1 designates for confidential,
-//! non-repudiable messages. Never `authcrypt(sign(plaintext))`: the census
-//! refuses any production `pack_encrypted` / `pack_encrypted_signed` call that
-//! names both a sender (`from`) and a signer.
+//! Authcrypt's sender authentication is its ECDH-1PU step, which is classical
+//! even inside the hybrid `ECDH-1PU+MLKEM1024` envelope: no post-quantum KEM
+//! authenticates a sender (RFC 9180 §5; draft-ietf-hpke-pq §7.2). Such a
+//! sender signs with a post-quantum key and then encrypts anonymously —
+//! [`pack_anoncrypt_signed`], `anoncrypt(sign(plaintext))`, the form DIDComm
+//! v2.1 designates for confidential, non-repudiable messages (VTI-KEY-152).
+//! The signature is transferable proof the sender sent it: the cost the
+//! requirement accepts only where no post-quantum authenticated encryption
+//! exists, so it is never the default. Every VTI receiver accepts it
+//! (`vta_sdk::didcomm_policy`).
+//!
+//! Never `authcrypt(sign(plaintext))`: the census refuses any production
+//! `pack_encrypted` / `pack_encrypted_signed` call that names both a sender
+//! (`from`) and a signer, and any that names a signer outside this module.
 //!
 //! # How this broke
 //!
@@ -69,10 +78,32 @@ pub async fn pack_authcrypt(
     Ok(packed)
 }
 
+/// Sign `message` with `signer` and anoncrypt it to `to`:
+/// `anoncrypt(sign(plaintext))` (VTI-KEY-152).
+///
+/// `signer` is a verification method id under the `authentication` of the
+/// message's `from` DID — a post-quantum (ML-DSA) key where the point is to
+/// resist a quantum adversary; the SDK signs with exactly that key and refuses
+/// one the sender does not hold or that is not `from`'s. Once decrypted, the
+/// plaintext is a JWS over the message; a receiver accepts it as from `from`
+/// only when that signature verifies under `from`'s `authentication` and the
+/// receiver is named in `to`. See the [module docs](self) for when to use it.
+pub async fn pack_anoncrypt_signed(
+    atm: &ATM,
+    message: &Message,
+    to: &str,
+    signer: &str,
+) -> Result<String, ATMError> {
+    let (packed, _) = atm.pack_encrypted(message, to, None, Some(signer)).await?;
+    Ok(packed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::authcrypt_test_support::{DidKeyParty, offline_atm_with};
+    use crate::auth::authcrypt_test_support::{
+        DidKeyParty, offline_atm_with, offline_atm_with_policy,
+    };
     use affinidi_secrets_resolver::secrets::Secret;
     use affinidi_tdk::didcomm::jwe::decrypt::{SenderKey, decrypt_bound};
 
@@ -169,5 +200,68 @@ mod tests {
 
         assert!(plaintext.get("from").is_none(), "{plaintext}");
         assert!(plaintext.get("signatures").is_some(), "{plaintext}");
+    }
+
+    /// The receiving policy every VTI node runs (`vta_sdk::didcomm_policy`).
+    fn vti_policy() -> affinidi_tdk::messaging::config::UnpackPolicy {
+        let mut policy = affinidi_tdk::messaging::config::UnpackPolicy::default();
+        policy
+            .expected
+            .push(affinidi_tdk::messaging::config::MessageWrappingType::AnoncryptSignPlaintext);
+        policy
+    }
+
+    /// VTI-KEY-152: the signed form is anoncrypt over a JWS of the message,
+    /// and a receiver on the VTI policy unpacks it with the signer as `from`.
+    #[tokio::test]
+    async fn vti_key_152_a_signed_anoncrypt_message_unpacks_with_its_signer() {
+        use affinidi_tdk::messaging::config::MessageWrappingType;
+        let vta_seed = [7u8; 32];
+        let vta = DidKeyParty::from_seed(vta_seed);
+        let wallet = DidKeyParty::from_seed([9u8; 32]);
+        let signing = signing_secret(vta_seed, &vta);
+        let signer = signing.id.clone();
+        let sender = offline_atm_with(&[vta.key_agreement.clone(), signing]).await;
+
+        let jwe = pack_anoncrypt_signed(&sender, &reply(&vta, &wallet), &wallet.did, &signer)
+            .await
+            .expect("pack");
+
+        // Anoncrypt: no authenticated sender in the envelope, a JWS inside.
+        let decrypted = decrypt_bound(&jwe, &wallet.kid, &wallet.private(), None)
+            .expect("decrypt the anoncrypt layer");
+        assert!(!decrypted.authenticated, "anoncrypt, not authcrypt");
+        let jws: serde_json::Value = serde_json::from_slice(&decrypted.plaintext).expect("a JWS");
+        assert!(jws.get("signatures").is_some(), "{jws}");
+
+        // The default policy refuses it; the VTI policy takes it, signed by `from`.
+        let default_receiver = offline_atm_with(std::slice::from_ref(&wallet.key_agreement)).await;
+        assert!(default_receiver.unpack(&jwe).await.is_err());
+        let receiver =
+            offline_atm_with_policy(std::slice::from_ref(&wallet.key_agreement), vti_policy())
+                .await;
+        let (message, meta) = receiver.unpack(&jwe).await.expect("unpack");
+        assert_eq!(meta.wrapping, MessageWrappingType::AnoncryptSignPlaintext);
+        assert_eq!(message.from.as_deref(), Some(vta.did.as_str()));
+        assert_eq!(meta.sign_from.as_deref(), Some(signer.as_str()));
+    }
+
+    /// The SDK refuses a signer that is not the message's `from`, rather than
+    /// sending what every receiver would refuse.
+    #[tokio::test]
+    async fn vti_key_152_a_signer_other_than_from_is_refused() {
+        let vta_seed = [7u8; 32];
+        let other_seed = [5u8; 32];
+        let vta = DidKeyParty::from_seed(vta_seed);
+        let other = DidKeyParty::from_seed(other_seed);
+        let wallet = DidKeyParty::from_seed([9u8; 32]);
+        let other_signing = signing_secret(other_seed, &other);
+        let signer = other_signing.id.clone();
+        let sender = offline_atm_with(&[other_signing]).await;
+        assert!(
+            pack_anoncrypt_signed(&sender, &reply(&vta, &wallet), &wallet.did, &signer)
+                .await
+                .is_err()
+        );
     }
 }

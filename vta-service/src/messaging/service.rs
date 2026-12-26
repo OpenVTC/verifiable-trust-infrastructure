@@ -190,9 +190,14 @@ pub async fn build_messaging(
     // never when the frame was sent to a key the VTA has not loaded. Stated
     // here rather than left to the default because the VTA relies on it. The
     // channel only feeds the inbox health count.
+    //
+    // The unpack policy adds `anoncrypt(sign(plaintext))` to the SDK default,
+    // the one way a sender authenticates against a quantum adversary
+    // (VTI-KEY-152, `vta_sdk::didcomm_policy`).
     let atm_config_builder = ATMConfig::builder()
         .with_delete_unprocessable(true)
-        .with_unprocessable_message_channel(UNPROCESSABLE_CHANNEL_CAPACITY);
+        .with_unprocessable_message_channel(UNPROCESSABLE_CHANNEL_CAPACITY)
+        .with_unpack_policy(vta_sdk::didcomm_policy::unpack_policy());
     #[cfg(feature = "tsp")]
     let atm_config_builder = atm_config_builder
         .with_relationship_store(Arc::new(
@@ -915,7 +920,7 @@ async fn handle_didcomm(
         hold_didcomm_reply(app_state, to, reply_msg);
         return;
     }
-    match vti_common::didcomm_pack::pack_authcrypt(&messaging.atm, &reply_msg, &to, vta_did).await {
+    match pack_reply(app_state, &messaging.atm, &reply_msg, &to, vta_did).await {
         Ok(packed) if end.is_cancelled() => {
             drop(packed);
             hold_didcomm_reply(app_state, to, reply_msg);
@@ -1106,6 +1111,49 @@ pub(crate) async fn send_tsp_reply_or_hold(
     }
 }
 
+/// Pack a DIDComm reply from this VTA: authcrypt, or — under `[crypto]
+/// pq_signed_didcomm` — signed with the VTA's own ML-DSA-65 `authentication`
+/// key and anoncrypted (VTI-KEY-152), for a deployment whose sender
+/// authentication has to resist a quantum adversary.
+///
+/// Under the setting a reply is never authcrypted instead: authcrypt is what
+/// the operator chose not to rely on. With no such key listed, or one the
+/// SDK cannot sign with, the reply is not packed and the error says why.
+#[cfg(feature = "didcomm")]
+async fn pack_reply(
+    app_state: &AppState,
+    atm: &affinidi_tdk::messaging::ATM,
+    message: &Message,
+    to: &str,
+    vta_did: &str,
+) -> Result<String, String> {
+    let pq_signed = app_state.config.read().await.crypto.pq_signed_didcomm;
+    if !pq_signed {
+        return vti_common::didcomm_pack::pack_authcrypt(atm, message, to, vta_did)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let Some(signer) = crate::self_keys::pq_authentication_key(
+        vta_did,
+        Some(&app_state.webvh_ks),
+        Some(&app_state.webs_ks),
+    )
+    .await
+    else {
+        warn!(
+            security_alert = true,
+            recipient = %to,
+            "[crypto] pq_signed_didcomm is on but this VTA's DID lists no ML-DSA-65 \
+             authentication key: the reply is not sent (set the own DID's posture to hybrid, \
+             or turn the setting off)"
+        );
+        return Err("no post-quantum authentication key to sign the reply with".into());
+    };
+    vti_common::didcomm_pack::pack_anoncrypt_signed(atm, message, to, &signer.vm_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Send the replies held for this session ([`crate::held_replies`]): those
 /// an earlier session could not send because it ended — a request that
 /// replaced this VTA's own keys ends the session it arrived on
@@ -1148,14 +1196,7 @@ pub(crate) async fn deliver_held_replies(
         |to, message| async move {
             #[cfg(feature = "didcomm")]
             {
-                let packed = vti_common::didcomm_pack::pack_authcrypt(
-                    &messaging.atm,
-                    &message,
-                    &to,
-                    vta_did,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+                let packed = pack_reply(app_state, &messaging.atm, &message, &to, vta_did).await?;
                 messaging
                     .service
                     .send(&to, packed.into_bytes(), Delivery::BestEffort)

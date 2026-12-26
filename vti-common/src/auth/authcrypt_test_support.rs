@@ -179,6 +179,18 @@ pub fn genuine_authcrypt(
 /// `secrets` — enough for `atm.unpack` to decrypt an envelope addressed to one
 /// of them and to resolve a `did:key` sender locally.
 pub async fn offline_atm_with(secrets: &[Secret]) -> affinidi_tdk::messaging::ATM {
+    offline_atm_with_policy(
+        secrets,
+        affinidi_tdk::messaging::config::UnpackPolicy::default(),
+    )
+    .await
+}
+
+/// [`offline_atm_with`], unpacking under `policy`.
+pub async fn offline_atm_with_policy(
+    secrets: &[Secret],
+    policy: affinidi_tdk::messaging::config::UnpackPolicy,
+) -> affinidi_tdk::messaging::ATM {
     use affinidi_secrets_resolver::SecretsResolver;
     use affinidi_tdk::common::TDKSharedState;
     use affinidi_tdk::common::config::TDKConfig;
@@ -189,7 +201,10 @@ pub async fn offline_atm_with(secrets: &[Secret]) -> affinidi_tdk::messaging::AT
         .expect("TDK shared state");
     tdk.secrets_resolver().insert_vec(secrets).await;
     affinidi_tdk::messaging::ATM::new(
-        ATMConfig::builder().build().expect("ATM config"),
+        ATMConfig::builder()
+            .with_unpack_policy(policy)
+            .build()
+            .expect("ATM config"),
         std::sync::Arc::new(tdk),
     )
     .await
