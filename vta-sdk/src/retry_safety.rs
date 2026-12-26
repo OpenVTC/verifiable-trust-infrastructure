@@ -156,6 +156,11 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // reply strands the caller: old entry gone, new one unknown to them. This is
     // remediation-plan F6 seen from the wire.
     (trust_tasks::TASK_ACL_SWAP_KEY_0_1, Keyed),
+    // AclEntry 0.6 versions of the above, with the same retry behaviour.
+    (trust_tasks::TASK_ACL_REVOKE_0_5, RetrySafe),
+    (trust_tasks::TASK_ACL_SHOW_0_6, ReadOnly),
+    (trust_tasks::TASK_ACL_LIST_0_7, ReadOnly),
+    (trust_tasks::TASK_ACL_SUSPENDED_LIST_0_2, ReadOnly),
     // ── Contexts ────────────────────────────────────────────────────────
     (trust_tasks::TASK_CONTEXTS_LIST_1_0, ReadOnly),
     // Allocates an immutable BIP-32 base path. A second create is a second
