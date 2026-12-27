@@ -180,7 +180,7 @@ pub async fn cmd_cards_enrol(
 
 /// The `state` and `code` in the address a provider sent the owner's browser
 /// to. No message repeats the address: the code in it is a credential.
-fn returned_authorization(
+pub fn returned_authorization(
     address: &str,
 ) -> Result<(String, Zeroizing<String>), Box<dyn std::error::Error>> {
     let url = url::Url::parse(address.trim())
@@ -232,6 +232,21 @@ fn authorize_request(
     })
 }
 
+/// Read the address of the page a provider sent the owner to, without showing it: from
+/// `--address-file` (`-` for stdin), else a no-echo prompt. No flag carries it.
+pub fn read_returned_address(
+    address_file: Option<&std::path::Path>,
+) -> Result<Zeroizing<String>, Box<dyn std::error::Error>> {
+    crate::secret_input::read_secret(&crate::secret_input::SecretSource {
+        file: address_file,
+        env: None,
+        prompt: "Address of the page the provider sent you to",
+        confirm: false,
+        needs: "authorizing a card needs the address the provider sent you to",
+        file_flag: "--address-file",
+    })
+}
+
 /// `cards authorize`: hand the VTA what the provider returned to the owner's
 /// browser after an account link.
 pub async fn cmd_cards_authorize(
@@ -239,14 +254,7 @@ pub async fn cmd_cards_authorize(
     id: &str,
     address_file: Option<&std::path::Path>,
 ) -> CliResult {
-    let address = crate::secret_input::read_secret(&crate::secret_input::SecretSource {
-        file: address_file,
-        env: None,
-        prompt: "Address of the page the provider sent you to",
-        confirm: false,
-        needs: "authorizing a card needs the address the provider sent you to",
-        file_flag: "--address-file",
-    })?;
+    let address = read_returned_address(address_file)?;
     let req = authorize_request(id, &address)?;
     match client.payments_instruments_authorize(&req).await {
         Ok(answer) => {

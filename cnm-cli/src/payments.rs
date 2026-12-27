@@ -6,8 +6,8 @@
 //! liability is taken on by this software. A legal review is pending.
 //!
 //! - `limits-init` writes a starting set of limits (a JSON `Policy`), offline. Edit it.
-//! - `cards enrol|list|limits|freeze|unfreeze|delete` and `groups open|close` govern a card;
-//!   `transactions` reads its payments and `decide` approves or declines one waiting for a
+//! - `cards enrol|authorize|list|limits|freeze|unfreeze|delete` and `groups open|close` govern
+//!   a card; `transactions` reads its payments and `decide` approves or declines one waiting for a
 //!   governor.
 //! - A change that can start or widen spending (enrol, limits, open, unfreeze, delete) waits
 //!   for the other administrators' approval (`cnm actions`). A stop (freeze, close) is at once.
@@ -28,6 +28,7 @@ use vta_sdk::session::TransportChoice;
 use vtc_client::VtcError;
 use vtc_client::payments::{self as wire, GroupOpening};
 
+use crate::git::terminal_safe;
 use crate::vtc::{self as vtc_target, Connected, VtcTarget};
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -103,6 +104,17 @@ pub enum CardsCommands {
         /// when the VTA lists several.
         #[arg(long)]
         redirect_uri: Option<String>,
+    },
+    /// Finish a card that links an account at its provider (Stripe Link). Only the governor
+    /// who enrolled it can: they choose the account. Open the page `cards enrol` (or `cards
+    /// list`) gave you, approve there, and your browser is sent to another page. Give this
+    /// command that page's whole address: it is asked for without showing it, because it
+    /// carries a one-time code. Do it at once, the code soon expires. Takes your step-up.
+    Authorize {
+        card_id: String,
+        /// Read the address from a file, or `-` for stdin, not a prompt.
+        #[arg(long, value_name = "PATH|-")]
+        address_file: Option<PathBuf>,
     },
     /// Replace a card's limits. Waits for approval.
     Limits {
@@ -222,7 +234,7 @@ pub async fn run(
         return run_limits_init(command);
     }
     let vtc = vtc_target::connect_for_tasks(keyring_key, target, transport).await?;
-    let outcome = run_command(command, &vtc, keyring_key).await;
+    let outcome = run_command(command, &vtc, &target.base, keyring_key).await;
     vtc.client.shutdown().await;
     outcome
 }
@@ -261,6 +273,13 @@ fn print_card(card: &Value) {
             m(&line["day"]["amount"]),
             line["day"]["count"],
             m(&line["month"]["amount"]),
+        );
+    }
+    if let Some(url) = card["ownerActionUrl"].as_str() {
+        println!(
+            "    {YELLOW}not linked yet{RESET}: approve at the provider's page:\n      {}\n{}",
+            terminal_safe(url),
+            finish_words(card["cardId"].as_str().unwrap_or(""))
         );
     }
     for g in card["groups"].as_array().into_iter().flatten() {
@@ -311,7 +330,12 @@ fn card_of<R: serde::Serialize>(reply: &R) -> CliResult<Value> {
 
 // ── Commands ────────────────────────────────────────────────────────────────
 
-async fn run_command(command: PaymentsCommands, vtc: &Connected, keyring_key: &str) -> CliResult {
+async fn run_command(
+    command: PaymentsCommands,
+    vtc: &Connected,
+    base: &str,
+    keyring_key: &str,
+) -> CliResult {
     let key = crate::access::signing_key(keyring_key)?;
     let c = &vtc.client;
     let fail = |e| refusal(vtc, e);
@@ -355,9 +379,19 @@ async fn run_command(command: PaymentsCommands, vtc: &Connected, keyring_key: &s
                         "\nEnter the card at the provider's page — the number goes there, \
                          never to the community:\n  {url}"
                     );
+                    if v["card"]["status"] == "pending" {
+                        println!(
+                            "{}",
+                            finish_words(v["card"]["cardId"].as_str().unwrap_or(""))
+                        );
+                    }
                 }
                 Ok(())
             }
+            CardsCommands::Authorize {
+                card_id,
+                address_file,
+            } => authorize(vtc, base, &card_id, address_file.as_deref(), &key).await,
             CardsCommands::Limits {
                 card_id,
                 limits,
@@ -495,6 +529,66 @@ async fn run_command(command: PaymentsCommands, vtc: &Connected, keyring_key: &s
     }
 }
 
+fn finish_words(card_id: &str) -> String {
+    format!(
+        "\nIf it links an account (Stripe Link), your browser is then sent to another page. \
+         Copy that page's whole address and finish at once:\n  {} payments cards authorize {}",
+        bin_name(),
+        terminal_safe(card_id)
+    )
+}
+
+/// `cards authorize`: hand the community what the provider returned to the governor's browser.
+/// The gesture is made and the same request sent again within the one command, so the address
+/// is asked for once and kept nowhere.
+async fn authorize(
+    vtc: &Connected,
+    base: &str,
+    card_id: &str,
+    address_file: Option<&std::path::Path>,
+    key: &vtc_client::HolderKey,
+) -> CliResult {
+    use vta_cli_common::commands::payments::{read_returned_address, returned_authorization};
+    // Standard input cannot give both the address and the gesture's answer code.
+    if address_file == Some(std::path::Path::new("-"))
+        && !std::io::IsTerminal::is_terminal(&std::io::stdin())
+    {
+        return Err(
+            "your step-up is answered on standard input: give the address with \
+                    `--address-file <path>`, or at the prompt"
+                .into(),
+        );
+    }
+    let address = read_returned_address(address_file)?;
+    let (state, code) = returned_authorization(&address)?;
+    for attempt in 0..2 {
+        match vtc
+            .client
+            .payments_cards_authorize(card_id, &state, &code, key)
+            .await
+        {
+            Ok(r) => {
+                let linked = card_of(&r)?["status"] == "active";
+                return show(
+                    &r,
+                    if linked {
+                        "card linked"
+                    } else {
+                        "not linked yet"
+                    },
+                );
+            }
+            Err(e) => match vtc_client::git_ns::step_up_request(&e) {
+                Some(req) if attempt == 0 => {
+                    crate::git::make_gesture(&vtc.client, base, &req, key).await?;
+                }
+                _ => return Err(refusal(vtc, e)),
+            },
+        }
+    }
+    Err("the step-up was not completed; nothing was sent to the provider".into())
+}
+
 fn show<R: serde::Serialize>(reply: &R, done: &str) -> CliResult {
     if is_json_output() {
         return Ok(print_json(reply)?);
@@ -514,6 +608,7 @@ fn declared_code(err: &VtcError) -> Option<&'static str> {
     };
     [
         wire::task::CARDS_ENROL,
+        wire::task::CARDS_AUTHORIZE,
         wire::task::GROUPS_OPEN,
         wire::task::DECIDE,
         wire::task::PAY,
@@ -549,6 +644,11 @@ fn suggested_fix(code: &str) -> Option<String> {
              nothing was stored or sent. A card number is only ever entered at the provider's \
              page that enrolling answers."
             .into(),
+        "payments:authorizationRefused" | "payments:railUnavailable" => format!(
+            "the account was not linked, and that code cannot be used again. If the card is still \
+             pending, this shows the provider's page to approve at again:\n  {bin} payments cards \
+             list"
+        ),
         "payments:redirectRequired" => "the community's VTA lists several return addresses for \
              this rail. Ask its operator which one to use, and name it with `--redirect-uri`."
             .into(),

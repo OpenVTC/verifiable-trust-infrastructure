@@ -7,8 +7,8 @@
 //! to has its own mandate there; a member asks the community to pay and it pays under their
 //! group's mandate.
 //!
-//! - **Governors**: `cards/{enrol,list,limits,freeze,unfreeze,delete}`, `groups/{open,close}`,
-//!   `transactions/list` and `approvals/decide`. A change that can start or widen spending
+//! - **Governors**: `cards/{enrol,authorize,list,limits,freeze,unfreeze,delete}`,
+//!   `groups/{open,close}`, `transactions/list` and `approvals/decide`. A change that can start or widen spending
 //!   (enrol, limits, open, unfreeze, delete) is parked for the other approvers
 //!   ([`VtcError::Parked`]) and runs on the last approval. A stop (freeze, close) runs at once.
 //!   Deciding a payment takes the decider's step-up, bound to that one request.
@@ -40,8 +40,9 @@ pub use vti_specs::affinidi::payments::community::{
         revoke::v0_1 as approvers_revoke,
     },
     cards::{
-        delete::v0_1 as cards_delete, enrol::v0_1 as cards_enrol, freeze::v0_1 as cards_freeze,
-        limits::v0_1 as cards_limits, list::v0_1 as cards_list, unfreeze::v0_1 as cards_unfreeze,
+        authorize::v0_1 as cards_authorize, delete::v0_1 as cards_delete,
+        enrol::v0_1 as cards_enrol, freeze::v0_1 as cards_freeze, limits::v0_1 as cards_limits,
+        list::v0_1 as cards_list, unfreeze::v0_1 as cards_unfreeze,
     },
     groups::{close::v0_1 as groups_close, open::v0_1 as groups_open},
     mine::v0_1 as mine,
@@ -55,6 +56,7 @@ pub mod task {
     use trust_tasks_rs::Payload;
 
     pub const CARDS_ENROL: &str = <super::cards_enrol::Payload as Payload>::TYPE_URI;
+    pub const CARDS_AUTHORIZE: &str = <super::cards_authorize::Payload as Payload>::TYPE_URI;
     pub const CARDS_LIST: &str = <super::cards_list::Payload as Payload>::TYPE_URI;
     pub const CARDS_LIMITS: &str = <super::cards_limits::Payload as Payload>::TYPE_URI;
     pub const CARDS_FREEZE: &str = <super::cards_freeze::Payload as Payload>::TYPE_URI;
@@ -83,6 +85,15 @@ pub fn checked(type_uri: &str, payload: Value) -> Result<Value, VtcError> {
     }
     match type_uri {
         task::CARDS_ENROL => v::<cards_enrol::Payload>(&payload)?,
+        // The schema's own words quote what they refuse, and the code is a credential.
+        task::CARDS_AUTHORIZE => {
+            cards_authorize::Payload::validate_value(&payload).map_err(|_| {
+                VtcError::InvalidPayload(
+                    "the card id, `state` or `code` is not one the provider could have returned"
+                        .into(),
+                )
+            })?
+        }
         task::CARDS_LIST => v::<cards_list::Payload>(&payload)?,
         task::CARDS_LIMITS => v::<cards_limits::Payload>(&payload)?,
         task::CARDS_FREEZE => v::<cards_freeze::Payload>(&payload)?,
@@ -109,6 +120,7 @@ pub fn checked(type_uri: &str, payload: Value) -> Result<Value, VtcError> {
 pub fn declared(type_uri: &str) -> &'static [trust_tasks_rs::DeclaredErrorCode] {
     match type_uri {
         task::CARDS_ENROL => cards_enrol::ERROR_CODES,
+        task::CARDS_AUTHORIZE => cards_authorize::ERROR_CODES,
         task::CARDS_LIST => cards_list::ERROR_CODES,
         task::CARDS_LIMITS => cards_limits::ERROR_CODES,
         task::CARDS_FREEZE => cards_freeze::ERROR_CODES,
@@ -159,7 +171,8 @@ impl VtcClient {
     /// `payments/community/cards/enrol/0.1` — enrol a card at the community's VTA, its owner
     /// the community. Takes `vtc.payments.manage` unqualified; parked for the other approvers.
     /// The answer's `ownerActionUrl`, when present, is the provider's page where the card is
-    /// entered — the card number goes there, never through the community.
+    /// entered — the card number goes there, never through the community. For a rail that
+    /// links an account, [`Self::payments_cards_authorize`] then finishes the card.
     ///
     /// `redirect_uri` is for a rail that links an account: the address the provider returns
     /// the cardholder to, equal to one the VTA's operator lists. `None` is enough when one is
@@ -182,6 +195,33 @@ impl VtcClient {
             body["redirectUri"] = json!(redirect);
         }
         self.payments_task(task::CARDS_ENROL, body, key).await
+    }
+
+    /// `payments/community/cards/authorize/0.1` — finish linking a card the signer enrolled:
+    /// hand the community the `state` and `code` the provider returned to the signer's
+    /// browser. Never parked; it takes the signer's step-up, bound to this request, so without
+    /// the gesture the refusal carries `stepUpRequest`.
+    ///
+    /// The `code` is a single-use credential. No error here quotes it.
+    ///
+    /// # Errors
+    /// The VTC's refusal: `authorizationRefused` and `railUnavailable` (start again from the
+    /// card's `ownerActionUrl` in [`Self::payments_cards_list`]), `walletUnavailable` (the code
+    /// may have been used; sending it again is safe), `permissionDenied` for a governor who
+    /// did not enrol the card, `instrumentNotFound`.
+    pub async fn payments_cards_authorize(
+        &self,
+        card_id: &str,
+        state: &str,
+        code: &str,
+        key: &HolderKey,
+    ) -> Result<cards_authorize::Response, VtcError> {
+        self.payments_task(
+            task::CARDS_AUTHORIZE,
+            json!({ "cardId": card_id, "state": state, "code": code }),
+            key,
+        )
+        .await
     }
 
     /// `payments/community/cards/list/0.1` — the cards the signer governs.
@@ -477,9 +517,24 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_authorization_never_quotes_the_code() {
+        let state = "kT9xQ2mV7pL4sR8wZ1nB5cD3";
+        let body = |code: &str| json!({ "cardId": "ins_a", "state": state, "code": code });
+        assert!(checked(task::CARDS_AUTHORIZE, body("c_1")).is_ok());
+        let why = checked(task::CARDS_AUTHORIZE, body("secret code"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !why.contains("secret code") && !why.contains(state),
+            "{why}"
+        );
+    }
+
+    #[test]
     fn every_task_is_a_pinned_payments_community_uri() {
         for uri in [
             task::CARDS_ENROL,
+            task::CARDS_AUTHORIZE,
             task::CARDS_LIST,
             task::CARDS_LIMITS,
             task::CARDS_FREEZE,
