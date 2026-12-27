@@ -849,7 +849,6 @@ pub async fn vote_encrypted(
     ballot_value: &Value,
     now: SystemTime,
 ) -> Result<Value> {
-    let (params, voting_key) = voting_params(community, published)?;
     let manifest: register::Manifest = serde_json::from_value(manifest_value.clone())
         .map_err(|e| malformed(format!("manifest: {e}")))?;
     let ballot: cast::Ballot = serde_json::from_value(ballot_value.clone())
@@ -859,6 +858,8 @@ pub async fn vote_encrypted(
 
     let _guard = write_lock().await;
     let rec = record(state, &key).await?.ok_or(PcsError::NotFound)?;
+    // After `notFound`, which the specification puts first.
+    let (params, voting_key) = voting_params(community, published)?;
     if rec.voting_key != voting_key {
         return Err(PcsError::ParametersInvalid(
             "another voting key than registered".into(),

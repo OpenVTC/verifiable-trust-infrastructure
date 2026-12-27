@@ -36,8 +36,10 @@ use crate::error::AppError;
 use crate::server::AppState;
 
 use super::helpers::{
-    app_error_to_reject, parse_payload, reject_declared, reject_with, success_response,
+    app_error_to_reject, parse_payload, reject_declared, reject_with, reject_with_code,
+    success_response,
 };
+use super::room_group::declared;
 use trust_tasks_rs::RejectReason;
 
 /// Archival-lifecycle view selector on `vault/list`. Omitted → `Active`
@@ -199,14 +201,44 @@ enum SealedEnvelope {
     },
 }
 
-/// Envelope variants this VTA can actually unseal, surfaced in the
-/// `envelope_unsupported` reject so a consumer knows its options. With the
-/// `tsp` feature on, `tsp-message` joins `didcomm-authcrypt`; off, only the
-/// latter is supported (byte-identical to pre-TSP behaviour).
-#[cfg(feature = "tsp")]
-const SUPPORTED_ENVELOPES: &[&str] = &["didcomm-authcrypt", "tsp-message"];
-#[cfg(not(feature = "tsp"))]
-const SUPPORTED_ENVELOPES: &[&str] = &["didcomm-authcrypt"];
+/// Envelope variants this VTA can unseal now, as `vault/upsert:envelopeUnsupported`
+/// tells the caller. DIDComm needs the unpacker `init_auth` builds, which a VTA
+/// that is not set up lacks; TSP needs a live mediator session.
+fn supported_envelopes(state: &AppState) -> Vec<&'static str> {
+    let mut supported = Vec::new();
+    if state.atm.is_some() {
+        supported.push("didcomm-authcrypt");
+    }
+    #[cfg(feature = "tsp")]
+    if state.tsp_transport().is_some() {
+        supported.push("tsp-message");
+    }
+    supported
+}
+
+/// Refuse a sealed secret in an envelope this VTA does not unseal.
+fn envelope_unsupported(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    received: &SealedEnvelope,
+) -> TrustTaskOutcome {
+    let supported = supported_envelopes(state);
+    let received = received.kind_name();
+    let accepts = if supported.is_empty() {
+        "no sealed envelope: its messaging is not set up".to_string()
+    } else {
+        supported.join(", ")
+    };
+    reject_with_code(
+        doc,
+        declared(vti_specs::vault::upsert::v0_4::error_codes::ENVELOPE_UNSUPPORTED),
+        format!("received {received}; this VTA accepts {accepts}"),
+        Some(serde_json::json!({
+            "receivedEnvelope": received,
+            "supportedEnvelopes": supported,
+        })),
+    )
+}
 
 impl SealedEnvelope {
     fn kind_name(&self) -> &'static str {
@@ -956,7 +988,7 @@ pub(super) async fn handle_upsert(
             // success it `break`s the resolved secret out of the `'unseal`
             // block; on failure it `return`s a reject. With the feature off,
             // `TspMessage` falls through to `other =>` and is rejected as
-            // `envelope_unsupported`, exactly as before.
+            // `envelopeUnsupported`.
             #[cfg(feature = "tsp")]
             if let SealedEnvelope::TspMessage { message } = env {
                 // Unsealing looks like it should need no route — the
@@ -967,15 +999,12 @@ pub(super) async fn handle_upsert(
                 // cannot unseal either. See `TspTransport`.
                 let transport = match state.tsp_transport() {
                     Some(t) => t,
-                    None => {
-                        return reject_with(
-                            &doc,
-                            RejectReason::InternalError {
-                                reason: "TSP not configured — VTA cannot unpack TSP envelopes"
-                                    .into(),
-                            },
-                        );
+                    // With a mediator configured the session is down for now;
+                    // without one this VTA takes no TSP.
+                    None if state.config.read().await.messaging.is_some() => {
+                        return reject_with(&doc, RejectReason::Unavailable { retry_after: None });
                     }
+                    None => return envelope_unsupported(state, &doc, env),
                 };
                 use crate::operations::vault::upsert::UnsealError;
                 match crate::operations::vault::upsert::unseal_tsp_secret(
@@ -1033,33 +1062,11 @@ pub(super) async fn handle_upsert(
             }
             let jwe = match env {
                 SealedEnvelope::DidcommAuthcrypt { jwe } => jwe,
-                other => {
-                    return reject_with(
-                        &doc,
-                        RejectReason::TaskFailed {
-                            reason: format!(
-                                "vault/upsert:envelopeUnsupported — received {kind}; this maintainer accepts only didcomm-authcrypt in M2A",
-                                kind = other.kind_name()
-                            ),
-                            details: Some(serde_json::json!({
-                                "receivedEnvelope": other.kind_name(),
-                                "supportedEnvelopes": SUPPORTED_ENVELOPES,
-                            })),
-                        },
-                    );
-                }
+                other => return envelope_unsupported(state, &doc, other),
             };
             let atm = match state.atm.as_ref() {
                 Some(atm) => atm,
-                None => {
-                    return reject_with(
-                        &doc,
-                        RejectReason::InternalError {
-                            reason: "ATM not configured — server cannot unpack DIDComm envelopes"
-                                .into(),
-                        },
-                    );
-                }
+                None => return envelope_unsupported(state, &doc, env),
             };
             use crate::operations::vault::upsert::UnsealError;
             match crate::operations::vault::upsert::unseal_secret(atm, &auth.did, jwe).await {
@@ -3084,33 +3091,46 @@ mod tsp_unseal_tests {
         TrustTask::new(format!("urn:uuid:{}", uuid::Uuid::new_v4()), uri, payload)
     }
 
-    /// With the `tsp` feature on but no mediator session (the default test
-    /// state), a `tspMessage` envelope must be refused with an `InternalError`
-    /// (cause logged, "TSP not configured") rather than panicking or attempting an
-    /// unpack. This exercises the configuration gate in the TSP arm —
-    /// `state.tsp_transport()` is `None` here, because the harness leaves the
-    /// bridge a placeholder.
-    #[tokio::test]
-    async fn tsp_message_without_tsp_configured_is_rejected() {
-        let (state, _dir) = build_signing_test_app_state().await;
-        let auth = super_admin_claims();
-        let out = handle_upsert(&state, &auth, upsert_tsp_doc()).await;
+    async fn refusal(
+        state: &crate::server::AppState,
+        envelope: serde_json::Value,
+    ) -> (String, serde_json::Value) {
+        let mut doc = upsert_tsp_doc();
+        doc.payload["sealedSecret"] = envelope;
+        let out = handle_upsert(state, &super_admin_claims(), doc).await;
+        let body: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+        let code = body["payload"]["code"].as_str().unwrap().to_string();
+        (code, body["payload"].clone())
+    }
 
-        assert!(
-            !out.status.is_success(),
-            "tspMessage with no TSP configured must be rejected, got {}",
-            out.status
+    /// A VTA with no messaging set up takes no sealed envelope, and says so:
+    /// `envelopeUnsupported` with what it does accept, not an internal error.
+    /// Nothing is stored.
+    #[tokio::test]
+    async fn a_sealed_secret_is_refused_where_no_messaging_is_set_up() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        for envelope in [
+            json!({ "envelope": "tspMessage", "message": "not-a-real-tsp-message" }),
+            json!({ "envelope": "didcommAuthcrypt", "jwe": "eyJ0eXAiOiJKV0UifQ" }),
+        ] {
+            let (code, payload) = refusal(&state, envelope).await;
+            assert_eq!(code, "vault/upsert:envelopeUnsupported", "{payload}");
+            assert_eq!(payload["details"]["supportedEnvelopes"], json!([]));
+        }
+        assert!(state.vault_ks.prefix_keys("").await.unwrap().is_empty());
+    }
+
+    /// With a mediator configured but no session to it, TSP is only down for
+    /// now, which the caller is told in a code it may retry on.
+    #[tokio::test]
+    async fn a_tsp_secret_is_unavailable_while_the_mediator_session_is_down() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        state.config.write().await.messaging = Some(
+            serde_json::from_value(json!({ "mediator_did": "did:web:mediator.example" })).unwrap(),
         );
-        // An `internalError`: the configuration gap goes to the operator's
-        // log under the correlation id, not onto the wire (framework 0.5.0,
-        // *What a `message` May Not Say*).
-        let body = String::from_utf8_lossy(&out.body);
-        assert!(body.contains("\"internalError\""), "{body}");
-        assert!(
-            body.contains(vti_trust_task_server::reject::OPAQUE_INTERNAL_ERROR),
-            "{body}"
-        );
-        assert!(!body.contains("TSP not configured"), "{body}");
+        let envelope = json!({ "envelope": "tspMessage", "message": "not-a-real-tsp-message" });
+        let (code, payload) = refusal(&state, envelope).await;
+        assert_eq!(code, "unavailable", "{payload}");
     }
 }
 
