@@ -2819,7 +2819,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "multibase",
  "pgp",
- "rand 0.8.8",
+ "rand 0.10.2",
  "ratatui",
  "reqwest",
  "serde",

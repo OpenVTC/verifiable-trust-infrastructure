@@ -73,15 +73,9 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 # Signs the mock community's replies; a client refuses an unsigned one.
 vtc-client = { path = "../vtc-client", features = ["test-support"] }
-# The bootstrap tests generate a small web of trust with rPGP, whose key
-# generation takes a rand 0.8 RNG (the workspace is on 0.10). A seeded StdRng
-# keeps the keys, and so the fingerprints, the same on every run.
-#
-# Dependabot proposed 0.10 (#1445); it does not build, because `pgp` wants the
-# rand 0.8 trait set (`StdRng: rand_core::CryptoRng is not satisfied`). `rand`
-# is in Dependabot's ignore list for that reason; lift both together when the
-# OpenPGP stack releases on a newer rand.
-rand = "0.8"
+# The bootstrap tests generate a small web of trust with rPGP from a seeded
+# StdRng, which keeps the keys, and so the fingerprints, the same for a run.
+rand = { workspace = true }
 tempfile = { workspace = true }
 # `vtc::tests` stands up a mock VTC to read the authenticate document `cnm`
 # sends it, and mints the did:key that signs it.
