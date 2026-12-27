@@ -70,18 +70,20 @@
 //! A retired or revoked key is refused for every use, at every door, with one
 //! exception, served here and nowhere else: a `messaging` key a holder of
 //! record holds stays `retiring` until the cache horizon of the entry that
-//! removes it (CONVENTIONS §8), and during that hold its private half goes to
+//! removes it, plus the time a message sent then can wait at a mediator, its
+//! delivery wait (CONVENTIONS §8), and during that hold its private half goes to
 //! the holder of record alone, as `state: retiring` with its `holdUntil`, for
 //! decryption only.
 //!
 //! - **Before the removal is published**, a planned rotation's `messaging`
 //!   predecessor past its switch carries its planned hold: `overlapUntil`
-//!   plus the cache horizon of the document's current validity period. It is
+//!   plus the cache horizon of the document's current validity period and the
+//!   delivery wait. It is
 //!   not past its hold while no removal is published, whatever the planned
 //!   hold says (§8 "`holdUntil`" item 3).
 //! - **When the entry removing it is published**, the activation that retires
 //!   its record records its `holdUntil` — that entry's `versionTime` plus its
-//!   cache horizon — and the `entryId`s of the identity's holders of record
+//!   cache horizon and the delivery wait — and the `entryId`s of the identity's holders of record
 //!   as snapshot before the entry was published (`role_keys::HolderSnapshot`,
 //!   `role_keys::DecryptionHold`, VTI-KEY-236 item 1), however late the
 //!   activation (the reconciler) comes. Until that instant it
@@ -277,8 +279,8 @@ pub enum ReleaseState {
     Staged,
     /// A `messaging` key in its decryption hold (VTI-KEY-236, CONVENTIONS §8):
     /// to a holder of record alone, for decryption only, with its `holdUntil`
-    /// (Unix seconds) — the cache horizon recorded when the entry removing it
-    /// was published, or its planned hold while that entry is not.
+    /// (Unix seconds) — the end recorded when the entry removing it was
+    /// published, or its planned hold while that entry is not.
     Retiring {
         /// `holdUntil`, Unix seconds.
         hold_until: i64,
@@ -1310,7 +1312,8 @@ async fn read_did_document(deps: &ExportDeps<'_>, did: &str) -> Result<DidDocume
 ///
 /// - a planned rotation's predecessor past its switch, whose removal is not
 ///   yet published: its planned hold, `overlapUntil` plus the cache horizon of
-///   the document's current validity period (§8 "`holdUntil`" item 2) — past
+///   the document's current validity period plus its delivery wait, the time a
+///   message can still wait at a mediator (§8 "`holdUntil`" item 2) — past
 ///   which it is still held while no removal is published (item 3);
 /// - a key a published entry removed: the hold recorded when that entry was
 ///   published (`role_keys::DecryptionHold`), only to a holder of record that
@@ -1348,8 +1351,12 @@ async fn scan_keys(
     }
     let now = crate::clock::now_secs();
     // The planned hold's cache horizon: the document's current validity
-    // period, or the verifier cache cap (CONVENTIONS §8 "`holdUntil`" item 2).
-    let horizon = vta_key_roles::rotate::horizon_secs(doc.head.as_ref().and_then(|h| h.ttl));
+    // period, or the verifier cache cap, and the delivery wait after it
+    // (CONVENTIONS §8 "`holdUntil`" item 2).
+    let after_overlap =
+        vta_key_roles::rotate::horizon_secs(doc.head.as_ref().and_then(|h| h.ttl)).saturating_add(
+            vta_key_roles::rotate::delivery_wait_secs([doc.head.as_ref().map(|h| &h.document)]),
+        );
     for record in records {
         let Some(kid) = select_secret_kid(did, &record.key_id, None) else {
             continue;
@@ -1440,7 +1447,7 @@ async fn scan_keys(
                         Some(ScheduledState::Retiring | ScheduledState::Retired)
                     ) =>
             {
-                Some(s.overlap_until.saturating_add(horizon))
+                Some(s.overlap_until.saturating_add(after_overlap))
             }
             _ => None,
         };

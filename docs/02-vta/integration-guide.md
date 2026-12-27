@@ -453,10 +453,12 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > A `messaging` key in its **decryption hold** goes to the holder of record as
 > `state: retiring`, with its `holdUntil`, for decryption only (VTI-KEY-236,
 > VTI-CTX-033 item 4). A rotation's `messaging` predecessor after its switch
-> carries its planned hold (`overlapUntil` plus the cache horizon) until the
-> change removing it is published. That change records the key's `holdUntil`
-> — its publication time plus its own cache horizon — and the holders of
-> record at publication. Until that `holdUntil` the key is reported
+> carries its planned hold (`overlapUntil` plus the cache horizon and the
+> delivery wait) until the change removing it is published. That change records
+> the key's `holdUntil` — its publication time plus its own cache horizon and
+> the delivery wait — and the holders of record at publication. The delivery
+> wait covers messages still queued at a mediator: 7 days where the DID's
+> document names one for DIDComm or TSP, none where it does not. Until that `holdUntil` the key is reported
 > `retiring` (by `vta/dids/keys/retire/1.5` and `keys/list`) and goes only to
 > a holder named there; never after it, never to an
 > entry that became a holder later, and never under `key-export`. A key
