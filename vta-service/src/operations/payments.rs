@@ -55,6 +55,9 @@ pub struct PaymentsState {
     /// `payments_link_grants`: where a deletion records a DID that owned
     /// instruments ([`owner_deleted`]).
     pub(crate) link_grants_ks: KeyspaceHandle,
+    /// How the Link rail reaches its provider.
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    link_fetch: LinkFetch,
     /// The requests to sellers waiting for [`seller_loop`], taken by it once.
     seller_asks: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<SellerAsk>>>>,
 }
@@ -132,6 +135,7 @@ impl PaymentsState {
         let stores = PaymentStores::open_with(open)
             .map_err(|e| AppError::Internal(format!("payments keyspaces: {e}")))?;
         let mut simulated_seller = None;
+        let link_fetch = LinkFetch::default();
         let (asks, seller_asks) = tokio::sync::mpsc::channel(SELLER_QUEUE);
         let (rails, checkout): (Vec<Arc<dyn Rail>>, Arc<dyn CheckoutProtocol>) = if config.simulated
         {
@@ -161,7 +165,12 @@ impl PaymentsState {
                 let grants = KeyspaceLinkGrants {
                     ks: link_grants.clone(),
                 };
-                rails.push(Arc::new(LinkAccountRail::new(link, keys, grants)?));
+                rails.push(Arc::new(LinkAccountRail::new(
+                    link,
+                    keys,
+                    link_fetch.clone(),
+                    grants,
+                )?));
             }
             // Plain MPP over HTTPS, in the mode the rails run in: a seller's
             // challenge for the other mode is refused. Live unless the rails'
@@ -202,6 +211,7 @@ impl PaymentsState {
         Ok(Self {
             simulated_seller,
             link_grants_ks: link_grants,
+            link_fetch,
             seller_asks: Arc::new(std::sync::Mutex::new(Some(seller_asks))),
             service: Payments::new(
                 stores,
@@ -214,6 +224,33 @@ impl PaymentsState {
                 directory,
             ),
         })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl PaymentsState {
+    /// Answer every request of the Link rail with `provider` from now on: a
+    /// test never reaches the real one.
+    pub fn stand_in_for_link(&self, provider: Arc<dyn HttpFetch>) {
+        self.link_fetch.stand_in(provider);
+    }
+
+    /// Age every authorization still waiting past its lifetime, as time would.
+    pub async fn lapse_links_for_test(&self) -> Result<(), RailError> {
+        let rows = self
+            .link_grants_ks
+            .prefix_iter_raw(b"state:".to_vec())
+            .await
+            .map_err(unavailable)?;
+        for (key, raw) in rows {
+            let mut row = LinkStateRow::from_bytes(&raw)?;
+            row.started_at = crate::clock::sub(crate::clock::now(), LINK_AUTHORIZATION_TTL);
+            self.link_grants_ks
+                .insert_raw(key, std::mem::take(&mut *row.to_bytes()?))
+                .await
+                .map_err(unavailable)?;
+        }
+        Ok(())
     }
 }
 
@@ -692,6 +729,7 @@ impl LinkGrants for KeyspaceLinkGrants {
 /// account's secret, read the way [`StripeAccountRail`] reads its key.
 pub struct LinkAccountRail {
     source: StripeKeySource,
+    fetch: LinkFetch,
     grants: KeyspaceLinkGrants,
     context: String,
     account: String,
@@ -701,13 +739,14 @@ pub struct LinkAccountRail {
     currencies: Vec<Currency>,
     owner_countries: Vec<String>,
     test_mode: bool,
-    built: tokio::sync::Mutex<Option<(String, Arc<LinkRail<ForeignFetch, KeyspaceLinkGrants>>)>>,
+    built: tokio::sync::Mutex<Option<(String, Arc<LinkRail<LinkFetch, KeyspaceLinkGrants>>)>>,
 }
 
 impl LinkAccountRail {
     fn new(
         config: &crate::config::LinkPaymentsConfig,
         source: StripeKeySource,
+        fetch: LinkFetch,
         grants: KeyspaceLinkGrants,
     ) -> Result<Self, AppError> {
         let invalid = |what: &str| AppError::Config(format!("[payments.link] {what}"));
@@ -746,6 +785,7 @@ impl LinkAccountRail {
         }
         Ok(Self {
             source,
+            fetch,
             grants,
             context: config.context.clone(),
             account: config.account.clone(),
@@ -759,7 +799,7 @@ impl LinkAccountRail {
         })
     }
 
-    async fn rail(&self) -> Result<Arc<LinkRail<ForeignFetch, KeyspaceLinkGrants>>, RailError> {
+    async fn rail(&self) -> Result<Arc<LinkRail<LinkFetch, KeyspaceLinkGrants>>, RailError> {
         self.rail_or_why().await.map_err(|why| {
             tracing::warn!(
                 context = %self.context, account = %self.account, why,
@@ -773,7 +813,7 @@ impl LinkAccountRail {
     /// is none. The reason never names the secret or the account.
     async fn rail_or_why(
         &self,
-    ) -> Result<Arc<LinkRail<ForeignFetch, KeyspaceLinkGrants>>, &'static str> {
+    ) -> Result<Arc<LinkRail<LinkFetch, KeyspaceLinkGrants>>, &'static str> {
         use vta_external::model::AccountState;
         use vta_external::static_secret::{LINK_DRIVER, driver_of};
 
@@ -810,7 +850,7 @@ impl LinkAccountRail {
         .map_err(|_| "the secret could not be unwrapped")?
         .ok_or("the external account's secret has not been set")?;
         let rail = LinkRail::new(
-            ForeignFetch,
+            self.fetch.clone(),
             self.grants.clone(),
             LinkConfig {
                 client_id: self.client_id.clone(),
@@ -890,6 +930,37 @@ impl Rail for LinkAccountRail {
 /// HTTPS to public addresses only, no redirects, no proxy, bounded time and a
 /// capped body (workspace rule R1.2).
 struct ForeignFetch;
+
+/// How the Link rail reaches its provider: [`ForeignFetch`]. A test (the
+/// `test-support` feature, never a release build) may stand a provider in,
+/// since the rail takes no address from its settings.
+#[derive(Clone, Default)]
+pub struct LinkFetch {
+    #[cfg(any(test, feature = "test-support"))]
+    stand_in: Arc<std::sync::OnceLock<Arc<dyn HttpFetch>>>,
+}
+
+impl LinkFetch {
+    /// Answers every request of the Link rail with `provider`, from now on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stand_in(&self, provider: Arc<dyn HttpFetch>) {
+        assert!(
+            self.stand_in.set(provider).is_ok(),
+            "a provider stands in already"
+        );
+    }
+}
+
+#[async_trait]
+impl HttpFetch for LinkFetch {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(provider) = self.stand_in.get() {
+            return provider.send(request).await;
+        }
+        ForeignFetch.send(request).await
+    }
+}
 
 #[async_trait]
 impl HttpFetch for ForeignFetch {
@@ -1575,9 +1646,13 @@ mod tests {
     async fn the_link_rail_is_unavailable_until_a_link_client_account_holds_its_secret() {
         use vta_external::static_secret::{LINK_BASE_URL, LINK_DRIVER};
         let (state, _dir) = build_signing_test_app_state().await;
-        let rail =
-            LinkAccountRail::new(&link_config(true), key_source(&state), link_grants(&state))
-                .unwrap();
+        let rail = LinkAccountRail::new(
+            &link_config(true),
+            key_source(&state),
+            LinkFetch::default(),
+            link_grants(&state),
+        )
+        .unwrap();
         assert_eq!(
             rail.describe().id.as_str(),
             vta_payments::link::LINK_RAIL_ID
@@ -1710,7 +1785,13 @@ mod tests {
             config[key] = value;
             let config: crate::config::LinkPaymentsConfig = serde_json::from_value(config).unwrap();
             assert!(
-                LinkAccountRail::new(&config, key_source(&state), link_grants(&state)).is_err(),
+                LinkAccountRail::new(
+                    &config,
+                    key_source(&state),
+                    LinkFetch::default(),
+                    link_grants(&state)
+                )
+                .is_err(),
                 "{key}"
             );
         }
@@ -1718,7 +1799,13 @@ mod tests {
         let mut config = serde_json::to_value(link_config(true)).unwrap();
         config["redirect_uris"] = json!(["https://a.example/linked", "https://b.example/linked"]);
         let config: crate::config::LinkPaymentsConfig = serde_json::from_value(config).unwrap();
-        let rail = LinkAccountRail::new(&config, key_source(&state), link_grants(&state)).unwrap();
+        let rail = LinkAccountRail::new(
+            &config,
+            key_source(&state),
+            LinkFetch::default(),
+            link_grants(&state),
+        )
+        .unwrap();
         let chosen = rail.enrolment_redirect(Some("https://b.example/linked"));
         assert_eq!(chosen, Ok(Some("https://b.example/linked".to_owned())));
         assert_eq!(
