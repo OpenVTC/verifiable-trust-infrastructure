@@ -44,7 +44,7 @@
                 "amount": 1250,
                 "currency": "USD"
               },
-              "payee": "acct_kit_seller",
+              "payee": "profile_test_kit_seller",
               "description": "one forecast",
               "expiresAt": "2026-12-17T12:05:00Z"
             }
@@ -52,7 +52,7 @@
         }
       ],
       "expect": "quoted 1250 USD",
-      "wallet": "Checks the amount against the card's limits and the agent's mandate, holds it, mints a token limited to 1250 USD, payee acct_kit_seller and the quote's expiry, then sends pay."
+      "wallet": "Checks the amount against the card's limits and the agent's mandate, holds it, mints a token limited to 1250 USD, payee profile_test_kit_seller and the quote's expiry, then sends pay."
     },
     {
       "id": "quote-per-charge",
@@ -94,7 +94,7 @@
                 "amount": 1250,
                 "currency": "USD"
               },
-              "payee": "acct_kit_seller",
+              "payee": "profile_test_kit_seller",
               "description": "one forecast",
               "expiresAt": "2026-12-17T12:05:00Z"
             }
@@ -371,7 +371,7 @@
                 "amount": 1250,
                 "currency": "USD"
               },
-              "payee": "acct_kit_seller",
+              "payee": "profile_test_kit_seller",
               "description": "one forecast"
             }
           }

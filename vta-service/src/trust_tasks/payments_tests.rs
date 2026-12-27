@@ -1711,7 +1711,7 @@ fn seller_reply(request: &Value, pay_answer: &Value) -> Result<Value, ()> {
         "quote" => json!({
             "quoteId": format!("q-{}", request["payload"]["reference"].as_str().unwrap()),
             "amount": {"amount": 1250, "currency": "USD"},
-            "payee": "acct_seller", "description": "one forecast",
+            "payee": "profile_test_seller", "description": "one forecast",
             "expiresAt": "2099-01-01T00:00:00Z",
         }),
         "pay" => {

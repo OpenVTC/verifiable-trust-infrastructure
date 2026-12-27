@@ -57,6 +57,10 @@ never a second charge.
   again later; after `pay` it treats the outcome as unknown and asks
   `status`. Any other refusal of `describe` or `quote` ends the payment: the
   VTA does not ask again.
+- `payee` in a quote is your Stripe **profile** id (`profile_…`,
+  `profile_test_…` in test mode), the `networkId` your MPP challenge carries,
+  never your account id (`acct_…`): the VTA asks Stripe for a token limited to
+  that profile. Kits before 2026-12-26 showed `acct_…`, which was wrong.
 - Your answers must be signed by the DID the target names. An answer the VTA
   cannot attribute to that DID is no answer.
 

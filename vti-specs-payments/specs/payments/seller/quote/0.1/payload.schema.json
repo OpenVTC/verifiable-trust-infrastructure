@@ -65,7 +65,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
-          "description": "Who the credential must be limited to: the Seller's account at the point's processor."
+          "description": "Who the credential must be limited to: the Seller, named as the point's processor names it when a credential is issued. For Stripe, the Seller's profile id (profile_…), never its account id (acct_…)."
         },
         "description": {
           "type": "string",

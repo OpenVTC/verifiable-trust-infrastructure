@@ -121,7 +121,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
       "amount": 1250,
       "currency": "USD"
     },
-    "payee": "acct_1Example",
+    "payee": "profile_1Example",
     "description": "Report for ACME",
     "expiresAt": "2026-12-16T12:05:00Z"
   }
@@ -130,7 +130,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 ## Rules
 
-1. The Seller states `amount` in minor units of `currency` (CONVENTIONS §1), and `payee` as its processor knows it. The Wallet issues a credential limited to exactly that amount, that payee and no later than `expiresAt`.
+1. The Seller states `amount` in minor units of `currency` (CONVENTIONS §1), and `payee` as the point's processor names a seller when a credential is issued. For Stripe that is the Seller's profile id (`profile_…`, or `profile_test_…` in test mode: the `networkId` of an MPP challenge), never its account id (`acct_…`): a Shared Payment Token is limited to a seller's profile. The Wallet issues a credential limited to exactly that amount, that payee and no later than `expiresAt`.
 2. On a surface priced per charge, `requestId` is REQUIRED and the quote is for that charge request's price; on a fixed-price surface it MUST be absent. Either mistake is refused `payments:sellerRequestRequired`.
 3. A quote is bound to the Wallet it was given to. The Seller MUST refuse to take payment for it from any other identifier.
 4. The same `reference` from the same Wallet, for the same surface, point and charge request, is answered with the same quote while it stands. The same `reference` with anything else changed is refused with the framework's `malformedRequest`.

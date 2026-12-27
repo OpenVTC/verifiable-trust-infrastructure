@@ -318,7 +318,7 @@ source = "affinidi"
 slug = "payments/seller/quote"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/seller/quote/0.1"
-digest = "sha256:4a0780401e6e0bdf7082f507b56f1b95dd4f53688d0d6ed8d1f57085174f2117"
+digest = "sha256:4b98729dd91c9e0b9aa0e43815e5fd07ffbab3dd6e6327e4e4de1863248c0204"
 
 [[task]]
 source = "affinidi"

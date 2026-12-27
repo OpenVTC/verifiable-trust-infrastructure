@@ -146,7 +146,7 @@ fn kit_quote() -> Quote {
             identity: SellerIdentity::Verified {
                 did: KIT_SELLER.to_owned(),
             },
-            provider_account: "acct_kit_seller".to_owned(),
+            provider_account: "profile_test_kit_seller".to_owned(),
         },
         amount: Money::new(1_250, Currency::new("USD").unwrap()),
         description: "one forecast".to_owned(),
