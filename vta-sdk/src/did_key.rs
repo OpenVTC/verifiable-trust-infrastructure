@@ -580,11 +580,6 @@ mod tests {
         ));
     }
 
-    /// A bundle released for a `hybrid` identity carries its `mlkem768x25519`
-    /// TSP key as a bare 32-byte seed and its ML-KEM-1024 key as a prefixed
-    /// 64-byte seed: both load under their entry ids, as the key the DID
-    /// publishes, and the ML-DSA signing key is left out. Before, the 32-byte
-    /// check refused both, so a host could not open hybrid TSP sealed to it.
     /// One `mlkem1024p384` entry does not fail the bundle: the other keys
     /// load and the new one is skipped. A direct caller of `secret_from_entry`
     /// is refused.
@@ -625,6 +620,11 @@ mod tests {
         ));
     }
 
+    /// A bundle released for a `hybrid` identity carries its `mlkem768x25519`
+    /// TSP key as a bare 32-byte seed and its ML-KEM-1024 key as a prefixed
+    /// 64-byte seed: both load under their entry ids, as the key the DID
+    /// publishes, and the ML-DSA signing key is left out. Before, the 32-byte
+    /// check refused both, so a host could not open hybrid TSP sealed to it.
     #[cfg(feature = "didcomm")]
     #[test]
     fn secrets_from_bundle_loads_the_xwing_tsp_key_and_ml_kem_1024() {
