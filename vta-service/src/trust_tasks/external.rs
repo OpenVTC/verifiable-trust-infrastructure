@@ -1917,9 +1917,11 @@ fn request_sealing_key(
 }
 
 /// `issue/0.5` Conformance item 0, the signer: when the caller's DID document
-/// lists ML-DSA methods under `authentication`, the request's one proof must
-/// be made by one of them, so a request for a post-quantum seal is not signed
-/// with a classical key a quantum adversary could forge. A `did:key` is one
+/// lists ML-DSA methods under `authentication`, the request's proof, or one
+/// proof of its set, must be made by one of them, so a request for a
+/// post-quantum seal is not signed with a classical key a quantum adversary
+/// could forge. The spine has already verified every proof the request
+/// carries, all by this signer. A `did:key` is one
 /// key, the one that signed, and needs no resolution. A document that cannot
 /// be resolved refuses the request: the check is not skipped.
 pub(super) async fn require_post_quantum_signer(
@@ -1947,21 +1949,23 @@ pub(super) async fn require_post_quantum_signer(
         return Ok(());
     }
     let received = super::received::document_as_received(doc);
-    let proof_method = match received.get("proof") {
-        Some(Value::Object(p)) => p.get("verificationMethod").and_then(Value::as_str),
-        Some(Value::Array(set)) if set.len() == 1 => {
-            set[0].get("verificationMethod").and_then(Value::as_str)
-        }
-        _ => None,
+    let proofs = match received.get("proof") {
+        Some(Value::Array(set)) => set.as_slice(),
+        Some(proof) => std::slice::from_ref(proof),
+        None => &[],
     };
-    match proof_method.map(|m| absolute_method_id(signer, m)) {
-        Some(m) if ml_dsa.contains(&m) => Ok(()),
-        _ => Err(format!(
-            "{signer} lists ML-DSA methods under authentication, and this request is not \
-             signed by exactly one of them; sign it with one of: {}",
-            ml_dsa.join(", ")
-        )),
+    let signed_by_ml_dsa = proofs
+        .iter()
+        .filter_map(|p| p.get("verificationMethod").and_then(Value::as_str))
+        .any(|m| ml_dsa.contains(&absolute_method_id(signer, m)));
+    if signed_by_ml_dsa {
+        return Ok(());
     }
+    Err(format!(
+        "{signer} lists ML-DSA methods under authentication, and this request is not signed by \
+         one of them; sign it with one of: {}",
+        ml_dsa.join(", ")
+    ))
 }
 
 /// The absolute ids of the ML-DSA methods `document` lists under
