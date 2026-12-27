@@ -136,7 +136,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 3. **Caches** the bundle locally via your `SecretCache` implementation
 4. **Falls back** to the cached bundle if the VTA is unreachable
 
-On first run (no cache), the VTA must be reachable. On subsequent runs, the
+On first run (no cache), the VTA must be reachable, and the error says why it
+gave no keys. On subsequent runs, the
 service can start with cached secrets and refresh them later.
 
 ### Which transports are used
@@ -151,12 +152,20 @@ order:
 | REST | the credential or `auth.url_override` has a URL |
 
 When the VTA does not answer on one, the next is tried, and a warning with
-`event = "transport_downgrade"` is logged. Each gets an equal share of the time
-left (`auth.timeout`, 30 seconds by default). A refusal from the VTA is an
-answer: it is returned, not retried on another transport.
+`event = "transport_downgrade"` is logged. `auth.timeout` (30 seconds by
+default) covers all of them together, and each gets an equal share of the time
+left. A refusal from the VTA is an answer: it is returned, not retried on
+another transport. When an earlier transport went unanswered, the error is
+`VtaError::NotReached` with each transport's own error: a VTA that releases keys
+only over TSP or DIDComm refuses over REST, and that refusal doesn't mean the
+credential is wrong.
 
-To narrow the choice, set `context.transport_preference`. A service whose VTA
-has no public REST API allows the other two:
+Setting `context.mediator_did` names the DIDComm mediator. It no longer makes
+DIDComm the first choice: a VTA that advertises TSP is tried over TSP first.
+
+**Whoever can silence the VTA's mediators can bring a service down to REST.** To
+prevent that, or when the VTA has no public REST API, set
+`context.transport_preference` to allow only the other two:
 
 ```rust,ignore
 use vta_sdk::integration::TransportPreference;
@@ -164,7 +173,9 @@ use vta_sdk::integration::TransportPreference;
 config.context.transport_preference = TransportPreference::Allow("tsp,didcomm".parse()?);
 ```
 
-The VTA's URL is then never contacted, and the credential does not need one.
+The VTA's REST API is then never called, and the credential does not need its
+URL. Resolving the VTA's DID may still contact the host the DID is published on,
+which is the VTA's own if it hosts its DID itself.
 
 ## Step 5: Use Keys for Signing
 

@@ -58,6 +58,10 @@ use std::time::Duration;
 /// Default timeout for the entire VTA startup flow (auth + secret fetch).
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long [`startup`] waits, once it has the keys, for its session to close.
+#[cfg(feature = "session")]
+const CLOSE_BOUND: Duration = Duration::from_secs(5);
+
 /// "Who am I talking to" — credential + REST endpoint + overall
 /// timeout. Shape every integration needs regardless of whether it
 /// operates in a single context or many.
@@ -69,8 +73,11 @@ pub struct VtaAuthConfig {
     /// in the credential (useful for VTARest service discovery or
     /// dev/testing).
     pub url_override: Option<String>,
-    /// Timeout for the VTA startup flow (auth + secret fetch).
-    /// Defaults to 30 seconds if `None`.
+    /// Timeout for the VTA startup flow (auth + secret fetch), over every
+    /// transport together. Each transport tried gets an equal share of what is
+    /// left, so one that does not answer leaves time for the next; with three
+    /// to try, the first has about a quarter of it (finding the VTA's mediators
+    /// takes a share too). Defaults to 30 seconds if `None`.
     pub timeout: Option<Duration>,
 }
 
@@ -110,7 +117,10 @@ pub struct VtaContextConfig {
     /// or failed), the DIDComm step is left out.
     ///
     /// The TSP mediator is always read from the VTA's DID document
-    /// (`TSPTransport`), whether or not this is set.
+    /// (`TSPTransport`), whether or not this is set. **So setting this no
+    /// longer means that DIDComm comes first**: a VTA that advertises TSP is
+    /// tried over TSP before it. For DIDComm alone, set
+    /// [`Self::transport_preference`].
     #[cfg(feature = "session")]
     pub mediator_did: Option<String>,
     /// Which transports the integration layer may use. Default is
@@ -202,6 +212,10 @@ impl VtaServiceConfig {
 #[non_exhaustive]
 pub enum TransportPreference {
     /// Every transport: the same as `Allow(AllowedTransports::ALL)`.
+    ///
+    /// Whoever can silence the VTA's mediators can bring a service down to
+    /// REST. Use [`Allow`](Self::Allow) without REST where that must not
+    /// happen.
     #[default]
     Auto,
     /// REST only: no mediator is used. For integrations whose workload is
@@ -216,7 +230,9 @@ pub enum TransportPreference {
     DidCommOnly,
     /// Only these transports. Without REST among them the VTA's REST API is
     /// never called, not by the returned client either, and no VTA URL is
-    /// needed.
+    /// needed. Resolving the VTA's DID is a separate matter: that still
+    /// contacts the host its DID document is published on, which is the VTA's
+    /// own when it hosts its DID itself.
     Allow(AllowedTransports),
 }
 
@@ -372,7 +388,10 @@ pub enum FallbackReason {
     /// re-fetching won't self-heal until that's resolved.
     AuthDenied,
     /// The VTA could not be reached (network/transport error, DIDComm
-    /// session failure, non-auth VTA error). Typically transient.
+    /// session failure, non-auth VTA error). Typically transient. Also when a
+    /// later transport refused after an earlier one went unanswered
+    /// ([`VtaError::NotReached`]): over REST a VTA refuses to release keys that
+    /// it releases over TSP or DIDComm.
     Unreachable,
     /// The startup round-trip exceeded the configured timeout.
     Timeout,
@@ -403,7 +422,8 @@ pub struct StartupResult {
     /// `None` when secrets came from the local cache.
     ///
     /// Its live mediator session (if any) has **already been shut
-    /// down** by [`startup`] — the client is retained only for
+    /// down** by [`startup`] (or, when its mediator stopped answering, is
+    /// closing in the background) — the client is retained only for
     /// REST-backed follow-up calls such as [`health`](crate::client::VtaClient::health),
     /// which never touch the live session. Do **not** rely on it for
     /// further TSP or DIDComm round-trips; open a fresh client
@@ -416,14 +436,19 @@ pub struct StartupResult {
 #[non_exhaustive]
 pub enum VtaIntegrationError {
     /// VTA is unreachable and no locally cached secrets exist.
-    /// This typically means the service has never successfully contacted the VTA.
+    ///
+    /// [`startup`] no longer returns this: with nothing cached it returns
+    /// [`Self::Vta`] with the reason the VTA gave no keys, which may be a wrong
+    /// setting or a refusal rather than an unreachable VTA. Kept for code that
+    /// matches on it.
     NoCachedSecrets,
     /// The VTA context returned zero secrets. This is a configuration error —
     /// the context must have at least one key (signing or key agreement) provisioned.
     EmptySecretsBundle(String),
     /// The local secret cache could not be read or written.
     CacheError(String),
-    /// An error from the VTA SDK (authentication or secret fetch).
+    /// An error from the VTA SDK (authentication or secret fetch), with no
+    /// cached secrets to fall back on.
     Vta(VtaError),
 }
 
@@ -468,6 +493,9 @@ impl From<VtaError> for VtaIntegrationError {
 /// The bundle is fetched over the first transport the VTA answers on (see
 /// [`TransportPreference`]). The VTA refusing the request is an answer, so it
 /// is not repeated on another transport.
+///
+/// With nothing cached, the error is the VTA call's own
+/// ([`VtaIntegrationError::Vta`]).
 ///
 /// The mediator session used to fetch the bundle is **transient**: it is
 /// shut down before this function returns, so no auto-reconnecting
@@ -518,12 +546,19 @@ pub async fn startup_with_reason(
     let vta_result = auth::first_to_answer(config, &ContextSecrets(context_id)).await;
 
     match vta_result {
-        Ok((client, bundle)) => {
+        Ok((live, bundle)) => {
+            // The bundle fetch is the only thing that needs the live mediator
+            // session. Close it here, at the source and before anything slow
+            // of the caller's (`cache.store`), so an auto-reconnecting socket
+            // never outlives this call, whether or not the caller remembers
+            // to `shutdown()`: two live sessions for one DID displace each
+            // other forever at the mediator's one-socket-per-DID gate. A
+            // mediator that has just stopped answering must not hold up a
+            // start that has its keys: past the bound it closes in the
+            // background. The client stays usable for REST-backed follow-ups
+            // (`health()`), which never use the session.
+            let client = live.close(tokio::time::Instant::now() + CLOSE_BOUND).await;
             if bundle.secrets.is_empty() {
-                // Tear the transient session down before bailing — the
-                // early return would otherwise drop `client` without
-                // `shutdown()`, leaking a live session (see below).
-                client.shutdown().await;
                 return Err(VtaIntegrationError::EmptySecretsBundle(context_id.clone()));
             }
             if let Err(e) = cache.store(&bundle).await {
@@ -534,20 +569,6 @@ pub async fn startup_with_reason(
                 secrets = bundle.secrets.len(),
                 "Loaded fresh secrets from VTA",
             );
-            // The bundle fetch is the only thing that needs the live
-            // DIDComm session. Shut it down here, at the source, so the
-            // auto-reconnecting mediator socket a DIDComm `VtaClient` owns
-            // can never outlive this call — regardless of whether the
-            // caller remembers to `shutdown()`. Callers (mediator boot +
-            // hourly `vta_refresh`) that drop `StartupResult.client`
-            // without shutting it down were leaking one live session per
-            // `startup()`; two live sessions for the same DID displace
-            // each other forever at the mediator's one-socket-per-DID
-            // gate, producing an endless duplicate-WebSocket churn storm.
-            // `shutdown()` is a no-op for REST and idempotent, so the
-            // returned client stays usable for REST-backed follow-ups
-            // (e.g. `health()`, which never uses the live session).
-            client.shutdown().await;
             Ok((
                 StartupResult {
                     did: bundle.did.clone(),
@@ -575,9 +596,12 @@ pub async fn startup_with_reason(
                 reason = ?reason,
                 "VTA call failed; attempting fallback to last-known cached bundle",
             );
-            load_from_cache(cache, context_id)
-                .await
-                .map(|result| (result, Some(reason)))
+            match load_from_cache(cache, context_id).await {
+                Ok(result) => Ok((result, Some(reason))),
+                // The cause says what to fix; "no cache" alone would not.
+                Err(VtaIntegrationError::NoCachedSecrets) => Err(e),
+                Err(cache_error) => Err(cache_error),
+            }
         }
     }
 }
@@ -605,10 +629,7 @@ async fn load_from_cache(
             })
         }
         Ok(None) => {
-            tracing::warn!(
-                context = context,
-                "No cached bundle found in local cache; returning NoCachedSecrets",
-            );
+            tracing::warn!(context = context, "No cached bundle found in local cache",);
             Err(VtaIntegrationError::NoCachedSecrets)
         }
         Err(e) => {
@@ -763,6 +784,21 @@ mod tests {
             FallbackReason::from_vta_error(&VtaIntegrationError::Vta(VtaError::NotFound(
                 "no context".into()
             ))),
+            FallbackReason::Unreachable,
+        );
+        // A refusal over REST after silence on DIDComm is not the VTA's verdict
+        // on the credential.
+        let e = VtaError::NotReached {
+            attempts: vec![
+                (Protocol::Didcomm, VtaError::DidcommTransport("lost".into())),
+                (Protocol::Rest, VtaError::Forbidden("not over REST".into())),
+            ],
+        };
+        for text in ["didcomm", "lost", "rest", "not over REST"] {
+            assert!(e.to_string().contains(text), "{e}");
+        }
+        assert_eq!(
+            FallbackReason::from_vta_error(&VtaIntegrationError::Vta(e)),
             FallbackReason::Unreachable,
         );
         assert_eq!(

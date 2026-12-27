@@ -17,10 +17,19 @@
 //! A transport that cannot be connected, or on which the VTA does not answer,
 //! gives way to the next with a `transport_downgrade` event. An answer from the
 //! VTA, a refusal included, is final: the next transport would carry the same
-//! one.
+//! one. A failure after more than one transport is [`VtaError::NotReached`],
+//! with every transport's error: a refusal over REST after silence on TSP or
+//! DIDComm does not say that the VTA refuses the credential.
+//!
+//! **Silence can force the step down.** Whoever can stop the messages of one
+//! transport (its mediator, or the network before it) can move a service to the
+//! next, REST included under [`TransportPreference::Auto`]. Where that matters,
+//! leave REST out with [`TransportPreference::Allow`]: a transport left out is
+//! never used, whatever fails.
 //!
 //! Every step has a deadline: an equal share of the time left among the steps
-//! left, so a dead route cannot use up what the next one needs. The time is
+//! left, closing its session included, so a dead route cannot use up what the
+//! next one needs. The time, for all of them together, is
 //! [`VtaAuthConfig::timeout`].
 //!
 //! [`VtaContextConfig::mediator_did`]: super::VtaContextConfig::mediator_did
@@ -31,7 +40,7 @@ use std::collections::VecDeque;
 use tokio::time::Instant;
 
 use crate::client::VtaClient;
-use crate::connect_teardown::Teardown;
+use crate::connect_teardown::{Route, Teardown};
 use crate::error::VtaError;
 use crate::protocol::matching::Protocol;
 
@@ -55,6 +64,13 @@ impl Step {
             Self::Tsp { .. } => Protocol::Tsp,
             Self::DidComm { .. } => Protocol::Didcomm,
             Self::Rest => Protocol::Rest,
+        }
+    }
+
+    fn mediator_did(&self) -> Option<&str> {
+        match self {
+            Self::Tsp { mediator_did } | Self::DidComm { mediator_did } => Some(mediator_did),
+            Self::Rest => None,
         }
     }
 
@@ -149,8 +165,8 @@ fn went_unanswered(e: &VtaError) -> bool {
 /// Call [`VtaClient::shutdown`] when done, on an error too: a TSP or DIDComm
 /// client holds a session that reconnects until it is shut down.
 pub async fn authenticate(config: &VtaServiceConfig) -> Result<VtaClient, VtaError> {
-    let (client, ()) = first_to_answer(config, &Ping).await?;
-    Ok(client)
+    let (live, ()) = first_to_answer(config, &Ping).await?;
+    Ok(live.into_client())
 }
 
 /// What to ask the VTA on each transport, until it answers.
@@ -198,14 +214,14 @@ impl Ask for Ping {
 /// VTA, until it answers.
 ///
 /// The client of a transport given up on is shut down here. The one returned
-/// is live, and the caller's to shut down.
+/// is live until its [`Live`] is closed, dropped or turned into the client.
 pub(super) async fn first_to_answer<Q: Ask + Sync>(
     config: &VtaServiceConfig,
     question: &Q,
-) -> Result<(VtaClient, Q::Answer), VtaError> {
+) -> Result<(Live, Q::Answer), VtaError> {
     let deadline = Instant::now() + config.auth.timeout.unwrap_or(DEFAULT_STARTUP_TIMEOUT);
     let allowed = config.context.transport_preference.allowed();
-    let mediators = discover_mediators(config, allowed, deadline).await?;
+    let (mediators, unresolved) = discover_mediators(config, allowed, deadline).await?;
     let has_rest_url =
         config.auth.url_override.is_some() || config.auth.credential.vta_url.is_some();
     let mut steps = VecDeque::from(plan(
@@ -215,6 +231,9 @@ pub(super) async fn first_to_answer<Q: Ask + Sync>(
         &config.auth.credential.vta_did,
     )?);
 
+    // What went wrong on the transports given up on, in order. Those the VTA's
+    // unresolved DID kept from being tried count: they went unanswered too.
+    let mut given_up = unresolved;
     while let Some(step) = steps.pop_front() {
         let next = steps.front().map(Step::protocol);
         let until = share_of(deadline, 1 + steps.len());
@@ -222,31 +241,17 @@ pub(super) async fn first_to_answer<Q: Ask + Sync>(
             Err(_) => step.timed_out("connecting to the VTA"),
             Ok(Err(e)) => e,
             Ok(Ok(client)) => {
-                // The connects clean up after themselves when cancelled part
-                // way; from here to the return the session is ours to close if
-                // our own caller stops waiting.
-                let closing = client.clone();
-                let teardown = Teardown::arm(
-                    &config.auth.credential.did,
-                    "integration client",
-                    async move { closing.shutdown().await },
-                );
-                let outcome = tokio::time::timeout_at(until, question.ask(&client, next.is_none()))
-                    .await
-                    .unwrap_or_else(|_| Err(step.timed_out("waiting for the VTA's answer")));
+                let live = Live::new(client, &step, &config.auth.credential.did);
+                let outcome =
+                    tokio::time::timeout_at(until, question.ask(live.client(), next.is_none()))
+                        .await
+                        .unwrap_or_else(|_| Err(step.timed_out("waiting for the VTA's answer")));
                 match outcome {
-                    Ok(answer) => {
-                        teardown.disarm();
-                        return Ok((client, answer));
-                    }
+                    Ok(answer) => return Ok((live, answer)),
                     Err(e) => {
-                        // Dropping it instead would leave its session
-                        // reconnecting, and the next connect for this DID
-                        // would duel with it at the mediator.
-                        client.shutdown().await;
-                        teardown.disarm();
+                        live.close(until).await;
                         if !went_unanswered(&e) {
-                            return Err(e);
+                            return Err(all_errors(given_up, step.protocol(), e));
                         }
                         e
                     }
@@ -263,7 +268,7 @@ pub(super) async fn first_to_answer<Q: Ask + Sync>(
                      not falling back to REST",
                 );
             }
-            return Err(failed);
+            return Err(all_errors(given_up, step.protocol(), failed));
         };
         // `event = "transport_downgrade"` is a stable, machine-grep-able tag
         // ops dashboards can count without parsing the human-readable message.
@@ -280,8 +285,78 @@ pub(super) async fn first_to_answer<Q: Ask + Sync>(
             step.protocol(),
             next,
         );
+        given_up.push((step.protocol(), failed));
     }
     unreachable!("plan() returns at least one step, and the last one returns")
+}
+
+/// `last`, with the errors of the transports given up on before it.
+///
+/// After an unanswered transport the last one's refusal is not the VTA's whole
+/// answer: it may refuse over REST what it does over TSP or DIDComm.
+fn all_errors(
+    mut given_up: Vec<(Protocol, VtaError)>,
+    protocol: Protocol,
+    last: VtaError,
+) -> VtaError {
+    if given_up.is_empty() {
+        return last;
+    }
+    given_up.push((protocol, last));
+    VtaError::NotReached { attempts: given_up }
+}
+
+/// A connected client that is shut down when dropped, in the background.
+///
+/// The connects clean up after themselves when cancelled part way; from there
+/// until the client is handed to the caller, its session is ours to close,
+/// whatever becomes of the future holding it.
+pub(super) struct Live {
+    client: VtaClient,
+    teardown: Teardown,
+}
+
+impl Live {
+    fn new(client: VtaClient, step: &Step, did: &str) -> Self {
+        let closing = client.clone();
+        // REST holds no session, so nothing ever waits for its teardown.
+        let mediator_did = step.mediator_did().unwrap_or_default();
+        let teardown = Teardown::arm(
+            Route::new(did, mediator_did),
+            "integration client",
+            async move { closing.shutdown().await },
+        );
+        Self { client, teardown }
+    }
+
+    pub(super) fn client(&self) -> &VtaClient {
+        &self.client
+    }
+
+    /// Hand the client over, live: closing it is now the caller's to do.
+    fn into_client(self) -> VtaClient {
+        self.teardown.disarm();
+        self.client
+    }
+
+    /// Shut the session down, waiting for it no later than `until`.
+    ///
+    /// A DIDComm session whose mediator stopped answering takes up to a minute
+    /// to close, which must not be taken from the next transport or the
+    /// caller. What is left then runs in the background, and the next connect
+    /// for this DID at the same mediator waits for it within its own time.
+    pub(super) async fn close(self, until: Instant) -> VtaClient {
+        let Self { client, teardown } = self;
+        if tokio::time::timeout_at(until, client.shutdown())
+            .await
+            .is_ok()
+        {
+            teardown.disarm();
+        } else {
+            drop(teardown);
+        }
+        client
+    }
 }
 
 /// When the next of `steps_left` steps must end: an equal share of the time to
@@ -298,12 +373,13 @@ fn share_of(deadline: Instant, steps_left: usize) -> Instant {
 /// names the DIDComm mediator outright. Everything else comes from one
 /// resolution of the VTA's DID, skipped when nothing would be read from it. A
 /// VTA that does not resolve leaves what the configuration names, and is an
-/// error only when that is nothing and REST is not allowed.
+/// error only when that is nothing and REST is not allowed; otherwise the
+/// transports it kept from being tried are returned beside, with the reason.
 async fn discover_mediators(
     config: &VtaServiceConfig,
     allowed: AllowedTransports,
     deadline: Instant,
-) -> Result<Mediators, VtaError> {
+) -> Result<(Mediators, Vec<(Protocol, VtaError)>), VtaError> {
     let mut found = Mediators::default();
     let mut want_didcomm = false;
     if allowed.contains(Protocol::Didcomm) {
@@ -312,7 +388,7 @@ async fn discover_mediators(
     }
     let want_tsp = allowed.contains(Protocol::Tsp) && cfg!(feature = "tsp");
     if !want_tsp && !want_didcomm {
-        return Ok(found);
+        return Ok((found, Vec::new()));
     }
 
     let vta_did = &config.auth.credential.vta_did;
@@ -356,7 +432,7 @@ async fn discover_mediators(
                 didcomm_mediator = ?found.didcomm,
                 "mediators the VTA can be reached through",
             );
-            Ok(found)
+            Ok((found, Vec::new()))
         }
         Err(e) if found.didcomm.is_none() && !allowed.contains(Protocol::Rest) => {
             Err(VtaError::UnsupportedTransport(format!(
@@ -372,7 +448,16 @@ async fn discover_mediators(
                 "the VTA's DID could not be resolved to find its mediators; using what is \
                  configured",
             );
-            Ok(found)
+            let unresolved = [(Protocol::Tsp, want_tsp), (Protocol::Didcomm, want_didcomm)]
+                .into_iter()
+                .filter(|(_, wanted)| *wanted)
+                .map(|(protocol, _)| {
+                    let why =
+                        format!("the VTA's DID could not be resolved to find a mediator: {e}");
+                    (protocol, VtaError::UnsupportedTransport(why))
+                })
+                .collect();
+            Ok((found, unresolved))
         }
     }
 }

@@ -18,14 +18,16 @@ use affinidi_messaging_test_mediator::TestMediator;
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use vta_sdk::client::{CreateDidWebvhRequest, SurfaceTransport};
+use vta_sdk::client::{CreateDidWebvhRequest, SurfaceTransport, VtaClient};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_key::ed25519_multibase_pubkey;
-use vta_sdk::did_secrets::DidSecretsBundle;
+use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vta_sdk::error::VtaError;
 use vta_sdk::integration::{
-    SecretCache, SecretSource, TransportPreference, VtaServiceConfig, authenticate, startup,
+    FallbackReason, SecretCache, SecretSource, TransportPreference, VtaIntegrationError,
+    VtaServiceConfig, authenticate, startup, startup_with_reason,
 };
+use vta_sdk::keys::KeyType;
 use vta_test_support::MockVta;
 
 mod common;
@@ -40,6 +42,26 @@ impl SecretCache for NoCache {
     }
     async fn load(&self) -> Result<Option<DidSecretsBundle>, BoxError> {
         Ok(None)
+    }
+}
+
+/// Holds keys from an earlier start.
+struct Cached;
+
+impl SecretCache for Cached {
+    async fn store(&self, _: &DidSecretsBundle) -> Result<(), BoxError> {
+        Ok(())
+    }
+    async fn load(&self) -> Result<Option<DidSecretsBundle>, BoxError> {
+        let (did, key) = did_key_from_seed(0x01);
+        Ok(Some(DidSecretsBundle {
+            secrets: vec![SecretEntry {
+                key_id: format!("{did}#key"),
+                key_type: KeyType::Ed25519,
+                private_key_multibase: key,
+            }],
+            did,
+        }))
     }
 }
 
@@ -247,21 +269,14 @@ async fn a_vta_that_does_not_answer_steps_down() {
     s.mock.shutdown().await;
 }
 
-/// Everything a service asks of the VTA holding its keys works with TSP alone:
-/// its DID rotates, its keys are released, and once they are, the refusal to
-/// rotate a DID whose keys are held elsewhere arrives as the same
-/// [`VtaError::Conflict`] as on the other transports.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rotation_and_key_release_work_over_tsp() {
-    let mut s = setup(0x38, "tsp", None, |m| (live(m), None)).await;
+/// The context the mock starts with.
+const CONTEXT: &str = "ctx1";
 
-    let client = authenticate(&s.config).await.expect("connects");
-    assert_eq!(client.trust_task_transport(), SurfaceTransport::Tsp);
-    // The context the mock starts with.
-    let context = "ctx1";
-    let did = client
+/// Give [`CONTEXT`] a DID, whose keys the VTA then releases to a service.
+async fn mint_service_did(client: &VtaClient) -> String {
+    client
         .create_did_webvh(CreateDidWebvhRequest {
-            context_id: context.into(),
+            context_id: CONTEXT.into(),
             server_id: None,
             url: Some("https://example.com/integration".into()),
             path: None,
@@ -284,7 +299,21 @@ async fn rotation_and_key_release_work_over_tsp() {
         })
         .await
         .expect("mint the service's DID")
-        .did;
+        .did
+}
+
+/// Everything a service asks of the VTA holding its keys works with TSP alone:
+/// its DID rotates, its keys are released, and once they are, the refusal to
+/// rotate a DID whose keys are held elsewhere arrives as the same
+/// [`VtaError::Conflict`] as on the other transports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotation_and_key_release_work_over_tsp() {
+    let mut s = setup(0x38, "tsp", None, |m| (live(m), None)).await;
+
+    let client = authenticate(&s.config).await.expect("connects");
+    assert_eq!(client.trust_task_transport(), SurfaceTransport::Tsp);
+    let context = CONTEXT;
+    let did = mint_service_did(&client).await;
     client
         .rotate_did_webvh_keys_by_did(&did, Default::default())
         .await
@@ -318,6 +347,9 @@ struct Front {
     /// Forward nothing to the mediator once a websocket is up, on any
     /// connection: sessions are accepted, and nothing sent on them arrives.
     mute_after_upgrade: Arc<AtomicBool>,
+    /// Drop every connection, then accept new ones and never answer: a mediator
+    /// that went away behind a load balancer.
+    gone: Arc<AtomicBool>,
 }
 
 impl Front {
@@ -338,6 +370,7 @@ impl Front {
             open: Arc::default(),
             websockets: Arc::default(),
             mute_after_upgrade: Arc::default(),
+            gone: Arc::default(),
         };
         let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         let behind = mediator.bound_addr();
@@ -346,12 +379,17 @@ impl Front {
             front.websockets.clone(),
             front.mute_after_upgrade.clone(),
         );
+        let gone = front.gone.clone();
         tokio::spawn(async move {
             while let Ok((mut client, _)) = listener.accept().await {
                 let (open, websockets, mute) = (open.clone(), websockets.clone(), mute.clone());
+                let gone = gone.clone();
                 tokio::spawn(async move {
+                    if gone.load(SeqCst) {
+                        tokio::time::sleep(Duration::from_secs(600)).await;
+                    }
                     if let Ok(mut server) = tokio::net::TcpStream::connect(behind).await
-                        && relay(&mut client, &mut server, &websockets, &open, &mute).await
+                        && relay(&mut client, &mut server, &websockets, &open, &mute, &gone).await
                     {
                         open.fetch_sub(1, SeqCst);
                     }
@@ -387,6 +425,7 @@ async fn relay(
     websockets: &AtomicUsize,
     open: &AtomicUsize,
     mute: &AtomicBool,
+    gone: &AtomicBool,
 ) -> bool {
     let mut is_up = false;
     let (mut from_client, mut to_client) = client.split();
@@ -394,6 +433,9 @@ async fn relay(
     let (mut up, mut down) = (vec![0; 16_384], vec![0; 16_384]);
     loop {
         tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(50)) => {
+                if gone.load(SeqCst) { return is_up }
+            }
             n = from_client.read(&mut up) => match n {
                 Ok(n) if n > 0 => {
                     if mute.load(SeqCst) && websockets.load(SeqCst) > 0 {
@@ -515,5 +557,114 @@ async fn a_silent_tsp_mediator_leaves_time_for_didcomm() {
     assert_eq!(chosen(&s).await, SurfaceTransport::Didcomm);
     assert!(started.elapsed() < Duration::from_secs(25));
     held.abort();
+    s.mock.shutdown().await;
+}
+
+/// The mediator goes away after accepting the session. Closing a DIDComm
+/// session then takes until its transport gives up dialling, about half a
+/// minute; REST is still tried, and the whole start ends in its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mediator_gone_after_the_connect_leaves_time_for_rest() {
+    common::init_tracing();
+    for (seed, transport) in [(0x80, "tsp"), (0x82, "didcomm")] {
+        let (front, mediator) = Front::spawn().await;
+        let rest = RestApi::listen().await;
+        let mut config = nobody_behind(&mediator, seed, &format!("{transport},rest")).await;
+        config.auth.url_override = Some(rest.url.clone());
+        config.auth.timeout = Some(Duration::from_secs(12));
+        let started = Instant::now();
+        let start = tokio::spawn(async move { startup(&config, &NoCache).await.map(|_| ()) });
+        while front.websockets.load(SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        front.gone.store(true, SeqCst);
+
+        let e = start.await.unwrap().unwrap_err();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(14), "{transport}: took {took:?}");
+        assert!(
+            rest.was_contacted().await,
+            "{transport}: REST was not tried"
+        );
+        let VtaIntegrationError::Vta(VtaError::NotReached { attempts }) = e else {
+            panic!("{transport}: {e:?}");
+        };
+        assert_eq!(attempts.len(), 2, "each transport's error is kept");
+        mediator.shutdown();
+    }
+}
+
+/// The session of a mediator that went away is still closing in the
+/// background. A start for the same DID through a working mediator does not
+/// wait for it, and one through the same mediator ends in its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_still_closing_does_not_starve_the_next_connect() {
+    let s = setup(0x84, "didcomm", None, |m| (None, live(m))).await;
+    let (front, mediator) = Front::spawn().await;
+    mediator
+        .register_local_did(&s.config.auth.credential.did)
+        .await
+        .unwrap();
+    mediator.register_local_did(s.mock.vta_did()).await.unwrap();
+    let mut through_gone = s.config.clone();
+    through_gone.context.mediator_did = Some(mediator.did().to_string());
+    through_gone.auth.timeout = Some(Duration::from_secs(8));
+
+    let config = through_gone.clone();
+    let start = tokio::spawn(async move { startup(&config, &NoCache).await.map(|_| ()) });
+    while front.websockets.load(SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    front.gone.store(true, SeqCst);
+    start.await.unwrap().unwrap_err();
+
+    let started = Instant::now();
+    assert_eq!(chosen(&s).await, SurfaceTransport::Didcomm);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "waited for it: {took:?}");
+
+    let started = Instant::now();
+    startup(&through_gone, &NoCache)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(10), "took {took:?}");
+    mediator.shutdown();
+    s.mock.shutdown().await;
+}
+
+/// The VTA releases keys over TSP and DIDComm only. With its mediator down, its
+/// refusal over REST is not a refused credential, and the error names both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_over_rest_after_silence_is_not_a_refused_credential() {
+    let mut s = setup(0x88, "didcomm", None, |m| (None, live(m))).await;
+    let client = authenticate(&s.config).await.expect("connects");
+    mint_service_did(&client).await;
+    client.shutdown().await;
+
+    s.config.context.id = CONTEXT.into();
+    s.config.context.mediator_did = Some(dead_mediator().await);
+    s.config.context.transport_preference = TransportPreference::Auto;
+    s.config.auth.url_override = Some(s.mock.base_url().to_string());
+
+    let e = startup(&s.config, &NoCache).await.map(|_| ()).unwrap_err();
+    let VtaIntegrationError::Vta(VtaError::NotReached { attempts }) = &e else {
+        panic!("the cause is the error, not the missing cache: {e:?}");
+    };
+    let (last, refusal) = attempts.last().unwrap();
+    assert_eq!(last.as_str(), "rest");
+    assert!(refusal.is_auth(), "{refusal:?}");
+
+    let (result, reason) = startup_with_reason(&s.config, &Cached).await.unwrap();
+    assert_eq!(result.source, SecretSource::Cache);
+    assert_eq!(reason, Some(FallbackReason::Unreachable));
+
+    // Over REST alone it is the VTA's own answer.
+    s.config.context.transport_preference = TransportPreference::PreferRest;
+    let (_, reason) = startup_with_reason(&s.config, &Cached).await.unwrap();
+    assert_eq!(reason, Some(FallbackReason::AuthDenied));
     s.mock.shutdown().await;
 }
