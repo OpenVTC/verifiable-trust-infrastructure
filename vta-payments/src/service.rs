@@ -43,7 +43,7 @@ use crate::model::{
     RailBinding, RailId, Scope,
 };
 use crate::money::Currency;
-use crate::rail::{EnrolOutcome, EnrolRequest, EnrolReturn, Rail, RailError};
+use crate::rail::{EnrolOutcome, EnrolRequest, EnrolReturn, EnrolmentKind, Rail, RailError};
 use crate::store::{
     FreezeMark, Governance, InstrumentRecord, OwnerMark, PaymentStores, Retention, StoreError,
 };
@@ -303,6 +303,9 @@ pub mod actions {
     /// The owner handed in a provider's account-link authorization for a
     /// pending instrument. The row never carries the code.
     pub const INSTRUMENT_AUTHORIZE: &str = "payments.instrument.authorize";
+    /// An instrument's account link at a provider was ended because its
+    /// owner's DID was deleted.
+    pub const INSTRUMENT_UNLINK: &str = "payments.instrument.unlink";
     /// An instrument was deleted.
     pub const INSTRUMENT_DELETE: &str = "payments.instrument.delete";
     /// An instrument's limits were replaced.
@@ -356,6 +359,7 @@ pub mod actions {
         INSTRUMENT_SUSPEND,
         INSTRUMENT_RESUME,
         INSTRUMENT_AUTHORIZE,
+        INSTRUMENT_UNLINK,
         INSTRUMENT_DELETE,
         POLICY_SET,
         MANDATE_CREATE,
@@ -374,6 +378,16 @@ pub mod actions {
         CREDENTIAL_REVOKE,
         IDENTITY_CARRY,
     ];
+}
+
+/// What [`Payments::end_links_of`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EndedLinks {
+    /// Instruments whose link was ended.
+    pub ended: usize,
+    /// Instruments whose link a provider has not yet ended, or whose end is not
+    /// yet recorded: ask again.
+    pub waiting: usize,
 }
 
 /// Makes identifiers for new instruments and mandates.
@@ -1481,7 +1495,7 @@ impl Payments {
         }
         // On every freeze, a repeated one included: the rails are asked to
         // revoke whatever is still unused.
-        let revoked = self.revoke_under_freeze(caller, id, now).await;
+        let revoked = self.revoke_under_stop(caller, id, now, "freeze").await;
         to_wire(json!({
             "instrument": self.shown(&record, caller.did).await,
             "credentialsRevoked": revoked,
@@ -2470,14 +2484,21 @@ impl Payments {
         Ok(())
     }
 
-    /// Revokes what can still be revoked under a frozen instrument. Answers
-    /// how many payments ended. Best effort: a rail that cannot be reached
-    /// leaves its payments for another freeze or the owner's own revocation.
-    async fn revoke_under_freeze(&self, caller: &Caller<'_>, id: &str, now: SystemTime) -> u64 {
+    /// Revokes what can still be revoked under an instrument that was
+    /// stopped, for `cause`. Answers how many payments ended. Best effort: a
+    /// rail that cannot be reached leaves its payments for another freeze or
+    /// the owner's own revocation.
+    async fn revoke_under_stop(
+        &self,
+        caller: &Caller<'_>,
+        id: &str,
+        now: SystemTime,
+        cause: &str,
+    ) -> u64 {
         let payments = match self.stores.payments(id).await {
             Ok(payments) => payments,
             Err(error) => {
-                tracing::error!(%error, security_alert = true, "payments under a frozen instrument not read");
+                tracing::error!(%error, cause, security_alert = true, "payments under a stopped instrument not read");
                 return 0;
             }
         };
@@ -2490,17 +2511,133 @@ impl Payments {
                 continue;
             }
             match self
-                .revoke_in_flight(caller, id, &payment.reference, now, Some("freeze"))
+                .revoke_in_flight(caller, id, &payment.reference, now, Some(cause))
                 .await
             {
                 Ok(Revoked::Step(after)) if after.state == PaymentState::Failed => ended += 1,
                 Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(%error, "a credential under a frozen instrument was not revoked");
+                    tracing::warn!(%error, cause, "a credential under a stopped instrument was not revoked");
                 }
             }
         }
         ended
+    }
+
+    /// The same subsystem on other rails.
+    #[cfg(test)]
+    pub(crate) fn with_rails(mut self, rails: Vec<Arc<dyn Rail>>) -> Self {
+        self.rails = rails;
+        self
+    }
+
+    /// Its stores.
+    #[cfg(test)]
+    pub(crate) fn stores(&self) -> &PaymentStores {
+        &self.stores
+    }
+
+    /// Ends every account link ([`EnrolmentKind::AccountLink`]) at its
+    /// provider for an owner whose DID this VTA has deleted: the account is
+    /// theirs, and nobody is left to answer for it. Answers how many
+    /// instruments lost their link and how many are still to be asked about.
+    ///
+    /// Called by the host only, with a DID it deleted; no task reaches it. An
+    /// audit log that is down does not keep a link alive: it is ended, and
+    /// recorded on a later pass. Unused credentials are revoked first, while the
+    /// link still allows it. The instrument then names the rail no more and is
+    /// suspended: whoever governs it reads why, and nothing pays with it until
+    /// another payment method is enrolled. Safe to repeat.
+    pub async fn end_links_of(
+        &self,
+        owner: &str,
+        now: SystemTime,
+    ) -> Result<EndedLinks, ServiceError> {
+        let no_context = |_: &str| false;
+        let host = Caller {
+            did: "system:did-delete",
+            capabilities: Capabilities::default(),
+            acts_in: &no_context,
+            channel: "did-delete",
+            co_approvals: 0,
+        };
+        let linking: Vec<(RailId, &Arc<dyn Rail>)> = self
+            .rails
+            .iter()
+            .map(|rail| (rail.describe(), rail))
+            .filter(|(descriptor, _)| descriptor.enrolment == EnrolmentKind::AccountLink)
+            .map(|(descriptor, rail)| (descriptor.id, rail))
+            .collect();
+        let links = |id: &RailId| linking.iter().any(|(rail, _)| rail == id);
+        let mut outcome = EndedLinks::default();
+        for record in self.stores.instruments().await? {
+            if record.instrument.owner != owner {
+                continue;
+            }
+            let id = record.instrument.id.clone();
+            let mut named = record
+                .instrument
+                .rails
+                .iter()
+                .map(|binding| &binding.rail)
+                .chain(&record.pending_rail);
+            // A rail no longer configured cannot be asked, and may have left
+            // a link at its provider.
+            let mut waiting = named.clone().any(|rail| self.rail(rail).is_none());
+            let linked = record.instrument.status != InstrumentStatus::Deleted && named.any(&links);
+            if linked {
+                self.revoke_under_stop(&host, &id, now, "ownerDeleted")
+                    .await;
+            }
+            // Asked even when the record names no link: an authorization being
+            // exchanged while the DID was deleted leaves one behind.
+            for (rail_id, rail) in &linking {
+                if let Err(error) = rail.forget_enrolment(&id).await {
+                    tracing::warn!(
+                        %error, instrument = id, rail = rail_id.as_str(),
+                        "a deleted owner's account link was not ended"
+                    );
+                    waiting = true;
+                }
+            }
+            if waiting {
+                outcome.waiting += 1;
+                continue;
+            }
+            if !linked {
+                continue;
+            }
+            // The link has ended whether or not that can be written down;
+            // without the row the instrument keeps naming it, and the next
+            // pass records it.
+            let detail = json!({"owner": owner});
+            if self
+                .audit(&host, actions::INSTRUMENT_UNLINK, &id, "success", detail)
+                .await
+                .is_err()
+            {
+                outcome.waiting += 1;
+                continue;
+            }
+            // Read again: the providers were asked in between.
+            let Some(mut record) = self.stores.instrument(&id).await? else {
+                continue;
+            };
+            record
+                .instrument
+                .rails
+                .retain(|binding| !links(&binding.rail));
+            record.pending_rail = record.pending_rail.filter(|rail| !links(rail));
+            if matches!(
+                record.instrument.status,
+                InstrumentStatus::Active | InstrumentStatus::Pending
+            ) {
+                record.instrument.status = InstrumentStatus::Suspended;
+            }
+            self.stores.put_instrument(&record).await?;
+            outcome.ended += 1;
+        }
+        Ok(outcome)
     }
 
     /// `payments/providers/status`: the rails this VTA is set up with and

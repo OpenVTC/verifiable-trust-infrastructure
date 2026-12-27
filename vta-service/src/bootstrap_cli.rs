@@ -1274,6 +1274,8 @@ pub async fn run_context_delete(
 
         let sessions_ks = cs.keyspace(crate::keyspaces::SESSIONS)?;
         let issued_credentials_ks = cs.keyspace(crate::keyspaces::ISSUED_CREDENTIALS)?;
+        #[cfg(feature = "payments")]
+        let payments_link_grants_ks = cs.keyspace(crate::keyspaces::PAYMENTS_LINK_GRANTS)?;
         let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
         let audit_sink: vta_audit::SharedAuditSink =
             vta_audit::shared_keyspace_sink(audit_ks.clone());
@@ -1287,6 +1289,8 @@ pub async fn run_context_delete(
                 acl_ks: &acl_ks,
                 sessions_ks: &sessions_ks,
                 issued_credentials_ks: &issued_credentials_ks,
+                #[cfg(feature = "payments")]
+                payments_link_grants_ks: &payments_link_grants_ks,
             }),
             keys_ks: &keys_ks,
             imported_ks: &imported_ks,

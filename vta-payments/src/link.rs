@@ -156,7 +156,8 @@ pub trait LinkGrants: Send + Sync {
     async fn grant(&self, grant: &str) -> Result<Option<GrantRecord>, RailError>;
     /// Stores a grant, replacing the one of that name.
     async fn put_grant(&self, grant: &str, record: GrantRecord) -> Result<(), RailError>;
-    /// Forgets a grant.
+    /// Forgets a grant, and any authorization still waiting for its
+    /// enrolment.
     async fn forget(&self, grant: &str) -> Result<(), RailError>;
 }
 
@@ -627,10 +628,14 @@ impl<H: HttpFetch, G: LinkGrants> LinkRail<H, G> {
         }
     }
 
-    /// Ends a grant at Link and forgets it.
+    /// Ends a grant at Link and forgets it, with any authorization still
+    /// waiting. With no grant there is nothing at Link to end.
     pub async fn unlink(&self, grant: &str) -> Result<(), RailError> {
+        // Never beside a refresh, which would store the token Link replaced
+        // the revoked one with after it was forgotten here.
+        let _no_refresh = self.refreshing.lock().await;
         let Some(record) = self.grants.grant(grant).await? else {
-            return Ok(());
+            return self.grants.forget(grant).await;
         };
         match self
             .token_call(
@@ -642,6 +647,13 @@ impl<H: HttpFetch, G: LinkGrants> LinkRail<H, G> {
             )
             .await
         {
+            // Link refused this client, not the token, which may still be live:
+            // kept, so that revoking it can be tried again (RFC 7009 §2.2.1).
+            Answer::Refused { code, .. }
+                if matches!(code.as_str(), "invalid_client" | "unauthorized_client") =>
+            {
+                return Err(RailError::Unavailable);
+            }
             Answer::Ok(_) | Answer::Refused { .. } => {}
             Answer::Busy | Answer::Lost => return Err(RailError::Unavailable),
         }

@@ -52,6 +52,9 @@ pub struct PaymentsState {
     /// The simulated seller, when `[payments] simulated = true`: a test
     /// prices an address through it.
     pub simulated_seller: Option<Arc<SimulatedSeller>>,
+    /// `payments_link_grants`: where a deletion records a DID that owned
+    /// instruments ([`owner_deleted`]).
+    pub(crate) link_grants_ks: KeyspaceHandle,
     /// The requests to sellers waiting for [`seller_loop`], taken by it once.
     seller_asks: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<SellerAsk>>>>,
 }
@@ -155,7 +158,9 @@ impl PaymentsState {
                 rails.push(Arc::new(StripeAccountRail::new(stripe, keys.clone())?));
             }
             if let Some(link) = &config.link {
-                let grants = KeyspaceLinkGrants { ks: link_grants };
+                let grants = KeyspaceLinkGrants {
+                    ks: link_grants.clone(),
+                };
                 rails.push(Arc::new(LinkAccountRail::new(link, keys, grants)?));
             }
             // Plain MPP over HTTPS, in the mode the rails run in: a seller's
@@ -196,6 +201,7 @@ impl PaymentsState {
         };
         Ok(Self {
             simulated_seller,
+            link_grants_ks: link_grants,
             seller_asks: Arc::new(std::sync::Mutex::new(Some(seller_asks))),
             service: Payments::new(
                 stores,
@@ -664,6 +670,9 @@ impl LinkGrants for KeyspaceLinkGrants {
     }
 
     async fn forget(&self, grant: &str) -> Result<(), RailError> {
+        if let Some((state, _)) = self.pending_for(grant).await? {
+            self.take_pending(&state).await?;
+        }
         self.ks
             .remove(format!("grant:{grant}"))
             .await
@@ -921,6 +930,100 @@ pub async fn carry_identity(state: &crate::server::AppState, from: &str, to: &st
             %error, security_alert = true,
             "payments could not be carried across a key rotation"
         ),
+    }
+}
+
+/// The head of a deleted owner's row in `payments_link_grants`.
+const GONE: &str = "gone:";
+
+/// How long a deleted owner is remembered at least, once nothing is left to
+/// end. Longer than an authorization may wait ([`LINK_AUTHORIZATION_TTL`]), so
+/// one being exchanged as the DID was deleted is found and ended too.
+const GONE_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// How often [`link_loop`] looks for deleted owners.
+const LINK_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long [`link_loop`] waits after a provider did not end a link.
+const LINK_SWEEP_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Records that this VTA deleted `did`, so that [`link_loop`] ends every
+/// account link its owner made at a payment provider. Written to the store
+/// rather than acted on, because a deletion may run where no provider can be
+/// reached (the offline CLI) or while one is down.
+pub(crate) async fn owner_deleted(link_grants: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
+    let now = crate::clock::rfc3339(crate::clock::now());
+    link_grants.insert(format!("{GONE}{did}"), &now).await
+}
+
+/// One pass over the deleted owners: ends their account links at the
+/// providers, and forgets an owner once none is left. Answers how many
+/// instruments still wait on a provider.
+pub(crate) async fn end_deleted_owners_links(
+    payments: &PaymentsState,
+    now: std::time::SystemTime,
+) -> Result<usize, AppError> {
+    let rows = payments
+        .link_grants_ks
+        .prefix_iter_raw(GONE.as_bytes().to_vec())
+        .await?;
+    let mut waiting = 0;
+    for (key, _) in rows {
+        let Some(did) = std::str::from_utf8(&key)
+            .ok()
+            .and_then(|key| key.strip_prefix(GONE))
+        else {
+            continue;
+        };
+        let ended = match payments.service.end_links_of(did, now).await {
+            Ok(ended) => ended,
+            Err(error) => {
+                tracing::warn!(%error, did, "a deleted owner's account links were not ended");
+                waiting += 1;
+                continue;
+            }
+        };
+        if ended.ended > 0 {
+            tracing::info!(
+                did,
+                ended = ended.ended,
+                "ended a deleted owner's account links"
+            );
+        }
+        waiting += ended.waiting;
+        let since: Option<String> = payments.link_grants_ks.get(key.clone()).await?;
+        // A row whose time does not read is kept no longer than its work.
+        let old = since
+            .as_deref()
+            .and_then(crate::clock::parse)
+            .is_none_or(|since| crate::clock::since(now, since) >= GONE_KEPT);
+        if ended.waiting == 0 && old {
+            payments.link_grants_ks.remove(key).await?;
+        }
+    }
+    Ok(waiting)
+}
+
+/// Ends deleted owners' account links for the life of the process. Spawned
+/// once at startup, beside [`sweep_loop`], and ended at shutdown. Its first
+/// pass takes up what an offline deletion or an earlier process left.
+pub async fn link_loop(state: crate::server::AppState) {
+    loop {
+        let wait = match end_deleted_owners_links(&state.payments, crate::clock::now()).await {
+            Ok(0) => LINK_SWEEP_INTERVAL,
+            Ok(waiting) => {
+                tracing::warn!(
+                    waiting,
+                    "account links of deleted owners are still live at their provider"
+                );
+                LINK_SWEEP_BACKOFF
+            }
+            Err(error) => {
+                tracing::warn!(%error, "deleted owners' account links could not be read");
+                LINK_SWEEP_BACKOFF
+            }
+        };
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -1314,6 +1417,101 @@ mod tests {
         assert_eq!(kept.refresh_token.as_str(), "r1");
         grants.forget("i1").await.unwrap();
         assert!(grants.grant("i1").await.unwrap().is_none());
+    }
+
+    /// Whether `did` is still remembered as deleted.
+    async fn remembered(payments: &PaymentsState, did: &str) -> bool {
+        let row: Option<String> = payments
+            .link_grants_ks
+            .get(format!("{GONE}{did}"))
+            .await
+            .unwrap();
+        row.is_some()
+    }
+
+    #[tokio::test]
+    async fn a_deleted_owner_is_remembered_past_any_waiting_authorization_then_forgotten() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let did = "did:webvh:Qm1:host.example:me";
+        owner_deleted(&state.payments.link_grants_ks, did)
+            .await
+            .unwrap();
+        let now = crate::clock::now();
+        assert!(GONE_KEPT > LINK_AUTHORIZATION_TTL);
+        assert_eq!(
+            end_deleted_owners_links(&state.payments, now)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(remembered(&state.payments, did).await);
+        let later = now + GONE_KEPT + std::time::Duration::from_secs(1);
+        end_deleted_owners_links(&state.payments, later)
+            .await
+            .unwrap();
+        assert!(!remembered(&state.payments, did).await);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_owner_is_kept_while_link_cannot_be_asked_to_end_their_grant() {
+        use crate::acl::Role;
+        let (state, _dir) = build_signing_test_app_state().await;
+        // Link configured, and no account holding its client secret.
+        let mut config = crate::config::PaymentsConfig::simulated_for_tests();
+        config.simulated = false;
+        config.link = Some(link_config(true));
+        let payments = PaymentsState::build(
+            |name| state.store.keyspace(name),
+            state.audit_sink.clone(),
+            &config,
+            key_source(&state),
+        )
+        .unwrap();
+        let did = "did:key:z6MkLinkOwner";
+        vti_common::acl::store_acl_entry(
+            &state.acl_ks,
+            &vti_common::acl::AclEntry::new(did, Role::Admin, "test"),
+        )
+        .await
+        .unwrap();
+        let everywhere = |_: &str| true;
+        let owner = vta_payments::service::Caller {
+            did,
+            capabilities: vta_payments::service::Capabilities {
+                instrument_manage: true,
+                ..Default::default()
+            },
+            acts_in: &everywhere,
+            channel: "test",
+            co_approvals: 0,
+        };
+        let limit = json!({"amount": 1_000, "count": 1});
+        let payload = serde_json::from_value(json!({
+            "label": "Link", "railId": vta_payments::link::LINK_RAIL_ID,
+            "scope": {"kind": "vta"},
+            "policy": {"lines": [{"currency": "USD", "perPayment": 1_000,
+                "day": limit, "week": limit, "month": limit}]},
+        }))
+        .unwrap();
+        let now = crate::clock::now();
+        let enrolled = payments.service.enrol(&owner, &payload, now).await.unwrap();
+        let enrolled = serde_json::to_value(&enrolled).unwrap();
+        let id = enrolled["instrument"]["instrumentId"].as_str().unwrap();
+        let grants = link_grants(&state);
+        let grant = || GrantRecord {
+            owner: did.into(),
+            refresh_token: zeroize::Zeroizing::new("r1".into()),
+        };
+        grants.put_grant(id, grant()).await.unwrap();
+
+        owner_deleted(&payments.link_grants_ks, did).await.unwrap();
+        let later = now + 2 * GONE_KEPT;
+        assert_eq!(end_deleted_owners_links(&payments, later).await.unwrap(), 1);
+        assert!(remembered(&payments, did).await, "to be asked again");
+        assert!(
+            grants.grant(id).await.unwrap().is_some(),
+            "never dropped here while it may be live at Link"
+        );
     }
 
     fn link_config(test_mode: bool) -> crate::config::LinkPaymentsConfig {

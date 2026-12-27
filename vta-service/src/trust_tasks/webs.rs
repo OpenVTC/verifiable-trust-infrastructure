@@ -325,8 +325,7 @@ impl crate::operations::contexts::WebsDidSettler for ContextWebsSettler<'_> {
         let config = self.state.config.read().await;
         let deps = WebsDeps::from_app_state(self.state, &config, self.resolver);
         Ok(
-            match engine::delete_did_webs(&deps, auth, did, None, &host, TRANSPORT_TRUST_TASK).await
-            {
+            match end_did_webs(self.state, &deps, auth, did, None, &host).await {
                 Ok(r) if r.slot_removed => None,
                 Ok(r) => Some((
                     server,
@@ -340,6 +339,34 @@ impl crate::operations::contexts::WebsDidSettler for ContextWebsSettler<'_> {
             },
         )
     }
+}
+
+/// [`engine::delete_did_webs`], and the account links the ended DID's owner
+/// made at a payment provider with it. Both ways a did:webs is ended come here.
+/// The links follow the deactivation, since a host may refuse it and leave the
+/// DID live; deleting a deactivated DID again records its owner again.
+async fn end_did_webs<H: engine::WebsHost>(
+    state: &AppState,
+    deps: &WebsDeps<'_>,
+    auth: &AuthClaims,
+    did: &str,
+    expected_version_id: Option<&str>,
+    host: &H,
+) -> Result<engine::DeleteDidWebsResult, WebsError> {
+    let ended = engine::delete_did_webs(
+        deps,
+        auth,
+        did,
+        expected_version_id,
+        host,
+        TRANSPORT_TRUST_TASK,
+    )
+    .await?;
+    #[cfg(feature = "payments")]
+    crate::operations::payments::owner_deleted(&state.payments.link_grants_ks, did).await?;
+    #[cfg(not(feature = "payments"))]
+    let _ = state;
+    Ok(ended)
 }
 
 // ─── Rendering ─────────────────────────────────────────────────────────
@@ -870,13 +897,13 @@ async fn delete(
         let host = hosts.host(&record.server_id).await?;
         let config = state.config.read().await;
         let deps = WebsDeps::from_app_state(state, &config, did_resolver);
-        let r = engine::delete_did_webs(
+        let r = end_did_webs(
+            state,
             &deps,
             auth,
             did,
             str_of(p, "expectedVersionId"),
             &host,
-            TRANSPORT_TRUST_TASK,
         )
         .await?;
         let mut v = json!({

@@ -97,6 +97,10 @@ impl LinkGrants for &Grants {
     }
     async fn forget(&self, grant: &str) -> Result<(), RailError> {
         self.grants.lock().unwrap().remove(grant);
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|_, (e, _, _)| e != grant);
         Ok(())
     }
 }
@@ -731,4 +735,51 @@ async fn a_state_answers_only_for_its_own_enrolment_and_a_repeat_after_success_c
             .iter()
             .any(|r| r.url == "https://login.link.com/auth/revoke")
     );
+}
+
+#[tokio::test]
+async fn forgetting_an_unfinished_enrolment_drops_its_authorization_and_calls_nobody() {
+    let link = FakeLink::new();
+    let grants = Grants::default();
+    let rail = LinkRail::new(&link, &grants, config()).unwrap();
+    for enrolment in ["enr-1", "enr-2"] {
+        rail.enrol(EnrolRequest {
+            owner: OWNER.to_owned(),
+            idempotency_key: enrolment.to_owned(),
+        })
+        .await
+        .unwrap();
+    }
+    rail.forget_enrolment("enr-1").await.unwrap();
+    let waiting: Vec<String> = grants
+        .pending
+        .lock()
+        .unwrap()
+        .values()
+        .map(|(enrolment, _, _)| enrolment.clone())
+        .collect();
+    assert_eq!(waiting, ["enr-2"], "only the forgotten one goes");
+    assert!(link.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_grant_link_would_not_revoke_for_this_client_is_kept_to_try_again() {
+    let link = FakeLink::new();
+    let grants = Grants::default();
+    let _ = linked(&link, &grants).await;
+    let mut wrong = config();
+    wrong.client_secret = Zeroizing::new("no-longer-the-secret".to_owned());
+    let misconfigured = LinkRail::new(&link, &grants, wrong).unwrap();
+    assert_eq!(
+        misconfigured.forget_enrolment("enr-1").await,
+        Err(RailError::Unavailable)
+    );
+    assert!(grants.grants.lock().unwrap().contains_key("enr-1"));
+    assert_ne!(link.state.lock().unwrap().refresh, "revoked");
+
+    // With the secret put right the same call ends it.
+    let rail = LinkRail::new(&link, &grants, config()).unwrap();
+    rail.forget_enrolment("enr-1").await.unwrap();
+    assert!(grants.grants.lock().unwrap().is_empty());
+    assert_eq!(link.state.lock().unwrap().refresh, "revoked");
 }

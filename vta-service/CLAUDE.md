@@ -2459,7 +2459,10 @@ When adding a flow, add it here and a line to the root index.
   `payments_link_grants` (never backed up). Link's answer to the owner comes
   back as the owner's `payments/instruments/authorize`, never a REST route:
   never keep, log or audit the code, and never let a state answer for
-  another instrument or owner.
+  another instrument or owner. A path that deletes a DID records it with
+  `operations::payments::owner_deleted`; `link_loop` ends its links at the
+  provider and tries again until they are, so never drop a grant locally that
+  the provider has not ended.
   A payment left waiting is put to the instrument's owner alone
   (`trust_tasks/payments/approval.rs`): one bound `task-consent/request`
   with the `payment.authorize` effect, built from what the VTA fetched from

@@ -2158,6 +2158,14 @@ pub async fn run_with(
             tokio::spawn(async move {
                 tokio::select! {
                     _ = stop.changed() => {}
+                    _ = crate::operations::payments::link_loop(state) => {}
+                }
+            });
+            let state = app_state.clone();
+            let mut stop = shutdown_rx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.changed() => {}
                     _ = crate::operations::payments::seller_loop(state) => {}
                 }
             });

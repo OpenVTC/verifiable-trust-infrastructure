@@ -334,7 +334,9 @@ growing an allowlist.
   unit of `max_amount`, `expand[]=setup_intent`, where a charge id comes
   from, and reading token events. `conformance::run` has not been run on it.
   - Verify: `cargo test -p vta-payments stripe` (a scripted `HttpFetch`).
-- [ ] **M4 — The Link rail.**
+- [ ] **M4 — The Link rail.** Built, host side included, and ended with its
+  instrument or its owner's DID ([payments-link-rail.md](payments-link-rail.md)
+  §5, §6). Not run against Link.
 - [ ] **M5 — The sandbox run.** `conformance::run` on `StripeRail` and an
   MPP payment end to end against a Stripe sandbox; settle every
   `UNVERIFIED` point.

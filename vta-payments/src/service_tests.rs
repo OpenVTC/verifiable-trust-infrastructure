@@ -1898,6 +1898,8 @@ async fn a_seller_asking_more_than_max_amount_is_denied_before_anything_is_held(
 struct LinkingRail {
     linked: std::sync::Mutex<Vec<String>>,
     forgotten: std::sync::Mutex<Vec<String>>,
+    /// Set to take the provider down for `forget_enrolment`.
+    down: std::sync::atomic::AtomicBool,
 }
 
 const LINKING_STATE: &str = "state-0123456789abcdef";
@@ -1950,6 +1952,9 @@ impl Rail for LinkingRail {
         Ok(())
     }
     async fn forget_enrolment(&self, key: &str) -> Result<(), crate::rail::RailError> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err(crate::rail::RailError::Unavailable);
+        }
         self.forgotten.lock().unwrap().push(key.to_owned());
         Ok(())
     }
@@ -2064,4 +2069,148 @@ async fn an_account_link_is_handed_back_by_its_owner_and_activates_the_instrumen
         .await
         .unwrap();
     assert_eq!(*rail.forgotten.lock().unwrap(), vec!["ins_link".to_owned()]);
+}
+
+/// A VTA whose one rail links accounts, and the audit log it writes.
+struct LinkingWorld {
+    _dir: tempfile::TempDir,
+    stores: PaymentStores,
+    payments: Payments,
+    rail: Arc<LinkingRail>,
+    audit: vti_common::store::KeyspaceHandle,
+    audit_down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LinkingWorld {
+    fn new() -> Self {
+        let World {
+            _dir,
+            audit,
+            audit_down,
+            payments,
+            ..
+        } = World::new();
+        let rail = Arc::new(LinkingRail::default());
+        let payments = payments.with_rails(vec![rail.clone() as Arc<dyn Rail>]);
+        Self {
+            _dir,
+            stores: payments.stores().clone(),
+            payments,
+            rail,
+            audit,
+            audit_down,
+        }
+    }
+
+    /// Enrols an instrument of the owner's, linked unless `pending`.
+    async fn enrolled(&self, pending: bool) -> String {
+        let response = self
+            .payments
+            .enrol(
+                &owner(),
+                &wire(json!({
+                    "label": "Link wallet", "railId": "org.example.linking",
+                    "scope": {"kind": "vta"}, "policy": limits(5_000, 10_000),
+                })),
+                now(),
+            )
+            .await
+            .unwrap();
+        let id = json_of(&response)["instrument"]["instrumentId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if !pending {
+            let payload = json!({"instrumentId": id, "state": LINKING_STATE, "code": "c_1"});
+            self.payments
+                .authorize(&owner(), &wire(payload))
+                .await
+                .unwrap();
+        }
+        id
+    }
+
+    async fn unlink_rows(&self) -> usize {
+        let rows = self.audit.prefix_iter_raw(Vec::<u8>::new()).await.unwrap();
+        let action = format!("\"{}\"", actions::INSTRUMENT_UNLINK);
+        rows.iter()
+            .filter(|(_, row)| String::from_utf8_lossy(row).contains(&action))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_owners_account_links_end_and_nobody_elses() {
+    use crate::model::InstrumentStatus;
+    let world = LinkingWorld::new();
+    let linked = world.enrolled(false).await;
+    let pending = world.enrolled(true).await;
+
+    // Another party's DID: nothing of the owner's is touched.
+    let none = world.payments.end_links_of(AGENT, now()).await.unwrap();
+    assert_eq!(none, crate::service::EndedLinks::default());
+    assert!(world.rail.forgotten.lock().unwrap().is_empty());
+
+    let ended = world.payments.end_links_of(OWNER, now()).await.unwrap();
+    assert_eq!((ended.ended, ended.waiting), (2, 0));
+    let mut forgotten = world.rail.forgotten.lock().unwrap().clone();
+    forgotten.sort();
+    let mut both = vec![linked.clone(), pending.clone()];
+    both.sort();
+    assert_eq!(forgotten, both);
+    for id in [&linked, &pending] {
+        let record = world.stores.instrument(id).await.unwrap().unwrap();
+        assert_eq!(record.instrument.status, InstrumentStatus::Suspended);
+        assert!(record.instrument.rails.is_empty());
+        assert!(record.pending_rail.is_none(), "it cannot be linked again");
+    }
+    assert_eq!(world.unlink_rows().await, 2);
+
+    // Again: the provider is asked, in case a link was being made meanwhile,
+    // and nothing more is recorded.
+    let again = world.payments.end_links_of(OWNER, now()).await.unwrap();
+    assert_eq!((again.ended, again.waiting), (0, 0));
+    assert_eq!(world.unlink_rows().await, 2);
+}
+
+#[tokio::test]
+async fn a_link_its_provider_could_not_end_waits_and_ends_on_a_later_pass() {
+    let world = LinkingWorld::new();
+    let id = world.enrolled(false).await;
+    world.rail.down.store(true, Ordering::Relaxed);
+    let down = world.payments.end_links_of(OWNER, now()).await.unwrap();
+    assert_eq!((down.ended, down.waiting), (0, 1));
+    let record = world.stores.instrument(&id).await.unwrap().unwrap();
+    assert_eq!(record.instrument.rails.len(), 1, "still to be ended");
+    assert_eq!(world.unlink_rows().await, 0);
+
+    world.rail.down.store(false, Ordering::Relaxed);
+    // The audit log is down: the link is ended all the same, and recorded
+    // once the log is back.
+    world.audit_down.store(true, Ordering::Relaxed);
+    let unrecorded = world.payments.end_links_of(OWNER, now()).await.unwrap();
+    assert_eq!((unrecorded.ended, unrecorded.waiting), (0, 1));
+    assert_eq!(*world.rail.forgotten.lock().unwrap(), vec![id.clone()]);
+    world.audit_down.store(false, Ordering::Relaxed);
+    let up = world.payments.end_links_of(OWNER, now()).await.unwrap();
+    assert_eq!((up.ended, up.waiting), (1, 0));
+    assert_eq!(world.unlink_rows().await, 1);
+}
+
+#[tokio::test]
+async fn a_payment_method_that_is_not_an_account_link_survives_its_owners_deletion() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    let ended = world.payments.end_links_of(OWNER, now()).await.unwrap();
+    assert_eq!((ended.ended, ended.waiting), (0, 0));
+    assert_eq!(world.instrument_status(&id).await, "active");
+}
+
+#[tokio::test]
+async fn a_link_on_a_rail_no_longer_configured_is_still_waiting() {
+    let world = LinkingWorld::new();
+    world.enrolled(false).await;
+    let without = world.payments.clone().with_rails(Vec::new());
+    let ended = without.end_links_of(OWNER, now()).await.unwrap();
+    assert_eq!((ended.ended, ended.waiting), (0, 1));
 }

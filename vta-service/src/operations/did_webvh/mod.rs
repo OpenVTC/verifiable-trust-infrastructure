@@ -139,6 +139,11 @@ pub struct DeleteCascadeDeps<'a> {
     /// copies, so removing our record would destroy the only means of revoking
     /// them. See [`vta_keyspaces::DidDeleteEffect`].
     pub issued_credentials_ks: &'a KeyspaceHandle,
+    /// Where a deleted owner is recorded so that the account links they made
+    /// at a payment provider are ended there
+    /// ([`crate::operations::payments::owner_deleted`]).
+    #[cfg(feature = "payments")]
+    pub payments_link_grants_ks: &'a KeyspaceHandle,
 }
 
 pub struct WebvhDeps<'a> {
@@ -209,6 +214,8 @@ impl<'a> WebvhDeps<'a> {
                 acl_ks: &s.acl_ks,
                 sessions_ks: &s.sessions_ks,
                 issued_credentials_ks: &s.issued_credentials_ks,
+                #[cfg(feature = "payments")]
+                payments_link_grants_ks: &s.payments.link_grants_ks,
             }),
             audit: &s.audit_sink,
             key_engine: &s.key_engine,
@@ -236,6 +243,12 @@ impl<'a> WebvhDeps<'a> {
             webvh_ks: &s.webvh_ks,
             plans_ks: &s.dids_plans_ks,
             webs_ks: Some(&s.webs_ks),
+            // `VtaState` holds no payments subsystem, so with payments built in
+            // this caller cannot delete a DID: the deletion refuses rather than
+            // leave the owner's account links standing.
+            #[cfg(feature = "payments")]
+            delete_cascade: None,
+            #[cfg(not(feature = "payments"))]
             delete_cascade: Some(DeleteCascadeDeps {
                 acl_ks: &s.acl_ks,
                 sessions_ks: &s.sessions_ks,
@@ -2600,6 +2613,13 @@ pub async fn delete_did_webvh_with(
     if revoked > 0 {
         info!(channel, did = %did, revoked, "revoked credentials issued to a DID being deleted");
     }
+    // The account links this owner made at a payment provider, before anything
+    // is destroyed for the same reason: a failure later leaves a link that has
+    // to be made again, never one nobody can end.
+    #[cfg(feature = "payments")]
+    for name in &names {
+        crate::operations::payments::owner_deleted(cascade.payments_link_grants_ks, name).await?;
+    }
 
     // Resolve server for remote deletion. Track the outcome so the
     // operator can act on a daemon-side orphan rather than seeing
@@ -3114,6 +3134,9 @@ const DID_DELETE_REACHES: &[(&str, vta_keyspaces::DidDeleteEffect)] = {
         (crate::keyspaces::ISSUED_CREDENTIALS, Revoke),
         // A context acting as it (`delete_blockers`).
         (crate::keyspaces::CONTEXTS, Blocks),
+        // The account links it made at a payment provider, ended by the payments sweep.
+        #[cfg(feature = "payments")]
+        (crate::keyspaces::PAYMENTS_LINK_GRANTS, Cascade),
     ]
 };
 
@@ -3126,6 +3149,10 @@ mod did_delete_census {
     #[test]
     fn did_delete_labels_match_the_cascade() {
         for ks in crate::keyspaces::ALL {
+            // A build without payments makes no account link.
+            if cfg!(not(feature = "payments")) && *ks == crate::keyspaces::PAYMENTS_LINK_GRANTS {
+                continue;
+            }
             let label = did_delete_effect(ks).expect("every keyspace is classified");
             let reached = super::DID_DELETE_REACHES
                 .iter()

@@ -612,6 +612,8 @@ pub const PAYMENTS_LEDGER: &str = "payments_ledger";
 /// started and not yet finished (`state:<state>`, with its PKCE verifier, and
 /// `enrol:<enrolment>` naming its state), and a finished one's rotating
 /// refresh token (`grant:<enrolment>`). The enrolment is the instrument's id.
+/// `gone:<did>` is an owner whose DID was deleted and whose links are being
+/// ended at the provider; it goes once they are.
 ///
 /// In [`EXCLUDED_FROM_BACKUP`]: a refresh token is a provider secret, and the
 /// provider replaces it at every refresh, so a restored one is already
@@ -1278,10 +1280,10 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         // mandates; nothing does either yet. A payment names the agent that
         // asked and is history either way.
         b"payments_instruments" | b"payments_ledger" => Orphaned,
-        // An account link names its owner's DID. It should end (at the
-        // provider too) with the owner's DID; deleting the instrument ends
-        // it today, a DID deletion does not.
-        b"payments_link_grants" => Orphaned,
+        // An account link is its owner's. The deletion records the owner as
+        // gone here (`gone:<did>`), and the payments sweep ends the link at the
+        // provider and drops it, trying again until the provider has.
+        b"payments_link_grants" => Cascade,
 
         _ => return None,
     })

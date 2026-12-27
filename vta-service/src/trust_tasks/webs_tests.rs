@@ -104,6 +104,19 @@ struct Rig {
 }
 
 impl Rig {
+    /// Whether the account links `did` made at a payment provider are to be
+    /// ended.
+    #[cfg(feature = "payments")]
+    async fn owner_recorded_deleted(&self, did: &str) -> bool {
+        self.state
+            .payments
+            .link_grants_ks
+            .get::<String>(format!("gone:{did}"))
+            .await
+            .unwrap()
+            .is_some()
+    }
+
     async fn new() -> Self {
         let (state, dir) = build_signing_test_app_state().await;
         {
@@ -367,11 +380,15 @@ async fn a_did_webs_lives_its_whole_life_through_the_slice() {
         )
         .await;
     assert_eq!(code(&out), "vta/webs/dids/delete:versionConflict");
+    #[cfg(feature = "payments")]
+    assert!(!rig.owner_recorded_deleted(&did).await);
     let deleted = ok(&rig
         .run(uris::TASK_VTA_WEBS_DIDS_DELETE_0_1, json!({ "did": did }))
         .await);
     assert_eq!(deleted["newlyDeactivated"], true);
     assert_eq!(deleted["slotRemoved"], true);
+    #[cfg(feature = "payments")]
+    assert!(rig.owner_recorded_deleted(&did).await);
     let again = ok(&rig
         .run(uris::TASK_VTA_WEBS_DIDS_DELETE_0_1, json!({ "did": did }))
         .await);

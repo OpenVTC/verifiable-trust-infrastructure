@@ -2246,7 +2246,8 @@ pub const PAYMENTS_INSTRUMENTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
 };
 
 /// [`PAYMENTS_LINK_GRANTS`]. Visible: the literal heads. A state is
-/// base64url and an enrolment an instrument id: neither holds NUL.
+/// base64url, an enrolment an instrument id and an owner a DID: none holds
+/// NUL.
 pub const PAYMENTS_LINK_GRANTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: PAYMENTS_LINK_GRANTS,
     families: &[
@@ -2267,6 +2268,13 @@ pub const PAYMENTS_LINK_GRANTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "grant",
             head: b"grant:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `gone:<did>`: a deleted owner whose links are being ended. Scanned
+        // whole by the payments sweep.
+        Family {
+            name: "gone",
+            head: b"gone:",
             segments: &[Segment::hidden_rest()],
         },
     ],

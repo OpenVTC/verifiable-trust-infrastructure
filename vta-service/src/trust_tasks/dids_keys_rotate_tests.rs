@@ -3030,6 +3030,17 @@ async fn a_deleted_identitys_key_paths_are_tombstoned() {
     )
     .await
     .expect("deleted");
+    #[cfg(feature = "payments")]
+    assert!(
+        h.state
+            .payments
+            .link_grants_ks
+            .get::<String>(format!("gone:{did}"))
+            .await
+            .unwrap()
+            .is_some(),
+        "the account links its owner made are to be ended"
+    );
     assert!(
         h.state
             .keys_ks

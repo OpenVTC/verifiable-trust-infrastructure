@@ -153,8 +153,19 @@ declare (none is shown).
   `Rail::forget_enrolment` after the record is gone, which revokes the
   refresh token at Link and forgets it (best effort, logged).
 
-Not done: deleting the owner's DID does not end the link (the keyspace is
-declared `Orphaned` for it); the instrument's deletion does.
+- **Deleting the owner's DID** ends the link too (2026-12-26). The deletion,
+  online or offline, `did:webvh` or `did:webs`, alone or with its context,
+  records the DID in `payments_link_grants` (`gone:<did>`) before anything is
+  destroyed (a `did:webs` once its deactivation is published, which its host
+  may refuse). `operations::payments::link_loop` reads those rows every minute
+  and at startup: `Payments::end_links_of` revokes credentials issued and not
+  used, asks Link to revoke the refresh token, then suspends the instrument
+  with its rail binding removed, audited as `payments.instrument.unlink`. A
+  provider that is down, or a client Link refuses, keeps the grant for the next
+  try (every ten minutes). The row is kept for an hour, so an authorization
+  being exchanged meanwhile is ended as well. Removing the owner's *access-list
+  entry* alone still leaves the link: nothing is paid with it (payments-tasks.md
+  W7), and the entry may be granted again.
 
 ## Sources
 
