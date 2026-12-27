@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use vta_sdk::prelude::*;
 use vti_specs::affinidi::payments as pay;
+use zeroize::Zeroizing;
 
 use crate::render::print_json;
 
@@ -149,7 +150,116 @@ pub async fn cmd_cards_enrol(
         v["governance"] = g;
     }
     let req = payload::<pay::instruments::enrol::v0_1::Payload>("payments/instruments/enrol", v)?;
-    show(&client.payments_instruments_enrol(&req).await?)
+    let answer = client.payments_instruments_enrol(&req).await?;
+    show(&answer)?;
+    let answer = serde_json::to_value(&answer)?;
+    if answer["ownerActionUrl"].is_string()
+        && let Some(id) = answer["instrument"]["instrumentId"].as_str()
+    {
+        eprintln!(
+            "\nNot finished yet: open the `ownerActionUrl` above in your browser and approve \
+             there. If you are then sent to a page whose address carries a `code`, finish with:\
+             \n\n  pnm payments cards authorize {id}\n\nOtherwise check with:\n\n  \
+             pnm payments cards show {id}"
+        );
+    }
+    Ok(())
+}
+
+/// The `state` and `code` in the address a provider sent the owner's browser
+/// to. No message repeats the address: the code in it is a credential.
+fn returned_authorization(
+    address: &str,
+) -> Result<(String, Zeroizing<String>), Box<dyn std::error::Error>> {
+    let url = url::Url::parse(address.trim())
+        .ok()
+        .filter(|url| url.scheme() == "https")
+        .ok_or(
+            "that is not an https address: copy the whole address of the page the provider \
+             sent you to",
+        )?;
+    let mut found: [Option<Zeroizing<String>>; 3] = Default::default();
+    for (name, value) in url.query_pairs() {
+        let Some(slot) = ["state", "code", "error"].iter().position(|n| *n == name) else {
+            continue;
+        };
+        if found[slot].replace(Zeroizing::new(value.into())).is_some() {
+            return Err(format!("the address carries more than one `{name}`; not sent").into());
+        }
+    }
+    let [state, code, error] = found;
+    if let Some(error) = error {
+        let plain = error.len() <= 64
+            && error
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let why = if plain { error.as_str() } else { "unknown" };
+        return Err(format!("the provider did not authorize the link: {why}").into());
+    }
+    match (state, code) {
+        (Some(state), Some(code)) => Ok((state.to_string(), code)),
+        _ => Err(
+            "the address carries no `state` and `code`: copy the address of the page the \
+             provider sent you to after you approved, not the provider's own page"
+                .into(),
+        ),
+    }
+}
+
+/// The request `cards authorize` sends. A refusal by its schema names no value.
+fn authorize_request(
+    id: &str,
+    address: &str,
+) -> Result<pay::instruments::authorize::v0_1::Payload, Box<dyn std::error::Error>> {
+    let (state, code) = returned_authorization(address)?;
+    let v = json!({ "instrumentId": id, "state": state, "code": code.as_str() });
+    serde_json::from_value(v).map_err(|_| {
+        "the card id, `state` or `code` is not one the VTA could have given or would take; \
+         nothing was sent"
+            .into()
+    })
+}
+
+/// `cards authorize`: hand the VTA what the provider returned to the owner's
+/// browser after an account link.
+pub async fn cmd_cards_authorize(
+    client: &VtaClient,
+    id: &str,
+    address_file: Option<&std::path::Path>,
+) -> CliResult {
+    let address = crate::secret_input::read_secret(&crate::secret_input::SecretSource {
+        file: address_file,
+        env: None,
+        prompt: "Address of the page the provider sent you to",
+        confirm: false,
+        needs: "authorizing a card needs the address the provider sent you to",
+        file_flag: "--address-file",
+    })?;
+    let req = authorize_request(id, &address)?;
+    match client.payments_instruments_authorize(&req).await {
+        Ok(answer) => {
+            show(&answer)?;
+            if serde_json::to_value(&answer)?["instrument"]["status"] == "pending" {
+                eprintln!(
+                    "\nThe card is not ready yet. Check it with:\n\n  pnm payments cards show {id}"
+                );
+            }
+            Ok(())
+        }
+        // The code is spent or never matched: the same address will not do.
+        Err(e)
+            if matches!(&e, VtaError::Rejected { code, .. }
+                if code == "payments:authorizationRefused" || code == "payments:railUnavailable") =>
+        {
+            Err(format!(
+                "{e}\n\nCheck the card first:\n\n  pnm payments cards show {id}\n\nIf it is still \
+                 pending, the code cannot be used again: remove the card and enrol it anew:\n\n  \
+                 pnm payments cards delete {id}\n  pnm payments cards enrol …"
+            )
+            .into())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// `cards suspend`.
@@ -483,6 +593,46 @@ mod tests {
         for wrong in ["", "home", "context:", "tree:", "vta:home", "all"] {
             assert!(scope_arg(wrong).is_err(), "{wrong:?}");
         }
+    }
+
+    const STATE: &str = "kT9xQ2mV7pL4sR8wZ1nB5cD3";
+
+    #[test]
+    fn a_providers_return_address_gives_the_state_and_the_decoded_code() {
+        let address = format!(" https://wallet.example/linked?code=c%5F8H%2Bq&x=1&state={STATE}\n");
+        let req = authorize_request("ins_1", &address).unwrap();
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({"instrumentId": "ins_1", "state": STATE, "code": "c_8H+q"})
+        );
+    }
+
+    #[test]
+    fn a_return_address_that_authorizes_nothing_is_refused_without_repeating_it() {
+        let refused = |address: &str| {
+            let why = authorize_request("ins_1", address).unwrap_err().to_string();
+            assert!(!why.contains("SECRET"), "{why}");
+            why
+        };
+        for address in [
+            "code=SECRET&state=kT9xQ2mV7pL4sR8wZ1nB5cD3".to_owned(),
+            format!("http://wallet.example/linked?code=SECRET&state={STATE}"),
+            "https://wallet.example/linked?code=SECRET".to_owned(),
+            format!("https://wallet.example/linked?state={STATE}"),
+            format!("https://wallet.example/linked?code=SECRET&code=SECRET2&state={STATE}"),
+            // Neither member is one the task takes.
+            "https://wallet.example/linked?code=SECRET&state=short".to_owned(),
+            format!("https://wallet.example/linked?code=SECRET%20x&state={STATE}"),
+        ] {
+            refused(&address);
+        }
+        let denied = refused(&format!(
+            "https://wallet.example/linked?error=access_denied&state={STATE}"
+        ));
+        assert!(denied.contains("access_denied"), "{denied}");
+        // Text the provider's page could have been given is not printed.
+        let odd = refused("https://wallet.example/linked?error=SECRET%1b%5B31m&state=x");
+        assert!(odd.ends_with("unknown"), "{odd}");
     }
 
     /// Every request a command builds from its flags is one its schema takes,

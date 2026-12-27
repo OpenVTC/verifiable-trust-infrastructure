@@ -318,6 +318,10 @@ pnm payments cards enrol --label "Everyday card" --rail <rail id from providers>
 pnm payments cards list
 pnm payments cards show <card>
 
+# Only for a card that links an account at its provider (Stripe Link): approve
+# on the page `enrol` named, then hand over the address you were sent to.
+pnm payments cards authorize <card>
+
 # Let an agent spend from it without asking each time.
 pnm payments mandates create <card> --agent <agent DID> --terms @mandate.json
 
@@ -332,6 +336,13 @@ pnm payments cards freeze <card> --reason "lost phone"
 pnm payments credentials list <card>
 pnm payments credentials revoke <card> order-1
 ```
+
+`cards authorize` asks for the whole address of the page the provider sent your
+browser to and reads the `state` and `code` in it. It is not shown, and there is
+no flag for it, since a code on the command line stays in the shell's history;
+`--address-file <path>` (`-` for stdin) reads it from elsewhere. The code works
+once and for minutes. If it is refused the card stays pending: delete it and
+enrol again.
 
 `limits.json`:
 
@@ -448,5 +459,6 @@ Not built yet for community cards: no wallet app shows these requests yet.
 ## Not built yet
 
 A wallet that sends the proof (the VTA side is built; no wallet app sends one
-yet), Link, card-network and stablecoin rails, a community's shared
-instruments in the VTC, and reading a provider's events.
+yet), card-network and stablecoin rails, a community's shared
+instruments in the VTC, and reading a provider's events. The Link rail is built
+and has not been run against Link ([payments-link-rail.md](../05-design-notes/payments-link-rail.md)).

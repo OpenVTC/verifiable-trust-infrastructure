@@ -108,6 +108,27 @@ async fn an_owner_enrols_and_an_agent_pays_through_the_real_client() {
         .to_owned();
     assert_eq!(enrolled["instrument"]["label"], "Everyday card");
 
+    // `payments/instruments/authorize`, what `pnm payments cards authorize`
+    // sends: the owner's alone, and a card waiting for no link is answered as
+    // it stands.
+    let returned: pay::instruments::authorize::v0_1::Payload = wire(json!({
+        "instrumentId": card, "state": "kT9xQ2mV7pL4sR8wZ1nB5cD3", "code": "c_1",
+    }));
+    let stands = json_of(
+        &owner
+            .payments_instruments_authorize(&returned)
+            .await
+            .expect("authorize round-trips"),
+    );
+    assert_eq!(stands["instrument"]["status"], "active", "{stands:#}");
+    assert!(
+        agent
+            .payments_instruments_authorize(&returned)
+            .await
+            .is_err(),
+        "nobody but the owner hands one in"
+    );
+
     owner
         .payments_mandates_create(&wire(json!({
             "instrumentId": card, "agent": agent_did,

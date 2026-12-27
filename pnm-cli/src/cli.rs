@@ -1451,6 +1451,17 @@ pub(crate) enum PaymentCardCommands {
         #[arg(long, requires = "community", value_name = "N")]
         payment_approvals: Option<u32>,
     },
+    /// Finish enrolling a card that links an account at its provider (Stripe
+    /// Link). `enrol` gave you the provider's page; once you approve there,
+    /// your browser is sent to another page. Give this command that page's
+    /// whole address: it is asked for without showing it, because it carries
+    /// a one-time code. Do it at once, the code soon expires.
+    Authorize {
+        card: String,
+        /// Read the address from a file, or `-` for stdin, not a prompt.
+        #[arg(long, value_name = "PATH|-")]
+        address_file: Option<std::path::PathBuf>,
+    },
     /// Replace a card's limits (and, with `--approval`, its approval rules).
     Limits {
         card: String,
@@ -7495,6 +7506,26 @@ mod config_update_flag_tests {
                 "pnm must accept the SDK hint `{flags}`"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod payment_card_flag_tests {
+    use super::*;
+
+    /// The address carries a one-time code: it is prompted for or read from a
+    /// file, never an argument, which shell history and `ps` would keep.
+    #[test]
+    fn authorizing_a_card_takes_no_address_on_the_command_line() {
+        let parse = |rest: &[&str]| {
+            let argv = ["pnm", "payments", "cards", "authorize", "ins_1"];
+            Cli::try_parse_from(argv.iter().chain(rest))
+        };
+        assert!(parse(&[]).is_ok());
+        assert!(parse(&["--address-file", "-"]).is_ok());
+        let address = "https://wallet.example/linked?code=c&state=s";
+        assert!(parse(&[address]).is_err());
+        assert!(parse(&["--code", "c"]).is_err());
     }
 }
 

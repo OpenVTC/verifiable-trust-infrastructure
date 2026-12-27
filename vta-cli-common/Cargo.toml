@@ -75,6 +75,7 @@ toml = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 # Wipes an external account secret read at the terminal (`pnm external secret-set`).
+url = { workspace = true }
 zeroize = { workspace = true }
 multibase = { workspace = true }
 sha2 = { workspace = true }

@@ -189,6 +189,9 @@ growing an allowlist.
 - [x] **W8 — Freeze, after review** (2026-12-16, four decisions).
   - A freeze asks each rail to revoke the credential of every payment under
     way; an unused one ends the payment and returns its budget, a charged one
+  - `pnm payments cards authorize` (2026-12-26): the owner hands over the
+    address an account-link provider sent their browser to
+    (`payments/instruments/authorize`), prompted for without echo.
     runs its course (`credentialsRevoked`).
   - A freeze fails towards stopped: it proceeds without its audit row or a
     reachable rail, with a `security_alert`. Design note §5, *Which way a

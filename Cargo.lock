@@ -11771,6 +11771,7 @@ dependencies = [
  "tokio",
  "toml",
  "trust-tasks-rs",
+ "url",
  "vta-key-roles",
  "vta-sdk",
  "vtc-client",

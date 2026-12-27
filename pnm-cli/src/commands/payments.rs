@@ -109,6 +109,9 @@ async fn cards(client: &VtaClient, command: Cards) -> Result<(), Box<dyn std::er
     match command {
         Cards::List { context } => pay::cmd_cards_list(client, context.as_deref()).await,
         Cards::Show { card } => pay::cmd_cards_show(client, &card).await,
+        Cards::Authorize { card, address_file } => {
+            pay::cmd_cards_authorize(client, &card, address_file.as_deref()).await
+        }
         Cards::Enrol {
             label,
             rail,
