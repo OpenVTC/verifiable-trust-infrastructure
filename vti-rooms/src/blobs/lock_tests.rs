@@ -147,12 +147,22 @@ async fn a_commit_uploading_holds_up_nothing_else() {
             .unwrap();
         }
         // Another upload, begun and committed to completion.
-        let (bytes, manifest) = blob(2_000, 2);
-        let digest = manifest.chunk_digests[0].clone();
-        let other = quickly("a begin", h.begin(&b, MEMBER, Some(MEMBER), manifest))
-            .await
-            .unwrap();
-        let other = other.upload_id.to_string();
+        // Its id is random and upload locks are striped: one that shares the first's stripe
+        // waits for it by design (1 in 256), so begin until one does not.
+        let first = h.uploads.of(&id.parse().unwrap()) as *const _;
+        let mut seed = 1;
+        let (bytes, digest, other) = loop {
+            seed += 1;
+            let (bytes, manifest) = blob(2_000, seed);
+            let digest = manifest.chunk_digests[0].clone();
+            let begun = quickly("a begin", h.begin(&b, MEMBER, Some(MEMBER), manifest))
+                .await
+                .unwrap();
+            let other = begun.upload_id.to_string();
+            if !std::ptr::eq(h.uploads.of(&other.parse().unwrap()), first) {
+                break (bytes, digest, other);
+            }
+        };
         quickly("a chunk", h.put_chunk(MEMBER, &other, 0, &digest, &bytes))
             .await
             .unwrap();
