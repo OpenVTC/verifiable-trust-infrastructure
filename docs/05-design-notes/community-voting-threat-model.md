@@ -55,7 +55,7 @@ Elections registered under `voting/election/register/0.5` add these (CONVENTIONS
 
 | # | Attack | Fix |
 |---|---|---|
-| 22 | Anyone reading an open election's board during voting sees each ballot as it arrives | the board commits to each cast and reveals it after close; the voter's VTA checks the reveal is the cast it built (`vta/pcs/voter/receipt/0.2`, `revealMismatch`) |
+| 22 | Anyone reading an open election's board during voting sees each ballot as it arrives | the board commits to each cast and reveals it after close; the voter's VTA checks the reveal is the cast it built (`vta/pcs/voter/receipt/0.2`, `revealMismatch`) and the one the receipt was given for |
 | 23 | With few tickets issued, a result, or a decrypted ballot, shows how particular people voted | nothing is revealed or decrypted below the crowd floor. The ballot box holds itself to it, and each trustee's VTA verifies the community's signed count and the floor recorded at enrolment (`vta/pcs/trustee/decrypt/0.3`, `belowCrowdFloor`), so a dishonest box alone obtains no decryption |
 | 24 | A small group's vote, whose floor is 2, is presented to a member as an ordinary one | the voter's VTA registers for one only with the member's explicit confirmation (`smallGroupNotConfirmed`), at every version |
 
@@ -76,16 +76,25 @@ leaves a cost unbounded:
   the guide puts that on the reverse proxy in front of it.
 
 - **A trustee enrolled by an older version in a 0.5 election without text.** The manifest and its
-  digest are the same under either rules, so the VTA cannot tell, records no crowd floor, and
-  `trustee/decrypt/0.2` decrypts on the community's authorization alone. The ballot box still holds
-  the floor. Clients enrol with `trustee/enrol/0.5`, which names it; a later 0.5 enrolment closes
-  the gap for that trustee.
+  digest are the same under either rules, so the VTA cannot tell, and records neither the crowd
+  floor nor the text threshold: a manifest without text may still ask for written answers.
+  `trustee/decrypt/0.2` then decrypts on the community's authorization alone, with no ticket count
+  and however few written answers there are. The ballot box still holds both. Clients enrol with
+  `trustee/enrol/0.5`, which names the floor; a later 0.5 enrolment closes the gap for that trustee.
 - **The crowd floor a trustee is told.** It comes from the client, which read it from the ballot
   box: one that is told a lower floor than registered holds the election to that, and never to less
-  than 10, or 2 for a small group vote.
+  than 10, or 2 for a small group vote. One that is told a higher floor holds it to that for good,
+  even once it holds its key: if the tickets issued never reach it, this trustee never decrypts, and
+  enough of them so told keep the result from everyone. `trustee/enrol/0.5` names no refusal for
+  enrolling again with a higher floor.
 - **A cast that was never entered.** A ballot box that answers a cast with a signed refusal, or
   not at all, leaves the voter nothing the VTA keeps as evidence: `vta/pcs/voter/receipt` takes
   receipts only.
+- **A revote the ballot box drops.** It can answer the new cast with the earlier one's place on the
+  board. The VTA holds each receipt to the key its cast was sent as, so it answers `revealMismatch`
+  after close, or `notIncluded` where the board holds casts in the clear. Until a committed cast is
+  revealed it can only say `included`, and in an election withheld for good that is all it ever
+  says. It says nothing of a cast made before the VTA kept those keys.
 - **A committed cast's receipt without its entry.** A voter who cast with `vta/pcs/vote/0.4` in a
   0.5 election on a private board is given no `entry` and cannot read one. The VTA says it does not
   recognise the receipt; it never says the cast is included.

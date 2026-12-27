@@ -136,7 +136,8 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
   is known by the digest of its manifest's *projection*, which leaves the texts out (CONVENTIONS
   §10.1); an earlier one by the digest of the whole manifest. `voter/register/0.6` takes the digest
   the election was registered under as `manifestDigest`. Without it, the election is taken for one
-  registered under 0.5. A digest of neither form is `manifestMismatch`.
+  registered under 0.5; until the ticket is held, registering again with the digest corrects that.
+  A digest of neither form is `manifestMismatch`.
 - **A small group vote** (`smallGroup`, VTI-VOT-067) is registered for only with
   `smallGroupConfirmed: true`: the member was told that others may work out their vote, and
   agreed. Without it the engine refuses `smallGroupNotConfirmed`, and no client may send it on its
@@ -148,11 +149,13 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
   to `voter/receipt/0.2`. The engine recognises the entry by the tag of the casts it built.
 - **After the result**, `voter/receipt/0.2` also takes the `reveal` at its board position and its
   `revealInclusion`. It answers `revealed` when the reveal opens the commitment and is
-  exactly a cast this engine built; `revealMismatch` when it is not, which is evidence against the
+  exactly the cast the receipt answers, by the one-time key it is addressed to, or one of the
+  same ballot; `revealMismatch` when it is not, which is evidence against the
   ballot box and is kept. An election withheld for good reveals nothing, and `included` is then
   all there is to show.
 
-The engine records a cast's tag and digest before it returns the cast, so a revote, a retry or a
+The engine records a cast's tag, digest and one-time `did:key` (never the key itself), and flushes
+them to the disk, before it returns the cast, so a revote, a retry or a
 lost answer leaves every cast that could be counted checkable.
 
 **Older versions in such an election.** The versions before these take a manifest's digest over the
