@@ -4639,19 +4639,38 @@ fn spawn_own_key_switch_retry(state: AppState, mut stop: watch::Receiver<bool>) 
                 || async { state.config.read().await.vta_did.clone() },
                 |did| {
                     let state = state.clone();
-                    async move {
-                        crate::operations::own_key_switch::switch_to_own_document(
-                            &did,
-                            &own_key_stores(&state),
-                            &state,
-                            "own-key-switch-retry",
-                        )
-                        .await
-                    }
+                    async move { retry_own_key_switch(&state, &did).await }
                 },
             ) => {}
         }
     });
+}
+
+/// One retry of an owed switch of `did`, this VTA's own.
+///
+/// A rotation of it whose entry its host serves, but whose records were not
+/// promoted, is completed first: the switch loads keys by those records, so it
+/// could not succeed before, and the rotation's own retry waits while a switch
+/// is owed ([`spawn_own_rotation_retry`]). Nothing is asked of the host: one
+/// whose entry is not confirmed is left to that retry and to the supervisor.
+pub(crate) async fn retry_own_key_switch(
+    state: &AppState,
+    did: &str,
+) -> Result<Option<crate::operations::own_identity::SwitchedOwnKeys>, String> {
+    #[cfg(feature = "webvh")]
+    if crate::operations::did_webvh::own_rotation_pending(did) {
+        let store_did = crate::self_keys::key_record_did_for(did, Some(&state.webvh_ks)).await;
+        if !crate::operations::did_webvh::own_head_unconfirmed(&state.webvh_ks, &store_did).await {
+            complete_pending_own_rotation(state).await;
+        }
+    }
+    crate::operations::own_key_switch::switch_to_own_document(
+        did,
+        &own_key_stores(state),
+        state,
+        "own-key-switch-retry",
+    )
+    .await
 }
 
 /// Where the running VTA's own keys are read from, for a switch to changed
