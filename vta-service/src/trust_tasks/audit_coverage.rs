@@ -101,7 +101,10 @@ use vta_sdk::protocols::audit_management::list::AuditLogEntry;
 use vti_common::error::AppError;
 
 use crate::policy::SideEffectLevel;
-use crate::test_support::{build_signing_test_app_state_with_sink, super_admin_claims};
+use crate::test_support::{
+    build_signing_test_app_state_on, open_signing_test_store, super_admin_claims,
+};
+use vti_common::store::Store;
 
 /// Tasks that dispatch without recording, each with the reason.
 ///
@@ -160,8 +163,59 @@ fn request_fixture(uri: &str) -> Option<Value> {
     super::conformance::request_payload_for(uri)
 }
 
-/// Drive `uri` with `payload` through the spine on a fresh app state:
-/// whether it succeeded, and whether it recorded any audit entry.
+/// The one store the census drives every task on, emptied before each.
+///
+/// Opening a store writes and reads several files for each of the VTA's
+/// keyspaces, and one per task was nearly all of the census's time: 30 s on an
+/// idle Mac and past nextest's 300 s limit on a busy one. What a task finds is
+/// still what a new store holds: nothing but what the app-state builder
+/// provisions, under a fresh identity, in a fresh data directory.
+struct CensusStore {
+    store: Store,
+    _dir: tempfile::TempDir,
+}
+
+impl CensusStore {
+    fn open() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        Self {
+            store: open_signing_test_store(dir.path()),
+            _dir: dir,
+        }
+    }
+
+    /// Run `task` on the store, emptied and as a restarted process sees it
+    /// (sealed by nobody).
+    ///
+    /// Each task has a runtime of its own, gone before the next begins:
+    /// dropping it cancels what the handler spawned and waits for a store
+    /// write already running, so nothing a task left behind can write to the
+    /// next one's store.
+    fn run<T>(&self, task: impl AsyncFnOnce(Store) -> T) -> T {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for the task");
+        runtime.block_on(async {
+            let store = self.store.restarted();
+            empty(&store).await;
+            task(store).await
+        })
+    }
+}
+
+/// Remove every row of every keyspace.
+async fn empty(store: &Store) {
+    for name in crate::keyspaces::ALL {
+        let ks = store.keyspace(name).expect("open keyspace");
+        for key in ks.prefix_keys("").await.expect("list keys") {
+            ks.remove(key).await.expect("remove key");
+        }
+    }
+}
+
+/// Drive `uri` with `payload` through the spine on a fresh app state over
+/// `store`: whether it succeeded, and whether it recorded any audit entry.
 ///
 /// Boxed by a plain function so the dispatch future, which holds every
 /// handler's state, is built in a frame that ends at once and never in the
@@ -170,14 +224,18 @@ fn request_fixture(uri: &str) -> Option<Value> {
 /// dispatch that outgrew the 2 MiB test thread (the server always runs
 /// dispatch on a spawned task, on the heap).
 fn drive<'a>(
+    store: Store,
     uri: &'a str,
     payload: Value,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = (bool, bool)> + 'a>> {
     Box::pin(async move {
         let sink = Arc::new(Recording::default());
-        let (state, _dir) = build_signing_test_app_state_with_sink(Some(
-            sink.clone() as vta_audit::SharedAuditSink
-        ))
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = build_signing_test_app_state_on(
+            &store,
+            dir.path(),
+            Some(sink.clone() as vta_audit::SharedAuditSink),
+        )
         .await;
 
         let type_uri: TypeUri = uri.parse().expect("dispatched URI parses");
@@ -230,8 +288,40 @@ fn drive<'a>(
     })
 }
 
-#[tokio::test]
-async fn every_consequential_task_records_an_audit_entry() {
+/// What the shared store rests on: a task finds none of what the one before it
+/// stored, nor of what that one left running.
+#[test]
+fn each_task_starts_on_an_empty_store() {
+    // Without the keyspaces' layout tables, which refuse this test's keys.
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        vti_common::store::test_fixture::open_with_keyspaces(dir.path(), crate::keyspaces::ALL)
+            .unwrap();
+    let census = CensusStore { store, _dir: dir };
+    census.run(async |store| {
+        for name in crate::keyspaces::ALL {
+            let ks = store.keyspace(name).unwrap();
+            ks.insert_raw("left-behind", b"row".to_vec()).await.unwrap();
+        }
+        let ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let _ = ks.insert_raw("still-running", b"row".to_vec()).await;
+                tokio::task::yield_now().await;
+            }
+        });
+        tokio::task::yield_now().await;
+    });
+    census.run(async |store| {
+        for name in crate::keyspaces::ALL {
+            let ks = store.keyspace(name).unwrap();
+            assert!(ks.prefix_keys("").await.unwrap().is_empty(), "{name}");
+        }
+    });
+}
+
+#[test]
+fn every_consequential_task_records_an_audit_entry() {
     let uris = consequential_uris();
     assert!(
         uris.len() > 40,
@@ -256,6 +346,7 @@ async fn every_consequential_task_records_an_audit_entry() {
     let mut failures = 0usize;
     let mut checked = 0usize;
 
+    let census = CensusStore::open();
     for uri in &uris {
         let Some(payload) = request_fixture(uri) else {
             // No conformance witness means no schema-valid payload to send.
@@ -265,7 +356,7 @@ async fn every_consequential_task_records_an_audit_entry() {
             continue;
         };
 
-        let (succeeded, recorded) = drive(uri, payload).await;
+        let (succeeded, recorded) = census.run(async |store| drive(store, uri, payload).await);
 
         checked += 1;
         if !succeeded {

@@ -2135,6 +2135,52 @@ fn a_slot_cannot_name_an_algorithm_that_cannot_serve_its_purpose() {
     assert!(err.to_string().contains("cannot serve"), "got: {err}");
 }
 
+/// A signing slot takes every key type that signs and refuses every one that
+/// does not, whatever else it is good for.
+#[test]
+fn a_signing_slot_takes_exactly_the_key_types_that_sign() {
+    use crate::keys::KeyType;
+
+    // No wildcard: a new key type does not compile here until it is classified
+    // and, so that the loop below reaches it, added to `all`.
+    let signs = |key_type: &KeyType| match key_type {
+        KeyType::Ed25519
+        | KeyType::P256
+        | KeyType::MlDsa44
+        | KeyType::MlDsa65
+        | KeyType::MlDsa87 => true,
+        KeyType::X25519 | KeyType::MlKem1024 | KeyType::MlKem768X25519 | KeyType::MlKem1024P384 => {
+            false
+        }
+    };
+    let all = [
+        KeyType::Ed25519,
+        KeyType::P256,
+        KeyType::MlDsa44,
+        KeyType::MlDsa65,
+        KeyType::MlDsa87,
+        KeyType::X25519,
+        KeyType::MlKem1024,
+        KeyType::MlKem768X25519,
+        KeyType::MlKem1024P384,
+    ];
+    for key_type in all {
+        let name = serde_json::to_value(&key_type).unwrap();
+        // Alone, and as a fallback behind an algorithm that does sign.
+        for algorithms in [json!([name]), json!(["ed25519", name])] {
+            let result = DidTemplate::from_json(v2_template(json!({
+                "signing": { "purpose": "signing", "algorithms": algorithms },
+            })));
+            if signs(&key_type) {
+                result.unwrap_or_else(|e| panic!("{name} signs, but was refused: {e}"));
+            } else {
+                let err = result.expect_err("a key type that cannot sign is refused");
+                assert!(err.to_string().contains("cannot serve"), "{name}: {err}");
+            }
+        }
+    }
+}
+
 /// An algorithm this build does not know is named, not ignored.
 #[test]
 fn an_unknown_algorithm_is_named() {

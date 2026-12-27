@@ -66,8 +66,9 @@ jobs:
   #   tier 0  Format, lockfile self-pins, lockfile resolves, cargo-deny,
   #           authorization-context types, scripts and workflows, `affects`: seconds to a minute
   #           each, little or no compile. Every tier-1 job `needs` all of them.
-  #   tier 1  Clippy, Test (workspace), Test (VTC), Test (VTC, vetting-pcs),
-  #           Clippy (VTC, vetting-pcs),
+  #   tier 1  Clippy, Test (workspace, unit), Test (workspace, bins and
+  #           integration) and their verdict Test (workspace), Test (VTC),
+  #           Test (VTC, vetting-pcs), Clippy (VTC, vetting-pcs),
   #           Test (VTC admin UI), Test (OIDC provider page), Mobile build (ios-device / ios-simulator / android).
   #   tier 2  the Feature combos groups, Feature combos (all-features), Enclave
   #           build, Enclave proxy, MSRV. Each `needs` Clippy only, and runs
@@ -97,15 +98,32 @@ jobs:
   #
   # Tier 2's condition is `!cancelled() && !failure() && <its affects gate>`,
   # never the default. See the `affects` job for why.
-  test:
-    name: Test (workspace)
+
+  # ── Test (workspace): two halves and their verdict ────────────────────────
+  #
+  # One job until 2026-12-27, when it took 47-55 minutes of its 60 and run
+  # 52079767247 was cancelled at the limit with every test passed.
+  #
+  # Split by KIND OF TARGET, not by crate: `test-unit` tests every library
+  # (`--lib`), `test-integration` every binary and integration test (`--bins
+  # --test '*'`), and both name the same packages. Cargo unifies features over
+  # the packages a command selects, so a split by crate would test eight or more
+  # of them (vta-sdk, vti-common, vta-keys …) with fewer features, and the
+  # tests behind those features would stop existing without a word. With one
+  # selection each half builds the very units the single job built. A new crate
+  # is in both halves with no edit, and one cache serves both.
+  #
+  # What the split could still miss (an example with tests, an excluded crate
+  # that gains one, packages that drift apart) is scripts/check-test-split.py's
+  # job. Change the `cargo` lines here and it says what it needs.
+  test-unit:
+    name: Test (workspace, unit)
     needs: [fmt, lockfile-self-pins, lockfile-resolves, deny, authz-context-types, tooling-lint, affects]
     if: needs.affects.outputs.vta_tests != 'false'
     runs-on: ubuntu-latest
-    # ~13 minutes on a warm cache, 25-31 cold. At 30, a third of the runs on
-    # 2026-10-21 were cancelled (see the Feature combos budget note). Raised
-    # from 45 on 2026-12-02: green runs reached 40-44 minutes and two PRs were
-    # cancelled at the limit with every test passed.
+    # Expected 33-38 minutes: setup ~4, build ~18-20, tests 10-15 (library tests
+    # are about four fifths of the suite's test time). An estimate from the
+    # single job's logs, not a measurement; correct it from the first runs.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,8 +136,9 @@ jobs:
       # edge. It began failing intermittently with "No space left on device"
       # while linking the largest binary (libvta_service). The preinstalled
       # Android SDK, .NET and GHC toolchains are ~20 GB we never use, so
-      # reclaiming them buys comfortable headroom. Test-only: no other job
-      # links the whole workspace at once, so none needs this.
+      # reclaiming them buys comfortable headroom. Both halves of the suite
+      # do it: each links about half of the binaries, on top of a restored
+      # cache of ~38 GB unpacked.
       # NB: do NOT remove $AGENT_TOOLSDIRECTORY (/opt/hostedtoolcache) — it
       # holds the runner's node, and vtc-service's build.rs shells out to
       # `npm run build` for the admin UI. Android + .NET + GHC are ~13 GB we
@@ -135,9 +154,11 @@ jobs:
       - name: Install the Rust toolchain
         run: bash scripts/install-rust-toolchain.sh
 
-      # mold + compiled third-party crates; see the action for why this
-      # is safe where the old `target/` cache (#1133) was not.
+      # The cache `test-integration` saves; see there. Saves none of its own.
       - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: test
+          save: "false"
 
       # The failure this guards against reports as `No space left on device`
       # from the runner's own log writer — no failing step, no job log, just a
@@ -161,13 +182,103 @@ jobs:
       # nextest runs every test binary's tests in one pool, one process per
       # test, so the runner's cores stay busy across binaries instead of one
       # binary at a time. `.config/nextest.toml` holds the `ci` profile.
-      - run: cargo nextest run --profile ci --workspace --exclude vtc-service --exclude vtc-client --no-fail-fast
+      #
+      # The generated `vti-specs-*` crates have no unit tests, and compiling
+      # them again as test binaries added a median ~7 minutes (seven runs against
+      # `Test (VTC)`, which builds only the libraries): the crates are the
+      # largest in the tree, and everything else waits for them. The
+      # step after this one fails if they gain a test. Their doctests, if they
+      # ever have one, run in `test-integration`.
+      - name: Unit tests
+        run: |
+          cargo nextest run --profile ci --workspace --exclude vtc-service --exclude vtc-client \
+            --exclude vti-specs-core --exclude vti-specs-hcp --exclude vti-specs-rooms \
+            --exclude vti-specs-vta --exclude vti-specs-vtc --exclude vti-specs-vtn \
+            --lib --no-fail-fast
+
+      # After the build, so it can read the code vti-specs-* generated.
+      - name: Every test runs in exactly one job
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-test-split.py --build-dir target/debug/build
+
+      - name: Disk after the tests
+        if: ${{ !cancelled() }}
+        run: df -h /
+
+  test-integration:
+    name: Test (workspace, bins and integration)
+    needs: [fmt, lockfile-self-pins, lockfile-resolves, deny, authz-context-types, tooling-lint, affects]
+    if: needs.affects.outputs.vta_tests != 'false'
+    runs-on: ubuntu-latest
+    # Expected 25-31 minutes, estimated the same way: setup ~4, build ~18-20,
+    # tests 2-4, doctests and the OIDC provider's steps ~2.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # See `test-unit` for why.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+
+      - name: Install system dependencies
+        run: bash scripts/install-build-deps.sh
+
+      - name: Install the Rust toolchain
+        run: bash scripts/install-rust-toolchain.sh
+
+      # mold + compiled third-party crates; see the action for why this
+      # is safe where the old `target/` cache (#1133) was not.
+      #
+      # One cache for both halves: they select the same packages, so their
+      # third-party units are identical, and this job builds all but one of
+      # the ones `test-unit` needs (compared with cargo's `--unit-graph`).
+      # So this one saves. A second copy would be ~5 GB of the 25 GB allowance,
+      # of which main's caches already take ~19. The key is the one the single
+      # job had.
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: test
+
+      # The failure this guards against reports as `No space left on device`
+      # from the runner's own log writer — no failing step, no job log, just a
+      # red job that reads like a code failure. Printing the free space after
+      # the cache restore means the next occurrence says so in one line.
+      - name: Disk after cache restore
+        run: df -h /
+
+      # A pinned, checksum-verified release through the same pinned action as
+      # cargo-semver-checks and cargo-ndk (#2649). It used to be `curl
+      # get.nexte.st/latest | tar`: the one floating, unverified binary in the
+      # pipeline, running in the jobs that execute the whole suite, and free to
+      # change test-runner behaviour between two runs of one commit. Move the
+      # version deliberately; install-action knows the versions its own
+      # release lists, so bump the action first when a newer one is wanted.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.150
+
+      # Every target `test-unit` does not test: see the comment above it.
+      - name: Binary and integration tests
+        run: cargo nextest run --profile ci --workspace --exclude vtc-service --exclude vtc-client --bins --test '*' --no-fail-fast
 
       # nextest does not run doctests. Runs even when the step above failed,
-      # so one red step does not hide the other's failures.
+      # so one red step does not hide the other's failures. Here and not in
+      # `test-unit`, because the binaries above already need nearly every
+      # library these link.
       - name: Doctests
         if: ${{ !cancelled() }}
         run: cargo test --workspace --exclude vtc-service --exclude vtc-client --doc --no-fail-fast
+
+      # `cargo test` with no target flags also builds the examples, which
+      # naming targets turns off. The `test` profile reuses what is built.
+      - name: Examples build
+        if: ${{ !cancelled() }}
+        run: cargo build --profile test --workspace --exclude vtc-service --exclude vtc-client --examples
 
       # The OIDC conformance harness (vti-oidc-provider/conformance) plays a
       # wallet for generated DIDs, so no build of the provider may contain it.
@@ -198,13 +309,51 @@ jobs:
         with:
           node-version: "22"
 
-      # The package selection of the suite above, so nothing is rebuilt.
+      # The package and target selection of the suite above, so nothing is
+      # rebuilt.
       - name: The OIDC provider signs in a real Chrome
         if: ${{ !cancelled() }}
         run: |
           google-chrome --version
           cargo nextest run --profile ci --workspace --exclude vtc-service --exclude vtc-client \
-            --run-ignored only -E 'binary_id(vti-oidc-provider::browser)'
+            --bins --test '*' --run-ignored only -E 'binary_id(vti-oidc-provider::browser)'
+
+      - name: Disk after the tests
+        if: ${{ !cancelled() }}
+        run: df -h /
+
+  # The name `release/**` requires (its ruleset, and CLAUDE.md), and the one
+  # answer to "did the workspace's tests pass". A required check that named one
+  # half would let the other fail, so this one stands for both.
+  #
+  # `always()`: a job skipped because its needs failed counts as passing where
+  # it is required. So this runs whatever happened, and passes only if both
+  # halves did, or if `affects` said this change needs neither.
+  test:
+    name: Test (workspace)
+    needs: [affects, test-unit, test-integration]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Both halves passed
+        env:
+          AFFECTS: ${{ needs.affects.result }}
+          WANTED: ${{ needs.affects.outputs.vta_tests }}
+          UNIT: ${{ needs.test-unit.result }}
+          INTEGRATION: ${{ needs.test-integration.result }}
+        run: |
+          echo "affects: $AFFECTS (vta_tests=$WANTED); unit: $UNIT; bins and integration: $INTEGRATION"
+          if [ "$AFFECTS" = success ] && [ "$WANTED" = false ] \
+            && [ "$UNIT" = skipped ] && [ "$INTEGRATION" = skipped ]; then
+            echo "this change cannot affect the workspace tests"
+            exit 0
+          fi
+          if [ "$UNIT" = success ] && [ "$INTEGRATION" = success ]; then
+            exit 0
+          fi
+          echo "::error::the workspace tests did not all pass (skipped here means an earlier job failed)"
+          exit 1
 
   test-vtc:
     name: Test (VTC)
@@ -1241,6 +1390,11 @@ jobs:
       - name: Python scripts compile
         run: python3 -m py_compile scripts/*.py
 
+      # The two halves of Test (workspace) and the guard on them; the guard
+      # itself runs in `test-unit`, after the build whose output it reads.
+      - name: Test split guard self-test
+        run: python3 scripts/check-test-split.py --self-test
+
       # deploy-common.sh's own regression tests ("exit 0 = all passed"), which
       # nothing ran.
       - name: deploy/nitro/deploy-common.test.sh
@@ -1647,7 +1801,7 @@ jobs:
           cache-save: "false"
 
       # The same pinned, checksum-verified release the Test jobs install; see
-      # the comment on `Install cargo-nextest` in `test` for why it is pinned.
+      # the comment on `Install cargo-nextest` in `test-unit` for why it is pinned.
       - name: Install cargo-nextest
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
