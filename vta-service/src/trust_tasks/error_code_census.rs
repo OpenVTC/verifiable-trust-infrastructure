@@ -215,10 +215,7 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::rooms::owner::anchor::v0_1::error_codes::HOST_UNREACHABLE,
         s::rooms::owner::anchor::v0_1::error_codes::NOT_THE_OWNER,
         s::rooms::owner::anchor::v0_1::error_codes::NOT_WITNESSED,
-        s::rooms::owner::invite::v0_1::error_codes::NO_SIGNING_KEY,
         s::rooms::owner::issue_authority::v0_2::error_codes::EMPTY_ACTIONS,
-        s::rooms::owner::issue_authority::v0_2::error_codes::NO_SIGNING_KEY,
-        s::rooms::owner::issue_membership::v0_1::error_codes::NO_SIGNING_KEY,
         s::task_consent::decision::v0_2::error_codes::CHALLENGE_MISMATCH,
         // This VTA states no evidence policy, so it never asks for a kind
         // (`evidenceRequired`); and it offers no `approverSigned` gate, so the
@@ -273,7 +270,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vault::sign_trust_task::v0_1::error_codes::STEP_UP_REQUIRED,
         s::vault::upsert::v0_1::error_codes::CONTEXT_CHANGE_FORBIDDEN,
         s::vault::upsert::v0_1::error_codes::CONTEXT_NOT_FOUND,
-        s::vault::upsert::v0_1::error_codes::ENVELOPE_UNSUPPORTED,
         s::vault::upsert::v0_1::error_codes::NOT_FOUND,
         s::vault::upsert::v0_1::error_codes::SEALED_SECRET_INVALID,
         s::vault::upsert::v0_1::error_codes::SECRET_REQUIRED,

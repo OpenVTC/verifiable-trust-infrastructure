@@ -100,7 +100,7 @@ Layer 5 (longest internal chain 5):
   vta-hcp                        → vta-audit, vta-keyspaces, vta-sdk,
                                    vti-common, vti-specs-hcp
   vta-sweepers                   → vta-audit, vta-sdk, vta-vault, vti-common
-  vtc-client                     → vta-sdk, vti-rooms, vti-specs
+  vtc-client                     → vta-sdk, vta-signing, vti-rooms, vti-specs
   vti-oob-server                 → vti-common, vti-specs-core,
                                    vti-trust-task-server
   vti-rooms-dtg                  → vta-sdk, vti-common, vti-rooms
@@ -601,7 +601,12 @@ These are load-bearing — know they exist before adjusting nearby code.
   `from` to the authcrypt `skid` refuses — the browser wallet's JS library did,
   after the messaging SDK began honouring `sign_by` (0.57, #3377). Authcrypt
   already authenticates the sender. A flow that needs third-party provable
-  origin uses `anoncrypt(sign(plaintext))` (no sender, a signer).
+  origin, or sender authentication that resists a quantum adversary
+  (VTI-KEY-152: no post-quantum KEM authenticates a sender), uses
+  `anoncrypt(sign(plaintext))` through `didcomm_pack::pack_anoncrypt_signed`
+  — the only place a signer may be named; the VTA's replies use it only
+  under `[crypto] pq_signed_didcomm`, off by default. Receivers accept it
+  (`vta_sdk::didcomm_policy`).
   `vta-service/tests/it/authcrypt_only_census.rs` enforces it workspace-wide,
   in both test binaries (`vtc-service` includes it by path).
 - **Never test `allowed_contexts.is_empty()`.** An empty context list on
@@ -806,8 +811,9 @@ crate a workspace member (the CI cache treats non-members as dependencies).
 The **required** checks on `main` are `DCO`, `branch rules`, and the cheap
 gates: `Format`, `lockfile resolves`, `lockfile self-pins`, `cargo-deny`,
 `authorization-context types`, `commit lint` and `Clippy` (#2647). Every
-**test** job — `Test (workspace)`, `Test (VTC)`, the Feature combos, Mobile,
-Enclave, Docker — is advisory, so a PR still merges on a red suite as readily
+**test** job — `Test (workspace)` (the verdict of its two halves, unit, and
+bins and integration), `Test (VTC)`, the Feature combos, Mobile, Enclave,
+Docker — is advisory, so a PR still merges on a red suite as readily
 as a green one. A required job skipped by its `affects` gate counts as passing.
 Read the run's own jobs (`gh api repos/.../actions/runs/<id>/jobs`), not the
 rollup. And don't assume a red `main` is your regression — check when it went

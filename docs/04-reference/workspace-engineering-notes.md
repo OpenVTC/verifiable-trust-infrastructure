@@ -135,6 +135,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
+**CI splits the workspace run by kind of target, not by crate.** One job tests
+`--lib`, the other `--bins --test '*'` and the doctests, over the same package
+selection, so feature unification is the one above in both.
+`scripts/check-test-split.py` holds the two to that. Locally, one command does
+both.
+
 **Tests run under nextest; doctests do not.** `cargo install cargo-nextest`
 (or the prebuilt binary from <https://nexte.st>). `.config/nextest.toml` sets
 `fail-fast = false` — the `--no-fail-fast` rule above, by default — and kills

@@ -1132,6 +1132,7 @@ pub async fn vote_encrypted(
     }
     let (manifest, digest) = voting_manifest(&rec, version, community, manifest_value, &ballot)?;
     let trustees = manifest.trustees.as_ref().ok_or(PcsError::WrongLevel)?;
+    // After `notFound`, which the specification puts first.
     let (params, voting_key) = voting_params(community, published)?;
     if rec.voting_key != voting_key {
         return Err(PcsError::ParametersInvalid(

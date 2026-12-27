@@ -634,9 +634,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.60.1"
+version = "0.60.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0f6ff5654677c6837ed0785d81614765b64ea08dfde5d389509337b1e190607"
+checksum = "f6bdd8800e39bd3ac34cde6f190229a772fd91e5badf6ae9a8b7b39980e467ce"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -12519,6 +12519,7 @@ dependencies = [
 name = "vtc-client"
 version = "0.74.0"
 dependencies = [
+ "affinidi-did-resolver-cache-sdk",
  "affinidi-time",
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
@@ -12530,9 +12531,13 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "trust-tasks-rs",
  "url",
+ "uuid",
  "vta-sdk",
+ "vta-signing",
  "vti-rooms",
  "vti-specs",
 ]

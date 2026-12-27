@@ -352,6 +352,21 @@ pub async fn self_keys_strict(
     if vta_did.starts_with("did:key:") {
         return Ok((SelfKeys::did_key(vta_did), Vec::new()));
     }
+    let (key_record_did, document, ids) = own_document_strict(vta_did, webvh_ks, webs_ks).await?;
+    Ok((
+        SelfKeys::from_ids(vta_did, &key_record_did, &ids),
+        ml_kem_keys_of(vta_did, &key_record_did, &document),
+    ))
+}
+
+/// The strict read [`self_keys_strict`] and [`listed_own_keys_strict`] share:
+/// the DID the key records are named under, the own document, and the keys it
+/// gives a node.
+async fn own_document_strict(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> Result<(String, serde_json::Value, NodeKeyIds), String> {
     let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
     let document = own_document(&key_record_did, webvh_ks, webs_ks).await;
     #[cfg(test)]
@@ -373,10 +388,22 @@ pub async fn self_keys_strict(
     }
     let ids = NodeKeyIds::from_document(&key_record_did, &document)
         .map_err(|e| format!("the own document of {key_record_did} lists no usable key: {e}"))?;
-    Ok((
-        SelfKeys::from_ids(vta_did, &key_record_did, &ids),
-        ml_kem_keys_of(vta_did, &key_record_did, &document),
-    ))
+    Ok((key_record_did, document, ids))
+}
+
+/// The key material the VTA's own document publishes for each method it lists,
+/// from one strict read ([`self_keys_strict`]'s rules): what decides whether a
+/// secret held under a listed id is the key listed there.
+pub(crate) async fn listed_own_keys_strict(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> Result<ListedOwnKeys, String> {
+    if vta_did.starts_with("did:key:") {
+        return Err("a did:key's keys are not read from a document".into());
+    }
+    let (_, document, _) = own_document_strict(vta_did, webvh_ks, webs_ks).await?;
+    Ok(ListedOwnKeys::of(vta_did, &document))
 }
 
 /// The ML-KEM-1024 key-agreement keys of the VTA's own document, which open the
@@ -440,6 +467,39 @@ pub async fn pq_tsp_keys(
     pq_tsp_keys_of(vta_did, &key_record_did, &document)
 }
 
+/// The VTA's own post-quantum `authentication` key: the first ML-DSA-65 key
+/// its document lists there, which signs `anoncrypt(sign)` DIDComm replies
+/// under `[crypto] pq_signed_didcomm` (VTI-KEY-152). `None` for a `did:key`
+/// VTA, an unreadable document or one that lists none.
+pub async fn pq_authentication_key(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> Option<SelfKey> {
+    if vta_did.starts_with("did:key:") {
+        return None;
+    }
+    let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
+    let document = own_document(&key_record_did, webvh_ks, webs_ks).await?;
+    pq_authentication_key_of(vta_did, &key_record_did, &document)
+}
+
+/// [`pq_authentication_key`] over a document already read.
+pub fn pq_authentication_key_of(
+    vta_did: &str,
+    key_record_did: &str,
+    document: &serde_json::Value,
+) -> Option<SelfKey> {
+    pq_tsp_keys_of(vta_did, key_record_did, document)
+        .into_iter()
+        .find(|key| {
+            method_ids_of_type(document, "authentication", vta_sdk::keys::KeyType::MlDsa65)
+                .iter()
+                .filter_map(|id| node_keys::fragment(id))
+                .any(|fragment| key.vm_id.ends_with(&format!("#{fragment}")))
+        })
+}
+
 /// [`pq_tsp_keys`] over a document already read.
 pub fn pq_tsp_keys_of(
     vta_did: &str,
@@ -491,10 +551,6 @@ pub(crate) struct OwnDocumentState {
     pub version: Option<String>,
     /// [`reply_pq_key`] of this read.
     pub reply_pq: crate::operations::own_identity::ReplyPqKey,
-    /// Every id the running VTA holds an own secret of a method this document
-    /// lists under (`own_identity::self_secret_ids` of each method's
-    /// fragment); empty when it cannot be read.
-    pub listed_ids: std::collections::BTreeSet<String>,
 }
 
 /// [`OwnDocumentState`] from one read of the own document.
@@ -507,7 +563,6 @@ pub(crate) async fn own_document_state(
     let unread = |reply_pq| OwnDocumentState {
         version: None,
         reply_pq,
-        listed_ids: Default::default(),
     };
     if vta_did.starts_with("did:key:") {
         return unread(ReplyPqKey::None);
@@ -520,7 +575,6 @@ pub(crate) async fn own_document_state(
             OwnDocumentState {
                 version: Some(hex::encode(sha2::Sha256::digest(&bytes))),
                 reply_pq: reply_pq_key_of(vta_did, &document),
-                listed_ids: listed_own_ids(vta_did, &document),
             }
         }
         // Only a raised did:webvh own identity can list an ML-DSA key: a
@@ -540,45 +594,130 @@ pub(crate) async fn own_document_state(
     }
 }
 
-/// Every id the running VTA holds an own secret of a method `document` lists
-/// (its `verificationMethod`s, and methods embedded in a verification
-/// relationship; never a `service` entry) under.
-fn listed_own_ids(
-    vta_did: &str,
-    document: &serde_json::Value,
-) -> std::collections::BTreeSet<String> {
-    use serde_json::Value;
-    let mut ids = std::collections::BTreeSet::new();
-    let mut methods: Vec<&Value> = document
-        .get("verificationMethod")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
-        .unwrap_or_default();
-    // Methods embedded in a verification relationship; never `service`.
-    for relationship in [
-        "authentication",
-        "assertionMethod",
-        "keyAgreement",
-        "capabilityInvocation",
-        "capabilityDelegation",
-    ] {
-        if let Some(entries) = document.get(relationship).and_then(Value::as_array) {
-            methods.extend(entries.iter().filter(|v| v.is_object()));
+/// A public key as a verification method publishes it, decoded, so two
+/// spellings of one key compare equal: a Multikey in either base (`z`, or the
+/// `u` an ML-DSA key takes), or a JWK (a `did:webs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PublishedKey {
+    /// The multicodec prefix and the key, whatever multibase carried them.
+    Multikey(Vec<u8>),
+    /// A JWK's key type and raw key.
+    Jwk(affinidi_crypto::KeyType, Vec<u8>),
+}
+
+impl PublishedKey {
+    fn of_multibase(encoded: &str) -> Option<Self> {
+        let (_, bytes) = multibase::decode(encoded).ok()?;
+        Some(Self::Multikey(bytes))
+    }
+
+    /// The key `method` publishes; `None` when it cannot be read as one.
+    fn of_method(method: &serde_json::Value) -> Option<Self> {
+        if let Some(encoded) = method.get("publicKeyMultibase") {
+            return Self::of_multibase(encoded.as_str()?);
+        }
+        let jwk: affinidi_crypto::JWK =
+            serde_json::from_value(method.get("publicKeyJwk")?.clone()).ok()?;
+        let method: affinidi_did_common::verification_method::VerificationMethod =
+            serde_json::from_value(method.clone()).ok()?;
+        let (_, bytes) = method.decode_public_key().ok()?;
+        Some(Self::Jwk(jwk.key_type(), bytes))
+    }
+
+    /// Whether this is the public half of `secret`: key type and bytes.
+    fn is_of(&self, secret: &affinidi_tdk::secrets_resolver::secrets::Secret) -> bool {
+        match self {
+            Self::Multikey(_) => {
+                secret
+                    .get_public_keymultibase()
+                    .ok()
+                    .and_then(|own| Self::of_multibase(&own))
+                    .as_ref()
+                    == Some(self)
+            }
+            Self::Jwk(key_type, bytes) => {
+                secret.get_key_type() == *key_type && secret.get_public_bytes() == bytes.as_slice()
+            }
         }
     }
-    for method in methods {
-        if let Some(fragment) = method
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(node_keys::fragment)
-            .filter(|f| !f.is_empty())
-        {
-            ids.extend(crate::operations::own_identity::self_secret_ids(
-                vta_did, fragment,
-            ));
+}
+
+/// The keys the VTA's own document publishes, by the id the running VTA holds
+/// the secret of each under (`own_identity::self_secret_ids`). The default
+/// lists nothing.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ListedOwnKeys(std::collections::BTreeMap<String, Vec<PublishedKey>>);
+
+impl ListedOwnKeys {
+    /// What `document` lists: its `verificationMethod`s, and methods embedded
+    /// in a verification relationship; never a `service` entry. A method whose
+    /// key cannot be read lists its id with no key, so it proves none.
+    pub(crate) fn of(vta_did: &str, document: &serde_json::Value) -> Self {
+        use serde_json::Value;
+        let mut methods: Vec<&Value> = document
+            .get("verificationMethod")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().collect())
+            .unwrap_or_default();
+        for relationship in [
+            "authentication",
+            "assertionMethod",
+            "keyAgreement",
+            "capabilityInvocation",
+            "capabilityDelegation",
+        ] {
+            if let Some(entries) = document.get(relationship).and_then(Value::as_array) {
+                methods.extend(entries.iter().filter(|v| v.is_object()));
+            }
+        }
+        let mut listed = Self::default();
+        for method in methods {
+            let Some(fragment) = method
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(node_keys::fragment)
+                .filter(|f| !f.is_empty())
+            else {
+                continue;
+            };
+            let key = PublishedKey::of_method(method);
+            for id in crate::operations::own_identity::self_secret_ids(vta_did, fragment) {
+                listed.0.entry(id).or_default().extend(key.clone());
+            }
+        }
+        listed
+    }
+
+    /// Whether the document lists `id`, whatever its key.
+    pub(crate) fn names(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+
+    /// Whether the document lists `id` with `secret`'s public key.
+    pub(crate) fn lists(
+        &self,
+        id: &str,
+        secret: &affinidi_tdk::secrets_resolver::secrets::Secret,
+    ) -> bool {
+        self.0
+            .get(id)
+            .is_some_and(|keys| keys.iter().any(|key| key.is_of(secret)))
+    }
+
+    /// Every id the document lists.
+    #[cfg(feature = "webvh")]
+    pub(crate) fn ids(&self) -> Vec<String> {
+        self.0.keys().cloned().collect()
+    }
+
+    /// Take `public_key` as listed under `id` as well, where the document
+    /// lists `id`.
+    #[cfg(feature = "webvh")]
+    pub(crate) fn also(&mut self, id: &str, public_key: &str) {
+        if let Some(keys) = self.0.get_mut(id) {
+            keys.extend(PublishedKey::of_multibase(public_key));
         }
     }
-    ids
 }
 
 /// [`reply_pq_key`] over a document already read: the first ML-DSA-65 key it
@@ -991,5 +1130,88 @@ pub(crate) mod tests {
         assert_eq!(keys.signing.record_id, format!("{log}#key-0"));
         assert_eq!(keys.signing.vm_id, format!("{scid}#key-0"));
         assert_eq!(keys.signing.fragment(), "key-0");
+    }
+
+    /// #3524: a published key is compared decoded, never as text — one key in
+    /// either base, or as a JWK, is the same key; another key, another key
+    /// type over the same bytes, and a form that cannot be read are not.
+    #[test]
+    fn a_published_key_is_compared_by_what_it_decodes_to() {
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+        const DID: &str = "did:webs:vta.example:EAid";
+        let ed = Secret::generate_ed25519(None, Some(&[1; 32]));
+        let x = Secret::generate_x25519(None, Some(&[2; 32])).unwrap();
+        let kinds = [
+            ed.clone(),
+            x.clone(),
+            Secret::generate_ml_dsa_65(None, Some(&[3; 32])),
+            Secret::generate_ml_kem_1024(None, None),
+            Secret::generate_mlkem768_x25519(None, None),
+        ];
+        let id = format!("{DID}#key-0");
+        let listing = |key: serde_json::Value| {
+            let mut method = serde_json::json!({ "id": id, "type": "Multikey", "controller": DID });
+            for (k, v) in key.as_object().unwrap() {
+                method[k] = v.clone();
+            }
+            ListedOwnKeys::of(DID, &serde_json::json!({ "verificationMethod": [method] }))
+        };
+        for (n, secret) in kinds.iter().enumerate() {
+            let z = secret.get_public_keymultibase().unwrap();
+            let (_, raw) = multibase::decode(&z).unwrap();
+            let u = multibase::encode(multibase::Base::Base64Url, raw);
+            for text in [z, u] {
+                let listed = listing(serde_json::json!({ "publicKeyMultibase": text }));
+                for (m, other) in kinds.iter().enumerate() {
+                    assert_eq!(listed.lists(&id, other), n == m, "{n} against {m}");
+                }
+                assert!(!listed.lists(&format!("{DID}#key-1"), secret), "another id");
+            }
+        }
+        for (secret, curve) in [(&ed, "Ed25519"), (&x, "X25519")] {
+            use base64::Engine as _;
+            let raw =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret.get_public_bytes());
+            let jwk = |crv: &str| {
+                listing(serde_json::json!({
+                    "type": "JsonWebKey",
+                    "publicKeyJwk": { "kty": "OKP", "crv": crv, "x": raw, "alg": "any" },
+                }))
+            };
+            assert!(jwk(curve).lists(&id, secret), "{curve}");
+            let other = if curve == "Ed25519" {
+                "X25519"
+            } else {
+                "Ed25519"
+            };
+            assert!(!jwk(other).lists(&id, secret), "the same bytes as {other}");
+        }
+        for unreadable in [
+            serde_json::json!({}),
+            serde_json::json!({ "publicKeyMultibase": "not multibase" }),
+            serde_json::json!({ "publicKeyMultibase": 7 }),
+            serde_json::json!({ "publicKeyJwk": { "kty": "OKP" } }),
+        ] {
+            let listed = listing(unreadable);
+            assert!(listed.names(&id) && !listed.lists(&id, &ed));
+        }
+    }
+
+    /// The document a did:webs VTA stores publishes its keys as JWKs: its own
+    /// keys are still found listed.
+    #[cfg(feature = "webs")]
+    #[tokio::test]
+    async fn a_did_webs_documents_keys_are_read() {
+        let (did, record) = key_role_webs_record();
+        let parsed = affinidi_did_webs::DidWebs::parse(&did).unwrap();
+        let document = serde_json::to_value(
+            affinidi_did_webs::resolve_from_artifacts(&parsed, &record.keri_cesr, None).unwrap(),
+        )
+        .unwrap();
+        let listed = ListedOwnKeys::of(&did, &document);
+        assert!(!listed.0.is_empty(), "{document}");
+        for (id, keys) in &listed.0 {
+            assert!(!keys.is_empty(), "{id}: {document}");
+        }
     }
 }

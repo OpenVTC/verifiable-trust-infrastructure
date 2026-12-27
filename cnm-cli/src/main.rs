@@ -17,6 +17,8 @@ mod onboard;
 mod pnm_profile;
 mod rooms;
 mod setup;
+#[cfg(test)]
+mod signed_replies;
 mod storage;
 mod vetting;
 mod vtc;

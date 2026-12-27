@@ -1178,6 +1178,7 @@ pub const TASK_KEYS_LIST_0_5: &str = spec_uri!(
 );
 
 /// `keys/create/0.4` — `keys/create/0.3` over `keys/_shared/0.4`.
+#[allow(deprecated)] // 0.4 is superseded by 0.6 and still served.
 pub const TASK_KEYS_CREATE_0_4: &str = spec_uri!(
     core,
     vti_specs::keys::create::v0_4::Payload,
@@ -1207,6 +1208,7 @@ pub const TASK_KEYS_SET_EXPORTABILITY_0_4: &str = spec_uri!(
 );
 
 /// `keys/export-secret/0.4` — `keys/export-secret/0.3` over `keys/_shared/0.4`.
+#[allow(deprecated)] // 0.4 is superseded by 0.6 and still served.
 pub const TASK_KEYS_EXPORT_SECRET_0_4: &str = spec_uri!(
     core,
     vti_specs::keys::export_secret::v0_4::Payload,

@@ -305,6 +305,15 @@ fn to_secrets(
     bundle
         .secrets
         .iter()
+        // No loader for MLKEM1024-P384 yet: skip it so one such entry does not
+        // fail the whole identity.
+        .filter(|entry| {
+            let skip = entry.key_type == vta_sdk::keys::KeyType::MlKem1024P384;
+            if skip {
+                tracing::warn!(key_id = %entry.key_id, "skipping an mlkem1024p384 secret: no loader yet");
+            }
+            !skip
+        })
         .map(|entry| {
             vta_sdk::did_key::secret_from_entry(entry)
                 .map_err(|e| anyhow::anyhow!("`{}` is not a usable key: {e}", entry.key_id))
@@ -483,5 +492,32 @@ mod tests {
         assert_eq!(secrets[1].id, format!("{did}#tsp-kem-0"));
         assert_eq!(secrets[1].get_key_type(), KeyType::MlKem768X25519);
         assert_eq!(secrets[1].get_public_keymultibase().unwrap(), published);
+    }
+
+    #[test]
+    fn an_mlkem1024p384_entry_does_not_fail_the_identity() {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+
+        let did = "did:webvh:QmAbc:example.com:host";
+        let ed = Secret::generate_ed25519(None, Some(&[3u8; 32]));
+        let bundle = DidSecretsBundle {
+            did: did.to_string(),
+            secrets: vec![
+                SecretEntry {
+                    key_id: format!("{did}#key-0"),
+                    key_type: vta_sdk::keys::KeyType::Ed25519,
+                    private_key_multibase: ed.get_private_keymultibase().unwrap(),
+                },
+                SecretEntry {
+                    key_id: format!("{did}#kem-0"),
+                    key_type: vta_sdk::keys::KeyType::MlKem1024P384,
+                    private_key_multibase: multibase::encode(multibase::Base::Base64Url, [6u8; 32]),
+                },
+            ],
+        };
+        let secrets = to_secrets(&bundle).expect("the identity loads");
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].id, format!("{did}#key-0"));
     }
 }

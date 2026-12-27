@@ -64,6 +64,25 @@ fn refuse(
         PcsError::App(a) => app_error_to_reject(doc, a),
         other => match code(&other) {
             Some(c) => reject_declared(doc, c, other.to_string()),
+            // The community's parameters are the caller's to pass, so a task
+            // that declares no code for bad ones still refuses the request:
+            // `vta/pcs/vote-encrypted` is one, where `vta/pcs/vote` has
+            // `parametersInvalid`.
+            None if matches!(
+                other,
+                PcsError::ParametersInvalid(_)
+                    | PcsError::UnsupportedSuite(_)
+                    | PcsError::UnsupportedSecrecy(_)
+            ) =>
+            {
+                reject_with(
+                    doc,
+                    RejectReason::TaskFailed {
+                        reason: other.to_string(),
+                        details: None,
+                    },
+                )
+            }
             None => reject_with(
                 doc,
                 RejectReason::InternalError {

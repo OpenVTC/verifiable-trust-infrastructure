@@ -217,7 +217,8 @@ affinidi-tdk = "0.62"
 # going through the higher-level Secret wrapper in secrets-resolver.
 # 0.5.4: ML-KEM-1024 key generation and its multicodecs.
 # 0.5.5: the MLKEM768-X25519 TSP key (keys/_shared/0.5 §10).
-affinidi-crypto = "0.5.5"
+# 0.5.7: `hpke-10-ke` (HPKE-10 key-encapsulation keys).
+affinidi-crypto = "0.5.7"
 # W3C VC Data Model 2.0 + Data Integrity proofs. Used by the
 # provision-integration flow (VP-framed bootstrap request, VC-issued
 # admin authorization). See CLAUDE.md "Authorization claims" principle.
@@ -296,7 +297,8 @@ x509-parser = { version = "0.18", features = ["verify-aws"] }
 affinidi-openid4vci = "0.3"
 # 0.7.4 `ml-kem`: ML-KEM-1024 secrets for the hybrid DIDComm envelope.
 # 0.7.5 `mlkem768-x25519`: the TSP hybrid KEM key, from its 32-byte seed.
-affinidi-secrets-resolver = { version = "0.7.5", features = ["ml-dsa", "ml-kem", "mlkem768-x25519"] }
+# 0.7.6 `hpke-10-ke`: HPKE-10 key-encapsulation secrets.
+affinidi-secrets-resolver = { version = "0.7.6", features = ["hpke-10-ke", "ml-dsa", "ml-kem", "mlkem768-x25519"] }
 # Reliable messaging delivery layer (durable outbox + drain + §5a confirmation)
 # over the MessageTransport contract — the D1 delivery layer the VTI cut-over
 # (D2) wires in. `VtiOutboxStore` (vti-common) backs its OutboxStore with fjall.
@@ -409,7 +411,13 @@ affinidi-messaging-core = "0.1.12"
 # under a hybrid/pq posture; receive opens with every key the profile holds. A
 # peer on 0.58 cannot open hybrid-sealed TSP, so this lands before any DID
 # publishes a hybrid TSP key.
-affinidi-messaging-sdk = { version = "0.60", default-features = false }
+# 0.60.2: an `anoncrypt(sign(plaintext))` frame reaches the delivery layer as
+# from its `from` only when a verified signature is by a key `from` lists under
+# `authentication` and the receiver is named in `to` (affinidi-tdk-rs #1285).
+# Every VTI receiver accepts that wrapping (VTI-KEY-152,
+# `vta_sdk::didcomm_policy`); on 0.60.1 it authenticates no one, so it would
+# be accepted and then refused.
+affinidi-messaging-sdk = { version = "0.60.2", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.
