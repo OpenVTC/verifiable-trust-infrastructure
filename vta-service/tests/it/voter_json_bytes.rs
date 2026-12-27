@@ -55,6 +55,7 @@ async fn the_json_register_sends_the_manifest_as_given() {
 /// Since `trust-tasks-rs` 0.46 a generated timestamp keeps the text it was read from, so the
 /// typed form no longer rewrites `…T00:00:00.000Z` to `…T00:00:00Z` (it did under chrono).
 #[tokio::test]
+#[allow(deprecated)] // register/0.5 is what the SDK client sends
 async fn the_typed_register_keeps_the_manifests_timestamps() {
     let sink = Arc::new(RecordingSink::new());
     let client = VtaClient::loopback(sink.clone());

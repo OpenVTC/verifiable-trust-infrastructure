@@ -562,6 +562,12 @@ async fn an_open_election_is_cast_committed_revealed_and_checked_through_the_vta
     let out = vta.send(uris::TASK_VTA_PCS_VOTER_RECEIPT_0_2, ask).await;
     assert_eq!(code(&out), "vta/pcs/voter/receipt:receiptInvalid");
 
+    // Nor does this voter's own entry speak for a receipt that names another.
+    let mut ask = v.ask(json!({ "electionId": ID, "receipt": stranger }));
+    ask["entry"] = entries[1].clone();
+    let out = vta.send(uris::TASK_VTA_PCS_VOTER_RECEIPT_0_2, ask).await;
+    assert_eq!(code(&out), "vta/pcs/voter/receipt:receiptInvalid");
+
     // Closed and not yet counted: included, and nothing revealed.
     for r in [&first, &last, &late] {
         assert_eq!(ok(&v.check(&vta, r, &entries).await)["status"], "included");
@@ -774,6 +780,17 @@ async fn the_rules_recorded_at_registration_are_the_ones_a_vote_is_held_to() {
         code(&vta.send(vote, v.vote("yes")).await),
         "vta/pcs/vote:notFound"
     );
+    let mut elsewhere = v.vote("yes");
+    elsewhere["manifest"]["questions"][0]["options"][1]["key"] = json!("never");
+    assert_eq!(
+        code(&vta.send(vote, elsewhere.clone()).await),
+        "vta/pcs/vote:notFound"
+    );
+    let list = v.ask(json!({ "electionId": ID }));
+    let list = vta
+        .send(uris::TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1, list)
+        .await;
+    assert_eq!(code(&list), "vta/pcs/voter/receipts/list:notFound");
     v.ticket(&vta, &registered).await;
     // The whole manifest and its projection are the same election; another title is too, and
     // another question is not.
@@ -788,6 +805,13 @@ async fn the_rules_recorded_at_registration_are_the_ones_a_vote_is_held_to() {
     other["questions"][0]["options"][1]["key"] = json!("never");
     assert_eq!(
         code(&vta.send(vote, with(other)).await),
+        "vta/pcs/vote:manifestMismatch"
+    );
+    // A changed manifest and a ballot that agrees with it are still not the election registered.
+    let changed = rule_set::election_digest(&v.rules, &elsewhere["manifest"]).unwrap();
+    elsewhere["ballot"]["manifestDigest"] = json!(digest_multibase(&changed));
+    assert_eq!(
+        code(&vta.send(vote, elsewhere).await),
         "vta/pcs/vote:manifestMismatch"
     );
     // The digest over the whole manifest is another election's, in the ballot as in the manifest.

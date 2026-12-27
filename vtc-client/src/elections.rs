@@ -271,6 +271,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)] // show/0.7 is what this client sends
     fn requests_out_of_schema_are_refused_before_sending() {
         assert!(checked::<list::Payload>(json!({ "state": "voting" })).is_ok());
         assert!(checked::<list::Payload>(json!({ "state": "nonsense" })).is_err());
