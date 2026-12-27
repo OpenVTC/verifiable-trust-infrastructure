@@ -29,7 +29,7 @@ mls = ["vti-rooms/mls"]
 # already owns session setup, `thid` demultiplexing, retry and reply-proof
 # verification, and a second copy of that in this crate would be a second thing
 # to keep correct.
-didcomm = ["vta-sdk/client", "vta-sdk/didcomm"]
+didcomm = ["vta-sdk/client", "vta-sdk/didcomm", "dep:tracing"]
 # The same, over TSP. Additive to `didcomm`: a TSP leg rides an existing DIDComm
 # session rather than replacing it (VTI #803/#810).
 tsp = ["didcomm", "vta-sdk/tsp"]
@@ -84,9 +84,12 @@ affinidi-did-resolver-cache-sdk = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 # A room read waits out a short `Retry-After` before asking again (`rooms::room_task`).
 tokio = { workspace = true }
+# The warning when a community's TSP session cannot be opened (`connect`).
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+tracing-subscriber = { workspace = true }
 # The fake community that signs replies in tests (`reply` tests): a
 # `did:key` for the classical case, a seeded DID document for the hybrid one,
 # every proof made by `vta-signing`.
