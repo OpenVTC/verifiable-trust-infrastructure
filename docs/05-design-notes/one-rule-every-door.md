@@ -1,6 +1,6 @@
 # One rule, every door: classify once, refuse the unclassified
 
-**Status:** design agreed; the user's [decisions of 2026-12-26](#decisions-2026-12-26)
+**Status:** design agreed; the maintainers' [decisions of 2026-12-26](#decisions-2026-12-26)
 are recorded below. The signing registry and several door censuses are built;
 the shared key gate is not (see [Where each rule lives](#where-each-rule-lives)).
 Origin: a review of the security findings of December 2026, in the VTA and in
