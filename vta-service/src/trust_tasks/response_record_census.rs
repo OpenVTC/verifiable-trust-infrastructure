@@ -231,8 +231,8 @@ fn an_hcp_chunk_is_never_recorded() {
     );
 }
 
-/// VTI-VOT-100, `vta/pcs/vote` *Retention*: no dispatched task that takes a ballot has its
-/// response kept, in the duplicate-execution record or, being keyed, in the idempotency cache.
+/// VTI-VOT-100, `vta/pcs/vote` *Retention*: no dispatched task that takes a ballot, or that takes
+/// or answers a ballot box's receipt for one, has its response kept, in the duplicate-execution record or, being keyed, in the idempotency cache.
 #[test]
 fn no_response_to_a_ballot_is_kept() {
     let mut checked = 0usize;
@@ -241,13 +241,17 @@ fn no_response_to_a_ballot_is_kept() {
             continue;
         };
         let schema: Value = serde_json::from_str(schema).unwrap_or_else(|e| panic!("{uri}: {e}"));
-        if schema.pointer("/properties/ballot").is_none() {
+        let takes = |m: &str| schema["properties"].get(m).is_some();
+        if !takes("ballot")
+            && !(uri.contains("/vta/pcs/") && (takes("receipt") || takes("reveal")))
+            && !uri.contains("/vta/pcs/voter/receipts/")
+        {
             continue;
         }
         checked += 1;
         assert!(
             super::carries_ballot(uri),
-            "{uri} takes a ballot, which a schema error would quote in the log"
+            "{uri} carries a ballot or its receipt, which a schema error would quote in the log"
         );
         assert!(!super::records_response(uri), "{uri}'s response is kept");
         assert_eq!(
@@ -256,5 +260,5 @@ fn no_response_to_a_ballot_is_kept() {
             "{uri} is keyed, so its response is cached"
         );
     }
-    assert!(checked >= 6, "found {checked} tasks that take a ballot");
+    assert!(checked >= 11, "found {checked} tasks that carry a ballot");
 }

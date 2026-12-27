@@ -27,7 +27,7 @@ use vti_specs::vta::pcs as spec;
 use vti_common::acl::Capability;
 
 use crate::auth::AuthClaims;
-use crate::operations::pcs::{self as engine, Caller, PcsError};
+use crate::operations::pcs::{self as engine, Caller, PcsError, TaskVersion};
 use crate::server::AppState;
 
 use super::helpers::{
@@ -90,6 +90,22 @@ fn refuse(
                 },
             ),
         },
+    }
+}
+
+/// Whether the request names `P`'s version of its task.
+fn names<P: trust_tasks_rs::Payload>(doc: &TrustTask<Value>) -> bool {
+    let named = doc.type_uri.to_string();
+    named.strip_suffix("#request").unwrap_or(&named) == P::TYPE_URI
+}
+
+/// [`TaskVersion::V0_5`] where the request names `P`'s version, the one made with
+/// `voting/_shared/0.5`; any other served is an earlier one.
+fn version_of<P: trust_tasks_rs::Payload>(doc: &TrustTask<Value>) -> TaskVersion {
+    if names::<P>(doc) {
+        TaskVersion::V0_5
+    } else {
+        TaskVersion::Earlier
     }
 }
 
@@ -822,37 +838,37 @@ async fn voter_preamble<P: DeserializeOwned>(
     Ok((context, str_of(doc, "community").to_string()))
 }
 
-/// `vta/pcs/voter/read/0.6`: `vtc/elections/list/0.5` or `vtc/elections/show/0.6`, signed as
-/// the member (items 3 – 8), the `show` carrying the member's presentation of
-/// `membershipCredential` where the request names one, issued by `memberOf` where it names
-/// that (VTI-VOT-016); 0.3, which signs `list/0.3` or `show/0.3`; and 0.2, which signs
+/// `vta/pcs/voter/read/0.8`: `vtc/elections/list/0.5`, `vtc/elections/show/0.8` or
+/// `vtc/elections/tombstones/show/0.1`, signed as the member (items 3 – 8), the `show` carrying the
+/// member's presentation of `membershipCredential` where the request names one, issued by
+/// `memberOf` where it names that (VTI-VOT-016); 0.7 and 0.6, which sign `show/0.6`, and of which
+/// only 0.7 signs a tombstone read; 0.3, which signs `list/0.3` or `show/0.3`; and 0.2, which signs
 /// `list/0.3` or `show/0.2`. The version the request names picks the reads signed.
-#[allow(deprecated)] // vta/pcs/voter/read/0.2 – 0.3 and the reads they sign: still served
+#[allow(deprecated)] // vta/pcs/voter/read/0.2 – 0.7 and the reads they sign: still served
 pub(super) async fn handle_voter_read(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::voter::read::v0_7 as t;
+    use spec::voter::read::v0_8 as t;
     use vti_specs::vtc::elections::{
         list::v0_3 as list_0_3, list::v0_5 as list, show::v0_2 as show_0_2, show::v0_3 as show_0_3,
-        show::v0_6 as show, tombstones::show::v0_1 as tombstone,
+        show::v0_6 as show_0_6, show::v0_8 as show, tombstones::show::v0_1 as tombstone,
     };
     let (_context, community) = match voter_preamble::<t::Payload>(state, auth, &doc).await {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let named = doc.type_uri.to_string();
-    let is = |uri: &str| named.starts_with(uri);
-    // 0 = 0.7, 6 = 0.6, 3 = 0.3, 2 = 0.2.
-    let version = if is(<spec::voter::read::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI) {
+    let version: u8 = if names::<spec::voter::read::v0_2::Payload>(&doc) {
         2
-    } else if is(<spec::voter::read::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI) {
+    } else if names::<spec::voter::read::v0_3::Payload>(&doc) {
         3
-    } else if is(<spec::voter::read::v0_6::Payload as trust_tasks_rs::Payload>::TYPE_URI) {
+    } else if names::<spec::voter::read::v0_6::Payload>(&doc) {
         6
+    } else if names::<spec::voter::read::v0_7::Payload>(&doc) {
+        7
     } else {
-        0
+        8
     };
     let read = doc.payload["read"].as_str().unwrap_or_default();
     let payload = value_of(&doc, "payload");
@@ -869,7 +885,7 @@ pub(super) async fn handle_voter_read(
     }
     // Item 3: the read's own payload, against its own schema.
     let (type_uri, checked) = match (read, version) {
-        ("list", 0 | 6) => (
+        ("list", 6..) => (
             <list::Payload as trust_tasks_rs::Payload>::TYPE_URI,
             vta_sdk::schema_cache::check_payload::<list::Payload>(&payload)
                 .map_err(|e| e.to_string()),
@@ -889,13 +905,18 @@ pub(super) async fn handle_voter_read(
             vta_sdk::schema_cache::check_payload::<show_0_3::Payload>(&payload)
                 .map_err(|e| e.to_string()),
         ),
+        ("show", 6 | 7) => (
+            <show_0_6::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+            vta_sdk::schema_cache::check_payload::<show_0_6::Payload>(&payload)
+                .map_err(|e| e.to_string()),
+        ),
         ("show", _) => (
             <show::Payload as trust_tasks_rs::Payload>::TYPE_URI,
             vta_sdk::schema_cache::check_payload::<show::Payload>(&payload)
                 .map_err(|e| e.to_string()),
         ),
-        // Only 0.7 signs a tombstone read (VTI-BRD-009); its schema keeps a presentation out.
-        ("tombstone", 0) => (
+        // From 0.7 alone (VTI-BRD-009); its schema keeps a presentation out.
+        ("tombstone", 7..) => (
             <tombstone::Payload as trust_tasks_rs::Payload>::TYPE_URI,
             vta_sdk::schema_cache::check_payload::<tombstone::Payload>(&payload)
                 .map_err(|e| e.to_string()),
@@ -927,7 +948,7 @@ pub(super) async fn handle_voter_read(
     {
         return refuse(&doc, e, codes);
     }
-    // Items 5 – 6 (VTI-VOT-016): the schema admits both only under 0.6, and only with `show`.
+    // Items 5 – 6 (VTI-VOT-016): the schema admits both only from 0.6, and only with `show`.
     let presenter = match doc
         .payload
         .get("membershipCredential")
@@ -969,39 +990,52 @@ pub(super) async fn handle_voter_read(
         Ok(document) if version == 6 => {
             respond::<spec::voter::read::v0_6::Response>(&doc, json!({ "document": document }))
         }
+        Ok(document) if version == 7 => {
+            respond::<spec::voter::read::v0_7::Response>(&doc, json!({ "document": document }))
+        }
         Ok(document) => respond::<t::Response>(&doc, json!({ "document": document })),
         Err(e) => refuse(&doc, e, codes),
     }
 }
 
-/// `vta/pcs/voter/register/0.5`, whose `ticketDocument` is a `vtc/elections/tickets/issue/0.3`
+/// `vta/pcs/voter/register/0.6`, which records the rule its manifest's digest is taken by, reads the
+/// manifest or its projection, and refuses a small group vote the member has not confirmed
+/// (items 4 and 6, VTI-VOT-067); 0.5, whose `ticketDocument` is, as 0.6's, a `vtc/elections/tickets/issue/0.3`
 /// request carrying, under a credential roll, the member's presentation of
 /// `membershipCredential` (item 9, VTI-VOT-025); and 0.3 and 0.2, whose manifest has no
 /// credential roll and whose `ticketDocument` is a `tickets/issue/0.1` request. The spine holds
 /// each to its own version's schema; each answers through its own response type.
-#[allow(deprecated)] // vta/pcs/voter/register/0.2 – 0.3: still served
+#[allow(deprecated)] // vta/pcs/voter/register/0.2 – 0.5: still served
 pub(super) async fn handle_voter_register(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use crate::operations::pcs_voter::{MembershipPresenter, TicketVersion};
-    use spec::voter::register::v0_5 as t;
-    let (context, community) = match voter_preamble::<t::Payload>(state, auth, &doc).await {
+    use crate::operations::pcs_voter::{MembershipPresenter, Registration, TicketVersion};
+    use spec::voter::register::{v0_5, v0_6 as t};
+    let served = version_of::<t::Payload>(&doc);
+    let preamble = match served {
+        TaskVersion::Earlier => voter_preamble::<v0_5::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => voter_preamble::<t::Payload>(state, auth, &doc).await,
+    };
+    let (context, community) = match preamble {
         Ok(v) => v,
         Err(r) => return r,
     };
     let manifest = value_of(&doc, "manifest");
-    let current =
-        !doc.type_uri.to_string().starts_with(
-            <spec::voter::register::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI,
-        ) && !doc.type_uri.to_string().starts_with(
-            <spec::voter::register::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI,
-        );
-    let version = if current {
-        TicketVersion::V0_3
-    } else {
+    let registration = match served {
+        TaskVersion::Earlier => Registration::Earlier,
+        TaskVersion::V0_5 => Registration::V0_6 {
+            manifest_digest: doc.payload.get("manifestDigest").and_then(Value::as_str),
+            small_group_confirmed: doc.payload["smallGroupConfirmed"] == true,
+        },
+    };
+    let version = if names::<spec::voter::register::v0_3::Payload>(&doc)
+        || names::<spec::voter::register::v0_2::Payload>(&doc)
+    {
         TicketVersion::V0_1
+    } else {
+        TicketVersion::V0_3
     };
     let codes = |e: &PcsError| match e {
         PcsError::ElectionChanged => Some(t::error_codes::ELECTION_CHANGED),
@@ -1009,6 +1043,8 @@ pub(super) async fn handle_voter_register(
         PcsError::ParametersInvalid(_) => Some(t::error_codes::PARAMETERS_INVALID),
         PcsError::UnsupportedSecrecy(_) => Some(t::error_codes::UNSUPPORTED_SECRECY),
         PcsError::TicketHeld => Some(t::error_codes::TICKET_HELD),
+        PcsError::ManifestMismatch => Some(t::error_codes::MANIFEST_MISMATCH),
+        PcsError::SmallGroupNotConfirmed => Some(t::error_codes::SMALL_GROUP_NOT_CONFIRMED),
         PcsError::MemberNotHeld(_) => Some(t::error_codes::MEMBER_NOT_HELD),
         PcsError::MembershipCredentialRequired => {
             Some(t::error_codes::MEMBERSHIP_CREDENTIAL_REQUIRED)
@@ -1067,6 +1103,7 @@ pub(super) async fn handle_voter_register(
         &community,
         &value_of(&doc, "parameters"),
         &manifest,
+        registration,
         member
             .as_ref()
             .map(|s| s as &dyn crate::operations::pcs_voter::TicketSigner),
@@ -1091,10 +1128,12 @@ pub(super) async fn handle_voter_register(
             .await;
             // Each version answers through its own response type: 0.3's and 0.2's
             // `ticketDocument` is a tickets/issue/0.1 request.
-            if current {
-                respond::<t::Response>(&doc, answer)
-            } else {
-                respond::<spec::voter::register::v0_3::Response>(&doc, answer)
+            match (served, version) {
+                (TaskVersion::V0_5, _) => respond::<t::Response>(&doc, answer),
+                (_, TicketVersion::V0_3) => respond::<v0_5::Response>(&doc, answer),
+                (_, TicketVersion::V0_1) => {
+                    respond::<spec::voter::register::v0_3::Response>(&doc, answer)
+                }
             }
         }
         Err(e) => refuse(&doc, e, codes),
@@ -1148,16 +1187,23 @@ pub(super) async fn handle_voter_accept(
     }
 }
 
-/// `vta/pcs/vote/0.4`, and 0.3 and 0.2 (a manifest without the credential roll; under 0.2 a
-/// threshold of at least 10), read and answered as 0.4's types once the spine has held the
-/// payload to its own version's schema.
+/// `vta/pcs/vote/0.6`, whose cast is a `voting/ballot/cast/0.2` request and whose manifest's digest
+/// is taken by the rule recorded for the election; and 0.4, 0.3 and 0.2 (a manifest without the
+/// credential roll; under 0.2 a threshold of at least 10), read and answered as 0.4's types once
+/// the spine has held the payload to its own version's schema.
+#[allow(deprecated)] // vta/pcs/vote/0.2 – 0.4: still served
 pub(super) async fn handle_vote(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::vote::v0_4 as t;
-    let (context, community) = match voter_preamble::<t::Payload>(state, auth, &doc).await {
+    use spec::vote::{v0_4, v0_6 as t};
+    let version = version_of::<t::Payload>(&doc);
+    let preamble = match version {
+        TaskVersion::Earlier => voter_preamble::<v0_4::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => voter_preamble::<t::Payload>(state, auth, &doc).await,
+    };
+    let (context, community) = match preamble {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1170,6 +1216,7 @@ pub(super) async fn handle_vote(
         &value_of(&doc, "parameters"),
         &manifest,
         &value_of(&doc, "ballot"),
+        version,
         crate::clock::now(),
     )
     .await
@@ -1189,7 +1236,10 @@ pub(super) async fn handle_vote(
                 Some(&election),
             )
             .await;
-            respond::<t::Response>(&doc, answer)
+            match version {
+                TaskVersion::Earlier => respond::<v0_4::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+            }
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::NotFound => Some(t::error_codes::NOT_FOUND),
@@ -1236,14 +1286,22 @@ pub(super) async fn handle_voter_receipts_list(
     }
 }
 
-/// `vta/pcs/voter/receipt/0.1`.
+/// `vta/pcs/voter/receipt/0.2`, which recognises a committed cast by its board `entry` and checks its
+/// `reveal`; and 0.1, whose schema admits neither.
+#[allow(deprecated)] // vta/pcs/voter/receipt/0.1: still served
 pub(super) async fn handle_voter_receipt(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::voter::receipt::v0_1 as t;
-    let (context, community) = match voter_preamble::<t::Payload>(state, auth, &doc).await {
+    use crate::operations::pcs_voter::ReceiptEvidence;
+    use spec::voter::receipt::{v0_1, v0_2 as t};
+    let version = version_of::<t::Payload>(&doc);
+    let preamble = match version {
+        TaskVersion::Earlier => voter_preamble::<v0_1::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => voter_preamble::<t::Payload>(state, auth, &doc).await,
+    };
+    let (context, community) = match preamble {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1253,9 +1311,15 @@ pub(super) async fn handle_voter_receipt(
         &context,
         &community,
         &election,
-        &value_of(&doc, "receipt"),
-        doc.payload.get("checkpoint"),
-        doc.payload.get("inclusion"),
+        ReceiptEvidence {
+            receipt: &value_of(&doc, "receipt"),
+            checkpoint: doc.payload.get("checkpoint"),
+            inclusion: doc.payload.get("inclusion"),
+            entry: doc.payload.get("entry"),
+            reveal: doc.payload.get("reveal"),
+            reveal_inclusion: doc.payload.get("revealInclusion"),
+        },
+        version,
     )
     .await
     {
@@ -1269,7 +1333,10 @@ pub(super) async fn handle_voter_receipt(
                 Some(&election),
             )
             .await;
-            respond::<t::Response>(&doc, answer)
+            match version {
+                TaskVersion::Earlier => respond::<v0_1::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+            }
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::NotFound => Some(t::error_codes::NOT_FOUND),
@@ -1280,16 +1347,23 @@ pub(super) async fn handle_voter_receipt(
     }
 }
 
-/// `vta/pcs/vote-encrypted/0.5`, and 0.4 and 0.3 (a manifest without the credential roll;
-/// under 0.3 a threshold of at least 10): the key formed here from the trustees' signed steps.
-/// Each is read and answered as 0.5's types.
+/// `vta/pcs/vote-encrypted/0.6`, whose manifest's digest is taken by the rule recorded for the
+/// election; and 0.5, 0.4 and 0.3 (a manifest without the credential roll; under 0.3 a threshold of
+/// at least 10), read and answered as 0.5's types. The key is formed here, from the trustees'
+/// signed steps.
+#[allow(deprecated)] // vta/pcs/vote-encrypted/0.3 – 0.5: still served
 pub(super) async fn handle_vote_encrypted(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::vote_encrypted::v0_5 as t;
-    let (context, community) = match voter_preamble::<t::Payload>(state, auth, &doc).await {
+    use spec::vote_encrypted::{v0_5, v0_6 as t};
+    let version = version_of::<t::Payload>(&doc);
+    let preamble = match version {
+        TaskVersion::Earlier => voter_preamble::<v0_5::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => voter_preamble::<t::Payload>(state, auth, &doc).await,
+    };
+    let (context, community) = match preamble {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1303,6 +1377,7 @@ pub(super) async fn handle_vote_encrypted(
         &manifest,
         &value_of(&doc, "ceremony"),
         &value_of(&doc, "ballot"),
+        version,
         crate::clock::now(),
     )
     .await
@@ -1322,12 +1397,19 @@ pub(super) async fn handle_vote_encrypted(
                 Some(&election),
             )
             .await;
-            respond::<t::Response>(&doc, answer)
+            match version {
+                TaskVersion::Earlier => respond::<v0_5::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+            }
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::NotFound => Some(t::error_codes::NOT_FOUND),
             PcsError::WrongLevel => Some(t::error_codes::WRONG_LEVEL),
             PcsError::ElectionKeyInvalid(_) => Some(t::error_codes::ELECTION_KEY_INVALID),
+            // 0.5 and before have no code of their own for it.
+            PcsError::ManifestMismatch if version == TaskVersion::V0_5 => {
+                Some(t::error_codes::MANIFEST_MISMATCH)
+            }
             PcsError::BallotInvalid(_) | PcsError::ManifestMismatch => {
                 Some(t::error_codes::BALLOT_INVALID)
             }
@@ -1355,6 +1437,23 @@ async fn trustee_preamble<P: DeserializeOwned>(
     ))
 }
 
+/// The election a deal, keys or justify request is for. Before 0.6 it is the manifest's own; from
+/// 0.6 the request's, which the manifest must agree with (item 4).
+fn election_manifest<'a>(
+    doc: &'a TrustTask<Value>,
+    manifest: &'a Value,
+    version: TaskVersion,
+) -> crate::operations::pcs_trustee::ElectionManifest<'a> {
+    crate::operations::pcs_trustee::ElectionManifest {
+        election_id: match version {
+            TaskVersion::Earlier => manifest["electionId"].as_str().unwrap_or_default(),
+            TaskVersion::V0_5 => str_of(doc, "electionId"),
+        },
+        manifest,
+        version,
+    }
+}
+
 async fn trustee_audit(
     state: &AppState,
     action: &str,
@@ -1367,19 +1466,35 @@ async fn trustee_audit(
     audit(state, action, auth, community, context, Some(&election)).await;
 }
 
-/// `vta/pcs/trustee/enrol/0.4`, and 0.3 and 0.2 (a manifest without the credential roll), read
-/// and answered as 0.4's types.
+/// `vta/pcs/trustee/enrol/0.5`, which records the rules the election runs under (item 4); and 0.4,
+/// 0.3 and 0.2, which enrol in an election registered before `voting/election/register/0.5` (0.3
+/// and 0.2 with a manifest without the credential roll), read and answered as 0.4's types.
+#[allow(deprecated)] // vta/pcs/trustee/enrol/0.2 – 0.4: still served
 pub(super) async fn handle_trustee_enrol(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::trustee::enrol::v0_4 as t;
-    let (context, community, trustee) =
-        match trustee_preamble::<t::Payload>(state, auth, &doc).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+    use crate::operations::pcs_trustee::Enrolment;
+    use spec::trustee::enrol::{v0_4, v0_5 as t};
+    let version = version_of::<t::Payload>(&doc);
+    let preamble = match version {
+        TaskVersion::Earlier => trustee_preamble::<v0_4::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => trustee_preamble::<t::Payload>(state, auth, &doc).await,
+    };
+    let (context, community, trustee) = match preamble {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let manifest = value_of(&doc, "manifest");
+    let enrolment = match version {
+        TaskVersion::Earlier => Enrolment::Earlier,
+        TaskVersion::V0_5 => Enrolment::V0_5 {
+            election_id: str_of(&doc, "electionId"),
+            manifest_digest: doc.payload.get("manifestDigest").and_then(Value::as_str),
+            crowd_floor: doc.payload.get("crowdFloor").and_then(Value::as_u64),
+        },
+    };
     match crate::operations::pcs_trustee::enrol(
         &crate::operations::pcs_trustee::TrusteeDeps::of(state),
         &caller(auth),
@@ -1387,35 +1502,47 @@ pub(super) async fn handle_trustee_enrol(
         &context,
         &community,
         &trustee,
-        &value_of(&doc, "manifest"),
+        &manifest,
+        enrolment,
     )
     .await
     {
         Ok(answer) => {
             trustee_audit(state, "pcs.trustee.enrol", auth, &community, &context, &doc).await;
-            respond::<t::Response>(&doc, answer)
+            match version {
+                TaskVersion::Earlier => respond::<v0_4::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+            }
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::TrusteeNotHeld(_) => Some(t::error_codes::TRUSTEE_NOT_HELD),
             PcsError::NotTrustee => Some(t::error_codes::NOT_TRUSTEE),
+            PcsError::ManifestMismatch => Some(t::error_codes::MANIFEST_MISMATCH),
+            PcsError::RulesNotStated => Some(t::error_codes::RULES_NOT_STATED),
             _ => None,
         }),
     }
 }
 
-/// `vta/pcs/trustee/deal/0.5`, and 0.4 and 0.3 (a manifest without the credential roll),
-/// read and answered as 0.5's types.
+/// `vta/pcs/trustee/deal/0.6`, whose manifest's digest is taken by the rule recorded at enrolment;
+/// and 0.5, 0.4 and 0.3 (a manifest without the credential roll), read and answered as 0.5's
+/// types.
+#[allow(deprecated)] // vta/pcs/trustee/deal/0.3 – 0.5: still served
 pub(super) async fn handle_trustee_deal(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::trustee::deal::v0_5 as t;
-    let (context, community, trustee) =
-        match trustee_preamble::<t::Payload>(state, auth, &doc).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+    use spec::trustee::deal::{v0_5, v0_6 as t};
+    let version = version_of::<t::Payload>(&doc);
+    let preamble = match version {
+        TaskVersion::Earlier => trustee_preamble::<v0_5::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => trustee_preamble::<t::Payload>(state, auth, &doc).await,
+    };
+    let (context, community, trustee) = match preamble {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match crate::operations::pcs_trustee::deal_task(
         &crate::operations::pcs_trustee::TrusteeDeps::of(state),
         &caller(auth),
@@ -1423,7 +1550,7 @@ pub(super) async fn handle_trustee_deal(
         &context,
         &community,
         &trustee,
-        &value_of(&doc, "manifest"),
+        election_manifest(&doc, &value_of(&doc, "manifest"), version),
         &value_of(&doc, "ceremony"),
         crate::clock::now(),
     )
@@ -1431,10 +1558,16 @@ pub(super) async fn handle_trustee_deal(
     {
         Ok(answer) => {
             trustee_audit(state, "pcs.trustee.deal", auth, &community, &context, &doc).await;
-            respond::<t::Response>(&doc, answer)
+            match version {
+                TaskVersion::Earlier => respond::<v0_5::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+            }
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::TrusteeNotHeld(_) => Some(t::error_codes::TRUSTEE_NOT_HELD),
+            PcsError::ElectionChanged if version == TaskVersion::V0_5 => {
+                Some(t::error_codes::MANIFEST_MISMATCH)
+            }
             PcsError::NotEnrolled | PcsError::ElectionChanged => Some(t::error_codes::NOT_ENROLLED),
             PcsError::CeremonyInvalid(_) => Some(t::error_codes::CEREMONY_INVALID),
             PcsError::CeremonyChanged => Some(t::error_codes::CEREMONY_CHANGED),
@@ -1443,19 +1576,25 @@ pub(super) async fn handle_trustee_deal(
     }
 }
 
-/// `vta/pcs/trustee/keys/0.5`, and 0.4 and 0.3 (a manifest without the credential roll),
-/// read and answered as 0.5's types.
+/// `vta/pcs/trustee/keys/0.6`, whose manifest's digest is taken by the rule recorded at enrolment;
+/// and 0.5, 0.4 and 0.3 (a manifest without the credential roll), read and answered as 0.5's
+/// types.
+#[allow(deprecated)] // vta/pcs/trustee/keys/0.3 – 0.5: still served
 pub(super) async fn handle_trustee_keys(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::trustee::keys::v0_5 as t;
-    let (context, community, trustee) =
-        match trustee_preamble::<t::Payload>(state, auth, &doc).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+    use spec::trustee::keys::{v0_5, v0_6 as t};
+    let version = version_of::<t::Payload>(&doc);
+    let preamble = match version {
+        TaskVersion::Earlier => trustee_preamble::<v0_5::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => trustee_preamble::<t::Payload>(state, auth, &doc).await,
+    };
+    let (context, community, trustee) = match preamble {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match crate::operations::pcs_trustee::keys(
         &crate::operations::pcs_trustee::TrusteeDeps::of(state),
         &caller(auth),
@@ -1463,7 +1602,7 @@ pub(super) async fn handle_trustee_keys(
         &context,
         &community,
         &trustee,
-        &value_of(&doc, "manifest"),
+        election_manifest(&doc, &value_of(&doc, "manifest"), version),
         &value_of(&doc, "ceremony"),
         crate::clock::now(),
     )
@@ -1471,10 +1610,16 @@ pub(super) async fn handle_trustee_keys(
     {
         Ok(answer) => {
             trustee_audit(state, "pcs.trustee.keys", auth, &community, &context, &doc).await;
-            respond::<t::Response>(&doc, answer)
+            match version {
+                TaskVersion::Earlier => respond::<v0_5::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+            }
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::TrusteeNotHeld(_) => Some(t::error_codes::TRUSTEE_NOT_HELD),
+            PcsError::ElectionChanged if version == TaskVersion::V0_5 => {
+                Some(t::error_codes::MANIFEST_MISMATCH)
+            }
             PcsError::NotEnrolled | PcsError::ElectionChanged => Some(t::error_codes::NOT_ENROLLED),
             PcsError::KeyMismatch => Some(t::error_codes::KEY_MISMATCH),
             PcsError::CeremonyInvalid(_) => Some(t::error_codes::CEREMONY_INVALID),
@@ -1483,19 +1628,25 @@ pub(super) async fn handle_trustee_keys(
     }
 }
 
-/// `vta/pcs/trustee/justify/0.5`, and 0.4 and 0.3 (a manifest without the credential roll),
-/// read and answered as 0.5's types.
+/// `vta/pcs/trustee/justify/0.6`, whose manifest's digest is taken by the rule recorded at enrolment;
+/// and 0.5, 0.4 and 0.3 (a manifest without the credential roll), read and answered as 0.5's
+/// types.
+#[allow(deprecated)] // vta/pcs/trustee/justify/0.3 – 0.5: still served
 pub(super) async fn handle_trustee_justify(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::trustee::justify::v0_5 as t;
-    let (context, community, trustee) =
-        match trustee_preamble::<t::Payload>(state, auth, &doc).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+    use spec::trustee::justify::{v0_5, v0_6 as t};
+    let version = version_of::<t::Payload>(&doc);
+    let preamble = match version {
+        TaskVersion::Earlier => trustee_preamble::<v0_5::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => trustee_preamble::<t::Payload>(state, auth, &doc).await,
+    };
+    let (context, community, trustee) = match preamble {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let recipient = doc.payload["recipient"].as_u64().unwrap_or_default() as u32;
     match crate::operations::pcs_trustee::justify(
         &crate::operations::pcs_trustee::TrusteeDeps::of(state),
@@ -1504,7 +1655,7 @@ pub(super) async fn handle_trustee_justify(
         &context,
         &community,
         &trustee,
-        &value_of(&doc, "manifest"),
+        election_manifest(&doc, &value_of(&doc, "manifest"), version),
         &value_of(&doc, "ceremony"),
         recipient,
         crate::clock::now(),
@@ -1521,11 +1672,17 @@ pub(super) async fn handle_trustee_justify(
                 &doc,
             )
             .await;
-            respond::<t::Response>(&doc, answer)
+            match version {
+                TaskVersion::Earlier => respond::<v0_5::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+            }
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::TrusteeNotHeld(_) => Some(t::error_codes::TRUSTEE_NOT_HELD),
             PcsError::NoDealing | PcsError::NotEnrolled => Some(t::error_codes::NO_DEALING),
+            PcsError::ElectionChanged if version == TaskVersion::V0_5 => {
+                Some(t::error_codes::MANIFEST_MISMATCH)
+            }
             PcsError::CeremonyInvalid(_) => Some(t::error_codes::CEREMONY_INVALID),
             PcsError::NoComplaint => Some(t::error_codes::NO_COMPLAINT),
             _ => None,
@@ -1533,34 +1690,43 @@ pub(super) async fn handle_trustee_justify(
     }
 }
 
-/// `vta/pcs/trustee/read/0.4`: `voting/trustees/status/0.1` or `voting/election/show/0.4`,
-/// signed as the trustee (items 3 – 5); 0.3, which signs `voting/election/show/0.3`; and 0.2,
+/// `vta/pcs/trustee/read/0.5`: `voting/trustees/status/0.2` or `voting/election/show/0.5`,
+/// signed as the trustee (items 3 – 5); 0.4, which signs `voting/trustees/status/0.1`, as those
+/// before it do, or `voting/election/show/0.4`; 0.3, which signs `voting/election/show/0.3`; and 0.2,
 /// which signs `voting/election/show/0.2` — the one difference between them. Keeps nothing, so
 /// it is not audited, as `voter/read` is not.
-#[allow(deprecated)] // vta/pcs/trustee/read/0.2 – 0.3 and the voting/election/show they sign: still served
+#[allow(deprecated)] // vta/pcs/trustee/read/0.2 – 0.4 and the reads they sign: still served
 pub(super) async fn handle_trustee_read(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::trustee::read::v0_4 as t;
-    use vti_specs::voting::election::show::{v0_2 as show_0_2, v0_3 as show_0_3, v0_4 as show};
+    use spec::trustee::read::v0_5 as t;
+    use vti_specs::voting::{
+        election::show::{v0_2 as show_0_2, v0_3 as show_0_3, v0_4 as show_0_4, v0_5 as show},
+        trustees::status::{v0_1 as status_0_1, v0_2 as status},
+    };
     let (_context, community, trustee) =
         match trustee_preamble::<t::Payload>(state, auth, &doc).await {
             Ok(v) => v,
             Err(r) => return r,
         };
-    let named = doc.type_uri.to_string();
-    let signs_show_0_2 = named
-        .starts_with(<spec::trustee::read::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI);
-    let signs_show_0_3 = named
-        .starts_with(<spec::trustee::read::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI);
+    let signs_show_0_2 = names::<spec::trustee::read::v0_2::Payload>(&doc);
+    let signs_show_0_3 = names::<spec::trustee::read::v0_3::Payload>(&doc);
+    let signs_show_0_4 = names::<spec::trustee::read::v0_4::Payload>(&doc);
     let election_show = if signs_show_0_2 {
         <show_0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI
     } else if signs_show_0_3 {
         <show_0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI
+    } else if signs_show_0_4 {
+        <show_0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI
     } else {
         <show::Payload as trust_tasks_rs::Payload>::TYPE_URI
+    };
+    let trustees_status = if signs_show_0_2 || signs_show_0_3 || signs_show_0_4 {
+        <status_0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI
+    } else {
+        <status::Payload as trust_tasks_rs::Payload>::TYPE_URI
     };
     match crate::operations::pcs_trustee::sign_read(
         &crate::operations::pcs_trustee::TrusteeDeps::of(state),
@@ -1570,6 +1736,7 @@ pub(super) async fn handle_trustee_read(
         str_of(&doc, "electionId"),
         str_of(&doc, "ballotBox"),
         str_of(&doc, "read"),
+        trustees_status,
         election_show,
     )
     .await
@@ -1581,6 +1748,9 @@ pub(super) async fn handle_trustee_read(
         Ok(document) if signs_show_0_3 => {
             respond::<spec::trustee::read::v0_3::Response>(&doc, json!({ "document": document }))
         }
+        Ok(document) if signs_show_0_4 => {
+            respond::<spec::trustee::read::v0_4::Response>(&doc, json!({ "document": document }))
+        }
         Ok(document) => respond::<t::Response>(&doc, json!({ "document": document })),
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::TrusteeNotHeld(_) => Some(t::error_codes::TRUSTEE_NOT_HELD),
@@ -1589,18 +1759,26 @@ pub(super) async fn handle_trustee_read(
     }
 }
 
-/// `vta/pcs/trustee/decrypt/0.2`: only the targets the community authorized, once.
+/// `vta/pcs/trustee/decrypt/0.3`: only the targets the community authorized, once, and only with its
+/// signed count of the tickets it issued at or above the crowd floor; and 0.2, for an election
+/// enrolled in as registered before `voting/election/register/0.5` and for no other.
+#[allow(deprecated)] // vta/pcs/trustee/decrypt/0.2: still served
 pub(super) async fn handle_trustee_decrypt(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::trustee::decrypt::v0_2 as t;
-    let (context, community, trustee) =
-        match trustee_preamble::<t::Payload>(state, auth, &doc).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+    use crate::operations::pcs_trustee::TicketCount;
+    use spec::trustee::decrypt::{v0_2, v0_3 as t};
+    let version = version_of::<t::Payload>(&doc);
+    let preamble = match version {
+        TaskVersion::Earlier => trustee_preamble::<v0_2::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => trustee_preamble::<t::Payload>(state, auth, &doc).await,
+    };
+    let (context, community, trustee) = match preamble {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match crate::operations::pcs_trustee::decrypt(
         &crate::operations::pcs_trustee::TrusteeDeps::of(state),
         auth,
@@ -1610,6 +1788,10 @@ pub(super) async fn handle_trustee_decrypt(
         &trustee,
         &value_of(&doc, "targets"),
         &value_of(&doc, "authorization"),
+        match version {
+            TaskVersion::Earlier => TicketCount::NotAsked,
+            TaskVersion::V0_5 => TicketCount::Given(doc.payload.get("ticketCount")),
+        },
         crate::clock::now(),
     )
     .await
@@ -1624,13 +1806,18 @@ pub(super) async fn handle_trustee_decrypt(
                 &doc,
             )
             .await;
-            respond::<t::Response>(&doc, answer)
+            match version {
+                TaskVersion::Earlier => respond::<v0_2::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+            }
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::TrusteeNotHeld(_) => Some(t::error_codes::TRUSTEE_NOT_HELD),
             PcsError::KeyNotHeld => Some(t::error_codes::KEY_NOT_HELD),
             PcsError::AuthorizationInvalid(_) => Some(t::error_codes::AUTHORIZATION_INVALID),
             PcsError::AlreadyDecrypted => Some(t::error_codes::ALREADY_DECRYPTED),
+            PcsError::BelowCrowdFloor(_) => Some(t::error_codes::BELOW_CROWD_FLOOR),
+            PcsError::BelowTextThreshold(_) => Some(t::error_codes::BELOW_TEXT_THRESHOLD),
             _ => None,
         }),
     }
@@ -1647,6 +1834,10 @@ mod voter_tests;
 #[cfg(test)]
 #[path = "pcs_trustee_tests.rs"]
 mod trustee_tests;
+
+#[cfg(test)]
+#[path = "pcs_election_0_5_tests.rs"]
+mod election_0_5_tests;
 
 // ─── The member's events engine (`vta/pcs/member/*`, VTI-EVT-212 – 215, 230) ────────────────
 

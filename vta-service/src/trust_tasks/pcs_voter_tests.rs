@@ -75,6 +75,17 @@ fn box_key(seed: u8) -> (String, HolderKey) {
 
 /// `payload` as a document `issuer` signed, typed `uri`.
 async fn signed(uri: &str, issuer: &str, key: &HolderKey, payload: Value) -> Value {
+    signed_to(uri, issuer, key, None, payload).await
+}
+
+/// [`signed`], to the one-time key a cast was sent as: how a ballot box addresses its receipt.
+async fn signed_to(
+    uri: &str,
+    issuer: &str,
+    key: &HolderKey,
+    to: Option<&str>,
+    payload: Value,
+) -> Value {
     let mut d: TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": uri,
@@ -83,6 +94,7 @@ async fn signed(uri: &str, issuer: &str, key: &HolderKey, payload: Value) -> Val
         "payload": payload,
     }))
     .unwrap();
+    d.recipient = to.map(str::to_string);
     vta_sdk::trust_task_sign::sign_in_place_with(&mut d, key)
         .await
         .unwrap();
@@ -237,10 +249,11 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
     let before = bb.board_head(BoxCaller::Anonymous, &sel, now).unwrap();
     let receipt_payload = bb.cast(&cast_doc["payload"], now).unwrap();
     assert_eq!(receipt_payload["outcome"], "counted");
-    let receipt = signed(
+    let receipt = signed_to(
         "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
         &box_did,
         &box_signer,
+        cast_doc["issuer"].as_str(),
         receipt_payload.clone(),
     )
     .await;
@@ -622,10 +635,11 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
     )
     .unwrap();
     let receipt_payload = bb.cast(&voted["castDocument"]["payload"], now).unwrap();
-    let receipt = signed(
+    let receipt = signed_to(
         "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
         &box_did,
         &box_signer,
+        voted["castDocument"]["issuer"].as_str(),
         receipt_payload.clone(),
     )
     .await;
@@ -740,7 +754,7 @@ async fn vti_vot_100_no_record_of_a_request_keeps_the_ballot() {
     let auth = crate::test_support::super_admin_claims();
     let mut rng = StdRng::seed_from_u64(0xB9);
     let reg = Registrar::generate(COMMUNITY, &mut rng).unwrap();
-    let (box_did, _) = box_key(11);
+    let (box_did, box_signer) = box_key(11);
     let m = manifest("agm-2030", &box_did, true, "open");
     let params = params_for(&reg, &m);
     let first = ok(&handle_voter_register(&state, &auth, register_doc(&params, &m)).await);
@@ -781,6 +795,15 @@ async fn vti_vot_100_no_record_of_a_request_keeps_the_ballot() {
         .await
     };
 
+    let ask = |uri: &str, payload: Value| {
+        let mut d = document(Value::Null);
+        d.type_uri = uri.parse().unwrap();
+        d.payload = payload;
+        d.proof = None;
+        crate::test_support::sign_as_test_admin(&mut d);
+        d
+    };
+
     let request = document(ballot(&m, "yes"));
     let cast = ok(&send(&request).await);
     // The same document again is absorbed: not executed a second time, and no cast to give.
@@ -797,6 +820,71 @@ async fn vti_vot_100_no_record_of_a_request_keeps_the_ballot() {
     let mut bad = ballot(&m, "yes");
     bad["answers"][0]["choice"] = json!("a-choice-nobody-may-read");
     assert_eq!(code(&send(&document(bad)).await), "malformedRequest");
+
+    // The receipt, its entry and its reveal name the cast again, at every version that takes them.
+    let sent = &cast["castDocument"];
+    let leaf = vti_voting::board::leaf_hash(
+        &serde_json_canonicalizer::to_vec(
+            &json!({ "kind": "cast", "cast": sent["payload"]["cast"] }),
+        )
+        .unwrap(),
+    );
+    let receipt = signed_to(
+        "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
+        &box_did,
+        &box_signer,
+        sent["issuer"].as_str(),
+        json!({ "electionId": "agm-2030", "leafIndex": 1, "receiptToken": "zTokenNobodyMayRead",
+                "entryHash": digest_multibase(&leaf) }),
+    )
+    .await;
+    let about = |more: Value| {
+        let mut p = json!({ "contextId": "member", "community": COMMUNITY,
+                            "electionId": "agm-2030" });
+        p.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        p
+    };
+    let quoted = json!({ "kind": "revealedCast", "cast": sent["payload"]["cast"],
+                         "answer": "a-choice-nobody-may-read" })
+    .to_string();
+    let list = uris::TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1;
+    for uri in [
+        uris::TASK_VTA_PCS_VOTER_RECEIPT_0_1,
+        uris::TASK_VTA_PCS_VOTER_RECEIPT_0_2,
+    ] {
+        let members: &[&str] = if uri == uris::TASK_VTA_PCS_VOTER_RECEIPT_0_2 {
+            &["receipt", "entry", "reveal"]
+        } else {
+            &["receipt"]
+        };
+        for member in members {
+            let mut p = about(json!({ "receipt": receipt }));
+            p[*member] = json!(quoted);
+            assert_eq!(code(&send(&ask(uri, p)).await), "malformedRequest");
+        }
+        let kept = ask(uri, about(json!({ "receipt": receipt })));
+        assert_eq!(ok(&send(&kept).await)["status"], "kept");
+        assert_eq!(
+            send(&kept).await.status,
+            axum::http::StatusCode::NO_CONTENT,
+            "{uri}: the answer names the cast's place on the board"
+        );
+    }
+    let listed = ask(list, about(json!({})));
+    assert_eq!(ok(&send(&listed).await)["receipts"], json!([receipt]));
+    assert_eq!(
+        send(&listed).await.status,
+        axum::http::StatusCode::NO_CONTENT
+    );
+    let entry_hash = digest_multibase(&leaf);
+    for needle in ["zTokenNobodyMayRead", entry_hash.as_str()] {
+        assert!(!holds(&state.accepted_ids_ks, needle).await, "{needle}");
+        assert!(!holds(&state.idempotency_ks, needle).await, "{needle}");
+        let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        assert!(!logged.contains(needle), "{needle} is in the log");
+    }
 
     drop(_guard);
     let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
@@ -1259,13 +1347,16 @@ impl Counted {
         for choice in ["yes", "no"] {
             let voted =
                 ok(&handle_vote(state, auth, vote_doc(&params, &m, ballot(&m, choice))).await);
-            receipts.push(bb.cast(&voted["castDocument"]["payload"], now).unwrap());
+            let answer = bb.cast(&voted["castDocument"]["payload"], now).unwrap();
+            receipts.push((voted["castDocument"]["issuer"].clone(), answer));
         }
-        let receipt = signed(
+        let (to, answer) = receipts.remove(0);
+        let receipt = signed_to(
             "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
             &box_did,
             &box_signer,
-            receipts.remove(0),
+            to.as_str(),
+            answer,
         )
         .await;
         Self {

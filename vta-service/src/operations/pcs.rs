@@ -53,6 +53,10 @@ use vti_vetting_pcs::{
     vetter::{EnrolmentBlinding, VetterEngine},
     wire::{SUITE, SubmissionWire},
 };
+use vti_voting::{
+    rule_set::{self, RuleSet},
+    rules,
+};
 
 use crate::error::AppError;
 use crate::server::AppState;
@@ -115,6 +119,9 @@ pub enum PcsError {
     TicketHeld,
     ManifestMismatch,
     BallotInvalid(String),
+    /// The manifest is a small group vote's, and the request does not say the member confirmed it
+    /// (VTI-VOT-067).
+    SmallGroupNotConfirmed,
     NotOpen,
     ReceiptInvalid(String),
     EvidenceInvalid(String),
@@ -147,6 +154,14 @@ pub enum PcsError {
     AuthorizationInvalid(String),
     /// This trustee has already decrypted another authorized set of targets.
     AlreadyDecrypted,
+    /// Neither the manifest nor the request says which rules the election runs under
+    /// (trustee/enrol/0.5 item 4).
+    RulesNotStated,
+    /// The community's signed ticket count is missing, not its own for this election, or below the
+    /// crowd floor (VTI-VOT-066).
+    BelowCrowdFloor(String),
+    /// Fewer casts to decrypt than the manifest's `textReleaseThreshold` (VTI-VOT-065).
+    BelowTextThreshold(String),
     KeyMismatch,
     NoDealing,
     KeyNotHeld,
@@ -246,6 +261,11 @@ impl std::fmt::Display for PcsError {
                 "the manifest or ballot is not the one this election was registered with",
             ),
             Self::BallotInvalid(e) => write!(f, "the ballot does not answer the manifest: {e}"),
+            Self::SmallGroupNotConfirmed => f.write_str(
+                "the election is a small group vote, whose ballots are not secret from its small \
+                 group: tell the member so, and send smallGroupConfirmed only once they have \
+                 confirmed it for this election (VTI-VOT-067)",
+            ),
             Self::NotOpen => f.write_str("voting is not open"),
             Self::ReceiptInvalid(e) => write!(f, "the receipt is not this voter's: {e}"),
             Self::EvidenceInvalid(e) => write!(f, "the inclusion evidence does not verify: {e}"),
@@ -272,6 +292,13 @@ impl std::fmt::Display for PcsError {
             Self::AlreadyDecrypted => {
                 f.write_str("this trustee has already decrypted another authorized set of targets")
             }
+            Self::RulesNotStated => f.write_str(
+                "the manifest carries no text, so its digest does not say which rules the election \
+                 runs under: name the crowdFloor it was registered with, or, for one registered \
+                 before voting/election/register/0.5, enrol with vta/pcs/trustee/enrol/0.4",
+            ),
+            Self::BelowCrowdFloor(e) => write!(f, "nothing of this election is decrypted: {e}"),
+            Self::BelowTextThreshold(e) => write!(f, "nothing of this election is decrypted: {e}"),
             Self::KeyMismatch => f.write_str(
                 "the election key's verification key for this trustee is not the share computed here",
             ),
@@ -324,6 +351,62 @@ impl std::fmt::Display for PcsError {
 }
 
 pub(super) type Result<T> = std::result::Result<T, PcsError>;
+
+/// Whether a voting task's version was made before `voting/_shared/0.5` or with it. It says how
+/// the manifest's digest is taken from the request: the earlier versions have one rule, over the
+/// whole manifest, and the later ones use the rule recorded for the election. It never says which
+/// rules the election runs under, which its record holds (CONVENTIONS §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskVersion {
+    Earlier,
+    V0_5,
+}
+
+impl TaskVersion {
+    /// The rules a request at this version reads the manifest by, for an election recorded under
+    /// `recorded`.
+    pub(super) fn reads_by(self, recorded: RuleSet) -> RuleSet {
+        match self {
+            Self::Earlier => RuleSet::Earlier,
+            Self::V0_5 => recorded,
+        }
+    }
+}
+
+/// A manifest's digest as first recorded, and the rule it was taken by.
+pub(super) struct ManifestDigest {
+    pub digest: [u8; 32],
+    /// Over the projection without text (CONVENTIONS §10.1); otherwise over the whole manifest, the
+    /// rule of an election registered before `voting/election/register/0.5`.
+    pub projection: bool,
+    /// Whether the two rules give this manifest the same digest: it carries no text.
+    pub ambiguous: bool,
+}
+
+/// The digest to record an election by (voter/register/0.6 item 6, trustee/enrol/0.5 item 4): the
+/// projection's, or the whole manifest's where that is the one `named`.
+///
+/// # Errors
+/// [`PcsError::ManifestMismatch`] if `named` is neither.
+pub(super) fn digest_to_record(manifest: &Value, named: Option<&str>) -> Result<ManifestDigest> {
+    let bad = |e: rules::RuleError| PcsError::App(AppError::Validation(format!("manifest: {e}")));
+    let projected =
+        rules::manifest_digest(&rule_set::project(manifest).map_err(bad)?).map_err(bad)?;
+    let whole = rules::manifest_digest(manifest).map_err(bad)?;
+    let as_projection = |projection| ManifestDigest {
+        digest: if projection { projected } else { whole },
+        projection,
+        ambiguous: projected == whole,
+    };
+    let Some(named) = named else {
+        return Ok(as_projection(true));
+    };
+    match rules::digest_from_multibase(named) {
+        Some(d) if d == projected => Ok(as_projection(true)),
+        Some(d) if d == whole => Ok(as_projection(false)),
+        _ => Err(PcsError::ManifestMismatch),
+    }
+}
 
 /// Serialise engine read-modify-writes. One lock for the engine: its traffic is a person's
 /// pace (a session, a drip a few times a day), and an interleaved write would lose a token or
