@@ -112,6 +112,8 @@ async fn signing_handle(
             record.did
         )));
     }
+    super::validate::refuse_witnessed_log(&record.did, state)
+        .map_err(|e| DeactivateFailure::Refused(e.to_string()))?;
     let context = crate::contexts::get_context(deps.contexts_ks, &record.context_id)
         .await
         .map_err(|e| {

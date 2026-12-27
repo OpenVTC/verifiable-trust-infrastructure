@@ -688,6 +688,9 @@ async fn sign_entry(
 
     let state = state_from_jsonl_pub(&head.log)
         .map_err(|e| AppError::Internal(format!("read the log of {did}: {e}")))?;
+    // Before the update key signs anything: a head that names witnesses takes
+    // no entry this VTA can complete.
+    super::update::refuse_witnessed_log(&did, &state).map_err(AppError::from)?;
     let prior_time = state
         .log_entries()
         .last()

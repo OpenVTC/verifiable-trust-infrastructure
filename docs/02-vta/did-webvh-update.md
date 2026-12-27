@@ -7,8 +7,8 @@
 Generic update + key-rotation operations for an existing webvh DID
 managed by a VTA. Two operations sit on top of `didwebvh_rs::update_did`:
 
-- **Update DID** — apply new state (optional new document, witnesses,
-  watchers, TTL, pre-rotation toggle).
+- **Update DID** — apply new state (optional new document, watchers, TTL,
+  pre-rotation toggle). Witnesses [aren't supported yet](#witnesses).
 - **Rotate keys** — convenience that mints fresh BIP-32 keys for every
   verificationMethod, rebuilds the document, and drives the update path.
   Auth keys + pre-rotation rotate as a consequence.
@@ -23,7 +23,7 @@ Both are exposed via three surfaces: REST, DIDComm, and `vta-sdk`'s
   authorization keys (`update_keys`) and pre-rotation commitments
   (`next_key_hashes`). Doc keys and auth keys are not independent — a
   doc update without rotating auth would leave the chain inconsistent.
-- **Metadata-only updates skip key rotation.** Witness / watcher / TTL
+- **Metadata-only updates skip key rotation.** Watcher / TTL
   changes (and toggling pre-rotation on/off) all leave VM keys
   untouched.
 - **The entry that turns pre-rotation on does not rotate `update_keys`,
@@ -70,7 +70,6 @@ The earlier `POST /contexts/{ctx_id}/dids/{scid}/{update,rotate-keys}` and
   "did":                "did:webvh:Q...:host:slug",
   "document":           { "id": "did:webvh:...", "@context": [...], ... },
   "preRotationCount":   2,
-  "witnesses":          { "threshold": 1, "witnesses": [{ "id": "z6Mk..." }] },
   "watchers":           ["https://watcher.example.com"],
   "ttl":                3600,
   "label":              "rotate after audit",
@@ -79,6 +78,19 @@ The earlier `POST /contexts/{ctx_id}/dids/{scid}/{update,rotate-keys}` and
 ```
 
 Every member but `did` is optional.
+
+### Witnesses
+
+The payload also has a `witnesses` member, and **naming witnesses in it is
+refused** (`malformedRequest`, before anything is written). Once a log names
+witnesses, every later entry must carry their proofs, the entry that removes them
+included, and this VTA does not yet collect those proofs: a DID given witnesses
+could never be updated, rotated or deactivated here again. Leave the member out.
+`{}`, which names none, is accepted.
+
+A DID whose log already names witnesses, set by an earlier release, is refused
+the same way for every update, key rotation and deactivation, with a message that
+says so. Retrying does not help, and removing the witnesses is refused too.
 
 ### The did:scid alias (`update/1.1`)
 
@@ -299,7 +311,8 @@ Both answer the same body:
 ```
 
 Refusals: `malformedRequest` for an invalid document (id mismatch, missing
-required fields), witness DID or watcher URL; `taskFailed` with
+required fields) or watcher URL, and for
+[witnesses](#witnesses); `taskFailed` with
 `details.reason` `not_found` for an unknown DID or one outside the caller's
 context (collapsed for cross-context privacy), and with `conflict` when
 `expectedVersionId` no longer matches, so retry against the new head.
@@ -334,8 +347,7 @@ let result = client.rotate_did_webvh_keys_by_did(
 `UpdateDidWebvhBody.witnesses` is opaque JSON in the SDK wire types so
 the SDK stays free of a `didwebvh-rs` dependency. The vta-service
 intake handler deserializes into `didwebvh_rs::witness::Witnesses` and
-validates each witness DID resolves (5s timeout per witness) before
-committing the new log entry.
+refuses any that names a witness ([Witnesses](#witnesses)).
 
 ## Key-label convention
 
@@ -425,13 +437,9 @@ the new convention; subsequent updates use the fast path.
   later, structurally valid append would silently replace an intervening edit.
   A caller deriving `document` from an earlier read should send that entry's
   `expectedVersionId`, which pins the version explicitly and takes the richer
-  precondition path. Updates that carry no document (key rotation, witnesses,
+  precondition path. Updates that carry no document (key rotation,
   watchers, ttl) compose onto whichever head they find and are never refused
   on this ground.
-- **Witness DIDs are resolved (not signature-verified).** The VTA
-  checks each witness DID resolves through the cache resolver within
-  5 seconds. Witness signature verification happens at log-entry
-  resolve time, not at update intake.
 - **Watchers** must be `https://` URLs in production builds (`http://`
   allowed under `cfg(debug_assertions)` for local dev), no fragment,
   no query string.
