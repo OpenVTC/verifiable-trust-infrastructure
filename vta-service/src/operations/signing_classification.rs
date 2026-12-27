@@ -55,25 +55,28 @@
 //! classified: a slug this build does not pin (`vti_specs::schema_index`), a
 //! framework specification, or a `type` that names the registry and does not
 //! parse. **A pinned slug the table does not name is `Free`**: that default is
-//! safe only because the census below requires a row for every approval-shaped
-//! pinned slug. A document that is not a Trust Task at all (a
+//! safe only because the two censuses below make someone decide each newly
+//! pinned type. A document that is not a Trust Task at all (a
 //! credential, whose `type` is an array; a document of a private registry) is
 //! outside this classification and is not refused here.
 //!
-//! # The census
+//! # The censuses
 //!
+//! **Every newly pinned type is decided.** `operations::signing_decision_census`
+//! fails on a pinned type, by slug and version, that is not gated here, not
+//! called ordinary with a reason in `signing_decisions.txt`, and not in that
+//! file's frozen baseline of types pinned before the check. A `Free` row here
+//! does not cover a new version there: its payload may have become an approval.
+//!
+//! **Every approval-shaped slug has a row.**
 //! `every_approval_shaped_pinned_type_is_classified` (below) walks every pinned
-//! Type URI and fails, listing them, on any slug that is **approval-shaped**
-//! and not named in [`REGISTRY`]: a slug whose last segment is an approval verb
-//! ([`APPROVAL_VERBS`]), or starts or ends with one (`enrol-accept`,
-//! `cast-encrypted`), or whose payload schema has a top-level `decision` or
-//! `evidence` member, or which `vta_sdk`'s proof-purpose rule treats as an
-//! approval document. Requiring a row for each of the ~1,000 pinned slugs would
-//! bury the dozen that matter in a list nobody reads; requiring one for the
-//! approval-shaped ones makes the author of a new approval task decide, in
-//! this file, which door may sign it. A new approval type therefore cannot be
-//! signable by default: unpinned it is refused at run time, and pinned it fails
-//! the census until it is classified.
+//! Type URI, the baseline included, and fails, listing them, on any slug that
+//! is **approval-shaped** and not named in [`REGISTRY`]: a slug whose last
+//! segment is an approval verb ([`APPROVAL_VERBS`]), or starts or ends with one
+//! (`enrol-accept`, `cast-encrypted`), or whose payload schema has a top-level
+//! `decision` or `evidence` member, or which `vta_sdk`'s proof-purpose rule
+//! treats as an approval document. An ordinary line does not satisfy it, so a
+//! type that looks like an approval is freed only by a row in this file.
 
 use serde_json::Value;
 use trust_tasks_rs::TypeUri;
@@ -761,9 +764,9 @@ mod tests {
     }
 
     /// The census: every pinned slug that is approval-shaped has a row, so a
-    /// new approval task is never signable by `keys/sign-*` by default. See
-    /// the module docs for why the census covers approval-shaped slugs rather
-    /// than every pinned one.
+    /// new approval task is never signable by `keys/sign-*` by default. The
+    /// decision for every other newly pinned type is
+    /// `operations::signing_decision_census`.
     #[test]
     fn every_approval_shaped_pinned_type_is_classified() {
         let mut unclassified = std::collections::BTreeSet::new();

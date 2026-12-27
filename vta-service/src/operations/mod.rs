@@ -161,6 +161,8 @@ pub mod sign_formats;
 /// every door (VTI-KEY-089, `vault/sign-trust-task/0.4` item 7a).
 pub(crate) mod signing_classification;
 #[cfg(test)]
+mod signing_decision_census;
+#[cfg(test)]
 mod signing_door_census;
 /// Replacing a `remoteApprover` UV key with the phone's remotely-asked approval.
 pub mod uv_key_change;
