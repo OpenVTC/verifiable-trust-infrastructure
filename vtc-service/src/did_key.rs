@@ -48,6 +48,7 @@ pub async fn run_create_did_key(args: CreateDidKeyArgs) -> Result<(), Box<dyn st
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         };
         // A freshly generated DID has no entry; created only while that holds.

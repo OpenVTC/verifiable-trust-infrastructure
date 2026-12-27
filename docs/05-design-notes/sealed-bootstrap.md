@@ -340,9 +340,9 @@ Response: { version: 2, vtaDid, adminDid, expiresAt, producerDid,
    then the carve-out (`410`). Both refusals precede the carve-out check.
 3. Attest first (`user_data = SHA256(client_pub ‖ nonce ‖ producer_pub)`,
    unchanged), then write the ACL entry for the **claim DID** — `Admin`,
-   unrestricted, `expires_at = now + 24h` (VTI-CLT-014), carrying a hand-off
-   marker (VTI-ACL-054) whose granter is the VTA DID acting as the first-boot
-   authority and whose bound is an unrestricted, permanent admin — then claim
+   unrestricted, no expiry, `claimBy = now + 24h` (the bootstrap TTL;
+   VTI-CLT-014, VTI-ACL-059), written by the VTA DID acting as the first-boot
+   authority — then claim
    the sentinel with `insert_raw_if_absent`, `persist()`, reseal the integrity
    manifest, and only then answer. Same ordering and durability as before.
 4. The client verifies the acknowledgement (`FirstBootAck::verify`: same claim
@@ -351,16 +351,17 @@ Response: { version: 2, vtaDid, adminDid, expiresAt, producerDid,
    pinned image is the anchor, and `connect` takes `--expect-pcr0` or the
    warned `--no-verify-pcr0`.
 5. The client mints its long-term `did:key`, persists it, and — authenticated
-   as the claim DID — exercises the hand-off onto it with `acl/grant` carrying
-   `ext["org.openvtc"].handoffRollover: true` (VTI-CLT-017). The successor is
-   bounded by the marker, so it is permanent. It then authenticates as the new
-   key and destroys the claim key (VTI-CLT-034).
+   as the claim DID — rotates the entry onto it with `acl/swap-key`
+   (VTI-CLT-025 – 030), which clears `claimBy` and keeps everything else, so
+   the long-term entry is permanent. It then authenticates as the new key and
+   destroys the claim key (VTI-CLT-033 – 036).
 
-Why a hand-off and not `acl/swap-key`: a rotation preserves expiry exactly
+Why `claimBy` and not a short expiry: a rotation preserves expiry exactly
 (VTI-CLT-029, `acl/swap-key` step 6), so rotating off an expiring bootstrap
-entry yields an expiring long-term administrator, and on a TEE VTA nobody could
-lift it. The hand-off marker is the spec's mechanism for exactly this (rationale
-to VTI-ACL-054 – 058).
+entry would yield an expiring long-term administrator, and on a TEE VTA nobody
+could lift it. The short window is therefore the claim deadline, which the
+rotation clears, not `expiresAt`. (This replaces the withdrawn one-time
+hand-off marker and its `acl/grant` rollover, VTI-ACL-054 – 058, VTI-CLT-017.)
 
 **Why the quote need not cover the VTA DID.** The image only quotes after
 checking that the signed `vtaDid` is its own, and the client signs one DID per
@@ -373,8 +374,8 @@ run the genuine image under its own DID with the (public) claim DID configured
 — which is the identity pinning `--vta-did` adds and `--vta-url` was always
 documented to give up.
 
-**Recovery.** If `connect` dies between the acknowledgement and the hand-off,
-re-running it gets `410`; `pnm` resumes the hand-off when this slug already
+**Recovery.** If `connect` dies between the acknowledgement and the rotation,
+re-running it gets `410`; `pnm` resumes the rotation when this slug already
 registers that VTA DID (written only after a verified, pinned acknowledgement)
 and the claim key is still in the keyring. A long-term key staged by the
 interrupted run is reused, so a commit whose response was lost is confirmed

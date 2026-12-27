@@ -214,9 +214,11 @@ fn to_tool(e: VtcError) -> ToolError {
         | VtcError::NoRestTransport(_) => {
             ToolError::new("transport", message).with_next(NEXT_STATUS)
         }
-        VtcError::Http { status, .. } => ToolError::new("httpError", message)
-            .with_next(NEXT_STATUS)
-            .with_details(json!({ "status": status })),
+        VtcError::Http { status, .. } | VtcError::HttpStatus { status, .. } => {
+            ToolError::new("httpError", message)
+                .with_next(NEXT_STATUS)
+                .with_details(json!({ "status": status }))
+        }
         _ => ToolError::new("failed", message).with_next(NEXT_STATUS),
     }
 }
@@ -1294,7 +1296,7 @@ mod tests {
     use vtc_client::HolderKey;
     use vti_mcp_common::guard::ConfirmLevel;
 
-    const VTC_DID: &str = "did:web:vtc.example.com";
+    const VTC_DID: &str = "did:key:z6MkuEUybFgDhSyrmvPMUbezRNH8hHdv8PYpg6PsTcrLXswS";
     const GROUPS_CREATE: &str = "https://trusttasks.org/spec/vtc/groups/create/0.1";
 
     fn identity() -> BridgeIdentity {
@@ -1371,6 +1373,10 @@ mod tests {
                 request.extend_from_slice(&chunk[..n]);
             }
             request.truncate(length);
+            let body = vtc_client::test_support::FakeVtc::classical()
+                .await
+                .seal(&request, &body)
+                .await;
             sock.write_all(
                 format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

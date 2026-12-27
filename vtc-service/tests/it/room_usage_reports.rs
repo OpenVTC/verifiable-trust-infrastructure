@@ -56,6 +56,7 @@ async fn seed(vtc: &TestVtc, admin: AdminAuthority) -> Party {
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     };
     store_acl_entry(&vtc.state.acl_ks, &row).await.unwrap();

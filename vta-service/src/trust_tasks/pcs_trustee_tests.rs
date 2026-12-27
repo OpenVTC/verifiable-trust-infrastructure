@@ -133,11 +133,14 @@ async fn proven(document: &Value) -> String {
     signer
 }
 
-/// `task` (`voting/<task>`) to the ballot box, signed by `key` as `issuer`.
+/// `task` (`voting/<task>`, with the type's fragment if it is to have one) to the ballot box,
+/// signed by `key` as `issuer`.
 async fn signed_by(key: &HolderKey, issuer: &str, task: &str, to: &str, payload: Value) -> Value {
+    let at = task.find('#').unwrap_or(task.len());
+    let (task, fragment) = task.split_at(at);
     let mut d: TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": format!("https://trusttasks.org/spec/voting/{task}/0.1"),
+        "type": format!("https://trusttasks.org/spec/voting/{task}/0.1{fragment}"),
         "issuer": issuer,
         "recipient": to,
         "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
@@ -179,9 +182,15 @@ async fn authorize(
             .ok()
     })
     .await;
-    let closing = vti_voting::audit::decryption(m, &reg.params(&election_of(m)), &entries, &proven)
-        .unwrap()
-        .expect("the board has closed");
+    let closing = vti_voting::audit::decryption(
+        &vti_voting::rule_set::RuleSet::Earlier,
+        m,
+        &reg.params(&election_of(m)),
+        &entries,
+        &proven,
+    )
+    .unwrap()
+    .expect("the board has closed");
     let size = closing.index as usize + 1;
     let mut board = vti_voting::board::Board::new();
     for e in &entries[..size] {
@@ -198,13 +207,36 @@ async fn authorize(
     let doc = signed_by(
         &COMMUNITY_KEY.1,
         community(),
-        "trustees/authorize",
+        // As a community may name it (framework SPEC §4.4.1): the trustees decrypt all the same.
+        "trustees/authorize#request",
         box_did,
         payload,
     )
     .await;
     bb.trustees_authorize(community(), &doc, at).unwrap();
     doc
+}
+
+/// Take the opening time out of `trustee`'s record, as one written before it was kept; returns
+/// what it was.
+async fn forget_opening(state: &AppState, trustee: &str) -> Value {
+    let (row, mut record) = state
+        .pcs_engine_ks
+        .prefix_iter_raw("trustee:")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                String::from_utf8(k.to_vec()).unwrap(),
+                serde_json::from_slice::<Value>(&v).unwrap(),
+            )
+        })
+        .find(|(_, r)| r["trustee"] == trustee)
+        .unwrap();
+    let opened = record.as_object_mut().unwrap().remove("votingOpens");
+    state.pcs_engine_ks.insert(row, &record).await.unwrap();
+    opened.unwrap_or_default()
 }
 
 fn trustee_doc(uri: &str, trustee: &str, extra: Value) -> TrustTask<Value> {
@@ -291,6 +323,11 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
             d["payload"]["transportKey"]
         );
     }
+    // One enrolled before its record kept the opening time.
+    assert_eq!(
+        forget_opening(&state, &personas[0]).await,
+        m["votingOpensAt"]
+    );
     let before = || now() - std::time::Duration::from_hours(2);
     let status = bb
         .trustees_status(BoxCaller::Anonymous, &sel, before())
@@ -467,6 +504,39 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
     let status = bb
         .trustees_status(BoxCaller::Anonymous, &sel, now())
         .unwrap();
+    // decrypt/0.2 item 4: voting cannot have closed before the manifest opens it. The community's
+    // own signature does not make it so.
+    let mut early = status["authorization"]["payload"].clone();
+    early["closedAt"] = json!(crate::clock::rfc3339_secs(
+        now() - std::time::Duration::from_hours(2)
+    ));
+    let early = signed_by(
+        &COMMUNITY_KEY.1,
+        community(),
+        "trustees/authorize",
+        &box_did,
+        early,
+    )
+    .await;
+    let decrypt_early = || {
+        trustee_doc(
+            uris::TASK_VTA_PCS_TRUSTEE_DECRYPT_0_2,
+            &personas[0],
+            json!({ "targets": status["targets"], "authorization": early }),
+        )
+    };
+    assert_eq!(
+        code(&handle_trustee_decrypt(&state, &auth, decrypt_early()).await),
+        "vta/pcs/trustee/decrypt:authorizationInvalid"
+    );
+    // A record from before the opening time was kept cannot be held to it, and still decrypts.
+    assert_eq!(
+        forget_opening(&state, &personas[0]).await,
+        m["votingOpensAt"],
+        "filled in from the manifest when the key was formed"
+    );
+    ok(&handle_trustee_decrypt(&state, &auth, decrypt_early()).await);
+
     for p in &personas[1..] {
         let d = ok(&handle_trustee_decrypt(
             &state,

@@ -101,8 +101,15 @@ pub(crate) const PREVIEW_EXT: &str = "org.openvtc.own-identity-raise";
 /// What raising this VTA's own identity changes beyond the identity, which an
 /// operator reads before approving it (decision D: VTAs at level 2 sign what
 /// they issue with a proof set, which only a consumer with the SDK of #3328
-/// verifies). The spec's `PreviewWarning` names none of these.
-pub(crate) fn preview_notes() -> Value {
+/// verifies). The spec's `PreviewWarning` names none of these. `revoke`: the
+/// previous keys are revoked, so the ML-KEM-1024 key is replaced, not carried.
+pub(crate) fn preview_notes(revoke: bool) -> Value {
+    let ml_kem = if revoke {
+        "any ML-KEM-1024 key it has is revoked and replaced by a new one, so a message sealed \
+            to the old key and not yet read may become unreadable"
+    } else {
+        "its ML-KEM-1024 key is carried into messaging unchanged"
+    };
     json!({
         "consumerSdk": "this VTA will sign the credentials it issues with a proof set from its \
             attestation keys (Ed25519 and ML-DSA-44): every party verifying them needs a \
@@ -110,10 +117,9 @@ pub(crate) fn preview_notes() -> Value {
         "provisioning": "at level 2 a provisioning credential is signed through \
             vta/dids/attest as the caller, who must hold sign-attestation for this VTA's own \
             identity: in practice a super-admin (pnm acl update <did> --capabilities-all)",
-        "document": "the document drops #key-0, #key-1 and #sealed-transfer-0 and lists \
+        "document": format!("the document drops #key-0, #key-1 and #sealed-transfer-0 and lists \
             attestation, operational and messaging keys of the vta-key-roles layout, under \
-            key-derived ids; its ML-KEM-1024 key is carried into messaging unchanged; the \
-            update authority moves to a level-2 key",
+            key-derived ids; {ml_kem}; the update authority moves to a level-2 key"),
         "inPlace": "the VTA switches to the new keys without a restart; from the publish \
             until the switch its keys sign and decrypt nothing and /readyz answers 503",
     })

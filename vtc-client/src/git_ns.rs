@@ -227,7 +227,7 @@ impl VtcClient {
                 .await;
         }
         let doc = self.git_ns_sign(type_uri, payload, key).await?;
-        self.git_ns_post_signed(type_uri, &doc, false).await
+        self.git_ns_post_signed(type_uri, &doc).await
     }
 
     /// Sign one `git-ns/*` document as `key`, without sending it — for a task
@@ -256,6 +256,10 @@ impl VtcClient {
     /// payload goes in the document the session signs — the same DID, which
     /// must be the one `doc` names as `issuer`, addressed to the same
     /// community, so it is the same operation with the same payload digest.
+    ///
+    /// An operation the community parks for other administrators' approval
+    /// (`trust-task-next-step/0.1`, VTI-APV-017) is [`VtcError::Parked`], never
+    /// the next-step payload as though it were the answer.
     pub async fn git_ns_send_signed<R: DeserializeOwned>(
         &self,
         type_uri: &str,
@@ -283,14 +287,16 @@ impl VtcClient {
             let payload = parsed.get("payload").cloned().unwrap_or(Value::Null);
             return self.git_ns_over_session(type_uri, payload, &issuer).await;
         }
-        self.git_ns_post_signed(type_uri, doc, false).await
+        self.git_ns_post_signed(type_uri, doc).await
     }
 
     /// [`Self::git_ns_send_signed`] for an answer the caller will act on as the
     /// community's own — a key to seal to. Over a session the transport
     /// authenticates the community; over HTTPS, where TLS ends wherever the
     /// operator ends it, the reply's proof must verify as [`Self::vtc_did`]'s,
-    /// or the answer is refused.
+    /// or the answer is refused. Every HTTPS reply is held to that now (see
+    /// `reply`), so this and [`Self::git_ns_send_signed`] behave alike; the name
+    /// stays for callers that mean the stronger thing.
     pub async fn git_ns_send_signed_authenticated<R: DeserializeOwned>(
         &self,
         type_uri: &str,
@@ -300,7 +306,7 @@ impl VtcClient {
         if self.documents.is_some() {
             return self.git_ns_send_signed(type_uri, doc).await;
         }
-        self.git_ns_post_signed(type_uri, doc, true).await
+        self.git_ns_post_signed(type_uri, doc).await
     }
 
     /// One `git-ns/*` task over the client's session, attributed to
@@ -340,6 +346,17 @@ impl VtcClient {
             });
         }
         let payload = reply.get("payload").cloned().unwrap_or(Value::Null);
+        // Parked for other administrators' approval (VTI-APV-017): not an
+        // answer, and not a refusal.
+        if let Some(parked) = crate::parked_from_next_step(
+            reply
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            &payload,
+        ) {
+            return Err(parked);
+        }
         serde_json::from_value(payload).map_err(|e| VtcError::Http {
             status: 200,
             body: format!("{type_uri} response does not fit its schema: {e}"),
@@ -351,8 +368,8 @@ impl VtcClient {
         &self,
         type_uri: &str,
         doc: &str,
-        verify_reply: bool,
     ) -> Result<R, VtcError> {
+        let request_id = crate::reply::request_id_of_text(doc)?;
         let doc = doc.to_string();
         if self.base_url.is_empty() {
             return Err(VtcError::NoRestTransport("a git-ns task"));
@@ -366,46 +383,24 @@ impl VtcClient {
             .await?;
         let status = resp.status().as_u16();
         let text = resp.text().await?;
-        if verify_reply && (200..300).contains(&status) {
-            self.verify_reply_is_ours(&text).await?;
+        let reply = self
+            .verify_https_reply(&request_id, status, &text)
+            .await?
+            .into_verified()?;
+        let doc = reply.trust_task()?;
+        if doc.type_uri.slug() == "trust-task-error" || !reply.is_success() {
+            return Err(reply.into_refusal());
         }
-        let doc: trust_tasks_rs::TrustTask<Value> =
-            serde_json::from_str(&text).map_err(|e| VtcError::Http {
-                status,
-                body: format!("not a Trust Task document ({e}): {text}"),
-            })?;
-        if doc.type_uri.slug() == "trust-task-error" || !(200..300).contains(&status) {
-            return Err(VtcError::Http { status, body: text });
+        // Parked for other administrators' approval (VTI-APV-017), read only
+        // off a verified document: not an answer, and not a refusal.
+        if let Some(parked) = crate::parked_from_next_step(&doc.type_uri.to_string(), &doc.payload)
+        {
+            return Err(parked);
         }
         serde_json::from_value(doc.payload).map_err(|e| VtcError::Http {
             status,
             body: format!("{type_uri} response does not fit its schema: {e}"),
         })
-    }
-
-    /// The reply `text` carries a proof that verifies, over the document as
-    /// received, as this community's DID.
-    async fn verify_reply_is_ours(&self, text: &str) -> Result<(), VtcError> {
-        let received: Value = serde_json::from_str(text)
-            .map_err(|e| VtcError::InvalidPayload(format!("not a Trust Task document: {e}")))?;
-        let resolver = vta_sdk::resolver::shared_did_resolver_from_env().await.ok();
-        let vm = vta_sdk::trust_task_proof::TrustTaskVmResolver::from_optional(resolver);
-        let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(&received, &vm)
-            .await
-            .map_err(|e| {
-                VtcError::InvalidPayload(format!(
-                    "the answer from {} is unsigned or its proof does not verify ({e}); it is \
-                     not believed",
-                    self.vtc_did
-                ))
-            })?;
-        if signer != self.vtc_did {
-            return Err(VtcError::InvalidPayload(format!(
-                "the answer claiming to come from {} is signed by {signer}",
-                self.vtc_did
-            )));
-        }
-        Ok(())
     }
 
     /// `git-ns/namespace/bind/0.2`. `mode` is `bridge` or `manual`.

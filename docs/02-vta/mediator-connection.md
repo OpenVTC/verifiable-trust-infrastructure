@@ -108,7 +108,8 @@ the document does not list (every key held, for a document that cannot be
 read) is taken out of use, the session is ended, and the switch is owed. What
 is taken out is retired for good only where a successful read proves the
 document no longer lists its material; a key the document lists under a new id
-(a raise carries its ML-KEM-1024 key so) is installed by the retry. `/readyz`
+(a raise carries its ML-KEM-1024 key so, except under `previousKeys: revoke`,
+which mints a new one) is installed by the retry. `/readyz`
 answers `503` while the switch is owed, and the VTA retries it from the
 document as it then reads (5 s doubling to 5 minutes, twelve retries; a retry
 never reinstalls a retired key). Meanwhile the connect refuses to start without a

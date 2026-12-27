@@ -906,3 +906,84 @@ async fn every_booking_task_answers_its_declared_not_found() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
+
+/// VTI-BKG-051, 022: a guest's pending booking holds its slot against another guest, but yields
+/// to a booker in the `members` tier — whose booking declines it, telling the guest only that
+/// the slot is no longer available — and the pending bookings a booker, and the guests, hold on
+/// a page are bounded.
+#[tokio::test]
+async fn vti_bkg_051_a_guests_pending_booking_yields_to_a_member() {
+    let tv = community().await;
+    let host = member(&tv).await;
+    let m = member(&tv).await;
+    let (page, link_code) = create_page(&tv, &host).await;
+    let ten = at(3, 10, 0);
+
+    let guest = Party::new();
+    let doc = guest_book(&tv, &guest, &page, &link_code, ten).await;
+    assert_eq!(payload(&doc)["booking"]["status"], "pending", "{doc}");
+    let event_id = payload(&doc)["event"]["eventId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reg_id = payload(&doc)["registration"]["registrationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Pending, it holds the slot against another guest.
+    let doc = guest_book(&tv, &Party::new(), &page, &link_code, ten).await;
+    assert_eq!(tt_error_code(&doc), BOOK_ERR_SLOT_TAKEN, "{doc}");
+    // A member is offered it, and books it.
+    let doc = slots(&tv, &m, &page, "intro").await;
+    assert!(
+        payload(&doc)["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["start"] == json!(stamp(ten))),
+        "{doc}"
+    );
+    let doc = book(&tv, &m, &page, "intro", ten).await;
+    assert!(error_code(&doc).is_none(), "{doc}");
+    assert_eq!(payload(&doc)["booking"]["status"], "going");
+    // The guest's booking is declined, saying only that the slot is gone.
+    let reg = vtc_service::community_events::registrations_of(&tv.state.events_ks, &event_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.registration_id == reg_id)
+        .expect("the guest's registration");
+    assert_eq!(reg.status.as_str(), "declined", "{reg:?}");
+    assert_eq!(
+        reg.note.as_deref(),
+        Some(vtc_service::booking::SLOT_NO_LONGER_AVAILABLE)
+    );
+
+    // Bounded: one guest holds at most the booker's limit of pending bookings on the page.
+    let eager = Party::new();
+    for i in 0..vtc_service::booking::MAX_PENDING_PER_BOOKER as i64 {
+        let doc = guest_book(&tv, &eager, &page, &link_code, at(5, 9 + i, 0)).await;
+        assert_eq!(payload(&doc)["booking"]["status"], "pending", "{doc}");
+    }
+    let doc = guest_book(&tv, &eager, &page, &link_code, at(5, 20, 0)).await;
+    assert_eq!(tt_error_code(&doc), BOOK_ERR_LIMIT_REACHED, "{doc}");
+}
+
+/// A guest's booking of `intro` at `start` on `page`, by its link.
+async fn guest_book(
+    tv: &TestVtc,
+    who: &Party,
+    page: &str,
+    link_code: &str,
+    start: SystemTime,
+) -> Value {
+    call(
+        tv,
+        who,
+        &uri("bookings/book"),
+        json!({ "pageId": page, "meetingTypeId": "intro", "start": stamp(start),
+                "linkCode": link_code }),
+    )
+    .await
+    .1
+}

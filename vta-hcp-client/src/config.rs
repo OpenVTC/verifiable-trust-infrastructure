@@ -23,6 +23,7 @@ use vta_sdk::session::SessionStore;
 use vta_sdk::trust_task_sign::HolderKey;
 
 use crate::error::HcpError;
+use crate::grants::GrantStore;
 use crate::observe::{HcpObserver, MemNoticeLog, NoticeLog};
 use crate::wire::{HcpWire, SessionWire, choose_leg};
 
@@ -207,6 +208,9 @@ pub struct HcpConfig {
     pub observer: Option<Arc<dyn HcpObserver>>,
     /// Which revocation notices were already handled; in memory by default.
     pub notice_log: Arc<dyn NoticeLog>,
+    /// Where grants are kept across a restart ([`GrantStore`]); none by
+    /// default, so a restart loses them and the person connects again.
+    pub grant_store: Option<GrantStore>,
 }
 
 impl HcpConfig {
@@ -221,6 +225,7 @@ impl HcpConfig {
             resolver: None,
             observer: None,
             notice_log: Arc::new(MemNoticeLog::default()),
+            grant_store: None,
         }
     }
 
@@ -255,6 +260,14 @@ impl HcpConfig {
         self
     }
 
+    /// Keep grants in `store`, so a new client over it reads under the same
+    /// grants ([`HcpClient::restore_grants`](crate::HcpClient::restore_grants)).
+    #[must_use]
+    pub fn with_grant_store(mut self, store: GrantStore) -> Self {
+        self.grant_store = Some(store);
+        self
+    }
+
     /// Record handled revocation notices in `log`, so one re-delivered after
     /// a restart is acknowledged and not handled again.
     #[must_use]
@@ -276,7 +289,7 @@ impl std::fmt::Debug for HcpConfig {
 }
 
 /// The VTA's DID document, through `resolver` or the environment's.
-async fn resolve_document(
+pub(crate) async fn resolve_document(
     vta_did: &str,
     resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
 ) -> Result<Value, VtaError> {
@@ -381,11 +394,11 @@ impl HcpConfig {
             mediator = %mediator,
             "HCP client connected"
         );
-        Ok(Arc::new(SessionWire {
+        Ok(Arc::new(SessionWire::new(
             session,
-            vta_did: self.vta_did.clone(),
+            self.vta_did.clone(),
             leg,
-        }))
+        )))
     }
 }
 

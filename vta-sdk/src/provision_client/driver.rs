@@ -148,15 +148,15 @@ pub async fn run_phase1_init(
     writeln!(writer)?;
     writeln!(
         writer,
-        "  --admin-expires defaults to 1h. Use 24h, 7d, etc. for longer"
+        "  --admin-claim-by is the setup DID's claim window: 1h is plenty; use"
     )?;
     writeln!(
         writer,
-        "  roll-outs. Keep --admin-handoff: it lets the setup DID hand off once"
+        "  24h, 7d, etc. for longer roll-outs. Setup rotates the entry onto a"
     )?;
     writeln!(
         writer,
-        "  to a long-term admin the VTA mints, bounded by your own authority."
+        "  long-term admin the VTA mints, which then stands with no expiry."
     )?;
     writeln!(
         writer,
@@ -164,7 +164,7 @@ pub async fn run_phase1_init(
     )?;
     writeln!(
         writer,
-        "  marker cannot be added later — only by deleting and re-granting."
+        "  window cannot be added later — only by deleting and re-granting."
     )?;
     writeln!(writer)?;
     if let Some(cmd) = finalise_command {

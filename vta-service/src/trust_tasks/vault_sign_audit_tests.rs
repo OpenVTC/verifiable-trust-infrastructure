@@ -217,16 +217,19 @@ fn sign_request_of(principal: &str, type_uri: &str) -> Value {
 }
 
 /// A level-1 principal signs the `assertionMethod` approval versions (0.7,
-/// 0.2) as before, and is refused the level-2 versions (0.8, 0.3), which need
-/// the user-verification decision only `vault/sign-trust-task/0.4` takes, and
-/// any approval version neither list names.
+/// 0.2) only when they decline: one that approves needs item 7a user
+/// verification in every version (VTI-KEY-089), which this version of
+/// `vault/sign-trust-task` cannot carry. It is refused the level-2 versions
+/// (0.8, 0.3) and any approval version neither list names.
 #[tokio::test]
 async fn vti_key_089_a_level_1_principal_signs_only_the_assertion_method_approval_versions() {
     let (state, _dir) = build_signing_test_app_state_with_sink(None).await;
     let principal = seed_entry(&state).await;
 
-    for type_uri in [APPROVE_RESPONSE_0_7, DECISION_0_2] {
-        let (ok, body) = dispatch(&state, SIGN_TT, sign_request_of(&principal, type_uri)).await;
+    for (type_uri, declining) in [(APPROVE_RESPONSE_0_7, "denied"), (DECISION_0_2, "deny")] {
+        let mut request = sign_request_of(&principal, type_uri);
+        request["unsignedEnvelope"]["payload"] = json!({ "decision": declining });
+        let (ok, body) = dispatch(&state, SIGN_TT, request).await;
         assert!(ok, "{type_uri}: {body}");
         assert_eq!(
             body["payload"]["signedEnvelope"]["proof"]["proofPurpose"], "assertionMethod",
@@ -236,7 +239,13 @@ async fn vti_key_089_a_level_1_principal_signs_only_the_assertion_method_approva
     // A version no list names, built rather than spelled so the produced-URI
     // census does not read it as a document this service sends.
     let unknown = APPROVE_RESPONSE_0_8.replace("/0.8", "/0.9");
-    for type_uri in [APPROVE_RESPONSE_0_8, DECISION_0_3, unknown.as_str()] {
+    for type_uri in [
+        APPROVE_RESPONSE_0_7,
+        DECISION_0_2,
+        APPROVE_RESPONSE_0_8,
+        DECISION_0_3,
+        unknown.as_str(),
+    ] {
         let (ok, body) = dispatch(&state, SIGN_TT, sign_request_of(&principal, type_uri)).await;
         assert!(!ok, "{type_uri} must not be signed: {body}");
         assert!(

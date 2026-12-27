@@ -863,7 +863,10 @@ async fn handle_show(
     });
     // Item 4.
     if manager {
-        body["ticketsIssued"] = json!(rec.tickets_issued);
+        body["ticketsIssued"] = match store::tickets_issued(state.elections.ks(), &rec).await {
+            Ok(n) => json!(n),
+            Err(e) => return app_error_to_reject(&doc, &e),
+        };
     }
     // Items 9 – 10 (0.7): managers only.
     if manager && carries_box {

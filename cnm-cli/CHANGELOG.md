@@ -2,6 +2,82 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.86.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.85.0...cnm-cli-v0.86.0) — 2026-12-26
+
+
+### Added
+
+- **acl**: Transfer or suspend what a departing writer wrote (VTI-ACL-074 – 079) ([#3515](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3515))
+
+* build(vti-specs-core): pin acl/revoke 0.4, acl/show 0.5 and acl/suspended/* 0.1
+
+  The When-a-writer-departs tasks (trustoverip/dtgwg-trust-tasks-tf#1663),
+  fetched from the published registry with `trust-tasks update` for these
+  slugs only. The registry also marks the older acl/list, acl/revoke and
+  acl/show bundles superseded; those bundles are refreshed in place.
+
+  acl/list 0.6, acl/grant 0.5, acl/update 0.6 and acl/swap-key 0.3 are not
+  pinned: they need AclEntry 0.5 delegations and expectedVersion, which this
+  VTA does not yet serve.
+
+- **acl**: Replace the withdrawn hand-off with claimBy bootstrap entries (VTI-ACL-004/053/059, CLT-014/029) ([#3503](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3503))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+
+
+## [0.85.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.84.0...cnm-cli-v0.85.0) — 2026-12-23
+
+
+### Added
+
+- **vtc-service**: Show administrators whether an election's ballot box is answering (vtc/elections/show/0.7, list/0.6, VTI-VOT-051) ([#3445](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3445))
+
+The community already watched each election's ballot box ([#3441](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3441)), but said so
+  only in its logs and the action list: the election itself read `registered` or
+  `voting` throughout. trust-tasks-tf #1649 adds the members that carry it, and
+  this serves them.
+
+  - Pins vtc/elections/show/0.7 and list/0.6; show/0.6 and list/0.5 stay served,
+    answered without them.
+  - show/0.7 carries `ballotBox` to a holder of vtc.elections.manage only
+    (`store::ballot_box_view`): when the box last answered, the outage it is in
+    (the registration's delivery while that is pending), when it said it holds
+    no such election, the last probe, and under `attention` the trouble
+    `store::box_trouble` finds — the same function the action list raises
+    `elections.ballotBox.review` from, so the two cannot disagree. Text members
+    are bounded to the schema.
+  - list/0.6 carries `ballotBoxAttention` per election, for the same callers.
+  - vtc-client moves to show/0.7 and list/0.6; cnm `elections show` prints the
+    ballot box and what to do, `elections list` flags the election; vtc-mcp's
+    workflow reads show/0.7.
+  - The console shows a Ballot box card on the election (with the remedy per
+    reason) and a warning in the list.
+
+
+
+### Fixed
+
+- **cnm**: --valid-until reads the time formats the other CLIs read ([#3481](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3481))
+
+
 ## [0.84.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.83.0...cnm-cli-v0.84.0) — 2026-12-20
 
 

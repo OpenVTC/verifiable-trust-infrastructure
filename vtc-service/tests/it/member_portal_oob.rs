@@ -106,6 +106,7 @@ async fn enrol_as(vtc: &TestVtc, did: &str, label: Option<&str>, role: VtcRole) 
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -606,9 +607,15 @@ async fn bystander_claim_locks_the_request_and_cannot_pass_step_2() {
     )
     .await;
     assert_eq!(code(&r), "auth/oob:notAuthorized", "{}", r.body);
+    assert!(r.body["payload"].get("details").is_none(), "{}", r.body);
     assert_eq!(record(&f, &id).await.state, OobState::Declined);
     let r = redeem(&f, &b, &id).await;
     assert_eq!(code(&r), "auth/oob/redeem:declined");
+    assert!(
+        r.body["payload"]["details"].get("reason").is_none(),
+        "{}",
+        r.body
+    );
 }
 
 #[tokio::test]
@@ -1141,6 +1148,7 @@ async fn enrol_admin(vtc: &TestVtc, did: &str, label: Option<&str>) {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -1354,8 +1362,12 @@ async fn an_admin_request_by_an_administrator_opens_a_console_session() {
     assert_eq!(s.acr, "aal2");
 }
 
+/// VTI-OPS-035: a member who is not an administrator passes `prove` like any
+/// member and is shown step 2. Only once they approve is the console told why
+/// it is refused (`details.reason: notAdministrator`); the wallet's
+/// `notAuthorized` stays generic, without `details`.
 #[tokio::test]
-async fn an_admin_request_by_a_member_only_did_is_declined_with_no_session() {
+async fn an_admin_request_approved_by_a_member_only_did_is_declined_with_no_session() {
     let f = fixture().await;
     let member = Party::new();
     enrol_member(&f.vtc, &member.did, None).await;
@@ -1364,29 +1376,89 @@ async fn an_admin_request_by_a_member_only_did_is_declined_with_no_session() {
 
     let id = start_admin(&f, &b).await;
     let (_, number) = claim_and_number(&f, &b, &p, &id).await;
-    // The member proved the DID is theirs, so they are told why.
+    // Prove: nothing is decided yet — the member sees step 2 like any member.
     let pr = prove(&f, &p, identify(&member, &id, &p.key.did, &number).await).await;
-    assert_eq!(code(&pr), "auth/oob:notAuthorized", "{}", pr.body);
-    assert_eq!(pr.body["payload"]["details"]["reason"], "notAnAdmin");
+    assert_eq!(pr.status, StatusCode::OK, "{}", pr.body);
+    assert_eq!(pr.body["payload"]["identifiedAs"], member.did.as_str());
+    assert_eq!(record(&f, &id).await.decline_reason, None);
+
+    // They approve: now the console's gate refuses.
+    let digest = oob::context_digest(&pr.body).unwrap();
+    let g = admin_grant(
+        &member,
+        &id,
+        "approve",
+        &b.key.did,
+        &p.key.did,
+        PORTAL,
+        &digest,
+        "assertionMethod",
+    )
+    .await;
+    let rs = respond(&f, &p, g).await;
+    assert_eq!(code(&rs), "auth/oob:notAuthorized", "{}", rs.body);
+    assert!(rs.body["payload"].get("details").is_none(), "{}", rs.body);
+    // The wallet is told no reason, in the message either.
     assert_eq!(
-        pr.body["payload"]["message"],
-        "This identity isn't an administrator of this community."
+        rs.body["payload"]["message"],
+        "this sign-in was not authorised"
     );
     // The request is spent.
     let rec = record(&f, &id).await;
     assert_eq!(rec.state, OobState::Declined);
-    assert_eq!(rec.decline_reason.as_deref(), Some("notAnAdmin"));
+    assert_eq!(rec.decline_reason.as_deref(), Some("notAdministrator"));
 
-    // The console is told the same, and gets no session of either kind.
+    // The console is told why, and gets no session of either kind.
     let r = redeem(&f, &b, &id).await;
     assert_eq!(code(&r), "auth/oob/redeem:declined", "{}", r.body);
     assert_eq!(r.body["payload"]["details"]["state"], "declined");
-    assert_eq!(r.body["payload"]["details"]["reason"], "notAnAdmin");
+    assert_eq!(r.body["payload"]["details"]["reason"], "notAdministrator");
+    assert_eq!(
+        r.body["payload"]["message"],
+        "This identity is not an administrator of this community."
+    );
     assert!(r.cookies.is_empty(), "{:?}", r.cookies);
     let sessions = vtc_service::auth::session::list_sessions(&f.vtc.state.sessions_ks)
         .await
         .unwrap();
     assert!(sessions.iter().all(|s| s.did != member.did));
+}
+
+/// A member who is not an administrator and declines reveals nothing: the
+/// console sees a plain decline, no reason (VTI-OPS-035).
+#[tokio::test]
+async fn an_admin_request_declined_by_a_member_only_did_tells_no_reason() {
+    let f = fixture().await;
+    let member = Party::new();
+    enrol_member(&f.vtc, &member.did, None).await;
+    let b = browser("198.51.100.65");
+    let p = phone("198.51.100.66");
+
+    let id = start_admin(&f, &b).await;
+    let (_, number) = claim_and_number(&f, &b, &p, &id).await;
+    let pr = prove(&f, &p, identify(&member, &id, &p.key.did, &number).await).await;
+    assert_eq!(pr.status, StatusCode::OK, "{}", pr.body);
+    let digest = oob::context_digest(&pr.body).unwrap();
+    let g = admin_grant(
+        &member,
+        &id,
+        "decline",
+        &b.key.did,
+        &p.key.did,
+        PORTAL,
+        &digest,
+        "assertionMethod",
+    )
+    .await;
+    let rs = respond(&f, &p, g).await;
+    assert_eq!(rs.status, StatusCode::OK, "{}", rs.body);
+    let rec = record(&f, &id).await;
+    assert_eq!(rec.state, OobState::Declined);
+    assert_eq!(rec.decline_reason, None);
+    let r = redeem(&f, &b, &id).await;
+    assert_eq!(code(&r), "auth/oob/redeem:declined", "{}", r.body);
+    assert_eq!(r.body["payload"]["details"], json!({ "state": "declined" }));
+    assert!(r.cookies.is_empty(), "{:?}", r.cookies);
 }
 
 #[tokio::test]
@@ -1404,7 +1476,7 @@ async fn an_administrator_removed_after_approving_is_declined_at_redeem() {
         .unwrap();
     let r = redeem(&f, &b, &id).await;
     assert_eq!(code(&r), "auth/oob/redeem:declined", "{}", r.body);
-    assert_eq!(r.body["payload"]["details"]["reason"], "notAnAdmin");
+    assert_eq!(r.body["payload"]["details"]["reason"], "notAdministrator");
     assert!(r.cookies.is_empty());
     // Spent: it cannot be redeemed again once the entry is back.
     enrol_admin(&f.vtc, &admin.did, None).await;
@@ -2920,4 +2992,202 @@ async fn vti_key_087_a_level_2_community_signs_an_unclaimed_cancel_operationally
         &b.key.did,
         &cancel,
     );
+}
+
+// ── redeem 0.7 (trust-tasks-tf #1656) ──────────────────────────────────────
+//
+// The console and the portal poll `redeem/0.7`: "not yet" is a
+// `trust-task-next-step/0.1`, a declined or cancelled request is a response,
+// and a decline after approval says why (`reason`). `redeem/0.2` is still
+// served, unchanged, for pages loaded before the move (the tests above).
+
+const REDEEM_0_7: &str = "https://trusttasks.org/spec/auth/oob/redeem/0.7";
+const NEXT_STEP: &str = "https://trusttasks.org/spec/trust-task-next-step/0.1";
+
+async fn redeem_0_7(f: &Fixture, b: &Browser, id: &str) -> Reply {
+    post(
+        &f.vtc,
+        &doc(
+            &b.key,
+            REDEEM_0_7,
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        )
+        .await,
+        b.ip,
+        Some(PORTAL),
+    )
+    .await
+}
+
+/// A `redeem/0.7` `#response`, signed by the community, whose payload the
+/// specification's schema accepts.
+fn response_0_7(r: &Reply) -> &Value {
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.body["type"],
+        format!("{REDEEM_0_7}#response"),
+        "{}",
+        r.body
+    );
+    assert!(r.body["proof"].is_object(), "signed: {}", r.body);
+    <vti_specs::auth::oob::redeem::v0_7::Response as trust_tasks_rs::validate::ValidatedPayload>::validate_value(&r.body["payload"])
+        .unwrap_or_else(|e| panic!("not a redeem 0.7 response: {e}: {}", r.body));
+    &r.body["payload"]
+}
+
+/// Over 0.7 the portal's sign-in runs end to end: next steps before
+/// approval (202, signed, the number in the hint once claimed), the member
+/// session at approval, and `requestExpired` for a re-poll of the consumed
+/// request.
+#[tokio::test]
+async fn redeem_0_7_signs_a_member_in_with_next_steps_before_approval() {
+    let f = fixture().await;
+    let member = Party::new();
+    enrol_member(&f.vtc, &member.did, Some("Alice")).await;
+    let b = browser("198.51.100.71");
+    let p = phone("198.51.100.71");
+    let id = start(&f, &b).await;
+
+    let held = redeem_0_7(&f, &b, &id).await;
+    assert_eq!(held.status, StatusCode::ACCEPTED, "{}", held.body);
+    assert_eq!(held.body["type"], NEXT_STEP, "{}", held.body);
+    assert!(held.body["proof"].is_object(), "signed: {}", held.body);
+    let expects = &held.body["payload"]["expects"];
+    assert_eq!(held.body["payload"]["continuation"], "resubmit");
+    assert_eq!(expects[0]["typeUri"], REDEEM_0_7);
+    assert_eq!(expects[0]["hint"], json!({ "state": "pending" }));
+
+    let c = claim(&f, &p, &id).await;
+    assert_eq!(c.status, StatusCode::OK, "{}", c.body);
+    let held = redeem_0_7(&f, &b, &id).await;
+    assert_eq!(held.status, StatusCode::ACCEPTED, "{}", held.body);
+    let hint = &held.body["payload"]["expects"][0]["hint"];
+    assert_eq!(hint["state"], "claimed", "{}", held.body);
+    let number = hint["matchNumber"].as_str().unwrap().to_string();
+    assert_eq!(number.len(), 2);
+
+    let pr = prove(&f, &p, identify(&member, &id, &p.key.did, &number).await).await;
+    assert_eq!(pr.status, StatusCode::OK, "{}", pr.body);
+    let digest = oob::context_digest(&pr.body).unwrap();
+    let g = grant(
+        &member,
+        &id,
+        "approve",
+        &b.key.did,
+        &p.key.did,
+        PORTAL,
+        &digest,
+        "assertionMethod",
+    )
+    .await;
+    let rs = respond(&f, &p, g).await;
+    assert_eq!(rs.body["payload"]["status"], "approved", "{}", rs.body);
+
+    let done = redeem_0_7(&f, &b, &id).await;
+    let body = response_0_7(&done);
+    assert_eq!(body["subject"], member.did.as_str());
+    assert_eq!(body["displayName"], "Alice");
+    assert_eq!(body["amr"], json!(["did", "oob", "uv"]));
+    assert!(
+        done.cookies
+            .iter()
+            .any(|c| c.starts_with("vtc_member_session=")),
+        "{:?}",
+        done.cookies
+    );
+
+    let again = redeem_0_7(&f, &b, &id).await;
+    assert_eq!(code(&again), "auth/oob:requestExpired", "{}", again.body);
+    assert!(again.cookies.is_empty());
+}
+
+/// Over 0.7, a member who is not an administrator and approves a console
+/// request is declined with `reason: notAdministrator` (service item 3b),
+/// and a re-poll is answered the same: the request stays `declined`.
+#[tokio::test]
+async fn redeem_0_7_tells_the_console_not_administrator_after_approval() {
+    let f = fixture().await;
+    let member = Party::new();
+    enrol_member(&f.vtc, &member.did, None).await;
+    let b = browser("198.51.100.73");
+    let p = phone("198.51.100.74");
+    let id = start_admin(&f, &b).await;
+    let (_, number) = claim_and_number(&f, &b, &p, &id).await;
+    let pr = prove(&f, &p, identify(&member, &id, &p.key.did, &number).await).await;
+    assert_eq!(pr.status, StatusCode::OK, "{}", pr.body);
+    let digest = oob::context_digest(&pr.body).unwrap();
+    let g = admin_grant(
+        &member,
+        &id,
+        "approve",
+        &b.key.did,
+        &p.key.did,
+        PORTAL,
+        &digest,
+        "assertionMethod",
+    )
+    .await;
+    let rs = respond(&f, &p, g).await;
+    assert_eq!(code(&rs), "auth/oob:notAuthorized", "{}", rs.body);
+    assert!(rs.body["payload"].get("details").is_none(), "{}", rs.body);
+
+    for _ in 0..2 {
+        let r = redeem_0_7(&f, &b, &id).await;
+        assert_eq!(
+            *response_0_7(&r),
+            json!({ "state": "declined", "reason": "notAdministrator" })
+        );
+        assert!(r.cookies.is_empty(), "{:?}", r.cookies);
+    }
+}
+
+/// Over 0.7, an administrator removed after approving is declined at the
+/// re-check with the reason; the request is consumed, so a re-poll is
+/// `requestExpired` (starter item 3a).
+#[tokio::test]
+async fn redeem_0_7_an_administrator_removed_after_approving_is_told_once() {
+    let f = fixture().await;
+    let admin = Party::new();
+    enrol_admin(&f.vtc, &admin.did, None).await;
+    let b = browser("198.51.100.75");
+    let p = phone("198.51.100.76");
+    let id = start_admin(&f, &b).await;
+    approve(&f, &b, &p, &admin, &id).await;
+    vtc_service::acl::delete_acl_entry(&f.vtc.state.acl_ks, &admin.did)
+        .await
+        .unwrap();
+
+    let r = redeem_0_7(&f, &b, &id).await;
+    assert_eq!(
+        *response_0_7(&r),
+        json!({ "state": "declined", "reason": "notAdministrator" })
+    );
+    assert!(r.cookies.is_empty());
+    let again = redeem_0_7(&f, &b, &id).await;
+    assert_eq!(code(&again), "auth/oob:requestExpired", "{}", again.body);
+}
+
+/// Over 0.7, a member removed after approving fails the membership re-check
+/// at redeem: `{ state: declined }` with no reason (service item 4), no
+/// session, and `requestExpired` for a re-poll.
+#[tokio::test]
+async fn redeem_0_7_a_failed_membership_re_check_is_declined_without_a_reason() {
+    let f = fixture().await;
+    let member = Party::new();
+    enrol_member(&f.vtc, &member.did, None).await;
+    let b = browser("198.51.100.77");
+    let p = phone("198.51.100.78");
+    let id = start(&f, &b).await;
+    approve(&f, &b, &p, &member, &id).await;
+    vtc_service::acl::delete_acl_entry(&f.vtc.state.acl_ks, &member.did)
+        .await
+        .unwrap();
+
+    let r = redeem_0_7(&f, &b, &id).await;
+    assert_eq!(*response_0_7(&r), json!({ "state": "declined" }));
+    assert!(r.cookies.is_empty(), "{:?}", r.cookies);
+    let again = redeem_0_7(&f, &b, &id).await;
+    assert_eq!(code(&again), "auth/oob:requestExpired", "{}", again.body);
 }

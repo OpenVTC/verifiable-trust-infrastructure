@@ -230,6 +230,27 @@ pub(crate) async fn current_authority(
     device_access_gate(&entry).inspect_err(|e| {
         tracing::warn!(%did, "auth rejected: {e}");
     })?;
+    // A sub-service delegation stands only while the service owner that wrote
+    // it does, at every level up to the service root (VTI-CTX-042 item 1,
+    // VTI-ACL-071): decided from the entries now, failing closed when they
+    // cannot be read (VTI-CTX-040 item 3).
+    if entry.sub_service {
+        let now = crate::auth::session::now_epoch();
+        let stands = vti_common::acl::service::delegation_stands(acl_ks, &entry, now)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(%did, error = %e, "could not read a sub-service's writer chain; refusing");
+                false
+            });
+        if !stands {
+            tracing::warn!(%did, "auth rejected: sub-service delegation no longer stands");
+            return Err(AppError::Forbidden(
+                "this entry is a sub-service delegation whose service owner no longer holds \
+                 the service (VTI-CTX-042, VTI-ACL-071)"
+                    .into(),
+            ));
+        }
+    }
     Ok((entry.role, entry.allowed_contexts))
 }
 

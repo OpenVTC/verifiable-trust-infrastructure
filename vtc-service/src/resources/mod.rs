@@ -747,9 +747,16 @@ impl<'a> Offer<'a> {
             && minute_of_day.is_multiple_of(self.resource.step())
     }
 
-    /// The booker's limit for the period (`bookerLimit`): how many of their live standalone
-    /// bookings of the resource start within a period of `start`, and how many it allows.
-    fn over_limit(&self, booker: Option<&str>, start: SystemTime, bookings: &[Booking]) -> bool {
+    /// The booker's limit for the period (`bookerLimit`): how many of their live bookings of
+    /// the resource — standalone or for an event, since the tier's limit applies to both
+    /// (VTI-RES-020) — start within a period of `start`, and how many it allows.
+    #[must_use]
+    pub fn over_limit(
+        &self,
+        booker: Option<&str>,
+        start: SystemTime,
+        bookings: &[Booking],
+    ) -> bool {
         let (Some(limit), Some(key)) = (self.rule.and_then(|r| r.get("bookerLimit")), booker)
         else {
             return false;
@@ -762,7 +769,7 @@ impl<'a> Offer<'a> {
             clock::days(limit.get("periodDays").and_then(Value::as_u64).unwrap_or(1) as i64);
         let near = bookings
             .iter()
-            .filter(|b| b.live() && b.standalone && b.booker_id == key)
+            .filter(|b| b.live() && b.booker_id == key)
             .filter(|b| clock::abs_diff(b.start, start) < period)
             .count() as u64;
         near >= count

@@ -4256,9 +4256,34 @@ pub(crate) enum WebvhCommands {
         /// first have been exposed, RFC 3339. Err early.
         #[arg(long, required_if_eq("previous_keys", "revoke"))]
         compromised_since: Option<String>,
+        /// The roles and algorithms to mint, one `role=alg[,alg]` per role
+        /// (e.g. `--layout attestation=ed25519,mldsa44
+        /// operational=ed25519,mldsa65
+        /// messaging=x25519,mlkem768x25519,mlkem1024` for hybrid post-quantum
+        /// keys). Names `operational` and `messaging`, and `attestation` to
+        /// mint attestation keys: a layout without `attestation` mints none.
+        /// Each algorithm must suit its role. Without `--layout` the VTA mints
+        /// one `attestation` and one `operational` key of the single key's
+        /// algorithm and one `x25519` `messaging` key.
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "ROLE=ALG[,ALG]",
+            value_parser = vta_cli_common::commands::did_raise::parse_role_layout
+        )]
+        layout: Vec<vta_sdk::specs::vta::dids::upgrade::v1_5::RoleLayout>,
         /// Reason recorded in the audit trail.
         #[arg(long)]
         reason: Option<String>,
+        /// Apply the raise although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses the keys
+        /// it uses; the holder must then be given the new keys. See
+        /// `--help` for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::UPGRADE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -4292,6 +4317,15 @@ pub(crate) enum WebvhCommands {
         /// Reason recorded in the audit trail.
         #[arg(long)]
         reason: Option<String>,
+        /// Apply the change although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses keys it
+        /// uses; the holder must then be given the new keys. See `--help`
+        /// for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -4825,9 +4859,34 @@ pub(crate) enum DidMgmtDidCommands {
         /// first have been exposed, RFC 3339. Err early.
         #[arg(long, required_if_eq("previous_keys", "revoke"))]
         compromised_since: Option<String>,
+        /// The roles and algorithms to mint, one `role=alg[,alg]` per role
+        /// (e.g. `--layout attestation=ed25519,mldsa44
+        /// operational=ed25519,mldsa65
+        /// messaging=x25519,mlkem768x25519,mlkem1024` for hybrid post-quantum
+        /// keys). Names `operational` and `messaging`, and `attestation` to
+        /// mint attestation keys: a layout without `attestation` mints none.
+        /// Each algorithm must suit its role. Without `--layout` the VTA mints
+        /// one `attestation` and one `operational` key of the single key's
+        /// algorithm and one `x25519` `messaging` key.
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "ROLE=ALG[,ALG]",
+            value_parser = vta_cli_common::commands::did_raise::parse_role_layout
+        )]
+        layout: Vec<vta_sdk::specs::vta::dids::upgrade::v1_5::RoleLayout>,
         /// Reason recorded in the audit trail.
         #[arg(long)]
         reason: Option<String>,
+        /// Apply the raise although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses the keys
+        /// it uses; the holder must then be given the new keys. See
+        /// `--help` for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::UPGRADE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -4861,6 +4920,15 @@ pub(crate) enum DidMgmtDidCommands {
         /// Reason recorded in the audit trail.
         #[arg(long)]
         reason: Option<String>,
+        /// Apply the change although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses keys it
+        /// uses; the holder must then be given the new keys. See `--help`
+        /// for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -5151,7 +5219,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     level,
                     previous_keys,
                     compromised_since,
+                    layout,
                     reason,
+                    acknowledge_holder_break,
                     no_confirm,
                     approve,
                 } => WebvhCommands::UpgradeDid {
@@ -5159,7 +5229,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     level,
                     previous_keys,
                     compromised_since,
+                    layout,
                     reason,
+                    acknowledge_holder_break,
                     no_confirm,
                     approve,
                 },
@@ -5168,6 +5240,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     posture,
                     attestation_key_type,
                     reason,
+                    acknowledge_holder_break,
                     no_confirm,
                     approve,
                 } => WebvhCommands::PostureDid {
@@ -5175,6 +5248,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     posture,
                     attestation_key_type,
                     reason,
+                    acknowledge_holder_break,
                     no_confirm,
                     approve,
                 },
@@ -5590,14 +5664,26 @@ pub(crate) enum ContextCommands {
         /// Super-admin only, like every grant of holder authority.
         #[arg(long, requires = "admin_did")]
         admin_holder: bool,
-        /// Mark the admin entry as a **one-time hand-off** (VTI-ACL-054): the
-        /// admin DID may roll over once, while the entry is live, to a long-term
-        /// admin DID the VTA mints for it (provision-integration with an admin
-        /// template). The long-term admin is bounded by your own authority, and
-        /// takes your expiry rather than this entry's. Without it, the rollover
-        /// is refused because the long-term admin would outlive this entry.
-        /// Requires `--admin-expires`.
-        #[arg(long, requires = "admin_expires")]
+        /// Make the admin entry a **bootstrap entry** with this claim deadline
+        /// (`claimBy`, VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). The
+        /// admin DID must rotate the entry onto a long-term key before then —
+        /// `acl/swap-key`, or provision-integration with an admin template,
+        /// which rotates it onto the admin DID the VTA mints — or the entry
+        /// lapses. Until it does, it writes no entry for anyone else
+        /// (VTI-ACL-053). The rotation keeps everything else, `--admin-expires`
+        /// included, so leave that out for a standing admin. Requires
+        /// `--admin-did`.
+        #[arg(long, requires = "admin_did")]
+        admin_claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--admin-claim-by <the --admin-expires value>` with no
+        /// expiry, which leaves what the hand-off did. Use `--admin-claim-by`.
+        #[arg(
+            long,
+            hide = true,
+            requires = "admin_expires",
+            conflicts_with = "admin_claim_by"
+        )]
         admin_handoff: bool,
     },
     /// Update an existing context
@@ -5737,11 +5823,12 @@ pub(crate) enum ContextCommands {
     /// When the recipient's request declares it can take up an admin grant
     /// (`pnm bootstrap request` does), their own request key (its
     /// `did:key`) becomes the context's admin and the bundle carries **no
-    /// admin private key** (VTI-CLT-001/002). Its entry is provisional — it
-    /// lapses after `--admin-expires` (24h) — and marked as a one-time
-    /// hand-off: `pnm bootstrap open --out` on the recipient's side signs in
-    /// with the request key and rolls the entry over to a long-term key minted
-    /// there (VTI-CLT-017, VTI-ACL-054). Confirm the recipient's `did:key`
+    /// admin private key** (VTI-CLT-001/002). Its entry is a bootstrap entry
+    /// whose claim deadline (`claimBy`) is `--admin-expires` (24h) away:
+    /// `pnm bootstrap open --out` on the recipient's side signs in with the
+    /// request key and rotates the entry onto a long-term key minted there
+    /// (`acl/swap-key`, VTI-CLT-025), after which it stands with no expiry.
+    /// Unrotated, it lapses at the deadline. Confirm the recipient's `did:key`
     /// with them out of band (VTI-CLT-015).
     ///
     /// A request without that declaration (an older pnm, an inline
@@ -5870,19 +5957,28 @@ pub(crate) enum AclCommands {
         /// Without this flag the entry is permanent.
         #[arg(long)]
         expires: Option<String>,
-        /// Mark the entry as a **one-time hand-off** (VTI-ACL-054): its subject
-        /// may roll over once, while the entry is live, to a successor bounded
-        /// by your own authority and expiry instead of this entry's. Requires
+        /// Make the entry a **bootstrap entry** with this claim deadline
+        /// (`claimBy`, VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). Its
+        /// subject must rotate it onto a key its client minted (`acl/swap-key`)
+        /// before then, or the entry lapses; until it does, it writes no entry
+        /// for anyone else (VTI-ACL-053). The rotation clears the deadline and
+        /// keeps everything else, `--expires` included. Must fall before
         /// `--expires`.
-        #[arg(long, requires = "expires")]
+        #[arg(long)]
+        claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--claim-by <the --expires value>` with no expiry, which
+        /// leaves what the hand-off did. Use `--claim-by`.
+        #[arg(long, hide = true, requires = "expires", conflicts_with = "claim_by")]
         handoff: bool,
         /// DID of the delegated AAL2 step-up approver for this subject
         /// (`stepUp.approver`) — the VID that ratifies the subject's step-ups
         /// when policy `mode: delegated` applies (e.g. the holder's phone).
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Per-entry step-up override (`self` | `delegated`) raising the system
-        /// floor for this subject (`stepUp.require`). Omit for none.
+        /// Require the subject to re-authenticate (step up) before it acts
+        /// (`stepUp.require`): `self`. Omit, or `none`, for no requirement.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts: this DID may *approve*
@@ -5936,6 +6032,11 @@ pub(crate) enum AclCommands {
         /// (VTI-ACL-112).
         #[arg(long = "attestation-grant", value_name = "DID")]
         attestation_grants: Vec<String>,
+        /// Grant `service-owner` without asking (scripts). The notice of what
+        /// it reaches is still printed. Without a terminal, needed for such a
+        /// grant.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Change a subject's role, guarded by a compare-and-swap.
     ///
@@ -5985,8 +6086,10 @@ pub(crate) enum AclCommands {
         /// empty string to clear it; omit to leave it unchanged.
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Set the per-entry step-up override (`self` | `delegated`). Pass an
-        /// empty string to clear it; omit to leave it unchanged.
+        /// Set the entry's step-up requirement (`stepUp.require`): `self`
+        /// requires the subject to re-authenticate before it acts. Pass an
+        /// empty string (or `none`) to clear it; omit to leave it unchanged.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts. Super-admin only.
@@ -6079,6 +6182,11 @@ pub(crate) enum AclCommands {
         /// `reason`).
         #[arg(long)]
         reason: Option<String>,
+        /// Grant `service-owner` without asking (scripts). The notice of what
+        /// it reaches is still printed. Without a terminal, needed for such a
+        /// grant.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Limit, or stop limiting, the rooms an entry may present or act in as the
     /// person (`rooms/keys/present`, `rooms/keys/act` and the member tasks).
@@ -6125,10 +6233,20 @@ pub(crate) enum AclCommands {
     Delete {
         /// DID of the entry to delete
         did: String,
-        /// Optional rationale, recorded in the audit log (`acl/revoke/0.3`
+        /// Optional rationale, recorded in the audit log (`acl/revoke`
         /// `reason`).
         #[arg(long)]
         reason: Option<String>,
+        /// Transfer the entries and grants this entry wrote to the
+        /// administrator `<DID>` where it could write them, suspending the
+        /// rest (`acl/revoke/0.4`, VTI-ACL-075). Needed, or
+        /// `--suspend-dependants`, when the entry wrote any.
+        #[arg(long, value_name = "DID", conflicts_with = "suspend_dependants")]
+        adopt: Option<String>,
+        /// Suspend the entries and grants this entry wrote until an
+        /// administrator re-establishes them (`acl/revoke/0.4`, VTI-ACL-075).
+        #[arg(long)]
+        suspend_dependants: bool,
         /// Delete without asking.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -7174,6 +7292,34 @@ mod bootstrap_connect_flag_tests {
             "arn:aws:kms:us-east-1:111122223333:key/abcd",
         ]);
         assert!(parsed.is_ok(), "{:?}", parsed.err());
+    }
+
+    /// VTI-ACL-076: `pnm acl delete` states a disposition with `--adopt` or
+    /// `--suspend-dependants`, never both.
+    #[test]
+    fn acl_delete_states_a_disposition() {
+        for extra in [
+            &["--adopt", "did:key:zAdmin"][..],
+            &["--suspend-dependants"],
+            &[],
+        ] {
+            let mut args = vec!["pnm", "acl", "delete", "did:key:zGone", "--yes"];
+            args.extend_from_slice(extra);
+            let parsed = Cli::try_parse_from(&args);
+            assert!(parsed.is_ok(), "{args:?}: {:?}", parsed.err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "pnm",
+                "acl",
+                "delete",
+                "did:key:zGone",
+                "--adopt",
+                "did:key:zAdmin",
+                "--suspend-dependants",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

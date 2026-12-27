@@ -429,8 +429,8 @@ async fn offline_acl_entry(dir: &Path, did: &str) -> Option<vta_service::acl::Ac
         .expect("read acl")
 }
 
-/// VTI-CLT-001/002, VTI-CLT-014, VTI-ACL-054 offline: by default the
-/// recipient's request key is enrolled, provisionally and as a hand-off, and
+/// VTI-CLT-001/002, VTI-CLT-014 offline: by default the recipient's request
+/// key is enrolled as a bootstrap entry with a claim deadline, and
 /// the bundle is a `ContextAdminGrant` with no admin private key in it.
 #[tokio::test]
 async fn vti_clt_014_offline_default_reprovision_enrols_the_recipient_key() {
@@ -473,12 +473,12 @@ async fn vti_clt_014_offline_default_reprovision_enrols_the_recipient_key() {
         .expect("the request key is enrolled");
     assert_eq!(entry.role, vta_service::acl::Role::Admin);
     assert_eq!(entry.allowed_contexts, vec!["app".to_string()]);
-    assert!(entry.handoff.is_some(), "a hand-off (VTI-ACL-054)");
+    assert_eq!(entry.expires_at, None, "no expiry once rotated");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let expires = entry.expires_at.expect("provisional (VTI-CLT-014)");
+    let expires = entry.claim_by.expect("a claim window (VTI-CLT-014)");
     assert!(expires > now + 7000 && expires <= now + 7205, "{expires}");
 
     let armored = std::fs::read_to_string(&bundle_path).expect("bundle");

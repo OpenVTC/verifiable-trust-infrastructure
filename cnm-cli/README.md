@@ -302,7 +302,7 @@ cnm config update --community-vta-name "My VTA" --public-url "https://vta.exampl
 | ------------------------------------------------------------------- | --------------------------------------- |
 | `contexts list`                                                     | List application contexts               |
 | `contexts get <id>`                                                 | Get a context by ID                     |
-| `contexts create --id ID --name NAME [--description DESC]`          | Create a context                        |
+| `contexts create --id ID --name NAME [--description DESC] [--admin-did DID [--admin-expires DUR] [--admin-claim-by DUR]]` | Create a context (and, optionally, its first admin; `--admin-claim-by` makes it a bootstrap entry, VTI-CLT-014) |
 | `contexts update <id> [--name ...] [--did ...] [--description ...]` | Update a context                        |
 | `contexts delete <id>`                                              | Delete a context                        |
 | `contexts bootstrap --id ID --name NAME [--admin-label LABEL]`      | Create context + first admin credential |

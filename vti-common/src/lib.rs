@@ -53,6 +53,7 @@ pub mod sender_order;
 #[cfg(feature = "setup")]
 pub mod setup;
 pub mod slip10;
+pub mod standing_cache;
 pub mod store;
 pub mod task_consent;
 pub mod telemetry;

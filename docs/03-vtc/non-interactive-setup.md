@@ -49,7 +49,7 @@ vtc setup --setup-key-out /srv/vtc/setup-key.json --context default
   create the vtc context and grant admin access to the setup DID:
 
     pnm contexts create --id default --name "VTC" \
-      --admin-did did:key:z6Mk… --admin-expires 1h --admin-handoff
+      --admin-did did:key:z6Mk… --admin-claim-by 1h
 
   Then finalise with:
     vtc setup --from <your-setup.toml>   (with setup_key_file = "/srv/vtc/setup-key.json")
@@ -58,16 +58,18 @@ vtc setup --setup-key-out /srv/vtc/setup-key.json --context default
 ## Phase 1½ — grant at the VTA
 
 Run the printed command on a host with `pnm` authenticated to the VTA (or
-`pnm acl create --did <setup-did> --role admin --contexts <ctx> --expires 1h --handoff`
-if the context already exists). The `--admin-expires 1h` grant is a one-time
-hand-off (VTI-ACL-054): in phase 2 the setup DID rolls over, once, to a
-long-term admin DID the VTA mints, bounded by your own authority. Without
-`--admin-handoff` the VTA refuses that rollover, and phase 2 fails with
-`provision-integration call failed: forbidden: … carries no one-time hand-off`.
-The marker can only be set when the entry is created, so the error prints the
-re-grant — `pnm acl delete <setup-did>`, then the `pnm acl create … --handoff`
-above — after which you rerun phase 2 unchanged. See
-[the hand-off](../02-vta/provision-integration.md#who-writes-the-long-term-row-the-one-time-hand-off).
+`pnm acl create --did <setup-did> --role admin --contexts <ctx> --claim-by 1h`
+if the context already exists). The `--admin-claim-by 1h` grant is a bootstrap
+entry (VTI-CLT-014): no expiry, but a one-hour claim deadline (`claimBy`). In
+phase 2 the VTA rotates the setup DID's entry onto a long-term admin DID it
+mints (a claim rotation), which clears `claimBy` and keeps the entry's scope
+and absent expiry, so the long-term admin is standing. A setup DID granted
+with a plain `--admin-expires` / `--expires` has no `claimBy`, and the VTA
+refuses the rotation with a hint to re-grant with `--claim-by 1h`. `claimBy`
+can only be set when the entry is created, so re-grant — `pnm acl delete
+<setup-did>`, then the `pnm acl create … --claim-by 1h` above — and rerun
+phase 2 unchanged. See
+[the claim rotation](../02-vta/provision-integration.md#who-writes-the-long-term-row-the-claim-rotation).
 
 ## Phase 2 — provision
 
@@ -254,7 +256,7 @@ keep it only if that DID is another of your own identifiers. See
 provisions over; the interactive wizard asks the same when the VTA advertises
 more than one. Omitted, the runner picks TSP > DIDComm > REST and moves on only
 when a transport fails to *connect*. Once the VTA has acted on the request a lost
-reply is final: the setup DID's one-time hand-off is spent, and the VTA holds an
+reply is final: the setup DID's entry has been rotated away, and the VTA holds an
 admin entry whose key was only in that reply. Re-grant the setup DID, delete that
 entry (`pnm acl list --context <context>` shows it), and force a transport the
 mediator delivers. The SDK reconnects once on a reply timeout to collect a reply

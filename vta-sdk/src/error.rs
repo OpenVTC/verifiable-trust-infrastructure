@@ -174,6 +174,51 @@ pub enum VtaError {
         details: Option<serde_json::Value>,
     },
 
+    /// `vta/contexts/secrets:failedPrecondition`: the context exists within
+    /// the caller's entitlement, but has no DID whose keys may be used — no DID
+    /// is recorded on it, the DID is deactivated, or every key the VTA holds
+    /// for it is withdrawn (revoked, retired, or retiring with its hold
+    /// passed).
+    ///
+    /// Typed because the holder must act on it, not retry: it **stops
+    /// operating as the DID and destroys the keys it holds for it**, rather
+    /// than wait for keys (2.0 producer item 9) — which it does only once the
+    /// error's proof verifies against the VTA. A `VtaClient` or
+    /// `DetachedTrustTasks` makes this variant only from a refusal whose proof
+    /// verified as the VTA's: an unsigned `vta/contexts/secrets:*` refusal is
+    /// [`Self::UnsignedReply`], even under `trusting_unsigned_replies`. Code
+    /// that builds this variant from a refusal it has not verified must not act
+    /// on it. Distinct from a
+    /// release with no keys, which is an answer
+    /// ([`crate::client::ContextSecretsRelease::is_empty`]).
+    #[error("the context has no DID whose keys may be used: {0}")]
+    ContextKeysWithdrawn(String),
+
+    /// `vta/contexts/secrets:notReleasable`: the context's DID has key
+    /// material, but the VTA's policy marks it non-releasable. A refusal about
+    /// the key, the same for every caller: asking as a more privileged one
+    /// does not change it.
+    #[error("the key material is not releasable: {0}")]
+    KeysNotReleasable(String),
+
+    /// A reply to a `vta/contexts/secrets/2.0` request that is neither its
+    /// `#response` nor a `trust-task-error`, and carries key material — a 1.x
+    /// response, say — whose proof verified as the VTA's (an unproven one is
+    /// [`Self::Protocol`]). Nothing was installed. The keys crossed the wire outside
+    /// the seal, so the holder **treats them as exposed** (2.0 producer item
+    /// 2): it rotates them out rather than use them, and does not ask again
+    /// with a 1.x request.
+    #[error("key material arrived outside the seal and must be treated as exposed: {0}")]
+    KeysExposed(String),
+
+    /// A `vta/contexts/secrets` reply whose proof verified, from a VTA whose DID
+    /// document lists an ML-DSA method under `authentication`, carried no
+    /// ML-DSA proof by one of them: a classical proof alone. Refused unread
+    /// (2.0 producer item 4) — the request may have been answered, but this
+    /// answer is not one the holder may act on.
+    #[error("the reply's proof is classical only, from a VTA with ML-DSA authentication keys: {0}")]
+    ClassicalReplyProof(String),
+
     /// The task needs a human approval that has not been given yet.
     ///
     /// Structured rather than folded into [`Self::Protocol`] because a caller
@@ -458,6 +503,12 @@ pub enum TypedErrorPayload {
     NoPriorMutation,
     UnsupportedTransport { detail: String },
 }
+
+/// The `vta/contexts/secrets` code typed as [`VtaError::ContextKeysWithdrawn`].
+pub(crate) const CONTEXT_SECRETS_FAILED_PRECONDITION: &str =
+    "vta/contexts/secrets:failedPrecondition";
+/// The `vta/contexts/secrets` code typed as [`VtaError::KeysNotReleasable`].
+pub(crate) const CONTEXT_SECRETS_NOT_RELEASABLE: &str = "vta/contexts/secrets:notReleasable";
 
 /// The message prefix every TSP reply-timeout carries. Shared between the
 /// producers (`DIDCommSession::await_tsp_reply` / `TspSession::await_reply`) and
@@ -795,6 +846,9 @@ impl VtaError {
     pub fn rejection_code(&self) -> Option<&str> {
         match self {
             Self::Rejected { code, .. } => Some(code),
+            // Typed from these codes alone, so the code is still answerable.
+            Self::ContextKeysWithdrawn(_) => Some(CONTEXT_SECRETS_FAILED_PRECONDITION),
+            Self::KeysNotReleasable(_) => Some(CONTEXT_SECRETS_NOT_RELEASABLE),
             _ => None,
         }
     }
@@ -958,6 +1012,27 @@ impl VtaError {
             // The task is open, not failed: what to do depends on what it waits
             // on, which the next step names.
             Self::NextStep(_) => None,
+            Self::ContextKeysWithdrawn(_) => Some(
+                "Stop operating as this DID and destroy every key held for it: the VTA \
+                 holds no usable key for the context's DID (none recorded, deactivated, or \
+                 every key withdrawn). An administrator gives the context a DID with usable \
+                 keys before it is released again.",
+            ),
+            Self::KeysNotReleasable(_) => Some(
+                "The VTA's policy does not release this key material to any caller. Use the \
+                 key through the VTA (the signing oracle) instead, or ask an administrator \
+                 whether the key's exportability should change.",
+            ),
+            Self::ClassicalReplyProof(_) => Some(
+                "The VTA publishes an ML-DSA authentication key but signed this reply with a \
+                 classical key alone. Upgrade the VTA so it signs replies with its ML-DSA key, \
+                 or check that the reply came from it.",
+            ),
+            Self::KeysExposed(_) => Some(
+                "Do not install these keys: they crossed the wire outside the seal. Rotate \
+                 the DID's keys (an administrator, through the VTA) and treat the old ones \
+                 as exposed; do not retry with vta/contexts/secrets 1.x.",
+            ),
             Self::NotFound(_)
             | Self::DidcommRemote { .. }
             | Self::Protocol(_)

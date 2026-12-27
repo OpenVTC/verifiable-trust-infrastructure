@@ -127,9 +127,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.6"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f29e103b19b4aaa141276e45bdf826b4d4de147d28f499a18c506bd0f03782a3"
+checksum = "23d5222be7fd317da805f4c08dfecaccd7ab4e87ed40e4e520fa317b4ca01e6a"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -208,9 +208,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.7"
+version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0937a2bf0d74e979c8ad57a7d6dd3b32a7a15e39d6e0489b215bade53ce9003"
+checksum = "b3d339d9033137ea237923fe9f244dcc66e7428539c9472fa59e73a5ad1fa7ac"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -418,9 +418,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-delivery"
-version = "0.3.5"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee2273af523d887b367b57832a62d8cdefab2346b6789e62bad936ab90ae7793"
+checksum = "f999700017f4516cad5c96bb607070696e08955f8608cadffcc20b0626220060"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",
@@ -436,9 +436,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm"
-version = "0.17.3"
+version = "0.17.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446924436685ea0f1871e6ab5f14c0a69951e1fabe02ecd2819f5aa90f9210eb"
+checksum = "6ac928980a4ba50488f7a1cb27e795bae8c2359639290b46c7321d0509692f08"
 dependencies = [
  "affinidi-crypto",
  "base64ct",
@@ -456,9 +456,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator"
-version = "0.68.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37df5396fb5d19768a78d57a996c3f3e90c08c8a4c16297912169094d4d25033"
+checksum = "78eb8d068879b4b8617f50cbb1c6f8746c3c588e0f631a8e097b6499add6c852"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -468,7 +468,7 @@ dependencies = [
  "affinidi-messaging-didcomm",
  "affinidi-messaging-mediator-common",
  "affinidi-messaging-mediator-config",
- "affinidi-messaging-sdk 0.58.1",
+ "affinidi-messaging-sdk",
  "affinidi-rate-limit",
  "affinidi-secrets-resolver",
  "affinidi-task-utils",
@@ -490,7 +490,7 @@ dependencies = [
  "http",
  "http-body",
  "hyper-util",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
  "rand 0.10.2",
@@ -520,15 +520,15 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-admin"
-version = "0.68.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9efeb766bd266c73c83e7461f76311dd6bf932973833db9e1245068d2c969dd1"
+checksum = "b2c3e3cb5ff650accf1322747c40957a8070ced3072c3e27764cafa955461678"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
  "affinidi-messaging-core",
  "affinidi-messaging-didcomm",
- "affinidi-messaging-sdk 0.58.1",
+ "affinidi-messaging-sdk",
  "affinidi-secrets-resolver",
  "affinidi-tdk-common",
  "affinidi-time",
@@ -546,9 +546,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-common"
-version = "0.68.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83d292061ecd24b1e27937eba400161fa7db6b91ca86a460f055eb5a528f4aa1"
+checksum = "f554b99cf260d2843c940fb0bdb55432490ccc4f8b66f7cb6c92c5bfb4c84d4f"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-messaging-mediator-config",
@@ -582,9 +582,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-config"
-version = "0.68.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3de3b48e54f2c38d6710e6cd9ec76c4ae2bbde44758283b3ab99ae56e160548"
+checksum = "216501a93344942f904d29e4c18412be1ef0680d04210592c51f42b6ab70e818"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-mediator-types",
@@ -600,9 +600,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-tui"
-version = "0.68.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f18b8d22cab790b87141a10d88c8988d55ec0ff0fd1efdee114e976a78c60055"
+checksum = "c0b6aabb5b31d9a404297ca1ca094253ba0b2c989691c923e16e0d844e55da6d"
 dependencies = [
  "affinidi-messaging-mediator-admin",
  "affinidi-time",
@@ -634,51 +634,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.58.1"
+version = "0.60.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bacd96686d9b81bb4bd9ebeed05893ff4ac42e78d135e365185d894433b6edca"
-dependencies = [
- "affinidi-crypto",
- "affinidi-did-authentication",
- "affinidi-did-common",
- "affinidi-did-resolver-cache-sdk",
- "affinidi-encoding",
- "affinidi-messaging-core",
- "affinidi-messaging-delivery",
- "affinidi-messaging-didcomm",
- "affinidi-messaging-mediator-types",
- "affinidi-secrets-resolver",
- "affinidi-task-utils",
- "affinidi-tdk-common",
- "affinidi-time",
- "affinidi-tsp",
- "ahash",
- "async-trait",
- "base64 0.23.1",
- "futures-util",
- "hyper",
- "rand 0.10.2",
- "reqwest",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "sha256",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tracing",
- "trust-tasks-build",
- "trust-tasks-proof",
- "trust-tasks-rs",
- "uuid",
-]
-
-[[package]]
-name = "affinidi-messaging-sdk"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dd94ec4f97ec93d13aae4d015195f7449c9371c3d72f8987190708f48fc2145"
+checksum = "f6bdd8800e39bd3ac34cde6f190229a772fd91e5badf6ae9a8b7b39980e467ce"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -719,18 +677,18 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-test-mediator"
-version = "0.68.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f0c70409e98a0ce24e8b3440482b9b09599f517dbb3ba9879cc15c716926c75"
+checksum = "778d56bf2e5d839d71dd43d33ddf4e3fc1840b1ba150d03a9a7537f0507048d1"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-didcomm",
  "affinidi-messaging-mediator",
  "affinidi-messaging-mediator-common",
- "affinidi-messaging-sdk 0.58.1",
+ "affinidi-messaging-sdk",
  "affinidi-secrets-resolver",
- "affinidi-tdk 0.60.0",
+ "affinidi-tdk",
  "async-trait",
  "ring",
  "rustls",
@@ -834,9 +792,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-sd-jwt"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85a335b3e43c389c4d4d7483f654b4aa4f1b6aa0e475eac53464434b34091810"
+checksum = "c4422e6e598a31be818f124c2136950c4c7bc732aed2fc243e771163f39de675"
 dependencies = [
  "base64 0.23.1",
  "rand 0.10.2",
@@ -847,9 +805,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.5"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cd1efa68587d18e5a63722b0787249e20923ea97f47bc9212bf15e23197559a"
+checksum = "40b3225f36afa1d5cbebcf5fe8993048d461c9695a98e0e4d89eb757698c02f0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -899,30 +857,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.60.0"
+version = "0.62.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d77f1d920f9de3c3c80f5031cf279bad851c421393d83f8810ce3c28d5099a03"
-dependencies = [
- "affinidi-crypto",
- "affinidi-did-authentication",
- "affinidi-did-common",
- "affinidi-did-resolver-cache-sdk",
- "affinidi-messaging-didcomm",
- "affinidi-secrets-resolver",
- "affinidi-tdk-common",
- "clap",
- "rustls",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "affinidi-tdk"
-version = "0.61.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a7990e855d905d781c18b104b3f4deb84d05f79be9a0a2a3ed6ba989cd93ff4"
+checksum = "ff3d6dee4379b7a20d02326425ea1473a87b3d619b6ba3a950b36d0987be0654"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -930,7 +867,7 @@ dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-didcomm",
- "affinidi-messaging-sdk 0.59.0",
+ "affinidi-messaging-sdk",
  "affinidi-secrets-resolver",
  "affinidi-tdk-common",
  "affinidi-tsp",
@@ -986,9 +923,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.7.5"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6a23df2abe2920a9e2f76ccb70b78d3d1840a9fe75864ef622e7af27fb8417d"
+checksum = "664c15a268b1ec3ecbbc5a5fd05ffeb076e37acde499294ee903279c68341bf5"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -1702,9 +1639,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sigv4"
-version = "1.7.0"
+version = "1.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "662b23f91d63437d26325d075a7415106cc5d92f5ae9a0352bbf76bf72dfd73c"
+checksum = "cc0965153de30a2a1e07b331cc1b2007cb420dafbdf94ce92dd2faf9d18e8e5b"
 dependencies = [
  "aws-credential-types",
  "aws-smithy-http",
@@ -2844,7 +2781,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cnm-cli"
-version = "0.84.0"
+version = "0.86.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-time",
@@ -3780,7 +3717,7 @@ name = "didcomm-test"
 version = "0.6.9"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "clap",
  "ed25519-dalek 3.0.0",
  "hex",
@@ -3794,9 +3731,9 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "540e4160bb811b53c46f47a4dde91f4a071223e265aecd6ce469146a9703329f"
+checksum = "526c801e40485ec09cc606b82e0ab7565e87c589476ec41842a211ac42461cb9"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
@@ -3813,7 +3750,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
- "serde_with",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
@@ -4723,20 +4659,20 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-auth"
-version = "1.19.0"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76c32ec5fc751fadaad12f9d135ac1e2672d28fa84190319d654c99075699b22"
+checksum = "1ef43ddb4282a429a9fc5b7da70f24448325577cc3e4c69a1e629c656178d9ea"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
+ "base16ct 1.0.0",
  "base64 0.23.1",
  "bytes",
  "google-cloud-gax",
- "hex",
  "hmac 0.13.0",
  "http",
- "jiff 0.2.35",
- "jsonwebtoken 11.1.0",
+ "jiff 1.1.1",
+ "jsonwebtoken",
  "reqwest",
  "rustc_version",
  "rustls",
@@ -4752,9 +4688,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-gax"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc64ee071c0d22cb68662b454f1bea5424506cafeaddc51260fbc585bac1d29d"
+checksum = "d302c5034590de1a471bc2b62983e58086321805eec9a11298206d73c66cecc2"
 dependencies = [
  "bytes",
  "futures",
@@ -4772,9 +4708,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-gax-internal"
-version = "0.7.22"
+version = "0.7.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a289ddad42a31682034b6359b1837cd2b529487491ae64dc4e9930a9d0152f2"
+checksum = "4b3e0c5c7e3dd78ef342c5374adc74a381be2448c2026b15bc028198ef6088b7"
 dependencies = [
  "bytes",
  "futures",
@@ -4782,7 +4718,10 @@ dependencies = [
  "google-cloud-auth",
  "google-cloud-gax",
  "google-cloud-rpc",
+ "google-cloud-wkt",
+ "h2",
  "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "lazy_static",
@@ -4791,22 +4730,27 @@ dependencies = [
  "opentelemetry_sdk",
  "percent-encoding",
  "pin-project",
+ "prost",
+ "prost-types",
  "reqwest",
  "rustc_version",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tonic",
+ "tonic-prost",
+ "tower",
  "tracing",
  "tracing-opentelemetry",
 ]
 
 [[package]]
 name = "google-cloud-iam-v1"
-version = "1.13.0"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48f0895fa7b7bd70629ae58daaa962677e93a72c251b2f297bc058a035940821"
+checksum = "0289f0bb2ebe508707e51331e2e12e1ce049b04caad52759e564abceccfb0c76"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4822,9 +4766,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-location"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c01fde700ea72005d09d5c37e6837fa9460f2ec6b20a147db46c248b63b4519"
+checksum = "6971f7e249403d393f359ad008f1aa51bf991534085339514a109310c292751e"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4834,6 +4778,40 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "tracing",
+]
+
+[[package]]
+name = "google-cloud-longrunning"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92d65464e5b1657e08a1ac84226bb662373b913cd3ad2ce56a4f8ae34ea94963"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "google-cloud-gax",
+ "google-cloud-gax-internal",
+ "google-cloud-rpc",
+ "google-cloud-wkt",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "tracing",
+]
+
+[[package]]
+name = "google-cloud-lro"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88dedc739a889619d0be6ba9f90bd99e450a921f035e16b81a2e282cb8347e86"
+dependencies = [
+ "google-cloud-gax",
+ "google-cloud-gax-internal",
+ "google-cloud-longrunning",
+ "google-cloud-rpc",
+ "google-cloud-wkt",
+ "serde",
+ "tokio",
  "tracing",
 ]
 
@@ -4852,9 +4830,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-secretmanager-v1"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6373a046c9b9d140f6fe90d33b58044cef05e6218947d7b87e15f4d8263a3e0e"
+checksum = "64afeed3fffc98b33630d5b05c1e6437badd2d7f49f1f757e4f6d913536409c4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4862,6 +4840,8 @@ dependencies = [
  "google-cloud-gax-internal",
  "google-cloud-iam-v1",
  "google-cloud-location",
+ "google-cloud-longrunning",
+ "google-cloud-lro",
  "google-cloud-rpc",
  "google-cloud-wkt",
  "serde",
@@ -4885,9 +4865,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-wkt"
-version = "1.11.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75d00ec306dbc2cf7adf222409ec22515c39308124e3d357ecb163ffa61172ba"
+checksum = "c37348f4c007108d36b3829e46d0fe167285bb92f59bb124fb66b22b8586f3bb"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5220,6 +5200,9 @@ dependencies = [
  "hkdf 0.13.0",
  "hybrid-array",
  "ml-kem",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "p521 0.14.1",
  "rand_core 0.10.1",
  "sha2 0.11.3",
  "sha3 0.12.0",
@@ -6077,22 +6060,6 @@ dependencies = [
  "num-traits",
  "serde_json",
  "zmij",
-]
-
-[[package]]
-name = "jsonwebtoken"
-version = "11.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e75fe14a82d81e5f5af639997db37d8b96045938a7ac6ab18cdbe1c7467e05e1"
-dependencies = [
- "aws-lc-rs",
- "base64 0.22.1",
- "getrandom 0.2.17",
- "js-sys",
- "serde",
- "serde_json",
- "signature 2.2.0",
- "zeroize",
 ]
 
 [[package]]
@@ -8128,7 +8095,7 @@ dependencies = [
 
 [[package]]
 name = "pnm-cli"
-version = "0.89.0"
+version = "0.91.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -8357,6 +8324,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
+dependencies = [
+ "bytes",
+ "prost-derive",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
+dependencies = [
+ "anyhow",
+ "itertools 0.15.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "prost-types"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
+dependencies = [
+ "prost",
 ]
 
 [[package]]
@@ -9132,11 +9131,11 @@ version = "0.1.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
- "affinidi-messaging-sdk 0.59.0",
+ "affinidi-messaging-sdk",
  "affinidi-messaging-test-mediator",
  "affinidi-rate-limit",
  "affinidi-secrets-resolver",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "anyhow",
  "async-trait",
  "axum",
@@ -10791,6 +10790,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic-prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50849f68853be452acf590cde0b146665b8d507b3b8af17261df47e02c209ea0"
+dependencies = [
+ "bytes",
+ "prost",
+ "tonic",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10868,9 +10878,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
@@ -10880,13 +10890,13 @@ dependencies = [
 
 [[package]]
 name = "tracing-attributes"
-version = "0.1.31"
+version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -10936,9 +10946,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -11011,7 +11021,7 @@ checksum = "fcfc23c7da96d02bf38ca9e25df4b5ec3ce224296866ad733bc9763674579577"
 dependencies = [
  "affinidi-time",
  "axum",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "reqwest",
  "serde",
  "serde_json",
@@ -11044,9 +11054,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-rs"
-version = "0.48.0"
+version = "0.48.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45d0e1abd680dafc67dc29f6bc045d3c03970b1cf0d7988aa2406457cc00e5cb"
+checksum = "5e4945becfe5f9b497fe141dca0cf1ce0950b301d488681587b9f339dd1e3dd3"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -11759,7 +11769,7 @@ dependencies = [
 
 [[package]]
 name = "vta-audit"
-version = "0.65.0"
+version = "0.67.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -11780,7 +11790,7 @@ dependencies = [
 
 [[package]]
 name = "vta-backup"
-version = "0.70.0"
+version = "0.72.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-time",
@@ -11809,7 +11819,7 @@ dependencies = [
 
 [[package]]
 name = "vta-cli-common"
-version = "0.90.0"
+version = "0.92.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-time",
@@ -11842,7 +11852,7 @@ dependencies = [
 
 [[package]]
 name = "vta-config"
-version = "0.70.0"
+version = "0.72.0"
 dependencies = [
  "affinidi-crypto",
  "ipnetwork",
@@ -11877,7 +11887,7 @@ dependencies = [
 
 [[package]]
 name = "vta-external"
-version = "0.54.0"
+version = "0.56.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -11900,7 +11910,7 @@ dependencies = [
 
 [[package]]
 name = "vta-hcp"
-version = "0.21.0"
+version = "0.23.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-secrets-resolver",
@@ -11932,7 +11942,7 @@ dependencies = [
 
 [[package]]
 name = "vta-hcp-client"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-time",
@@ -11940,10 +11950,13 @@ dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
  "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "trust-tasks-rs",
+ "url",
  "uuid",
  "vta-sdk",
  "zeroize",
@@ -11951,7 +11964,7 @@ dependencies = [
 
 [[package]]
 name = "vta-key-roles"
-version = "0.10.0"
+version = "0.12.0"
 dependencies = [
  "affinidi-time",
  "hex",
@@ -11970,11 +11983,11 @@ dependencies = [
 
 [[package]]
 name = "vta-keys"
-version = "0.71.0"
+version = "0.73.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-crypto",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "affinidi-time",
  "base64 0.23.1",
  "bip39",
@@ -12004,7 +12017,7 @@ dependencies = [
 
 [[package]]
 name = "vta-keyspaces"
-version = "0.67.0"
+version = "0.69.0"
 dependencies = [
  "vti-common",
 ]
@@ -12014,7 +12027,7 @@ name = "vta-mcp"
 version = "0.1.5"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "affinidi-time",
  "anyhow",
  "clap",
@@ -12047,7 +12060,7 @@ dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-didcomm",
  "affinidi-secrets-resolver",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "affinidi-time",
  "base64 0.23.1",
  "dtg-credentials",
@@ -12075,7 +12088,7 @@ dependencies = [
 
 [[package]]
 name = "vta-persona"
-version = "0.71.0"
+version = "0.73.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -12096,7 +12109,7 @@ dependencies = [
 
 [[package]]
 name = "vta-policy"
-version = "0.66.0"
+version = "0.68.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -12111,8 +12124,9 @@ dependencies = [
 
 [[package]]
 name = "vta-sdk"
-version = "0.117.0"
+version = "0.119.0"
 dependencies = [
+ "aes-gcm 0.11.1",
  "affinidi-bbs",
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -12122,13 +12136,13 @@ dependencies = [
  "affinidi-messaging-core",
  "affinidi-messaging-delivery",
  "affinidi-messaging-didcomm",
- "affinidi-messaging-sdk 0.59.0",
+ "affinidi-messaging-sdk",
  "affinidi-openid4vci",
  "affinidi-openid4vp",
  "affinidi-sd-jwt",
  "affinidi-secrets-resolver",
  "affinidi-status-list",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "affinidi-time",
  "affinidi-vc",
  "agent-names",
@@ -12160,6 +12174,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
  "sha2 0.11.3",
  "syn 3.0.10",
  "tempfile",
@@ -12184,7 +12199,7 @@ dependencies = [
 
 [[package]]
 name = "vta-service"
-version = "0.110.0"
+version = "0.112.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12201,7 +12216,7 @@ dependencies = [
  "affinidi-messaging-core",
  "affinidi-messaging-delivery",
  "affinidi-messaging-didcomm",
- "affinidi-messaging-sdk 0.59.0",
+ "affinidi-messaging-sdk",
  "affinidi-messaging-test-mediator",
  "affinidi-openid4vci",
  "affinidi-openid4vp",
@@ -12209,7 +12224,7 @@ dependencies = [
  "affinidi-sd-jwt",
  "affinidi-secrets-resolver",
  "affinidi-status-list",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "affinidi-tdk-common",
  "affinidi-time",
  "affinidi-tsp",
@@ -12312,7 +12327,7 @@ dependencies = [
 
 [[package]]
 name = "vta-signing"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
@@ -12328,7 +12343,7 @@ dependencies = [
 
 [[package]]
 name = "vta-support"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-time",
@@ -12353,7 +12368,7 @@ dependencies = [
 
 [[package]]
 name = "vta-sweepers"
-version = "0.66.0"
+version = "0.68.0"
 dependencies = [
  "affinidi-time",
  "serde_json",
@@ -12369,7 +12384,7 @@ dependencies = [
 
 [[package]]
 name = "vta-tee"
-version = "0.70.0"
+version = "0.72.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -12409,13 +12424,13 @@ dependencies = [
 
 [[package]]
 name = "vta-test-support"
-version = "0.29.0"
+version = "0.31.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
- "affinidi-messaging-sdk 0.59.0",
+ "affinidi-messaging-sdk",
  "affinidi-messaging-test-mediator",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "axum",
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
@@ -12440,7 +12455,7 @@ dependencies = [
 
 [[package]]
 name = "vta-vault"
-version = "0.69.0"
+version = "0.71.0"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -12474,7 +12489,7 @@ dependencies = [
 
 [[package]]
 name = "vta-webvh"
-version = "0.67.0"
+version = "0.69.0"
 dependencies = [
  "affinidi-time",
  "serde",
@@ -12488,7 +12503,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-audit"
-version = "0.27.0"
+version = "0.29.0"
 dependencies = [
  "affinidi-time",
  "hex",
@@ -12502,8 +12517,9 @@ dependencies = [
 
 [[package]]
 name = "vtc-client"
-version = "0.72.0"
+version = "0.74.0"
 dependencies = [
+ "affinidi-did-resolver-cache-sdk",
  "affinidi-time",
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
@@ -12519,7 +12535,9 @@ dependencies = [
  "tracing-subscriber",
  "trust-tasks-rs",
  "url",
+ "uuid",
  "vta-sdk",
+ "vta-signing",
  "vti-rooms",
  "vti-specs",
 ]
@@ -12554,7 +12572,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-service"
-version = "0.57.0"
+version = "0.59.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12576,7 +12594,7 @@ dependencies = [
  "affinidi-sd-jwt",
  "affinidi-secrets-resolver",
  "affinidi-status-list",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "affinidi-time",
  "affinidi-vc",
  "argon2 0.6.0",
@@ -12608,7 +12626,7 @@ dependencies = [
  "ipnetwork",
  "jiff 1.1.1",
  "jsonschema 0.66.1",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "k256 0.14.0",
  "maxminddb",
  "mime_guess",
@@ -12673,16 +12691,16 @@ dependencies = [
 
 [[package]]
 name = "vti-common"
-version = "0.93.0"
+version = "0.95.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
  "affinidi-messaging-delivery",
- "affinidi-messaging-sdk 0.59.0",
+ "affinidi-messaging-sdk",
  "affinidi-rate-limit",
  "affinidi-secrets-resolver",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "affinidi-time",
  "async-trait",
  "axum",
@@ -12697,7 +12715,7 @@ dependencies = [
  "hmac 0.13.0",
  "http-body-util",
  "ipnetwork",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "libc",
  "log",
  "metrics",
@@ -12739,10 +12757,10 @@ dependencies = [
  "affinidi-crypto",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-mediator-common",
- "affinidi-messaging-sdk 0.59.0",
+ "affinidi-messaging-sdk",
  "affinidi-messaging-test-mediator",
  "affinidi-secrets-resolver",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "axum",
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
@@ -12790,8 +12808,83 @@ dependencies = [
 ]
 
 [[package]]
+name = "vti-oidc-provider"
+version = "0.1.0"
+dependencies = [
+ "affinidi-did-resolver-cache-sdk",
+ "affinidi-rate-limit",
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "ed25519-dalek 3.0.0",
+ "hex",
+ "hmac 0.13.0",
+ "http-body-util",
+ "ipnetwork",
+ "multibase",
+ "p256 0.14.0",
+ "qrcode",
+ "rand 0.10.2",
+ "serde",
+ "serde_ignored",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "trust-tasks-rs",
+ "url",
+ "vta-sdk",
+ "vta-signing",
+ "vtc-client",
+ "vti-common",
+ "vti-oob-server",
+ "vti-secrets",
+ "vti-specs-core",
+ "vti-trust-task-server",
+ "zeroize",
+]
+
+[[package]]
+name = "vti-oidc-provider-conformance"
+version = "0.1.0"
+dependencies = [
+ "affinidi-rate-limit",
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "ed25519-dalek 3.0.0",
+ "http-body-util",
+ "multibase",
+ "rand 0.10.2",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "trust-tasks-rs",
+ "url",
+ "vta-sdk",
+ "vti-common",
+ "vti-oidc-provider",
+ "vti-oob-server",
+]
+
+[[package]]
 name = "vti-oob-server"
-version = "0.36.0"
+version = "0.38.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -12810,6 +12903,7 @@ dependencies = [
  "tracing",
  "trust-tasks-rs",
  "url",
+ "uuid",
  "vta-sdk",
  "vti-common",
  "vti-specs-core",
@@ -12818,7 +12912,7 @@ dependencies = [
 
 [[package]]
 name = "vti-passkey"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -12843,7 +12937,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms"
-version = "0.64.0"
+version = "0.66.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -12876,11 +12970,11 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms-dtg"
-version = "0.66.0"
+version = "0.68.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-secrets-resolver",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "async-trait",
  "base64 0.23.1",
  "dtg-credentials",
@@ -12898,7 +12992,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms-host"
-version = "0.29.0"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -12922,7 +13016,7 @@ dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
  "affinidi-secrets-resolver",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "base64 0.23.1",
  "dtg-credentials",
  "ed25519-dalek 3.0.0",
@@ -12937,7 +13031,7 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.66.0"
+version = "0.68.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2 0.6.0",
@@ -12972,7 +13066,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs"
-version = "0.36.0"
+version = "0.38.0"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
@@ -12985,7 +13079,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-core"
-version = "0.17.0"
+version = "0.19.0"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -13009,7 +13103,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vta"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -13017,7 +13111,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtc"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -13033,7 +13127,7 @@ dependencies = [
 
 [[package]]
 name = "vti-trust-task-server"
-version = "0.39.0"
+version = "0.41.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -13059,7 +13153,7 @@ dependencies = [
 
 [[package]]
 name = "vti-vetting-pcs"
-version = "0.51.0"
+version = "0.53.0"
 dependencies = [
  "affinidi-time",
  "ark-serialize",
@@ -13080,7 +13174,7 @@ dependencies = [
 
 [[package]]
 name = "vti-voting"
-version = "0.47.0"
+version = "0.49.0"
 dependencies = [
  "affinidi-time",
  "ark-serialize",
@@ -13138,7 +13232,7 @@ dependencies = [
 
 [[package]]
 name = "vti-vtn"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
@@ -13193,9 +13287,9 @@ version = "0.1.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
- "affinidi-messaging-sdk 0.59.0",
+ "affinidi-messaging-sdk",
  "affinidi-secrets-resolver",
- "affinidi-tdk 0.61.0",
+ "affinidi-tdk",
  "affinidi-time",
  "anyhow",
  "async-trait",

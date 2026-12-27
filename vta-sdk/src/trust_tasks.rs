@@ -366,6 +366,43 @@ pub const TASK_ACL_CHANGE_ROLE_0_3: &str = "https://trusttasks.org/spec/acl/chan
 /// Auth: Admin or Initiator.
 pub const TASK_ACL_REVOKE_0_3: &str = "https://trusttasks.org/spec/acl/revoke/0.3";
 
+/// `acl/revoke/0.4` — remove an entry, stating whether everything it wrote is
+/// transferred to a named adopting administrator or suspended (or stating it
+/// compromised, which suspends everything), or narrow its act scope
+/// (VTI-ACL-074 – 076). Auth: Admin or Initiator.
+pub const TASK_ACL_REVOKE_0_4: &str = "https://trusttasks.org/spec/acl/revoke/0.4";
+
+/// `acl/show/0.5` — read one entry as AclEntry 0.5: with its `writer`,
+/// `version`, `claimBy` and any `suspension`.
+pub const TASK_ACL_SHOW_0_5: &str = "https://trusttasks.org/spec/acl/show/0.5";
+
+/// `acl/suspended/list/0.1` — the suspended dependants of departed
+/// administrators the caller's act scope covers, earliest deadline first
+/// (VTI-ACL-078).
+pub const TASK_ACL_SUSPENDED_LIST_0_1: &str = "https://trusttasks.org/spec/acl/suspended/list/0.1";
+
+/// `acl/revoke/0.5` — [`TASK_ACL_REVOKE_0_4`] on AclEntry 0.6: a narrowing
+/// answers with an entry whose suspension may be `removed`.
+pub const TASK_ACL_REVOKE_0_5: &str = "https://trusttasks.org/spec/acl/revoke/0.5";
+
+/// `acl/show/0.6` — read one entry as AclEntry 0.6, whose suspension may be
+/// `removed`: its writer departed by a removal that was not a revocation
+/// (VTI-ACL-078). [`TASK_ACL_SHOW_0_5`] answers such an entry as absent.
+pub const TASK_ACL_SHOW_0_6: &str = "https://trusttasks.org/spec/acl/show/0.6";
+
+/// `acl/list/0.7` — the entries as AclEntry 0.6, suspended ones included,
+/// with the filters of [`TASK_ACL_LIST_0_4`].
+pub const TASK_ACL_LIST_0_7: &str = "https://trusttasks.org/spec/acl/list/0.7";
+
+/// `acl/suspended/list/0.2` — [`TASK_ACL_SUSPENDED_LIST_0_1`] on AclEntry
+/// 0.6: every suspended dependant under its own cause, `removed` included.
+pub const TASK_ACL_SUSPENDED_LIST_0_2: &str = "https://trusttasks.org/spec/acl/suspended/list/0.2";
+
+/// `acl/suspended/re-establish/0.1` — the caller adopts one suspended
+/// dependant, unchanged, so it confers authority again (VTI-ACL-077).
+pub const TASK_ACL_SUSPENDED_REESTABLISH_0_1: &str =
+    "https://trusttasks.org/spec/acl/suspended/re-establish/0.1";
+
 /// `spec/acl/swap-key/0.1` — self-service rotation of the caller's own ACL
 /// entry onto a new subject DID, proven by a `link_proof` VP-JWT. Payload:
 /// [`crate::protocols::acl_management::swap::SwapKeyBody`]. Auth: any
@@ -423,6 +460,15 @@ pub const TASK_CONTEXTS_GET_1_0: &str = "https://trusttasks.org/spec/vta/context
 /// mnemonic export: it took a `key_id` and returned one key, and a caller
 /// assembling a bundle made one Admin-gated call per key.
 pub const TASK_CONTEXTS_SECRETS_1_0: &str = "https://trusttasks.org/spec/vta/contexts/secrets/1.0";
+
+/// `spec/vta/contexts/secrets/2.0` — the private keys of a context's own DID,
+/// sealed with sealed transfer v3 to the request's single-use ML-KEM-1024
+/// `sealingKey` (`ContextSecretsPayload`, never in the clear).
+///
+/// Served under the additive capability `context-secrets-release` (VTI-CTX-030
+/// – 037): an entry acting in exactly the named context, over TSP or DIDComm.
+/// Payload and response: `vti_specs::vta::contexts::secrets::v2_0`.
+pub const TASK_CONTEXTS_SECRETS_2_0: &str = "https://trusttasks.org/spec/vta/contexts/secrets/2.0";
 
 /// `spec/vta/contexts/update/1.0` — update name/did/description.
 /// Payload: [`crate::protocols::context_management::update::UpdateContextBody`].
@@ -1132,6 +1178,7 @@ pub const TASK_KEYS_LIST_0_5: &str = spec_uri!(
 );
 
 /// `keys/create/0.4` — `keys/create/0.3` over `keys/_shared/0.4`.
+#[allow(deprecated)] // 0.4 is superseded by 0.6 and still served.
 pub const TASK_KEYS_CREATE_0_4: &str = spec_uri!(
     core,
     vti_specs::keys::create::v0_4::Payload,
@@ -1161,6 +1208,7 @@ pub const TASK_KEYS_SET_EXPORTABILITY_0_4: &str = spec_uri!(
 );
 
 /// `keys/export-secret/0.4` — `keys/export-secret/0.3` over `keys/_shared/0.4`.
+#[allow(deprecated)] // 0.4 is superseded by 0.6 and still served.
 pub const TASK_KEYS_EXPORT_SECRET_0_4: &str = spec_uri!(
     core,
     vti_specs::keys::export_secret::v0_4::Payload,
@@ -5727,7 +5775,15 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ACL_UPDATE_0_3,
     TASK_ACL_CHANGE_ROLE_0_3,
     TASK_ACL_REVOKE_0_3,
+    TASK_ACL_REVOKE_0_4,
+    TASK_ACL_SHOW_0_5,
+    TASK_ACL_SUSPENDED_LIST_0_1,
+    TASK_ACL_SUSPENDED_REESTABLISH_0_1,
     TASK_ACL_SWAP_KEY_0_1,
+    TASK_ACL_REVOKE_0_5,
+    TASK_ACL_SHOW_0_6,
+    TASK_ACL_LIST_0_7,
+    TASK_ACL_SUSPENDED_LIST_0_2,
     // Contexts slice
     TASK_CONTEXTS_LIST_1_0,
     TASK_CONTEXTS_CREATE_1_0,
@@ -5735,6 +5791,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_CONTEXTS_UPDATE_1_0,
     TASK_CONTEXTS_UPDATE_DID_1_2,
     TASK_CONTEXTS_SECRETS_1_0,
+    TASK_CONTEXTS_SECRETS_2_0,
     TASK_CONTEXTS_PREVIEW_DELETE_2_0,
     TASK_CONTEXTS_DELETE_1_2,
     // Method-neutral DIDs (spec/vta/dids/*)

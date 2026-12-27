@@ -95,6 +95,7 @@ async fn a_backup_round_trips_over_didcomm() {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )

@@ -7,10 +7,12 @@ pub mod bound_step_up;
 pub mod capability;
 pub mod console_key;
 pub mod delegation;
+pub mod departure;
 pub mod elevation;
 pub mod entry;
 pub mod granting;
 pub mod group_grant;
+pub mod lineage;
 pub mod migrate;
 /// The operations its Trust Tasks run, over their generated payloads (#2574).
 pub(crate) mod ops;
@@ -19,6 +21,7 @@ pub mod role;
 pub mod roles;
 pub mod single_admin;
 pub mod storage;
+pub mod suspended;
 
 pub use actor::{AdminActor, MemberSigner};
 pub use capability::{

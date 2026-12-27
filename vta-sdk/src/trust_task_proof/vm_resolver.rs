@@ -212,7 +212,7 @@ impl TrustTaskVmResolver {
 
     /// The signer's current DID document, as this verifier resolves it: `None`
     /// for a `did:key`, which is one key and has no document to read.
-    async fn signer_document(
+    pub(crate) async fn signer_document(
         &self,
         did: &str,
     ) -> Result<Option<affinidi_did_common::Document>, DataIntegrityError> {

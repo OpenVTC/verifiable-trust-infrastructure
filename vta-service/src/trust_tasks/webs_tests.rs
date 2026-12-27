@@ -1219,3 +1219,56 @@ async fn a_persona_did_cannot_become_a_node_identity_context_did() {
         .unwrap();
     assert_eq!(after.did.as_deref(), Some(node.as_str()));
 }
+
+/// VTI-CTX-028: minting a did:webs is not naming the context. An initiator
+/// holds `key-mint`, so it mints, but `setPrimary: true` is refused before any
+/// key or record exists, the context keeps the DID it had, and the refusal is
+/// audited as `context.primary_did_denied`.
+#[tokio::test]
+async fn vti_ctx_028_an_initiator_may_not_set_a_did_webs_primary() {
+    let mut rig = Rig::new().await;
+    rig.auth = AuthClaims {
+        did: "did:key:z6MkInitiatorWebs".into(),
+        role: vti_common::acl::Role::Initiator,
+        allowed_contexts: vec![CTX.into()],
+        ..Default::default()
+    };
+    let keys_before = rig.key_rows().await;
+    let mut payload = create_payload();
+    payload["setPrimary"] = json!(true);
+    let out = rig.run(uris::TASK_VTA_WEBS_DIDS_CREATE_0_1, payload).await;
+    assert_eq!(out.status.as_u16(), 403, "{:#}", body(&out));
+    assert!(
+        body(&out).to_string().contains("VTI-CTX-028"),
+        "{:#}",
+        body(&out)
+    );
+    rig.nothing_created().await;
+    assert_eq!(rig.key_rows().await, keys_before, "no key was minted");
+    let ctx = crate::contexts::get_context(&rig.state.contexts_ks, CTX)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ctx.did.is_none(), "the context is not named");
+    // The chained sink stores envelopes; the action is read from them as text.
+    let denied: Vec<_> = rig
+        .state
+        .audit_ks
+        .prefix_iter_raw("log:")
+        .await
+        .unwrap()
+        .iter()
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .filter(|row| {
+            row.contains(crate::operations::dids::primary::PRIMARY_DID_DENIED_ACTION)
+                && row.contains("denied")
+        })
+        .collect();
+    assert_eq!(denied.len(), 1, "one audited refusal");
+
+    // Without `setPrimary` the same caller mints, and names nothing.
+    let created = ok(&rig
+        .run(uris::TASK_VTA_WEBS_DIDS_CREATE_0_1, create_payload())
+        .await);
+    assert!(created["did"].as_str().unwrap().starts_with("did:webs:"));
+}

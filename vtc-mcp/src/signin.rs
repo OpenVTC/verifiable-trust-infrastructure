@@ -694,7 +694,7 @@ mod tests {
     use vti_mcp_common::guard::{ConfirmLevel, Guard};
     use vti_mcp_common::observability::Recorder;
 
-    const VTC_DID: &str = "did:webvh:Qm1:vtc.example.com:first";
+    const VTC_DID: &str = "did:key:z6MkuEUybFgDhSyrmvPMUbezRNH8hHdv8PYpg6PsTcrLXswS";
     const REQUEST_ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
 
     fn holder() -> HolderKey {
@@ -764,6 +764,10 @@ mod tests {
                     request.extend_from_slice(&chunk[..n]);
                 }
                 request.truncate(length);
+                let body = vtc_client::test_support::FakeVtc::classical()
+                    .await
+                    .seal(&request, &body)
+                    .await;
                 received.push((head, request));
                 sock.write_all(
                     format!(

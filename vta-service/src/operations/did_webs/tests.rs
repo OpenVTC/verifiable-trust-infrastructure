@@ -2133,6 +2133,7 @@ async fn a_did_webs_persona_sends_and_receives_didcomm_through_its_mediator() {
             imported_ks: &f.ts.imported_ks,
             audit: &f.audit,
             acl_ks: &f.ts.acl_ks,
+            plans_ks: &f.ts.dids_plans_ks,
             #[cfg(feature = "webvh")]
             webvh_ks: &f.ts.webvh_ks,
             webs_ks: &f.ts.webs_ks,

@@ -88,6 +88,15 @@ pub enum HcpEvent {
         /// Why, one word: `issuer`, `signer`, `proof`, `malformed`.
         reason: &'static str,
     },
+    /// A grant was held but could not be kept across a restart (a plaintext
+    /// store with no seal key, or a store that refused it): it works until the
+    /// client stops, and then the person connects again.
+    NotKept {
+        /// The handle.
+        handle: String,
+        /// Why, with nothing secret in it.
+        reason: String,
+    },
     /// The directives the person set, delivered with what a grant disclosed
     /// (`hcp/entries/query`, `hcp/entries/get`, `hcp/grants/read-own`). Scrubbed
     /// of the token; a host applies them in code (HCP 6.4, 10.5).

@@ -5,10 +5,12 @@ name: Advisories
 # cargo-deny otherwise runs only inside ci.yml, on a push or a pull request. So
 # an advisory published after a release branch was cut was never evaluated
 # against that branch's Cargo.lock until someone happened to open a backport —
-# release/eucalyptus, "supported (N)" in RELEASES.md, had no CI run at all for a
-# month after its cut — and main was covered only incidentally, by its pushes.
+# release/eucalyptus, supported at the time, had no CI run at all for a month
+# after its cut — and main was covered only incidentally, by its pushes.
 #
-# Each day: `main` and every `release/*` branch, each at its own tip and with
+# Each day: `main` and every `release/*` branch that RELEASES.md's schedule does
+# not mark "end of life" (its branch stays, and takes no more fixes; a branch
+# with no row there is scanned), each at its own tip and with
 # its own deny.toml (a release branch's accepted ignores are its own), over the
 # root workspace, deploy/nitro/enclave-proxy and fuzz/ (each where the ref has
 # it). Advisories only: a licence or duplicate finding is a decision for a pull
@@ -39,8 +41,17 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # The schedule's status column decides, so ending a release's support
+          # is one edit. No match is normal: `|| true` covers grep only, and a
+          # failed download still fails the job.
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/$REPO/contents/RELEASES.md?ref=$GITHUB_SHA" > RELEASES.md
+          ended=$(grep -E '^\|.*\| *end of life[^|]*\| *$' RELEASES.md \
+            | grep -oE 'release/[a-z]+' || true)
+          echo "end of life, not scanned: ${ended:-none}"
           refs=$(gh api --paginate "repos/$REPO/branches?per_page=100" --jq '.[].name' \
-            | grep -E '^(main|release/[a-z]+)$' | jq -Rnc '[inputs]')
+            | grep -E '^(main|release/[a-z]+)$' \
+            | grep -vxF -e "${ended:-none}" | jq -Rnc '[inputs]')
           echo "scanning: $refs"
           echo "refs=$refs" >> "$GITHUB_OUTPUT"
 

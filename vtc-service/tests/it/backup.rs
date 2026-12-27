@@ -660,6 +660,7 @@ async fn the_export_task_answers_with_the_code_its_spec_declares() {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )

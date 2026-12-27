@@ -119,6 +119,20 @@ pub struct ResourceGrant {
     /// single-administrator mode (VTI-APV-022, `git_ns::single_admin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_admin: Option<SingleAdminMark>,
+    /// The id of the entry `delegated_by` names — the appointer's or granter's
+    /// entry — so its departure finds this grant (**VTI-ACL-074**,
+    /// [`super::lineage`]). Absent on a grant written before it was recorded,
+    /// or delegated by no entry (the community's own DID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegator_entry: Option<String>,
+    /// Set while it is a suspended dependant of its departed delegator
+    /// (**VTI-ACL-075**, **VTI-VTC-055**): it confers nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<super::lineage::DepartureSuspension>,
+    /// Resolved at read, never stored: the recorded delegator is no longer
+    /// stored or is past its expiry, its departure not yet carried out.
+    #[serde(skip)]
+    pub delegator_departed: bool,
 }
 
 impl ResourceGrant {
@@ -175,6 +189,27 @@ impl ResourceGrant {
                 .as_ref()
                 .and_then(|b| b.effective_at)
                 .is_none_or(|e| e <= now)
+    }
+
+    /// Whether this is an appointment to one resource instance — a group's
+    /// manager, a board's facilitator, an event's host, a meeting's chair or
+    /// secretary (**VTI-VTC-053**, [`super::appointment::Kind`]).
+    pub fn is_appointment(&self) -> bool {
+        super::appointment::Kind::ALL
+            .iter()
+            .any(|k| k.of(self).is_some())
+    }
+
+    /// Whether this grant stands now: in effect ([`Self::is_live`]), not a
+    /// suspended dependant of a departed delegator, not standing on one whose
+    /// departure is not yet carried out, and — for an appointment — not under
+    /// review for its appointer's loss of covering authority, during which it
+    /// confers nothing (**VTI-VTC-055**, **VTI-ACL-071**).
+    pub fn stands(&self, now: SystemTime) -> bool {
+        self.is_live(now)
+            && self.suspension.is_none()
+            && !self.delegator_departed
+            && !(self.review.is_some() && self.is_appointment())
     }
 
     /// Whether this grant, in effect, confers `cap` at `wanted` (`None` =
@@ -434,6 +469,9 @@ mod tests {
             break_glass: None,
             review: None,
             single_admin: None,
+            delegator_entry: None,
+            suspension: None,
+            delegator_departed: false,
         }
     }
 

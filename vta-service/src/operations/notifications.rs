@@ -244,6 +244,29 @@ pub async fn standing_of(
             return Ok(Some(Standing::AclEntry));
         }
     }
+    credential_standing(state, &party, Some(context)).await
+}
+
+/// Whether `party` holds an access control entry here that would sign in now: live,
+/// unexpired, its device neither disabled nor wiped (`auth::backend::current_authority`, the
+/// rule every transport authenticates by). A receipt's first test (VTI-TRN-061); a store
+/// failure is `false`.
+pub async fn holds_live_acl_entry(state: &AppState, party: &str) -> bool {
+    crate::auth::backend::current_authority(&state.acl_ks, &identity(party))
+        .await
+        .is_ok()
+}
+
+/// The credential half of the stated policy (VTI-NTF-030): a membership or relationship
+/// credential in force that `party` issued to the principal, or a relationship credential
+/// naming `party` as its subject — counted in `context`, or in any context when `None`
+/// (a receipt's standing, VTI-TRN-061, which belongs to no one context).
+pub async fn credential_standing(
+    state: &AppState,
+    party: &str,
+    context: Option<&str>,
+) -> Result<Option<Standing>, AppError> {
+    let party = identity(party);
     use crate::vault::model::{CredentialPurpose, CredentialStatus, IndexField};
     let usable = |c: &crate::vault::model::StoredCredential| {
         c.is_active()
@@ -251,7 +274,7 @@ pub async fn standing_of(
                 c.effective_status(std::time::SystemTime::now()),
                 CredentialStatus::Revoked | CredentialStatus::Expired
             )
-            && c.context_id.as_deref().is_none_or(|ctx| ctx == context)
+            && context.is_none_or(|want| c.context_id.as_deref().is_none_or(|ctx| ctx == want))
     };
     let is_relationship = |c: &crate::vault::model::StoredCredential| {
         c.types
