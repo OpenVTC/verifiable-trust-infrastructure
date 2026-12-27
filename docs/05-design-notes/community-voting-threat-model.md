@@ -17,7 +17,7 @@ registry, `voting/_shared/0.1/CONVENTIONS.md`. Operator guides: `docs/07-voting/
 
 | Party | Trusted to | Never trusted to |
 |---|---|---|
-| Community | admit the roll; issue one ticket per party | learn how anyone voted; link a ticket to a cast |
+| Community | admit the roll; issue one ticket per party; count the tickets it issued truthfully | learn how anyone voted; link a ticket to a cast |
 | Ballot box | stay available; keep what it accepted | report a key, a complaint, a dealing, a decryption target or a total that the signed board does not prove |
 | Trustees | fewer than `threshold` of them collude | — (a `threshold` coalition can decrypt anything; that is the definition) |
 | Voter's VTA | keep the member's keys and choices | — (it is the member's own agent) |
@@ -51,6 +51,14 @@ party's report of it.** The board is the evidence; the ballot box is only its ke
 | 20 | A box dates its heads ahead, and the community, pacing checkpoints by a head's `issuedAt`, stops taking them — leaving the box free to show different boards in between | checkpoints are paced by when the community last had a head answered, by its own clock |
 | 21 | Any sender on the HTTPS door names a DID of its choosing on a signed read or step, and the box fetches it per request; a signed community or trustee request is accepted at any age | on HTTPS a non-`did:key`/`did:peer` signer is resolved only when `[communities] allowed` names it, or the election the request names lists it and that election's community is in `allowed` or is a DID that had to be resolved to register (a `did:key` community on an open box vouches for nobody); the proof's verification method must be a DID URL under the issuer before anything resolves, and verification is bounded at 15 s; community and trustee requests are held to the VTI acceptance window |
 
+Elections registered under `voting/election/register/0.5` add these (CONVENTIONS §10):
+
+| # | Attack | Fix |
+|---|---|---|
+| 22 | Anyone reading an open election's board during voting sees each ballot as it arrives | the board commits to each cast and reveals it after close; the voter's VTA checks the reveal is the cast it built (`vta/pcs/voter/receipt/0.2`, `revealMismatch`) |
+| 23 | With few tickets issued, a result, or a decrypted ballot, shows how particular people voted | nothing is revealed or decrypted below the crowd floor. The ballot box holds itself to it, and each trustee's VTA verifies the community's signed count and the floor recorded at enrolment (`vta/pcs/trustee/decrypt/0.3`, `belowCrowdFloor`), so a dishonest box alone obtains no decryption |
+| 24 | A small group's vote, whose floor is 2, is presented to a member as an ordinary one | the voter's VTA registers for one only with the member's explicit confirmation (`smallGroupNotConfirmed`), at every version |
+
 Items 1 – 8 changed the wire, as `vta/pcs/trustee/*/0.2`, `vta/pcs/vote-encrypted/0.3`,
 `voting/trustees/authorize/0.1` and CONVENTIONS §3.9 / §9.3 – 9.7. The 0.1 trustee and
 vote-encrypted tasks are retired: their whole design was acting on the box's report.
@@ -66,6 +74,21 @@ leaves a cost unbounded:
   close it.
 - **The cast door's rate.** The service does not rate-limit the anonymous HTTPS door itself;
   the guide puts that on the reverse proxy in front of it.
+
+- **A trustee enrolled by an older version in a 0.5 election without text.** The manifest and its
+  digest are the same under either rules, so the VTA cannot tell, records no crowd floor, and
+  `trustee/decrypt/0.2` decrypts on the community's authorization alone. The ballot box still holds
+  the floor. Clients enrol with `trustee/enrol/0.5`, which names it; a later 0.5 enrolment closes
+  the gap for that trustee.
+- **The crowd floor a trustee is told.** It comes from the client, which read it from the ballot
+  box: one that is told a lower floor than registered holds the election to that, and never to less
+  than 10, or 2 for a small group vote.
+- **A cast that was never entered.** A ballot box that answers a cast with a signed refusal, or
+  not at all, leaves the voter nothing the VTA keeps as evidence: `vta/pcs/voter/receipt` takes
+  receipts only.
+- **A committed cast's receipt without its entry.** A voter who cast with `vta/pcs/vote/0.4` in a
+  0.5 election on a private board is given no `entry` and cannot read one. The VTA says it does not
+  recognise the receipt; it never says the cast is included.
 
 ## Considered, and left as they are
 
