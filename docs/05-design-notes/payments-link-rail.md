@@ -167,6 +167,39 @@ declare (none is shown).
   entry* alone still leaves the link: nothing is paid with it (payments-tasks.md
   W7), and the entry may be granted again.
 
+## 7. The owner's app (2026-12-26)
+
+Any owner's app that finishes a link does this:
+
+1. Send `payments/instruments/enrol` as the owner. The answer's
+   `ownerActionUrl` is the provider's page. It is answered once.
+2. Read `state` and `redirect_uri` from that address. Open it, in the system
+   browser or a sign-in window, only if `redirect_uri` is the app's own.
+3. Take the address the provider sends the browser to: only at that redirect,
+   with that `state`, each member present once. An `error` ends it.
+4. Send `payments/instruments/authorize` (`instrumentId`, `state`, `code`),
+   signed by the owner's own key and encrypted end to end, within 30 minutes.
+   Never store, log or show the code, and never send it twice.
+5. On a refusal, read `payments/instruments/get`: the code may have been
+   redeemed. An instrument still `pending` cannot be reopened (below), so
+   delete it and enrol again.
+
+| App | State | Redirect address to register |
+|---|---|---|
+| Browser plugin console, **Payments** | Built on its `payments` branch | `https://<extension-id>.chromiumapp.org/payments` |
+| `pnm payments cards authorize` | Built: the owner pastes the address | Any page that shows its own address |
+| Keyring | Not built; needs steps 1–5 and an app link (Universal Link or App Link, never a custom scheme, which another app can claim) | Keyring's to choose |
+
+Open:
+
+- `[payments.link] redirect_uri` is one address, so one VTA serves one owner's
+  app. Serving the plugin and Keyring together needs a list in the
+  configuration and a way for `enrol` to say which one is asking. `returnUrl`
+  is not it: it is where the browser goes when enrolment ends.
+- `authorize` tells an owner whose link lapsed to start again from
+  `instruments/get`, whose answer carries no `ownerActionUrl`. Either `get`
+  answers it for a `pending` instrument, or the text says to enrol again.
+
 ## Sources
 
 - Stripe, Link CLI: <https://docs.stripe.com/agentic-commerce/link-cli>

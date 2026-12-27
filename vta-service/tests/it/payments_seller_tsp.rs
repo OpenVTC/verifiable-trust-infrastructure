@@ -1,8 +1,8 @@
 //! A seller named by its DID, paid over the seller Trust Tasks through a real
 //! mediator: the VTA's `operations::payments::seller_loop` signs each request,
-//! sends it over TSP to a `did:webvh` seller on `MockVta`'s embedded
+//! sends it over TSP or DIDComm to a `did:webvh` seller on `MockVta`'s embedded
 //! mediator, and reads only the answer the seller signed on the request's
-//! thread. The seller here is a test party on its own TSP socket, answering
+//! thread. The seller here is a test party on its own socket, answering
 //! as Agent Pay's gateway would.
 #![cfg(all(feature = "payments", feature = "transport-harness"))]
 
@@ -31,9 +31,9 @@ fn seller() -> String {
 }
 
 /// The seller's document: an Ed25519 key for its proofs, an X25519 key for
-/// what is encrypted to it, and TSP at the mediator. No REST: the VTA must
-/// not need one.
-fn seller_document(mediator_did: &str) -> Value {
+/// what is encrypted to it, and one messaging service at the mediator. No
+/// REST: the VTA must not need one.
+fn seller_document(service: Value) -> Value {
     let did = seller();
     let x =
         x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([SELLER_SEED ^ 0x5A; 32]));
@@ -51,9 +51,40 @@ fn seller_document(mediator_did: &str) -> Value {
         "authentication": [format!("{did}#key-0")],
         "assertionMethod": [format!("{did}#key-0")],
         "keyAgreement": [format!("{did}#key-1")],
-        "service": [{"id": format!("{did}#tsp"), "type": "TSPTransport",
-                     "serviceEndpoint": mediator_did}],
+        "service": [service],
     })
+}
+
+fn tsp_at(mediator_did: &str) -> Value {
+    json!({"id": format!("{}#tsp", seller()), "type": "TSPTransport",
+           "serviceEndpoint": mediator_did})
+}
+
+fn didcomm_at(mediator_did: &str) -> Value {
+    json!({"id": format!("{}#didcomm", seller()), "type": "DIDCommMessaging",
+           "serviceEndpoint": [{"uri": mediator_did, "accept": ["didcomm/v2"], "routingKeys": []}]})
+}
+
+/// The seller's signed answer to `request`, on its thread.
+fn signed_answer(request: &Value, vta: &str, signing_seed: u8) -> TrustTask<Value> {
+    let kind = request["type"].as_str().unwrap();
+    let task = kind.rsplit('/').nth(1).unwrap();
+    let mut reply = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        format!("{kind}#response").parse().unwrap(),
+        answer(task, request),
+    );
+    reply.issuer = Some(seller());
+    reply.recipient = Some(vta.to_owned());
+    reply.issued_at = Some(trust_tasks_rs::issued_at_now());
+    reply.thread_id = request["threadId"].as_str().map(str::to_owned);
+    vta_service::test_support::sign_with_vm(
+        signing_seed,
+        &format!("{}#key-0", seller()),
+        "authentication",
+        &mut reply,
+    );
+    reply
 }
 
 fn seller_secrets() -> Vec<Secret> {
@@ -128,7 +159,7 @@ async fn pay_the_seller(signing_seed: u8, reference: &str) -> Run {
     // The seller: its document known to the VTA and the mediator, an account
     // at the mediator, and a TSP socket related to the VTA.
     let did = seller();
-    let document = seller_document(&mediator);
+    let document = seller_document(tsp_at(&mediator));
     mock.seed_did_document(&did, document.clone()).await;
     mock.register_mediator_account(&did).await;
     let mut resolver = DIDCacheClient::new(vta_sdk::resolver::build_did_cache_config(None))
@@ -157,8 +188,7 @@ async fn pay_the_seller(signing_seed: u8, reference: &str) -> Run {
     // The seller answers what arrives, signed, on each request's thread.
     let received: Arc<Mutex<Vec<Value>>> = Arc::default();
     let seen = received.clone();
-    let (seller_did, seller_vta, seller_mediator) =
-        (did.clone(), vta_did.clone(), mediator.clone());
+    let (seller_vta, seller_mediator) = (vta_did.clone(), mediator.clone());
     let serving = tokio::spawn(async move {
         loop {
             let Some(raw) = socket.receive_next(30).await.expect("the seller's socket") else {
@@ -166,29 +196,7 @@ async fn pay_the_seller(signing_seed: u8, reference: &str) -> Run {
             };
             let request: Value = serde_json::from_str(&raw).unwrap();
             seen.lock().unwrap().push(request.clone());
-            let kind = request["type"].as_str().unwrap().to_owned();
-            let task = kind
-                .rsplit("/seller/")
-                .next()
-                .unwrap()
-                .split('/')
-                .next()
-                .unwrap();
-            let mut reply = TrustTask::new(
-                format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-                format!("{kind}#response").parse().unwrap(),
-                answer(task, &request),
-            );
-            reply.issuer = Some(seller_did.clone());
-            reply.recipient = Some(seller_vta.clone());
-            reply.issued_at = Some(trust_tasks_rs::issued_at_now());
-            reply.thread_id = request["id"].as_str().map(str::to_owned);
-            vta_service::test_support::sign_with_vm(
-                signing_seed,
-                &format!("{seller_did}#key-0"),
-                "authentication",
-                &mut reply,
-            );
+            let reply = signed_answer(&request, &seller_vta, signing_seed);
             socket
                 .send_document(
                     &seller_vta,
@@ -199,6 +207,21 @@ async fn pay_the_seller(signing_seed: u8, reference: &str) -> Run {
                 .expect("the seller answers");
         }
     });
+    let paid = pay(&mock, &did, reference).await;
+    // Every answer the seller sends goes before the VTA answers the agent.
+    serving.abort();
+    let received = received.lock().unwrap().clone();
+    Run {
+        paid,
+        received,
+        seller: did,
+        vta: vta_did,
+    }
+}
+
+/// An agent of `mock` pays the seller `did` from an owner's card, and what
+/// `pay` answered.
+async fn pay(mock: &MockVta, did: &str, reference: &str) -> Value {
     tokio::spawn(vta_service::operations::payments::seller_loop(
         mock.ctx.state.clone(),
     ));
@@ -261,7 +284,7 @@ async fn pay_the_seller(signing_seed: u8, reference: &str) -> Run {
         .await
         .unwrap();
 
-    let paid = json_of(
+    json_of(
         &agent
             .payments_pay(&wire(json!({
                 "reference": reference, "instrumentId": card, "context": "home",
@@ -269,16 +292,75 @@ async fn pay_the_seller(signing_seed: u8, reference: &str) -> Run {
             })))
             .await
             .expect("pay round-trips"),
-    );
-    // Every answer the seller sends goes before the VTA answers the agent.
+    )
+}
+
+/// Agent Pay is reached over DIDComm alone, and answers in a message of its
+/// own on the *document's* thread (`thid` is the request's `threadId`, as the
+/// DIDComm binding maps it), not on the DIDComm message's id.
+#[tokio::test]
+async fn a_seller_on_didcomm_is_paid_when_it_answers_on_the_documents_thread() {
+    let mock = MockVta::start_with_transports_configured(|b| b, |_| {}).await;
+    mock.configure_messaging().await;
+    let vta_did = mock.vta_did().to_owned();
+    let mediator = mock.mediator_did().to_owned();
+    let did = seller();
+    mock.seed_did_document(&did, seller_document(didcomm_at(&mediator)))
+        .await;
+    mock.register_mediator_account(&did).await;
+    let messaging = mock.build_listener(&did, seller_secrets()).await;
+
+    let received: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen = received.clone();
+    let (seller_did, seller_vta) = (did.clone(), vta_did.clone());
+    let (service, atm) = (messaging.service.clone(), messaging.atm.clone());
+    let mut inbox = service.subscribe();
+    let serving = tokio::spawn(async move {
+        use futures_util::StreamExt;
+        while let Some(inbound) = inbox.next().await {
+            let message: Value = serde_json::from_slice(&inbound.message.payload).unwrap();
+            if message["type"] != trust_tasks_didcomm::ENVELOPE_TYPE {
+                continue;
+            }
+            let request = message["body"].clone();
+            seen.lock().unwrap().push(request.clone());
+            let document = signed_answer(&request, &seller_vta, SELLER_SEED);
+            let reply = affinidi_tdk::didcomm::Message::build(
+                uuid::Uuid::new_v4().to_string(),
+                trust_tasks_didcomm::ENVELOPE_TYPE.to_owned(),
+                serde_json::to_value(&document).unwrap(),
+            )
+            .from(seller_did.clone())
+            .to(seller_vta.clone())
+            .thid(request["threadId"].as_str().unwrap().to_owned())
+            .finalize();
+            let packed =
+                vti_common::didcomm_pack::pack_authcrypt(&atm, &reply, &seller_vta, &seller_did)
+                    .await
+                    .expect("the seller packs its answer");
+            service
+                .send(
+                    &seller_vta,
+                    packed.into_bytes(),
+                    affinidi_messaging_delivery::Delivery::BestEffort,
+                )
+                .await
+                .expect("the seller answers");
+        }
+    });
+
+    let paid = pay(&mock, &did, "order-didcomm-1").await;
     serving.abort();
+    assert_eq!(paid["next"], "paid", "{paid:#}");
+    assert_eq!(paid["payment"]["seller"]["did"], did.as_str());
+    assert_eq!(paid["payment"]["seller"]["verified"], true);
     let received = received.lock().unwrap().clone();
-    Run {
-        paid,
-        received,
-        seller: did,
-        vta: vta_did,
-    }
+    let tasks: Vec<&str> = received
+        .iter()
+        .map(|r| r["type"].as_str().unwrap().rsplit('/').nth(1).unwrap())
+        .collect();
+    assert_eq!(tasks, ["describe", "quote", "pay"], "each asked once");
+    messaging.atm.graceful_shutdown().await;
 }
 
 #[tokio::test]

@@ -82,9 +82,16 @@ growing an allowlist.
   `operations::payments::seller_loop`. The seller test kit
   (`vta-payments/test-kit/seller/`: the signed requests the VTA sends, 24
   answer cases with what the VTA does on each, held to the adapter by
-  `seller_test_kit_tests`) is ready to hand to Agent Pay. Open: Agent Pay's
-  review; a run against their gateway; a delegation-chain member if a surface
-  needs one.
+  `seller_test_kit_tests`) is ready to hand to Agent Pay. Agent Pay serves
+  the four tasks on a development branch; its answers, read against the
+  specifications on 2026-12-26, match them. **No run has been made.** One
+  needs their gateway deployed in test mode with a mediator, a surface that
+  admits the VTA's DID, and a seller's Stripe test account; both on one
+  mediator, since their gateway answers through its own mediator without a
+  forward. It takes DIDComm only and answers on the document's thread, which
+  the VTA did not match until 2026-12-26 (`payments_seller_tsp` now pays a
+  seller over each transport). A seller DID holding a percent-encoded port is refused by `Target::parse`.
+  Open also: a delegation-chain member if a surface needs one.
 - [ ] **S4 — The seller interface note.**
   - Acceptance: one note, agreed with the seller gateway team: the challenge,
     the credential, the status lookup, the signed seller identity, the
@@ -182,6 +189,9 @@ growing an allowlist.
   credentials}` over it (`vta_cli_common::commands::payments`). Requests are
   built as the generated payload types, so a flag the schema refuses is
   refused before sending.
+  - `pnm payments cards authorize` (2026-12-26): the owner hands over the
+    address an account-link provider sent their browser to
+    (`payments/instruments/authorize`), prompted for without echo.
   - Verify: `cargo test -p vta-cli-common payments`; the client against the
     real router, `cargo nextest run -p vta-service --features payments --test
     it -E 'test(payments_client)'`. `pnm payments` itself has not been run
@@ -189,9 +199,6 @@ growing an allowlist.
 - [x] **W8 — Freeze, after review** (2026-12-16, four decisions).
   - A freeze asks each rail to revoke the credential of every payment under
     way; an unused one ends the payment and returns its budget, a charged one
-  - `pnm payments cards authorize` (2026-12-26): the owner hands over the
-    address an account-link provider sent their browser to
-    (`payments/instruments/authorize`), prompted for without echo.
     runs its course (`credentialsRevoked`).
   - A freeze fails towards stopped: it proceeds without its audit row or a
     reachable rail, with a `security_alert`. Design note §5, *Which way a

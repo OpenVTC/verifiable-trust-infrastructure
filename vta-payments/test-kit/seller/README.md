@@ -63,7 +63,10 @@ never a second charge.
 ## Transport
 
 Over DIDComm (or TSP) between your DID and the VTA's, never HTTPS: `pay`
-carries the token. The VTA waits 10 seconds for each answer.
+carries the token. The VTA waits 10 seconds for each answer. Over DIDComm,
+answer in the same envelope type with `thid` set to the request's `threadId`
+(it is the DIDComm message's `id` too), and forward the answer through the
+mediator in the VTA's DID document when it is not your own.
 
 ## Using the requests
 

@@ -168,6 +168,17 @@ pub struct DIDCommBridge {
     held_replies: crate::held_replies::HeldReplies,
 }
 
+/// The thread of a Trust Task that opens its own exchange (`threadId` is its
+/// own `id`), which is then also the id of the DIDComm message carrying it.
+///
+/// A peer answers with `thid` set to that id or, as the DIDComm binding maps
+/// it (0.2 §3.1), to the document's `threadId`. Made one value, either answer
+/// reaches the waiter; with ids of two kinds the second is never matched.
+fn own_thread_of(body: &serde_json::Value) -> Option<&str> {
+    let id = body.get("id")?.as_str().filter(|id| !id.is_empty())?;
+    (body.get("threadId")?.as_str() == Some(id)).then_some(id)
+}
+
 impl DIDCommBridge {
     /// Create a new bridge. Call [`set_messaging`](Self::set_messaging) after
     /// the delivery-layer `MessagingService` starts to enable outbound sends.
@@ -684,7 +695,8 @@ impl DIDCommBridge {
         body: serde_json::Value,
         timeout_secs: Option<u64>,
     ) -> Result<(String, Vec<u8>), AppError> {
-        let msg_id = uuid::Uuid::new_v4().to_string();
+        let msg_id =
+            own_thread_of(&body).map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -857,6 +869,24 @@ impl DIDCommBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_document_that_opens_its_own_thread_names_the_message() {
+        use serde_json::json;
+        assert_eq!(
+            own_thread_of(&json!({"id": "urn:uuid:1", "threadId": "urn:uuid:1"})),
+            Some("urn:uuid:1")
+        );
+        for other in [
+            json!({"id": "urn:uuid:2", "threadId": "urn:uuid:1"}),
+            json!({"id": "urn:uuid:1"}),
+            json!({"id": "", "threadId": ""}),
+            json!({"threadId": "urn:uuid:1"}),
+            json!(null),
+        ] {
+            assert_eq!(own_thread_of(&other), None, "{other}");
+        }
+    }
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
