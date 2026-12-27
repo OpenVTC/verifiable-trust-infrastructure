@@ -18,6 +18,12 @@
 //! under the DID until it ends. The next connect for that DID calls [`settle`]
 //! first and waits (bounded) for every such teardown to end.
 //!
+//! The mediator's limit is one websocket per DID *at that mediator*, so a
+//! teardown is recorded with the mediator its socket is on, and a connect
+//! waits only for those on the mediator it is about to use. Otherwise a
+//! mediator that stopped answering part way through a dial, whose transport
+//! takes a minute to end, would hold up a connect through a working one.
+//!
 //! A teardown ends only once the websocket transport task has exited, not
 //! when `Stop` has been queued to it: a task part way through a dial
 //! (`/authenticate`, then the upgrade) reads its commands only after the dial
@@ -73,11 +79,34 @@ use tracing::{debug, warn};
 
 type TeardownFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-/// Teardowns still running for cancelled connects, by DID. Each entry is the
-/// teardown's id and a receiver whose sender the teardown task holds: it
-/// closes when the task ends, however it ends. The task removes its own entry
-/// as it ends, so the map holds only what is running.
-static PENDING: LazyLock<Mutex<HashMap<String, Vec<(u64, watch::Receiver<()>)>>>> =
+/// A DID and the mediator its session goes through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub(crate) did: String,
+    pub(crate) mediator_did: String,
+}
+
+impl Route {
+    pub(crate) fn new(did: impl Into<String>, mediator_did: impl Into<String>) -> Self {
+        Self {
+            did: did.into(),
+            mediator_did: mediator_did.into(),
+        }
+    }
+}
+
+/// A teardown still running for a DID.
+struct Entry {
+    id: u64,
+    mediator_did: String,
+    /// Its sender is held by the teardown task: closes when the task ends,
+    /// however it ends.
+    running: watch::Receiver<()>,
+}
+
+/// Teardowns still running for cancelled connects, by DID. The task removes
+/// its own entry as it ends, so the map holds only what is running.
+static PENDING: LazyLock<Mutex<HashMap<String, Vec<Entry>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -88,8 +117,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// so it is a backstop rather than an expected wait.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(90);
 
-fn pending_map() -> std::sync::MutexGuard<'static, HashMap<String, Vec<(u64, watch::Receiver<()>)>>>
-{
+fn pending_map() -> std::sync::MutexGuard<'static, HashMap<String, Vec<Entry>>> {
     PENDING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -108,7 +136,7 @@ impl Drop for Finished {
         let mut map = pending_map();
         for did in &self.dids {
             if let Some(entries) = map.get_mut(did) {
-                entries.retain(|(id, _)| *id != self.id);
+                entries.retain(|e| e.id != self.id);
                 if entries.is_empty() {
                     map.remove(did);
                 }
@@ -120,21 +148,21 @@ impl Drop for Finished {
 /// What a connect has started and must stop if it is cancelled.
 #[must_use = "an armed teardown runs on drop; disarm it once the connect has finished"]
 pub(crate) struct Teardown {
-    did: String,
+    route: Route,
     what: &'static str,
     task: Option<TeardownFuture>,
 }
 
 impl Teardown {
-    /// Arm a teardown of `what` for `did`; `task` runs only if this is dropped
+    /// Arm a teardown of `what` on `route`; `task` runs only if this is dropped
     /// armed.
     pub(crate) fn arm(
-        did: &str,
+        route: Route,
         what: &'static str,
         task: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         Self {
-            did: did.to_string(),
+            route,
             what,
             task: Some(Box::pin(task)),
         }
@@ -157,38 +185,38 @@ impl Drop for Teardown {
         // stop them, so say so.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             warn!(
-                did = %self.did,
+                did = %self.route.did,
                 what = self.what,
                 "connect cancelled outside a Tokio runtime; what it had started cannot be torn down here"
             );
             return;
         };
         debug!(
-            did = %self.did,
+            did = %self.route.did,
             what = self.what,
             "connect cancelled part way; tearing down what it had started"
         );
-        let _ = spawn_recorded(&runtime, &self.did, task);
+        let _ = spawn_recorded(&runtime, self.route.clone(), task);
     }
 }
 
-/// Spawn `task` on `runtime`, recorded under `did` until it ends, so
+/// Spawn `task` on `runtime`, recorded under `route` until it ends, so
 /// [`settle`] waits for it. The receiver closes when the task ends, however
 /// it ends; wait on it with [`finished`].
 pub(crate) fn spawn_recorded(
     runtime: &tokio::runtime::Handle,
-    did: &str,
+    route: Route,
     task: impl Future<Output = ()> + Send + 'static,
 ) -> watch::Receiver<()> {
-    spawn_recorded_under(runtime, &[did.to_string()], task)
+    spawn_recorded_under(runtime, &[route], task)
 }
 
-/// [`spawn_recorded`], recorded under each of `dids` (a hub shutdown stops
+/// [`spawn_recorded`], recorded under each of `routes` (a hub shutdown stops
 /// every identity on the hub). With none, the task is still spawned and its
 /// receiver still closes when it ends.
 pub(crate) fn spawn_recorded_under(
     runtime: &tokio::runtime::Handle,
-    dids: &[String],
+    routes: &[Route],
     task: impl Future<Output = ()> + Send + 'static,
 ) -> watch::Receiver<()> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -196,14 +224,16 @@ pub(crate) fn spawn_recorded_under(
     // Recorded before the spawn, so the task's own removal always finds it.
     {
         let mut map = pending_map();
-        for did in dids {
-            map.entry(did.clone())
-                .or_default()
-                .push((id, waiting.clone()));
+        for route in routes {
+            map.entry(route.did.clone()).or_default().push(Entry {
+                id,
+                mediator_did: route.mediator_did.clone(),
+                running: waiting.clone(),
+            });
         }
     }
     let finished = Finished {
-        dids: dids.to_vec(),
+        dids: routes.iter().map(|r| r.did.clone()).collect(),
         id,
         _done: done,
     };
@@ -219,18 +249,26 @@ pub(crate) async fn finished(mut rx: watch::Receiver<()>) {
     while rx.changed().await.is_ok() {}
 }
 
-/// Wait until no teardown a cancelled connect for `did` left is still running.
+/// Wait until no teardown a cancelled connect for `did` left is still running
+/// at `mediator_did`, or, with `None`, at any mediator.
 ///
 /// Every caller waits on the same teardowns, and an entry leaves only when its
 /// task ends, so two connects settling the same DID at once both wait. One
 /// overall bound, [`SETTLE_TIMEOUT`].
-pub(crate) async fn settle(did: &str) {
+pub(crate) async fn settle(did: &str, mediator_did: Option<&str>) {
     let deadline = tokio::time::Instant::now() + SETTLE_TIMEOUT;
     loop {
         let waiting: Vec<watch::Receiver<()>> = match pending_map().get(did) {
-            Some(entries) => entries.iter().map(|(_, rx)| rx.clone()).collect(),
+            Some(entries) => entries
+                .iter()
+                .filter(|e| mediator_did.is_none_or(|m| m == e.mediator_did))
+                .map(|e| e.running.clone())
+                .collect(),
             None => return,
         };
+        if waiting.is_empty() {
+            return;
+        }
         for rx in waiting {
             if tokio::time::timeout_at(deadline, finished(rx))
                 .await
@@ -264,11 +302,13 @@ mod tests {
     async fn a_disarmed_teardown_does_nothing() {
         let ran = Arc::new(AtomicBool::new(false));
         let r = Arc::clone(&ran);
-        Teardown::arm("did:key:zDisarmed", "test", async move {
-            r.store(true, Ordering::SeqCst)
-        })
+        Teardown::arm(
+            Route::new("did:key:zDisarmed", "did:m"),
+            "test",
+            async move { r.store(true, Ordering::SeqCst) },
+        )
         .disarm();
-        settle("did:key:zDisarmed").await;
+        settle("did:key:zDisarmed", Some("did:m")).await;
         assert!(!ran.load(Ordering::SeqCst));
     }
 
@@ -276,11 +316,15 @@ mod tests {
     async fn an_armed_teardown_runs_on_drop_and_settle_waits_for_it() {
         let ran = Arc::new(AtomicBool::new(false));
         let r = Arc::clone(&ran);
-        drop(Teardown::arm("did:key:zArmed", "test", async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            r.store(true, Ordering::SeqCst)
-        }));
-        settle("did:key:zArmed").await;
+        drop(Teardown::arm(
+            Route::new("did:key:zArmed", "did:m"),
+            "test",
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                r.store(true, Ordering::SeqCst)
+            },
+        ));
+        settle("did:key:zArmed", Some("did:m")).await;
         assert!(
             ran.load(Ordering::SeqCst),
             "settle returned before the teardown finished"
@@ -294,17 +338,21 @@ mod tests {
     async fn concurrent_settles_both_wait_for_the_teardown() {
         let ran = Arc::new(AtomicBool::new(false));
         let r = Arc::clone(&ran);
-        drop(Teardown::arm("did:key:zShared", "test", async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            r.store(true, Ordering::SeqCst)
-        }));
+        drop(Teardown::arm(
+            Route::new("did:key:zShared", "did:m"),
+            "test",
+            async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                r.store(true, Ordering::SeqCst)
+            },
+        ));
         let (a, b) = (Arc::clone(&ran), Arc::clone(&ran));
         let first = async move {
-            settle("did:key:zShared").await;
+            settle("did:key:zShared", Some("did:m")).await;
             a.load(Ordering::SeqCst)
         };
         let second = async move {
-            settle("did:key:zShared").await;
+            settle("did:key:zShared", Some("did:m")).await;
             b.load(Ordering::SeqCst)
         };
         let (first, second) = tokio::join!(first, second);
@@ -314,11 +362,30 @@ mod tests {
         );
     }
 
+    /// A teardown at another mediator does not hold a connect up; settling the
+    /// DID everywhere still waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_at_another_mediator_is_not_waited_for() {
+        let did = "did:key:zElsewhere";
+        drop(Teardown::arm(Route::new(did, "did:m"), "test", async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }));
+        let start = tokio::time::Instant::now();
+        settle(did, Some("did:other")).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        settle(did, None).await;
+        assert!(start.elapsed() >= Duration::from_secs(60));
+    }
+
     /// A teardown nobody settles still leaves the record once it ends, so the
     /// record holds only what is running.
     #[tokio::test]
     async fn a_finished_teardown_leaves_the_record() {
-        drop(Teardown::arm("did:key:zUnsettled", "test", async {}));
+        drop(Teardown::arm(
+            Route::new("did:key:zUnsettled", "did:m"),
+            "test",
+            async {},
+        ));
         for _ in 0..100 {
             if !pending("did:key:zUnsettled") {
                 return;
