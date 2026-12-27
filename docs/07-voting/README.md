@@ -106,6 +106,7 @@ mediator_did = "did:webvh:Qm…:mediator.example"
 allowed        = ["did:webvh:Qm…:vtc.example.org"]
 # allow_any    = true             # an open box: any community's elections (never with allowed)
 # max_unfinished = 20             # default
+# max_awaiting_count = 100        # default
 
 # trust_xff_cidrs = ["10.0.0.0/8"] # the TLS proxy, whose X-Forwarded-For the limits read; none by default
 
@@ -118,7 +119,7 @@ allowed        = ["did:webvh:Qm…:vtc.example.org"]
 
 | Key | Meaning |
 |---|---|
-| `data_dir` | The journal: one directory per election, named by a digest of the community and election (no caller-supplied string becomes a path). Back it up; it **is** the boards. With `[identity]`, `data_dir/store` also keeps the service's TSP relationships, so a restart does not forget the communities it talks to. |
+| `data_dir` | The journal: one directory per election, named by a digest of the community and election (no caller-supplied string becomes a path). Back it up; it **is** the boards. Encrypt the backups and let them expire: they may hold votes that were never to be revealed (["What it keeps"](#what-it-keeps)). With `[identity]`, `data_dir/store` also keeps the service's TSP relationships, so a restart does not forget the communities it talks to. |
 | `listen` | Where the HTTPS binding is served. Terminate TLS in front of it, at the host `https_url` names. |
 | `operator_vta_did` | The VTA that minted the identity. The service never answers as it. |
 | `resolver_url` | Optional DID resolver sidecar. |
@@ -126,7 +127,7 @@ allowed        = ["did:webvh:Qm…:vtc.example.org"]
 | `[identity]` | The provisioned DID and its mediator. Without it the service runs as a test `did:key` over HTTPS only, which no community can reach. |
 | `[rate_limits]` | How many requests the HTTPS door takes, refused before the body is read. Per client address a burst of `address_burst`, then one every `address_interval_ms` (the VTC's per-address ceiling on its own door), refused `429` with `Retry-After`; then across every client `total_per_sec`, bursts of `total_burst`, refused as the retryable `unavailable`. Each is at least 1. The client is the TCP peer (an IPv6 client's `/64`), or, when that peer is a proxy named in `trust_xff_cidrs`, the client its `X-Forwarded-For` names. The health reads are not limited. |
 | `trust_xff_cidrs` | The reverse proxies in front of `listen`, by CIDR, whose `X-Forwarded-For` the per-address limit reads, as the VTA's and VTC's. **Empty by default**, and then every voter behind the TLS proxy is charged to the proxy's address and shares one budget: name the proxy here. The header is read only when the TCP peer is inside a listed range, walked from the right past each listed proxy, so a client cannot pick its own bucket; an unreadable chain from a listed proxy is refused `400`. A range covering every address (`0.0.0.0/0`, `::/0`) is a load error. Name only proxies that overwrite or append to the header, never a layer-4 (TCP) forwarder. |
-| `[communities]` | Whose elections it registers: the community DIDs in `allowed`, or any with `allow_any = true`. **Without it, none**: a box anyone can register with is a store anyone can fill. `max_unfinished` bounds each community's elections not yet tallied or cancelled; a registration past it is answered `unavailable`, and the VTC delivers it again until one finishes. |
+| `[communities]` | Whose elections it registers: the community DIDs in `allowed`, or any with `allow_any = true`. **Without it, none**: a box anyone can register with is a store anyone can fill. `max_unfinished` bounds each community's elections not yet tallied or cancelled, and `max_awaiting_count`, apart from it, those that have closed and wait for the community to state how many tickets it issued, for which there is no deadline. A registration past either is answered `unavailable`, and the VTC delivers it again until an election finishes or a count arrives. Nothing is deleted to make room. |
 
 Every key is checked: an unknown one is a load error, never a silently ignored setting.
 
@@ -201,6 +202,7 @@ From there, [Community elections](../03-vtc/elections.md) is the community's gui
 | Task | Over | Who |
 |---|---|---|
 | `voting/election/register`, `close`, `cancel` | TSP / DIDComm | the community the payload names, by proof (and by transport) |
+| `voting/election/ticket-count` | TSP / DIDComm | the community, by proof, after close |
 | `voting/ballot/cast`, `cast-encrypted` | HTTPS | nobody's identity: the cast's PCS attestation, under the community's registered voting key |
 | `voting/trustees/enrol`, `deal`, `confirm`, `justify`, `decrypt` | HTTPS (or TSP / DIDComm) | the trustee the manifest names at that index, by proof |
 | `voting/trustees/authorize` | TSP / DIDComm | the community, by proof, after close |
@@ -210,9 +212,31 @@ From there, [Community elections](../03-vtc/elections.md) is the community's gui
 An election a caller may not read is answered `electionUnknown`, exactly as one that does not
 exist.
 
-**Versions.** `voting/election/register` and `show` are served at 0.4, 0.3 and 0.2,
-`voting/board/read` at 0.2, every other task at 0.1; any other version is refused
-`unsupportedVersion`, naming the ones served. 0.4 (voting/_shared/0.4) adds the `credential`
+**Versions.** Any version not listed is refused `unsupportedVersion`, naming the ones served.
+
+| Task | Versions |
+|---|---|
+| `voting/election/register`, `show` | 0.5, 0.4, 0.3, 0.2 |
+| `voting/board/read` | 0.3, 0.2 |
+| `voting/election/close`, `voting/ballot/cast`, `voting/board/head`, `voting/board/consistency`, `voting/result/show`, `voting/trustees/decrypt`, `voting/trustees/status` | 0.2, 0.1 |
+| every other task, `voting/election/ticket-count` among them | 0.1 |
+
+The version an election was registered under decides its rules for good. The version of a later
+request decides only the form of its answer. An election registered at 0.4 or before runs and
+answers as it always has, and one registered at 0.5 hides its casts and waits for a ticket count
+([below](#elections-registered-at-05)) even for a client that knows only the older tasks. Where an
+older form has no place for what its reader needs, the request is refused `unsupportedVersion`
+and names the version that has:
+
+- `show` before 0.5 of an election registered at 0.5;
+- `board/read` 0.2 of a page holding an entry kind it does not define;
+- `trustees/status` 0.1 once the community's ticket count is on the board, because a trustee has to
+  check that count itself.
+
+A 0.1 cast receipt for such an election is given without the commitment; sending the same cast
+again at 0.2 returns it.
+
+0.4 (voting/_shared/0.4) adds the `credential`
 roll rule — the holders of a membership credential for the one DID `roll.memberOf` names
 (VTI-VOT-025). The ballot box only stores and serves that roll: who may vote is the
 community's to decide, at each ticket claim. A 0.3 or 0.2 registration carrying one fails its
@@ -230,6 +254,33 @@ Each trustee step goes on the board as the trustee's signed request, as received
 trustee's name to hold the election key itself. `voting/trustees/status` returns those steps
 (`steps`), and the trustees' VTAs act on them, never on the summary beside them.
 
+<a id="elections-registered-at-05"></a>
+
+**Elections registered at 0.5.** Registration states a crowd floor: 10 or more, or 2 for a small
+group vote (`smallGroup: true`). Then:
+
+1. While voting is open the board and its head are published once an hour at most. Everyone, the
+   community included, sees the same number of ballots until the next hour. A voter's receipt
+   shows their own cast at once. An open election's casts are on the board only as commitments.
+2. Voting closes at `votingClosesAt`, or when the community closes it early. The state is `closed`
+   and `voting/result/show` answers `notTallied`.
+3. The community sends `voting/election/ticket-count`: how many tickets it issued, signed. It goes
+   on the board as received, and is final: the same number again is answered as before, another is
+   refused `alreadyCounted`.
+4. If the count reaches the floor, and enough ballots were cast to release written answers where a
+   question asks for them, an open election is revealed and tallied in that same call. An encrypted
+   one waits for `voting/trustees/authorize` and its trustees. Otherwise nothing is ever disclosed.
+   The election stays `closed`, and the board shows the count and the tags alone.
+
+The service never asks for the count and sets no deadline for it. An election still waiting counts
+towards `max_awaiting_count`, and its casts stay in `secrets.log`. If a community reports an
+election stuck at `closed`, look on its board for a `ticketCount` entry: with none, the community
+has to send one; with one, the election is withheld for good.
+
+There is no timer behind any of this. The hour's publication, the scheduled close and the finishing
+of a step that a crash cut short happen when the election is next asked for. A scheduled close is
+dated `votingClosesAt`, however late that is.
+
 After close the community signs which ciphertexts are decrypted (`voting/trustees/authorize`); the
 service accepts that only if it computes the same targets, puts it on the board
 (`decryptionAuthorized`), and refuses partial decryptions before it.
@@ -237,11 +288,11 @@ service accepts that only if it computes the same targets, puts it on the board
 What the service refuses before reading a request:
 
 - a signed request without a `recipient`;
-- a consequential request (register, close, cancel, casts, trustee steps, authorize) without an
-  `issuedAt`, or one more than five minutes ahead;
+- a consequential request (register, close, cancel, ticket count, casts, trustee steps, authorize)
+  without an `issuedAt`, or with one more than five minutes ahead;
 - a cast not signed by a `did:key` — a cast's key is made for it, and must resolve without the
   service fetching anything the sender chose;
-- a community's or a trustee's request (register, close, cancel, trustee steps, authorize)
+- a community's or a trustee's request (register, close, cancel, ticket count, trustee steps, authorize)
   issued longer ago than the acceptance window every VTI node applies (ten minutes, with a
   minute's clock skew), as `expired`: a copy of one is not a standing instruction;
 - a proof whose verification method is not a DID URL (with a fragment) under the issuer, before
@@ -261,7 +312,7 @@ And when it reads a cast: an encrypted form whose ciphertexts are already on the
 another tag (a copied ballot).
 
 **Limits.** A registration from a community not in `[communities]` is `permissionDenied`, and
-one past `max_unfinished` is `unavailable`. A cast's costly checks — the attestation's pairing
+one past `max_unfinished` or `max_awaiting_count` is `unavailable`. A cast's costly checks — the attestation's pairing
 and a tallied ballot's proofs — run on blocking threads, at most one per core, without the lock
 over the boxes, so a flood of casts never holds up another community's registration, read or
 trustee step. A `voting/board/read` page carries at most 256 KiB of entries (always at least
@@ -303,6 +354,8 @@ it:
 arrived from. It never sees a member DID: casts are signed by one-time keys, and their tags
 link nothing across elections.
 
+<a id="what-it-keeps"></a>
+
 **What it keeps:** the registration, the board and the receipt tokens, durably, and for an
 election published in hourly batches (VTI-VOT-054) the last batch, so that a restart shows
 neither more of its board nor less. A crash part way
@@ -311,6 +364,27 @@ a decryption whose result it had not yet written. A community or
 an auditor holding a signed head holds the service to the board it showed them
 (`voting/board/consistency`). The community checkpoints heads while voting is open, and
 certification proves the final board extends every one.
+
+**What it keeps secret, and deletes:** in an open election registered under
+`voting/election/register/0.5` the board shows only a commitment to each cast until close
+(VTI-VOT-061). The cast and the random value that opens the commitment are kept in the election's
+`secrets.log`, which only the service's own user can read, and are never logged. They are written
+before the board entry. A refused cast, or a refused question about a receipt, is logged with its
+task and code alone: neither who signed it nor why, since the reason can quote a ballot. The
+receipt a cast was answered with is kept in `data_dir/store` for as long as its document may be
+sent again, so protect that directory as you do the journal. If a secret is lost or damaged the election can never be counted, so it is not
+served, and the service's log names the entry at fault.
+
+They stay until the community states how many tickets it issued, however long that takes. Once the
+outcome is on the board they are deleted: at once when the election is cancelled, when the count
+is below the crowd floor, or when there are too few ballots to release text; and after a full
+reveal, when they are public. A crash before the deletion is made good at the next start.
+
+**What deletion does not reach:** backups and snapshots taken while the file existed, and the old
+blocks of an SSD or a copy-on-write file system. Whoever holds one of those can read how each
+pseudonymous tag voted. Encrypt the volume and its backups, and keep the backups no longer than
+you need. A backup restored without `secrets.log` leaves every election that still needs it
+unserved.
 
 ## Code
 

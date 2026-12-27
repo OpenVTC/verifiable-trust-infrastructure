@@ -333,10 +333,15 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
             .ok()
     })
     .await;
-    let closing =
-        vti_voting::audit::decryption(&manifest, &reg.params(&election), &entries, &proven)
-            .unwrap()
-            .expect("the board has closed");
+    let closing = vti_voting::audit::decryption(
+        &vti_voting::rule_set::RuleSet::Earlier,
+        &manifest,
+        &reg.params(&election),
+        &entries,
+        &proven,
+    )
+    .unwrap()
+    .expect("the board has closed");
     let size = closing.index as usize + 1;
     let mut board = vti_voting::board::Board::new();
     for e in &entries[..size] {

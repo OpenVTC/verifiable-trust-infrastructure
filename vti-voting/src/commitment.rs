@@ -19,6 +19,7 @@ const DOMAIN: &[u8] = b"vti/vote/commit/v1\0";
 
 /// The random value one cast is committed with: 32 bytes, for that cast alone. **Secret** until
 /// the cast is revealed.
+#[derive(Clone)]
 pub struct Nonce(Zeroizing<[u8; 32]>);
 
 impl std::fmt::Debug for Nonce {

@@ -9,6 +9,7 @@ use vti_voting::{
     board::Board,
     election::{Election, ElectionId},
     registrar::Registrar,
+    rule_set::RuleSet,
     rules::{digest_multibase, manifest_digest},
     service::{BallotBox, Caller},
     voter::Voter,
@@ -151,13 +152,14 @@ fn run_with(manifest: Value, ballots: &[(u64, Vec<Value>)]) -> Run {
 fn check(r: &Run, entries: &[Value], result: &Value, tickets: u64) -> Result<u64, AuditFailure> {
     let params = r.reg.params(&election_of(r));
     audit(Evidence {
+        rules: RuleSet::Earlier,
         manifest: &r.manifest,
         params: &params,
         entries,
         head: r.head,
         checkpoints: &[r.checkpoint],
-        result,
-        tickets_issued: tickets,
+        result: Some(result),
+        tickets_issued: Some(tickets),
         proven: &Default::default(),
     })
     .map(|v| v.ballots_counted)
@@ -194,13 +196,14 @@ fn every_kind_of_tampering_is_caught() {
     };
     assert_eq!(
         audit(Evidence {
+            rules: RuleSet::Earlier,
             manifest: &r.manifest,
             params: &params,
             entries: &r.entries,
             head: r.head,
             checkpoints: &[forged],
-            result: &r.result,
-            tickets_issued: 3,
+            result: Some(&r.result),
+            tickets_issued: Some(3),
             proven: &Default::default(),
         })
         .unwrap_err(),
@@ -231,13 +234,14 @@ fn every_kind_of_tampering_is_caught() {
     let other_params = other.params(&election_of(&r));
     assert!(matches!(
         audit(Evidence {
+            rules: RuleSet::Earlier,
             manifest: &r.manifest,
             params: &other_params,
             entries: &r.entries,
             head: r.head,
             checkpoints: &[],
-            result: &r.result,
-            tickets_issued: 3,
+            result: Some(&r.result),
+            tickets_issued: Some(3),
             proven: &Default::default(),
         }),
         Err(AuditFailure::CastInvalid { .. })

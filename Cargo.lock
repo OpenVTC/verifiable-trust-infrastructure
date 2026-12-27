@@ -418,9 +418,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-delivery"
-version = "0.3.5"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee2273af523d887b367b57832a62d8cdefab2346b6789e62bad936ab90ae7793"
+checksum = "f999700017f4516cad5c96bb607070696e08955f8608cadffcc20b0626220060"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",
@@ -456,9 +456,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00723378d9674c0f67ccd2b2acb8cda1b2589aebce5360d8221d549152f5f281"
+checksum = "78eb8d068879b4b8617f50cbb1c6f8746c3c588e0f631a8e097b6499add6c852"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -490,7 +490,7 @@ dependencies = [
  "http",
  "http-body",
  "hyper-util",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
  "rand 0.10.2",
@@ -520,9 +520,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-admin"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "973ec8f171b307081d68d83c062ffcb8096dda7b0fef00508b00c3b2c31dd14b"
+checksum = "b2c3e3cb5ff650accf1322747c40957a8070ced3072c3e27764cafa955461678"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -546,9 +546,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-common"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0b7b3cbd776c72f40c1faea2b7d29a75507a3fba808c23c5f24d42ab0e9d2c4"
+checksum = "f554b99cf260d2843c940fb0bdb55432490ccc4f8b66f7cb6c92c5bfb4c84d4f"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-messaging-mediator-config",
@@ -582,9 +582,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-config"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc432df95534fc007edaea6f0528ecf92a3276dae81d0e68c030a42e7b6fedee"
+checksum = "216501a93344942f904d29e4c18412be1ef0680d04210592c51f42b6ab70e818"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-mediator-types",
@@ -600,9 +600,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-tui"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aec6892f79d01702fcabfe7bfa897255a3a7d1add58f679e106931f1151a6b1e"
+checksum = "c0b6aabb5b31d9a404297ca1ca094253ba0b2c989691c923e16e0d844e55da6d"
 dependencies = [
  "affinidi-messaging-mediator-admin",
  "affinidi-time",
@@ -634,9 +634,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.59.4"
+version = "0.60.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34c4a895e3591ce89f74b554723630dc87847c29767d0593df194488bf570447"
+checksum = "d0f6ff5654677c6837ed0785d81614765b64ea08dfde5d389509337b1e190607"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -677,9 +677,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-test-mediator"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71f2517edc254fff9922e6063f0d8669544bd98dc0ff3a763576693a85e8e6cc"
+checksum = "778d56bf2e5d839d71dd43d33ddf4e3fc1840b1ba150d03a9a7537f0507048d1"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -792,9 +792,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-sd-jwt"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85a335b3e43c389c4d4d7483f654b4aa4f1b6aa0e475eac53464434b34091810"
+checksum = "c4422e6e598a31be818f124c2136950c4c7bc732aed2fc243e771163f39de675"
 dependencies = [
  "base64 0.23.1",
  "rand 0.10.2",
@@ -857,9 +857,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.61.0"
+version = "0.62.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a7990e855d905d781c18b104b3f4deb84d05f79be9a0a2a3ed6ba989cd93ff4"
+checksum = "ff3d6dee4379b7a20d02326425ea1473a87b3d619b6ba3a950b36d0987be0654"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -1639,9 +1639,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sigv4"
-version = "1.7.0"
+version = "1.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "662b23f91d63437d26325d075a7415106cc5d92f5ae9a0352bbf76bf72dfd73c"
+checksum = "cc0965153de30a2a1e07b331cc1b2007cb420dafbdf94ce92dd2faf9d18e8e5b"
 dependencies = [
  "aws-credential-types",
  "aws-smithy-http",
@@ -3731,9 +3731,9 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "540e4160bb811b53c46f47a4dde91f4a071223e265aecd6ce469146a9703329f"
+checksum = "526c801e40485ec09cc606b82e0ab7565e87c589476ec41842a211ac42461cb9"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
@@ -3750,7 +3750,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
- "serde_with",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
@@ -4660,20 +4659,20 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-auth"
-version = "1.19.0"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76c32ec5fc751fadaad12f9d135ac1e2672d28fa84190319d654c99075699b22"
+checksum = "1ef43ddb4282a429a9fc5b7da70f24448325577cc3e4c69a1e629c656178d9ea"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
+ "base16ct 1.0.0",
  "base64 0.23.1",
  "bytes",
  "google-cloud-gax",
- "hex",
  "hmac 0.13.0",
  "http",
- "jiff 0.2.35",
- "jsonwebtoken 11.1.0",
+ "jiff 1.1.1",
+ "jsonwebtoken",
  "reqwest",
  "rustc_version",
  "rustls",
@@ -4689,9 +4688,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-gax"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc64ee071c0d22cb68662b454f1bea5424506cafeaddc51260fbc585bac1d29d"
+checksum = "d302c5034590de1a471bc2b62983e58086321805eec9a11298206d73c66cecc2"
 dependencies = [
  "bytes",
  "futures",
@@ -4709,9 +4708,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-gax-internal"
-version = "0.7.22"
+version = "0.7.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a289ddad42a31682034b6359b1837cd2b529487491ae64dc4e9930a9d0152f2"
+checksum = "4b3e0c5c7e3dd78ef342c5374adc74a381be2448c2026b15bc028198ef6088b7"
 dependencies = [
  "bytes",
  "futures",
@@ -4719,7 +4718,10 @@ dependencies = [
  "google-cloud-auth",
  "google-cloud-gax",
  "google-cloud-rpc",
+ "google-cloud-wkt",
+ "h2",
  "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "lazy_static",
@@ -4728,22 +4730,27 @@ dependencies = [
  "opentelemetry_sdk",
  "percent-encoding",
  "pin-project",
+ "prost",
+ "prost-types",
  "reqwest",
  "rustc_version",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tonic",
+ "tonic-prost",
+ "tower",
  "tracing",
  "tracing-opentelemetry",
 ]
 
 [[package]]
 name = "google-cloud-iam-v1"
-version = "1.13.0"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48f0895fa7b7bd70629ae58daaa962677e93a72c251b2f297bc058a035940821"
+checksum = "0289f0bb2ebe508707e51331e2e12e1ce049b04caad52759e564abceccfb0c76"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4759,9 +4766,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-location"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c01fde700ea72005d09d5c37e6837fa9460f2ec6b20a147db46c248b63b4519"
+checksum = "6971f7e249403d393f359ad008f1aa51bf991534085339514a109310c292751e"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4771,6 +4778,40 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "tracing",
+]
+
+[[package]]
+name = "google-cloud-longrunning"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92d65464e5b1657e08a1ac84226bb662373b913cd3ad2ce56a4f8ae34ea94963"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "google-cloud-gax",
+ "google-cloud-gax-internal",
+ "google-cloud-rpc",
+ "google-cloud-wkt",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "tracing",
+]
+
+[[package]]
+name = "google-cloud-lro"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88dedc739a889619d0be6ba9f90bd99e450a921f035e16b81a2e282cb8347e86"
+dependencies = [
+ "google-cloud-gax",
+ "google-cloud-gax-internal",
+ "google-cloud-longrunning",
+ "google-cloud-rpc",
+ "google-cloud-wkt",
+ "serde",
+ "tokio",
  "tracing",
 ]
 
@@ -4789,9 +4830,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-secretmanager-v1"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6373a046c9b9d140f6fe90d33b58044cef05e6218947d7b87e15f4d8263a3e0e"
+checksum = "64afeed3fffc98b33630d5b05c1e6437badd2d7f49f1f757e4f6d913536409c4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4799,6 +4840,8 @@ dependencies = [
  "google-cloud-gax-internal",
  "google-cloud-iam-v1",
  "google-cloud-location",
+ "google-cloud-longrunning",
+ "google-cloud-lro",
  "google-cloud-rpc",
  "google-cloud-wkt",
  "serde",
@@ -4822,9 +4865,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-wkt"
-version = "1.11.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75d00ec306dbc2cf7adf222409ec22515c39308124e3d357ecb163ffa61172ba"
+checksum = "c37348f4c007108d36b3829e46d0fe167285bb92f59bb124fb66b22b8586f3bb"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6017,22 +6060,6 @@ dependencies = [
  "num-traits",
  "serde_json",
  "zmij",
-]
-
-[[package]]
-name = "jsonwebtoken"
-version = "11.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e75fe14a82d81e5f5af639997db37d8b96045938a7ac6ab18cdbe1c7467e05e1"
-dependencies = [
- "aws-lc-rs",
- "base64 0.22.1",
- "getrandom 0.2.17",
- "js-sys",
- "serde",
- "serde_json",
- "signature 2.2.0",
- "zeroize",
 ]
 
 [[package]]
@@ -8297,6 +8324,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
+dependencies = [
+ "bytes",
+ "prost-derive",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
+dependencies = [
+ "anyhow",
+ "itertools 0.15.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "prost-types"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
+dependencies = [
+ "prost",
 ]
 
 [[package]]
@@ -10731,6 +10790,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic-prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50849f68853be452acf590cde0b146665b8d507b3b8af17261df47e02c209ea0"
+dependencies = [
+ "bytes",
+ "prost",
+ "tonic",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10808,9 +10878,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
@@ -10820,13 +10890,13 @@ dependencies = [
 
 [[package]]
 name = "tracing-attributes"
-version = "0.1.31"
+version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -10876,9 +10946,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -10951,7 +11021,7 @@ checksum = "fcfc23c7da96d02bf38ca9e25df4b5ec3ce224296866ad733bc9763674579577"
 dependencies = [
  "affinidi-time",
  "axum",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "reqwest",
  "serde",
  "serde_json",
@@ -10984,9 +11054,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-rs"
-version = "0.48.0"
+version = "0.48.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45d0e1abd680dafc67dc29f6bc045d3c03970b1cf0d7988aa2406457cc00e5cb"
+checksum = "5e4945becfe5f9b497fe141dca0cf1ce0950b301d488681587b9f339dd1e3dd3"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -12554,7 +12624,7 @@ dependencies = [
  "ipnetwork",
  "jiff 1.1.1",
  "jsonschema 0.66.1",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "k256 0.14.0",
  "maxminddb",
  "mime_guess",
@@ -12643,7 +12713,7 @@ dependencies = [
  "hmac 0.13.0",
  "http-body-util",
  "ipnetwork",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "libc",
  "log",
  "metrics",

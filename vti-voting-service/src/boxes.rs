@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::Value;
-use vti_voting::service::{BallotBox, Failure, Journal, RESTORE_EARLIER_FORMAT};
+use vti_voting::service::{BallotBox, Failure, Journal, Load, RESTORE_EARLIER_FORMAT};
 
 use crate::journal::{Loaded, Unreadable, dir_name};
 
@@ -169,8 +169,8 @@ impl Boxes {
         Ok(())
     }
 
-    /// How many of `community`'s elections are neither tallied nor cancelled.
-    fn unfinished(&self, community: &str) -> Result<usize, Failure> {
+    /// What `community` has here that a registration quota bounds, over all its boxes.
+    fn load(&self, community: &str) -> Result<Load, Failure> {
         let shards: Vec<Shard> = self
             .elections
             .read()
@@ -179,15 +179,15 @@ impl Boxes {
             .filter(|((c, _), _)| c == community)
             .map(|(_, s)| Arc::clone(s))
             .collect();
-        let mut n = 0;
+        let mut n = Load::default();
         for s in shards {
-            n += s.lock().map_err(|_| unavailable())?.unfinished(community);
+            n += s.lock().map_err(|_| unavailable())?.load(community);
         }
         Ok(n)
     }
 
     /// `voting/election/register`, under the registration lock: `refused` is asked first with
-    /// whether the election is already held and how many unfinished ones the community has,
+    /// whether the election is already held and what else the community has here unfinished,
     /// and a new election is held here only once its box accepted it. Blocking: the
     /// registration is journalled.
     ///
@@ -197,16 +197,16 @@ impl Boxes {
         &self,
         community: &str,
         election_id: &str,
-        refused: impl FnOnce(bool, usize) -> Option<Failure>,
+        refused: impl FnOnce(bool, Load) -> Option<Failure>,
         register: impl FnOnce(&mut BallotBox) -> Result<Value, Failure>,
     ) -> Result<Value, Failure> {
         let _registering = self.registering.lock().map_err(|_| unavailable())?;
         let held = self.get(community, election_id);
-        let unfinished = match &held {
-            Some(_) => 0,
-            None => self.unfinished(community)?,
+        let load = match &held {
+            Some(_) => Load::default(),
+            None => self.load(community)?,
         };
-        if let Some(f) = refused(held.is_some(), unfinished) {
+        if let Some(f) = refused(held.is_some(), load) {
             return Err(f);
         }
         self.readable(community, election_id)?;

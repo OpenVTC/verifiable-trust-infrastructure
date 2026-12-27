@@ -238,6 +238,7 @@ gated_slug_tests! {
     git_ns_right_ratify => "git-ns/right/ratify",
     hcp_entries_confirm => "hcp/entries/confirm",
     hcp_grants_elect => "hcp/grants/elect",
+    hcp_grants_vta_answer => "hcp/grants/vta-answer",
 }
 
 /// A registry type this build does not classify — an unpinned slug — is

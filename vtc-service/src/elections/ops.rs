@@ -13,6 +13,7 @@ use vti_specs::voting::election::register::v0_4::Manifest;
 use vti_voting::{
     election::{Election, ElectionId},
     registrar::Registrar,
+    rule_set::RuleSet,
     rules::{self, RuleError},
     steps::ProvenRequests,
 };
@@ -29,6 +30,10 @@ use crate::server::AppState;
 /// HKDF info for the voting registrar's secret. Versioned: changing it changes the community's
 /// voting key, and every ticket of an open election stops verifying.
 const KEY_INFO: &[u8] = b"vtc-voting-pcs-secret/v1";
+
+/// The rules every election here runs under: this VTC registers none under
+/// `voting/election/register/0.5`. An audit by these refuses a board that holds one's entries.
+const REGISTERED_UNDER: RuleSet = RuleSet::Earlier;
 
 /// The PCS suite every ticket is issued under (`VotingParameters.suite`).
 pub const SUITE: &str = "ps-ddh-bls12381";
@@ -1275,7 +1280,13 @@ pub async fn read_election_key(state: &AppState, election_id: &str) {
         return;
     };
     let proven = prove_trustee_steps(state, &entries).await;
-    let key = match vti_voting::audit::election_key(&rec.manifest, &community, &entries, &proven) {
+    let key = match vti_voting::audit::election_key(
+        &REGISTERED_UNDER,
+        &rec.manifest,
+        &community,
+        &entries,
+        &proven,
+    ) {
         Ok(Some(key)) => key,
         Ok(None) => return,
         Err(why) => {
@@ -1327,6 +1338,7 @@ pub async fn authorize_decryption(state: &AppState, election_id: &str) {
         return;
     };
     let closing = match vti_voting::audit::decryption(
+        &REGISTERED_UNDER,
         &rec.manifest,
         &reg.params(&election),
         &entries,
@@ -1538,13 +1550,14 @@ pub async fn verify(
         .map_err(CertifyError::App)?;
     let params = reg.params(&election);
     vti_voting::audit::audit(Evidence {
+        rules: REGISTERED_UNDER,
         manifest: &rec.manifest,
         params: &params,
         entries: &entries,
         head: final_head,
         checkpoints: &checkpoints,
-        result: &result,
-        tickets_issued: store::tickets_issued(state.elections.ks(), rec).await?,
+        result: Some(&result),
+        tickets_issued: Some(store::tickets_issued(state.elections.ks(), rec).await?),
         proven: &proven,
     })
     .map_err(|f| match f {

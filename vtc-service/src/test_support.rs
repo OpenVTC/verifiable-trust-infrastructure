@@ -2645,13 +2645,13 @@ mod transport_harness {
                     .await
                     .expect("bind the TSP peer's transport"),
             );
-            let service = Arc::new(MessagingService::with_receipts(
+            // No receipts: since delivery 0.4 a service sends one only under an
+            // installed `ReceiptPolicy` (VTI-TRN-061), and no test here waits
+            // on this peer confirming what the VTC pushes. Built plainly, so
+            // that is stated rather than implied by a packer that never runs.
+            let service = Arc::new(MessagingService::new(
                 transport,
                 Arc::new(InMemoryOutboxStore::default()),
-                Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-                    (*atm).clone(),
-                    profile.clone(),
-                )),
             ));
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let mut stream = service.subscribe();

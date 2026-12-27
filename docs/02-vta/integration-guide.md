@@ -631,14 +631,19 @@ pnm acl create --did <service-did> --role initiator --contexts gw \
 - Its **reach** is the service root and every context beneath it, those
   created later included; nothing above or beside (VTI-CTX-040). It is
   decided from the entries at each request, and refused when they cannot be
-  read. `pnm` prints what the grant reaches before sending it (VTI-CTX-045
-  item 3).
+  read. `pnm` (and `cnm`) print what the grant reaches and ask
+  `Proceed? [y/N]` before sending it, defaulting to no (VTI-CTX-045 item 3).
+  `--yes` answers for scripts and still prints the notice; with no terminal
+  and no `--yes` the command refuses. `vta-mcp`'s `vta_call` asks the
+  operator before any `acl/grant` or `acl/update` naming `service-owner`,
+  whatever `--confirm` says, and refuses where the host cannot ask.
 - Within that reach it creates contexts without `context-create`, and
   creates, modifies and removes entries — never the administrator role,
   `key-export`, its own entry, or an entry reaching outside (VTI-CTX-041).
 - An entry it writes acting in exactly one context strictly beneath its root
   is a **sub-service delegation** (VTI-CTX-042): it may carry
-  `service-owner`, `context-messaging-release` or `context-secrets-release`
+  `service-owner`, `context-did-create`, `context-messaging-release` or
+  `context-secrets-release`
   where the owner holds them, without unrestricted authority, and it stands
   only while the owner does — remove `service-owner` from the owner, or the
   owner's entry, and every delegation written under it ends at once
@@ -658,7 +663,26 @@ pnm acl create --did <service-did> --role initiator --contexts gw \
   takes a sub-service as its own grant. Removing only `service-owner` (an
   update) suspends its sub-services; re-establish them with
   `acl/suspended/re-establish`.
-- Not implemented yet: `context-did-create` (VTI-CTX-043).
+- **`context-did-create`** (VTI-CTX-043, additive) lets a service owner, or
+  a sub-service it was delegated to, give a context in its reach that has
+  **no primary DID** a new identity as that DID, without an administrator:
+
+  ```sh
+  pnm acl update <service-did> --capabilities service-owner,context-did-create
+  # then, as the service, on a context with no DID:
+  pnm webvh create-did --context gw/agent-7 --server <server-id>
+  ```
+
+  Only a did:webvh (or its did:scid presentation) that the VTA mints in that
+  create, every key derived under the context's own base and key agreement
+  on its own key: a create naming a signing or key-agreement key, a
+  document, a log or a template is refused. The set is audited
+  `context.primary_did_set` (entry, context, DID); a refusal
+  `context.did_create_denied`, with a security alert. A sub-service holds
+  the capability only while every writer up to the service root still does.
+  Changing, clearing or deactivating that DID afterwards stays with an
+  administrator (VTI-CTX-028). On an entry that is neither a service owner
+  nor a sub-service the capability confers nothing.
 
 > **Operator note: conditions that refuse every release.** Three conditions
 > stop every release on the VTA, not one request, because each leaves a key

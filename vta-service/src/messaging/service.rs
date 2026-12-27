@@ -13,7 +13,9 @@
 //! The service is built [`MessagingService::with_receipts`]: a message that
 //! asks for a delivery receipt (a DIDComm `delivery_id` header, a TSP
 //! envelope's `deliveryId`) is receipted to its authenticated sender once it
-//! has been handed off, over the binding it arrived on (VTI-TRN-061). The
+//! has been handed off, over the binding it arrived on — only when
+//! [`super::receipt_policy::VtaReceiptPolicy`] gives that sender standing and
+//! its bound accepts the charge (VTI-TRN-061, VTI-TRN-029). The
 //! consume half is always active, so a receipt settles the VTA's own sends —
 //! only from the party each was addressed to (VTI-TRN-062).
 
@@ -146,6 +148,7 @@ pub async fn build_messaging(
     relationship_drop_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
     did_resolver: Option<&DIDCacheClient>,
     resolver_url: Option<&str>,
+    receipt_policy: Arc<dyn affinidi_messaging_delivery::ReceiptPolicy>,
 ) -> Result<VtaMessaging, String> {
     // Reuse the app's initialized resolver when available so the listener sees
     // the same seeded self-DID cache entry; else fall back to resolver-url mode.
@@ -294,18 +297,22 @@ pub async fn build_messaging(
     };
 
     let outbox: Arc<dyn OutboxStore> = Arc::new(VtiOutboxStore::new(outbox_ks));
-    // Receipts are emitted for every message that asks for one, as this VTA's
-    // own DID (VTI-TRN-061); consumed ones settle the VTA's sends (VTI-TRN-062).
-    // Clone transport + outbox before the constructor consumes them: the
-    // background loops need their own handles.
-    let service = Arc::new(MessagingService::with_receipts(
-        transport.clone(),
-        outbox.clone(),
-        Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-            (*atm).clone(),
-            profile.clone(),
-        )),
-    ));
+    // Receipts go, as this VTA's own DID, only to a sender with standing that
+    // asks for one, charged to its bound (VTI-TRN-061, `receipt_policy`);
+    // consumed ones settle the VTA's sends (VTI-TRN-062). Clone transport +
+    // outbox before the constructor consumes them: the background loops need
+    // their own handles.
+    let service = Arc::new(
+        MessagingService::with_receipts(
+            transport.clone(),
+            outbox.clone(),
+            Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
+                (*atm).clone(),
+                profile.clone(),
+            )),
+        )
+        .with_receipt_policy(receipt_policy),
+    );
     // Durable outbox: drain sends due entries + retries; outbox-drain confirms
     // Delivered on recipient pickup; confirmation sweep settles expired entries.
     // Dormant in P2a (no Guaranteed sends yet) but wired for P2b + restart

@@ -31,7 +31,7 @@ use vti_trust_task_server::{
     ArrivalCtx, BoxFuture, Dispatcher, ProofVerifier, ResponseSigner, SizeTable, SpineHooks,
     StoreAcceptedIds, TrustTaskOutcome,
 };
-use vti_voting::service::{Caller, ElectionVersion, Failure, VerifiedCast};
+use vti_voting::service::{Caller, ElectionVersion, Failure, Load, TaskVersion, VerifiedCast};
 
 use crate::boxes::{Boxes, Shard};
 use crate::config::CommunitiesConfig;
@@ -146,26 +146,29 @@ impl Answer {
     }
 }
 
-/// What a request's type names: one of this service's tasks.
+/// What a request's type names: one of this service's tasks and, for one served at several
+/// versions, the version whose form its answer takes. The rules a request runs under are never
+/// the version's: they are those its election was registered under (CONVENTIONS §10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Task {
-    Register,
-    Show,
-    Close,
+    Register(ElectionVersion),
+    Show(ElectionVersion),
+    Close(TaskVersion),
     Cancel,
-    Cast,
-    Head,
-    Read,
-    Inclusion,
-    Consistency,
-    Result,
+    TicketCount,
+    Cast(TaskVersion),
     CastEncrypted,
+    Head(TaskVersion),
+    Read(TaskVersion),
+    Inclusion,
+    Consistency(TaskVersion),
+    Result(TaskVersion),
     Enrol,
     Deal,
     Confirm,
     Justify,
-    Decrypt,
-    TrusteeStatus,
+    Decrypt(TaskVersion),
+    TrusteeStatus(TaskVersion),
     Authorize,
 }
 
@@ -182,68 +185,98 @@ macro_rules! uri {
 /// exactly when it is pinned and routed here — the slug and version are read off the URI
 /// ([`slug_of`]) rather than kept in a second and third table.
 ///
-/// `voting/election/{register,show}` at 0.4, whose manifest admits the `credential` roll
-/// (voting/_shared/0.4, VTI-VOT-025), at 0.3, whose manifest admits a `textReleaseThreshold`
-/// as low as 1 (voting/_shared/0.3, VTI-VOT-065), and at 0.2, whose manifest admits 10 or
-/// more; `voting/board/read` at 0.2, whose lifecycle entries name their instants `…At`
-/// (voting/_shared/0.2); every other task at 0.1.
+/// `voting/election/{register,show}` at 0.5, whose elections commit their casts, wait for the
+/// community's ticket count and are published in batches (CONVENTIONS §10), at 0.4, whose manifest
+/// admits the `credential` roll (voting/_shared/0.4, VTI-VOT-025), at 0.3, whose manifest admits a
+/// `textReleaseThreshold` as low as 1 (voting/_shared/0.3, VTI-VOT-065), and at 0.2, whose
+/// manifest admits 10 or more; `voting/board/read` at 0.3 and at 0.2, whose lifecycle entries name
+/// their instants `…At` (voting/_shared/0.2); the other tasks 0.5 changed at 0.2 and 0.1; every
+/// other task at 0.1.
 #[allow(deprecated)] // older election versions stay served to communities that send them
-const SERVED: &[(&str, Task, Option<ElectionVersion>)] = &[
+const SERVED: &[(&str, Task)] = &[
+    (
+        uri!(election::register::v0_5),
+        Task::Register(ElectionVersion::V0_5),
+    ),
     (
         uri!(election::register::v0_4),
-        Task::Register,
-        Some(ElectionVersion::V0_4),
+        Task::Register(ElectionVersion::V0_4),
     ),
     (
         uri!(election::register::v0_3),
-        Task::Register,
-        Some(ElectionVersion::V0_3),
+        Task::Register(ElectionVersion::V0_3),
     ),
     (
         uri!(election::register::v0_2),
-        Task::Register,
-        Some(ElectionVersion::V0_2),
+        Task::Register(ElectionVersion::V0_2),
+    ),
+    (
+        uri!(election::show::v0_5),
+        Task::Show(ElectionVersion::V0_5),
     ),
     (
         uri!(election::show::v0_4),
-        Task::Show,
-        Some(ElectionVersion::V0_4),
+        Task::Show(ElectionVersion::V0_4),
     ),
     (
         uri!(election::show::v0_3),
-        Task::Show,
-        Some(ElectionVersion::V0_3),
+        Task::Show(ElectionVersion::V0_3),
     ),
     (
         uri!(election::show::v0_2),
-        Task::Show,
-        Some(ElectionVersion::V0_2),
+        Task::Show(ElectionVersion::V0_2),
     ),
-    (uri!(election::close::v0_1), Task::Close, None),
-    (uri!(election::cancel::v0_1), Task::Cancel, None),
-    (uri!(ballot::cast::v0_1), Task::Cast, None),
+    (uri!(election::close::v0_2), Task::Close(TaskVersion::V0_5)),
     (
-        uri!(ballot::cast_encrypted::v0_1),
-        Task::CastEncrypted,
-        None,
+        uri!(election::close::v0_1),
+        Task::Close(TaskVersion::Earlier),
     ),
-    (uri!(board::head::v0_1), Task::Head, None),
-    (uri!(board::read::v0_2), Task::Read, None),
-    (uri!(board::inclusion::v0_1), Task::Inclusion, None),
-    (uri!(board::consistency::v0_1), Task::Consistency, None),
-    (uri!(result::show::v0_1), Task::Result, None),
-    (uri!(trustees::enrol::v0_1), Task::Enrol, None),
-    (uri!(trustees::deal::v0_1), Task::Deal, None),
-    (uri!(trustees::confirm::v0_1), Task::Confirm, None),
-    (uri!(trustees::justify::v0_1), Task::Justify, None),
-    (uri!(trustees::decrypt::v0_1), Task::Decrypt, None),
-    (uri!(trustees::status::v0_1), Task::TrusteeStatus, None),
-    (uri!(trustees::authorize::v0_1), Task::Authorize, None),
+    (uri!(election::cancel::v0_1), Task::Cancel),
+    (uri!(election::ticket_count::v0_1), Task::TicketCount),
+    (uri!(ballot::cast::v0_2), Task::Cast(TaskVersion::V0_5)),
+    (uri!(ballot::cast::v0_1), Task::Cast(TaskVersion::Earlier)),
+    (uri!(ballot::cast_encrypted::v0_1), Task::CastEncrypted),
+    (uri!(board::head::v0_2), Task::Head(TaskVersion::V0_5)),
+    (uri!(board::head::v0_1), Task::Head(TaskVersion::Earlier)),
+    (uri!(board::read::v0_3), Task::Read(TaskVersion::V0_5)),
+    (uri!(board::read::v0_2), Task::Read(TaskVersion::Earlier)),
+    (uri!(board::inclusion::v0_1), Task::Inclusion),
+    (
+        uri!(board::consistency::v0_2),
+        Task::Consistency(TaskVersion::V0_5),
+    ),
+    (
+        uri!(board::consistency::v0_1),
+        Task::Consistency(TaskVersion::Earlier),
+    ),
+    (uri!(result::show::v0_2), Task::Result(TaskVersion::V0_5)),
+    (uri!(result::show::v0_1), Task::Result(TaskVersion::Earlier)),
+    (uri!(trustees::enrol::v0_1), Task::Enrol),
+    (uri!(trustees::deal::v0_1), Task::Deal),
+    (uri!(trustees::confirm::v0_1), Task::Confirm),
+    (uri!(trustees::justify::v0_1), Task::Justify),
+    (
+        uri!(trustees::decrypt::v0_2),
+        Task::Decrypt(TaskVersion::V0_5),
+    ),
+    (
+        uri!(trustees::decrypt::v0_1),
+        Task::Decrypt(TaskVersion::Earlier),
+    ),
+    (
+        uri!(trustees::status::v0_2),
+        Task::TrusteeStatus(TaskVersion::V0_5),
+    ),
+    (
+        uri!(trustees::status::v0_1),
+        Task::TrusteeStatus(TaskVersion::Earlier),
+    ),
+    (uri!(trustees::authorize::v0_1), Task::Authorize),
 ];
 
 /// Every Type URI this service serves.
 pub fn served_uris() -> impl Iterator<Item = &'static str> {
-    SERVED.iter().map(|(uri, _, _)| *uri)
+    SERVED.iter().map(|(uri, _)| *uri)
 }
 
 /// A Type URI without its `#request` fragment, which is optional (framework SPEC §4.4.1): the
@@ -261,12 +294,12 @@ fn slug_of(type_uri: &str) -> Option<&str> {
 }
 
 /// The task `type_uri` names, when it is a version served here.
-fn served(type_uri: &str) -> Option<(Task, Option<ElectionVersion>)> {
+fn served(type_uri: &str) -> Option<Task> {
     let bare = bare(type_uri);
     SERVED
         .iter()
-        .find(|(uri, _, _)| *uri == bare)
-        .map(|(_, task, version)| (*task, *version))
+        .find(|(uri, _)| *uri == bare)
+        .map(|(_, task)| *task)
 }
 
 impl Task {
@@ -275,14 +308,20 @@ impl Task {
     fn consequential(self) -> bool {
         !matches!(
             self,
-            Task::Show
-                | Task::Head
-                | Task::Read
+            Task::Show(_)
+                | Task::Head(_)
+                | Task::Read(_)
                 | Task::Inclusion
-                | Task::Consistency
-                | Task::Result
-                | Task::TrusteeStatus
+                | Task::Consistency(_)
+                | Task::Result(_)
+                | Task::TrusteeStatus(_)
         )
+    }
+
+    /// Tasks a voter sends: a cast, or a question about one by whoever holds its receipt. Nothing
+    /// is logged of what they carry or of who signed them (VTI-VOT-004).
+    fn a_voters(self) -> bool {
+        matches!(self, Task::Cast(_) | Task::CastEncrypted | Task::Inclusion)
     }
 }
 
@@ -300,7 +339,7 @@ impl Task {
 fn freshness_for(task: Option<Task>) -> FreshnessPolicy {
     let window = vti_trust_task_server::default_freshness_policy();
     match task {
-        Some(Task::Cast | Task::CastEncrypted) => {
+        Some(Task::Cast(_) | Task::CastEncrypted) => {
             let mut cast = window;
             cast.max_age = None;
             cast
@@ -334,7 +373,7 @@ fn resolves_locally(did: &str) -> bool {
 /// The election a request names: `(community, electionId)` — at the top of the payload, or in
 /// a registration's manifest.
 fn named_election(task: Task, payload: &Value) -> (&str, &str) {
-    let at = if task == Task::Register {
+    let at = if matches!(task, Task::Register(_)) {
         &payload["manifest"]
     } else {
         payload
@@ -427,7 +466,7 @@ pub async fn answer(state: &AppState, body: &[u8], transport_sender: Option<&str
     if type_uri.ends_with("#response") || type_uri.contains("/trust-task-error/") {
         return Answer::none(StatusCode::BAD_REQUEST);
     }
-    let task = served(&type_uri).map(|(task, _)| task);
+    let task = served(&type_uri);
 
     let ctx = match transport_sender {
         // TSP and DIDComm alike report a sender the pipeline binds to the proof.
@@ -515,12 +554,12 @@ impl SpineHooks for Gate<'_> {
                 None,
             ));
         }
-        let Some((task, _)) = served(type_uri) else {
+        let Some(task) = served(type_uri) else {
             let slug = slug_of(type_uri);
             let versions: Vec<&str> = SERVED
                 .iter()
-                .filter(|(uri, _, _)| slug.is_some() && slug_of(uri) == slug)
-                .filter_map(|(uri, _, _)| uri.rsplit_once('/').map(|(_, v)| v))
+                .filter(|(uri, _)| slug.is_some() && slug_of(uri) == slug)
+                .filter_map(|(uri, _)| uri.rsplit_once('/').map(|(_, v)| v))
                 .collect();
             return Some(match slug {
                 Some(slug) if !versions.is_empty() => reject_with_code(
@@ -542,7 +581,7 @@ impl SpineHooks for Gate<'_> {
         };
         // A cast is signed by a key made for it alone (VTI-VOT-003): a did:key, which resolves
         // without fetching anything an anonymous sender chose.
-        if matches!(task, Task::Cast | Task::CastEncrypted)
+        if matches!(task, Task::Cast(_) | Task::CastEncrypted)
             && !doc
                 .issuer
                 .as_deref()
@@ -574,7 +613,7 @@ struct Verifier<'a> {
 impl ProofVerifier for Verifier<'_> {
     async fn verify(&self, received: &Value, type_uri: &str) -> Result<String, AppError> {
         // [`Gate`] refused anything not served before the proof was read.
-        let Some((task, _)) = served(type_uri) else {
+        let Some(task) = served(type_uri) else {
             return Err(AppError::Unauthorized(
                 "not a task this service serves".into(),
             ));
@@ -684,7 +723,7 @@ impl Dispatcher for Ballots<'_> {
     /// receipt included. A read's is not: its answer is the board as it stands, and a replay
     /// is owed nothing (`204`).
     fn records_response(&self, type_uri: &str) -> bool {
-        served(type_uri).is_none_or(|(task, _)| task.consequential())
+        served(type_uri).is_none_or(Task::consequential)
     }
 }
 
@@ -697,7 +736,7 @@ async fn run(
     type_uri: &str,
     received: Arc<Value>,
 ) -> TrustTaskOutcome {
-    let Some((task, version)) = served(type_uri) else {
+    let Some(task) = served(type_uri) else {
         return reject_with(
             &doc,
             RejectReason::UnsupportedType {
@@ -710,7 +749,7 @@ async fn run(
     // A cast's costly checks — the pairing, a tallied ballot's proofs — run without the ballot
     // box, so one sender's casts never hold up every other community's tasks (VTI-VOT-045).
     let verified = match task {
-        Task::Cast | Task::CastEncrypted => {
+        Task::Cast(_) | Task::CastEncrypted => {
             match check_cast(state, task, &doc.payload, now).await {
                 Ok(v) => v,
                 Err(f) => return refuse_failure(&doc, type_uri, task, None, f),
@@ -729,37 +768,48 @@ async fn run(
     let boxes = Arc::clone(&state.ballot_boxes);
     let communities = state.communities.clone();
     let payload = doc.payload.clone();
-    let version = version.unwrap_or(ElectionVersion::V0_4);
     let locked = tokio::task::spawn_blocking(move || {
         let caller = signer.as_deref().map_or(Caller::Anonymous, Caller::Did);
         let signer_did = signer.as_deref().unwrap_or_default();
         let p = &payload;
-        if task == Task::Register {
+        if let Task::Register(version) = task {
             return boxes.register(
                 &community,
                 &election_id,
-                |held, unfinished| registration_refused(&communities, signer_did, held, unfinished),
+                |held, load| registration_refused(&communities, signer_did, held, load),
                 |bb| bb.register_at(version, signer_did, p, now),
             );
         }
-        let shard: Shard = boxes.for_task(&community, &election_id)?;
+        let shard: Shard = boxes.for_task(&community, &election_id).map_err(|f| {
+            // Whether an election is held here, readable or not, is not for whoever may not count
+            // its tickets.
+            if task == Task::TicketCount && signer_did != community {
+                Failure {
+                    local: "permissionDenied",
+                    standard: true,
+                    reason: "only the community states how many tickets it issued".into(),
+                }
+            } else {
+                f
+            }
+        })?;
         let Ok(mut bb) = shard.lock() else {
             return Err(box_unavailable());
         };
+        let now = bb.taken_at(&community, &election_id, now, std::time::SystemTime::now());
         match task {
-            Task::Register => unreachable!("answered above"),
-            Task::Show => bb.show_at(version, caller, p, now),
-            Task::Close => bb.close(signer_did, p, now),
+            Task::Register(_) => unreachable!("answered above"),
+            Task::Show(version) => bb.show_at(version, caller, p, now),
+            Task::Close(version) => bb.close_at(version, signer_did, p, now),
             Task::Cancel => bb.cancel(signer_did, p, now),
-            Task::Cast => match &verified {
-                Some(v) => bb.cast_verified(p, v, now),
-                None => bb.cast(p, now),
-            },
-            Task::Head => bb.board_head(caller, p, now),
-            Task::Read => bb.board_read(caller, p, now),
+            // The community's count goes on the board as received (CONVENTIONS §10.3).
+            Task::TicketCount => bb.ticket_count(signer_did, &received, now),
+            Task::Cast(version) => bb.cast_at(version, p, verified.as_ref(), now),
+            Task::Head(version) => bb.board_head_at(version, caller, p, now),
+            Task::Read(version) => bb.board_read_at(version, caller, p, now),
             Task::Inclusion => bb.board_inclusion(caller, p, now),
-            Task::Consistency => bb.board_consistency(caller, p, now),
-            Task::Result => bb.result(caller, p, now),
+            Task::Consistency(version) => bb.board_consistency_at(version, caller, p, now),
+            Task::Result(version) => bb.result_at(version, caller, p, now),
             Task::CastEncrypted => match &verified {
                 Some(v) => bb.cast_encrypted_verified(p, v, now),
                 None => bb.cast_encrypted(p, now),
@@ -770,8 +820,8 @@ async fn run(
             Task::Deal => bb.trustees_deal(signer_did, &received, now),
             Task::Confirm => bb.trustees_confirm(signer_did, &received, now),
             Task::Justify => bb.trustees_justify(signer_did, &received, now),
-            Task::Decrypt => bb.trustees_decrypt(signer_did, &received, now),
-            Task::TrusteeStatus => bb.trustees_status(caller, p, now),
+            Task::Decrypt(version) => bb.trustees_decrypt_at(version, signer_did, &received, now),
+            Task::TrusteeStatus(version) => bb.trustees_status_at(version, caller, p, now),
             // The community's authorization goes on the board as received (CONVENTIONS §9.7).
             Task::Authorize => bb.trustees_authorize(signer_did, &received, now),
         }
@@ -803,9 +853,11 @@ async fn run(
 /// standard — the extended code's slug read off the request's Type URI.
 ///
 /// Logged with the community and election the request named, so an operator can tell which
-/// election a refusal is about, and with the proven signer — except for a cast, whose signer is
-/// the voter's one-time key: logging it beside the time would help link a ballot to whoever sent
-/// it (VTI-VOT-004). The named values come from the request, so they are logged escaped.
+/// election a refusal is about, with the proven signer and with the reason — except for a voter's
+/// task ([`Task::a_voters`]). Its signer beside the time would help link a ballot to whoever sent
+/// it (VTI-VOT-004), and its reason can quote what it refuses: a ballot, an attestation, a receipt
+/// token. The sender is told the reason. The named values come from the request, so they are logged
+/// escaped.
 fn refuse_failure(
     doc: &TrustTask<Value>,
     type_uri: &str,
@@ -828,14 +880,15 @@ fn refuse_failure(
             .unwrap_or(TrustTaskCode::Standard(StandardCode::TaskFailed))
     };
     let (community, election_id) = named_election(task, &doc.payload);
-    let caller = match task {
-        Task::Cast | Task::CastEncrypted => None,
-        _ => signer,
+    let (caller, logged_reason) = if task.a_voters() {
+        (None, "not logged: a voter's request")
+    } else {
+        (signer, reason.as_str())
     };
     tracing::info!(
         task = slug,
         code = %code,
-        %reason,
+        reason = logged_reason,
         community = ?community,
         election = ?election_id,
         caller = ?caller,
@@ -866,7 +919,7 @@ async fn check_cast(
     // On a blocking thread: running the election's clock may journal an entry.
     let check = tokio::task::spawn_blocking(move || {
         let mut bb = shard.lock().map_err(|_| box_unavailable())?;
-        if task == Task::Cast {
+        if matches!(task, Task::Cast(_)) {
             bb.cast_check(&payload, now)
         } else {
             bb.cast_encrypted_check(&payload, now)
@@ -889,14 +942,14 @@ async fn check_cast(
 }
 
 /// Why a registration is refused before the ballot box looks at it: a community this box does
-/// not serve (`permissionDenied`), or one already holding its quota of unfinished elections
-/// (`unavailable`: it succeeds once one finishes). A repeat of a registration already held is
+/// not serve (`permissionDenied`), or one already holding its quota of unfinished elections,
+/// or of those whose ticket count it has not stated (`unavailable`: it succeeds once one finishes). A repeat of a registration already held is
 /// never refused here — it answers as it did.
 fn registration_refused(
     communities: &CommunitiesConfig,
     signer: &str,
     held: bool,
-    unfinished: usize,
+    load: Load,
 ) -> Option<Failure> {
     if !communities.admits(signer) {
         return Some(Failure {
@@ -905,35 +958,49 @@ fn registration_refused(
             reason: "this ballot box does not register this community's elections".into(),
         });
     }
-    if !held && unfinished >= communities.max_unfinished {
-        return Some(Failure {
-            local: "unavailable",
-            standard: true,
-            reason: "this community holds as many unfinished elections here as it may".into(),
-        });
-    }
-    None
+    let reason = if load.unfinished >= communities.max_unfinished {
+        "this community holds as many unfinished elections here as it may"
+    } else if load.awaiting_count >= communities.max_awaiting_count {
+        "as many of this community's closed elections wait here for its ticket count as may; it \
+         has to send some of them"
+    } else {
+        return None;
+    };
+    (!held).then(|| Failure {
+        local: "unavailable",
+        standard: true,
+        reason: reason.into(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The `voting/*` versions pinned for `vti_voting` to be built against and not served yet.
-    /// Remove an entry when its version is routed.
-    const PINNED_NOT_SERVED: [&str; 11] = [
-        uri!(ballot::cast::v0_2),
-        uri!(board::consistency::v0_2),
-        uri!(board::head::v0_2),
-        uri!(board::read::v0_3),
-        uri!(election::close::v0_2),
-        uri!(election::register::v0_5),
-        uri!(election::show::v0_5),
-        uri!(election::ticket_count::v0_1),
-        uri!(result::show::v0_2),
-        uri!(trustees::decrypt::v0_2),
-        uri!(trustees::status::v0_2),
-    ];
+    /// The `voting/*` versions pinned and not served: none. A version `vti_voting` is built against
+    /// before it is routed is named here until then.
+    const PINNED_NOT_SERVED: [&str; 0] = [];
+
+    /// A community's elections waiting for its ticket count take nothing from what it may still run,
+    /// and are bounded all the same. A repeat of a registration held is never refused.
+    #[test]
+    fn elections_awaiting_a_count_have_a_quota_of_their_own() {
+        let c = CommunitiesConfig {
+            max_unfinished: 2,
+            max_awaiting_count: 3,
+            ..CommunitiesConfig::any()
+        };
+        let refused = |held, unfinished, awaiting_count| {
+            let mut load = Load::default();
+            load.unfinished = unfinished;
+            load.awaiting_count = awaiting_count;
+            registration_refused(&c, "did:web:c.example", held, load).map(|f| f.reason)
+        };
+        assert_eq!(refused(false, 1, 2), None);
+        assert!(refused(false, 2, 0).unwrap().contains("unfinished"));
+        assert!(refused(false, 0, 3).unwrap().contains("ticket count"));
+        assert_eq!(refused(true, 2, 3), None);
+    }
 
     /// Every served Type URI is a version VTI pins (so its policy comes from its own
     /// specification, never "nothing to check"), and every pinned `voting/*` version is served
@@ -954,6 +1021,35 @@ mod tests {
         assert!(PINNED_NOT_SERVED.iter().all(|uri| !routed.contains(uri)));
         let known = routed.into_iter().chain(PINNED_NOT_SERVED).collect();
         assert_eq!(pinned, known);
+    }
+
+    /// Each served version answers in its own form. The four tasks whose 0.2 has the shape of their
+    /// 0.1 could be crossed without any answer showing it.
+    #[test]
+    fn every_task_is_routed_at_the_version_its_uri_names() {
+        for (uri, task) in SERVED {
+            let version = uri.rsplit_once('/').unwrap().1;
+            let want = match task {
+                Task::Register(v) | Task::Show(v) => match v {
+                    ElectionVersion::V0_2 => "0.2",
+                    ElectionVersion::V0_3 => "0.3",
+                    ElectionVersion::V0_4 => "0.4",
+                    ElectionVersion::V0_5 => "0.5",
+                    _ => unreachable!("a version with no form named here"),
+                },
+                Task::Read(TaskVersion::V0_5) => "0.3",
+                Task::Read(TaskVersion::Earlier)
+                | Task::Close(TaskVersion::V0_5)
+                | Task::Cast(TaskVersion::V0_5)
+                | Task::Head(TaskVersion::V0_5)
+                | Task::Consistency(TaskVersion::V0_5)
+                | Task::Result(TaskVersion::V0_5)
+                | Task::Decrypt(TaskVersion::V0_5)
+                | Task::TrusteeStatus(TaskVersion::V0_5) => "0.2",
+                _ => "0.1",
+            };
+            assert_eq!(version, want, "{uri}");
+        }
     }
 
     #[test]

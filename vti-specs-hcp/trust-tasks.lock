@@ -237,6 +237,12 @@ type_uri = "https://trusttasks.org/spec/hcp/grants/revoked/0.1"
 digest = "sha256:cea976657d8d0c651477e6b773d0b8cd7344f332ac761f1d96a19293eebc9fea"
 
 [[task]]
+slug = "hcp/grants/vta-answer"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/grants/vta-answer/0.1"
+digest = "sha256:542187261ac18e1c3adf90037f71288c4b6f04b104446db502f114b64a10e7af"
+
+[[task]]
 slug = "hcp/import"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/import/0.1"

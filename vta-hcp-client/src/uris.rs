@@ -1,5 +1,5 @@
-//! The Type URIs the client sends, and the ones it answers. Each is the pinned
-//! version `vta-sdk` names, never a literal.
+//! The Type URIs the client sends, and the ones it answers. Each is a pinned
+//! version, never a literal.
 
 use vta_sdk::trust_tasks as t;
 
@@ -33,11 +33,8 @@ pub const FETCH_REQUEST: &str = t::TASK_HCP_GRANTS_FETCH_REQUEST_0_1;
 pub const ISSUED: &str = t::TASK_HCP_GRANTS_ISSUED_0_1;
 
 /// `hcp/grants/vta-answer/0.1` — the VTA's signed answer to a site's "which
-/// VTA?" code (the connect scan); read, never sent.
-///
-/// A literal, not a `vta-sdk` constant: the task is a local draft
-/// (a `dtgwg-trust-tasks-tf` draft) that is not yet
-/// published or pinned, so no generated module exists. The census test
-/// `vta_answer_is_not_yet_pinned` fails once it is, as the reminder to take the
-/// URI and the payload type from the generated crate.
-pub const VTA_ANSWER: &str = "https://trusttasks.org/spec/hcp/grants/vta-answer/0.1";
+/// VTA?" code (the connect scan); read, never sent. From the generated type:
+/// `vta-sdk` names the tasks a VTA serves or sends itself, and a wallet sends
+/// this one.
+pub const VTA_ANSWER: &str =
+    <vta_sdk::specs::hcp::grants::vta_answer::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
