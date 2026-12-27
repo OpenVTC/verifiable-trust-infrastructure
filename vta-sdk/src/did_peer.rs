@@ -168,7 +168,8 @@ pub fn mint_pq_client_peer(mediator_did: Option<&str>) -> Result<DidSecretsBundl
 /// bundle with [`crate::did_key::secrets_from_bundle`], which skips it, and
 /// sign with [`pq_client_holder_key`]. An ML-DSA-87 bundle is not accepted by
 /// `ClientIdentity::from_bundle`, the `VtaClient::connect_*_bundle`
-/// constructors or `SessionStore` (ML-DSA-65 only); use `HolderKey` directly.
+/// constructors or `SessionStore` (ML-DSA-65 only); use `HolderKey` directly, or
+/// `DetachedTrustTasks::from_holder_key`.
 pub fn mint_pq_client_peer_with(
     mediator_did: Option<&str>,
     level: PqSignatureLevel,

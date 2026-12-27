@@ -115,6 +115,7 @@ impl super::VtaClient {
             // not a signed document, and it is intercepted before any reply
             // verification could run.
             identity: None,
+            holder: None,
             reply_resolver: Arc::new(tokio::sync::OnceCell::new()),
             require_signed_replies: false,
             receive_leg: Default::default(),

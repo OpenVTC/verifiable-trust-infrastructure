@@ -71,6 +71,28 @@ impl DetachedTrustTasks {
         }
     }
 
+    /// Sign as `holder`, addressed to `vta_did`: for a key a
+    /// [`ClientIdentity`] cannot hold, such as the ML-DSA-87 key of a level-5
+    /// `did:peer` (`did_peer::pq_client_holder_key`). Requests are signed with
+    /// exactly the keys `holder` has: post-quantum only when its
+    /// [`signs_post_quantum`](crate::trust_task_sign::HolderKey::signs_post_quantum)
+    /// is true.
+    pub fn from_holder_key(
+        holder: crate::trust_task_sign::HolderKey,
+        vta_did: impl Into<String>,
+    ) -> Self {
+        let mut tasks = Self::new(ClientIdentity {
+            client_did: holder.holder_did().to_string(),
+            // Empty on purpose: `holder` signs, never this identity.
+            private_key_multibase: String::new(),
+            vta_did: vta_did.into(),
+            verification_method: None,
+            ml_dsa_65: None,
+        });
+        tasks.client.holder = Some(std::sync::Arc::new(holder));
+        tasks
+    }
+
     /// Verify replies with `resolver` ([`VtaClient::with_reply_resolver`]).
     #[must_use]
     pub fn with_reply_resolver(
@@ -383,6 +405,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bundle.did, "did:example:mediator");
+    }
+
+    /// A level-5 `did:peer` signs its request as a proof set that verifies as
+    /// that DID, and opens the VTA's reply.
+    #[tokio::test]
+    async fn an_ml_dsa_87_holder_signs_a_proof_set() {
+        use crate::did_peer::{PqSignatureLevel, mint_pq_client_peer_with, pq_client_holder_key};
+        let vta = party();
+        let peer = mint_pq_client_peer_with(None, PqSignatureLevel::MlDsa87, false).unwrap();
+        let t = DetachedTrustTasks::from_holder_key(
+            pq_client_holder_key(&peer).unwrap(),
+            vta.did.clone(),
+        );
+        assert_eq!((t.client_did(), t.vta_did()), (&*peer.did, &*vta.did));
+
+        let request = t.context_secrets_request("mediator").await.unwrap();
+        let doc = request.document();
+        assert_eq!(doc["issuer"], json!(peer.did));
+        let suites: Vec<&Value> = doc["proof"]
+            .as_array()
+            .expect("a proof set")
+            .iter()
+            .map(|p| &p["cryptosuite"])
+            .collect();
+        assert_eq!(suites, ["eddsa-jcs-2022", "mldsa87-jcs-2024"]);
+        let resolver = crate::trust_task_proof::TrustTaskVmResolver::new(
+            crate::resolver::shared_did_resolver(None).await.unwrap(),
+        );
+        let signer = crate::trust_task_proof::verify_trust_task_proof_value(doc, &resolver)
+            .await
+            .expect("both proofs verify");
+        assert_eq!(signer, peer.did);
+
+        let answer = reply(&request, &vta, bundle_payload("did:example:m"), |_| {}).await;
+        let bundle = t
+            .open_context_secrets_reply(&request, answer)
+            .await
+            .unwrap();
+        assert_eq!(bundle.did, "did:example:m");
     }
 
     /// A reply to another request, one signed by anyone but the VTA, and one

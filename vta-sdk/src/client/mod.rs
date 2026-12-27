@@ -344,6 +344,10 @@ pub struct VtaClient {
     /// identity yet fails at the VTA with a message naming the missing member,
     /// rather than at construction with one that does not.
     pub(super) identity: Option<std::sync::Arc<ClientIdentity>>,
+    /// Signs in place of the identity's own key, for a key a
+    /// [`ClientIdentity`] cannot hold
+    /// ([`DetachedTrustTasks::from_holder_key`](detached::DetachedTrustTasks::from_holder_key)).
+    pub(super) holder: Option<std::sync::Arc<crate::trust_task_sign::HolderKey>>,
     /// Resolver for verifying reply proofs, built on first use and shared by
     /// clones — a `DIDCacheClient` *is* a cache, so one per client is right and
     /// one per call would defeat it.
@@ -661,6 +665,7 @@ impl VtaClient {
             #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: None,
+            holder: None,
             transport: Transport::Rest {
                 client: crate::http::rest_client(),
                 base_url: base_url.trim_end_matches('/').to_string(),
@@ -715,6 +720,7 @@ impl VtaClient {
             #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: Some(std::sync::Arc::new(identity)),
+            holder: None,
             transport: Transport::Rest {
                 client: http,
                 base_url,
@@ -854,6 +860,7 @@ impl VtaClient {
             #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: identity.map(std::sync::Arc::new),
+            holder: None,
             transport: Transport::DIDComm {
                 session,
                 rest_client,
@@ -1311,6 +1318,7 @@ impl VtaClient {
             #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: identity.map(std::sync::Arc::new),
+            holder: None,
             transport: Transport::Tsp {
                 session: std::sync::Arc::new(session),
                 vta_did: vta_did.to_string(),
@@ -5431,9 +5439,14 @@ impl VtaClient {
             .map_err(|e| {
             VtaError::Protocol(format!("could not build a Trust Task document: {e}"))
         })?;
-        let key = identity
-            .holder_key()
-            .map_err(|e| VtaError::Protocol(format!("this client cannot sign: {e}")))?;
+        let key = match &self.holder {
+            Some(holder) => std::sync::Arc::clone(holder),
+            None => std::sync::Arc::new(
+                identity
+                    .holder_key()
+                    .map_err(|e| VtaError::Protocol(format!("this client cannot sign: {e}")))?,
+            ),
+        };
         crate::trust_task_sign::sign_in_place_with(&mut typed, &key)
             .await
             .map_err(|e| {
