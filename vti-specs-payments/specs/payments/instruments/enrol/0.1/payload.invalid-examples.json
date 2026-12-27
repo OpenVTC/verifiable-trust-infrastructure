@@ -36,5 +36,19 @@
       },
       "returnUrl": "http://owner.example/done"
     }
+  },
+  {
+    "note": "`redirectUri` is not https.",
+    "payload": {
+      "label": "x",
+      "railId": "a.b",
+      "scope": {
+        "kind": "vta"
+      },
+      "policy": {
+        "lines": []
+      },
+      "redirectUri": "com.example.app://linked"
+    }
   }
 ]

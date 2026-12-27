@@ -126,7 +126,8 @@ declare (none is shown).
 
 - **Configuration**: `[payments.link]` (`vta_config::LinkPaymentsConfig`):
   the external account holding the client secret (`context`, `account`),
-  `client_id`, `publishable_key`, `redirect_uri` (HTTPS), `currencies`
+  `client_id`, `publishable_key`, `redirect_uris` (HTTPS, one for each app;
+  the earlier single `redirect_uri` still reads), `currencies`
   (default `USD`), `owner_countries` (required, no default) and `test_mode`.
   `test_mode` must agree with `[payments.stripe]`'s when both are set, since
   plain MPP runs in one mode.
@@ -171,8 +172,9 @@ declare (none is shown).
 
 Any owner's app that finishes a link does this:
 
-1. Send `payments/instruments/enrol` as the owner. The answer's
-   `ownerActionUrl` is the provider's page. It is answered once.
+1. Send `payments/instruments/enrol` as the owner, with `redirectUri`: the
+   app's own address, exactly as the operator listed it. The answer's
+   `ownerActionUrl` is the provider's page.
 2. Read `state` and `redirect_uri` from that address. Open it, in the system
    browser or a sign-in window, only if `redirect_uri` is the app's own.
 3. Take the address the provider sends the browser to: only at that redirect,
@@ -181,24 +183,29 @@ Any owner's app that finishes a link does this:
    signed by the owner's own key and encrypted end to end, within 30 minutes.
    Never store, log or show the code, and never send it twice.
 5. On a refusal, read `payments/instruments/get`: the code may have been
-   redeemed. An instrument still `pending` cannot be reopened (below), so
-   delete it and enrol again.
+   redeemed. For an instrument still `pending`, its answer carries
+   `ownerActionUrl` again; go back to step 2.
 
-| App | State | Redirect address to register |
+| App | State | Redirect address to register and list |
 |---|---|---|
 | Browser plugin console, **Payments** | Built on its `payments` branch | `https://<extension-id>.chromiumapp.org/payments` |
 | `pnm payments cards authorize` | Built: the owner pastes the address | Any page that shows its own address |
 | Keyring | Not built; needs steps 1–5 and an app link (Universal Link or App Link, never a custom scheme, which another app can claim) | Keyring's to choose |
 
-Open:
+Built 2026-12-26:
 
-- `[payments.link] redirect_uri` is one address, so one VTA serves one owner's
-  app. Serving the plugin and Keyring together needs a list in the
-  configuration and a way for `enrol` to say which one is asking. `returnUrl`
-  is not it: it is where the browser goes when enrolment ends.
-- `authorize` tells an owner whose link lapsed to start again from
-  `instruments/get`, whose answer carries no `ownerActionUrl`. Either `get`
-  answers it for a `pending` instrument, or the text says to enrol again.
+- **A list of addresses.** One VTA serves the plugin and Keyring together.
+  `enrol` names one in `redirectUri`; `link::choose_redirect` accepts only an
+  exact match, and none named only when one is listed. It runs before anything
+  is stored, again in the rail, and again before the code is exchanged. The
+  choice is kept on the instrument (`InstrumentRecord::pending_redirect`) and
+  with the authorization. `returnUrl` is a different thing: where the browser
+  goes when enrolment ends, which this rail does not use.
+- **A lapsed page can be fetched again.** `instruments/get` answers
+  `ownerActionUrl` for a `pending` instrument: the same page while its
+  authorization waits (30 minutes), else a new one. Only a caller that decides
+  for the instrument and holds `payment-instrument-manage` is given it. It is
+  in no log and no audit row.
 
 ## Sources
 

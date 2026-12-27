@@ -38,6 +38,13 @@
         "approval": {
           "$ref": "../../../_shared/0.1/common.schema.json#/$defs/ApprovalPolicy",
           "description": "When the owner's approval needs a proof of user verification."
+        },
+        "ownerActionUrl": {
+          "type": "string",
+          "minLength": 9,
+          "maxLength": 2048,
+          "pattern": "^https://",
+          "description": "Where the owner's device goes to finish enrolling, at the rail's provider. Present only while the instrument is `pending` and the provider needs the owner, and only for a caller that may finish the enrolment."
         }
       }
     }

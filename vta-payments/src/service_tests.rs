@@ -1900,8 +1900,12 @@ struct LinkingRail {
     forgotten: std::sync::Mutex<Vec<String>>,
     /// Set to take the provider down for `forget_enrolment`.
     down: std::sync::atomic::AtomicBool,
+    /// Lists `PLUGIN` alone, not `KEYRING` too.
+    one_redirect: bool,
 }
 
+const PLUGIN: &str = "https://plugin.example/payments";
+const KEYRING: &str = "https://keyring.example/linked";
 const LINKING_STATE: &str = "state-0123456789abcdef";
 
 #[async_trait::async_trait]
@@ -1920,6 +1924,18 @@ impl Rail for LinkingRail {
             hosts: Vec::new(),
         }
     }
+    fn enrolment_redirect(
+        &self,
+        asked: Option<&str>,
+    ) -> Result<Option<String>, crate::rail::RailError> {
+        let listed = [PLUGIN.to_owned(), KEYRING.to_owned()];
+        let listed = if self.one_redirect {
+            &listed[..1]
+        } else {
+            &listed
+        };
+        crate::link::choose_redirect(listed, asked).map(Some)
+    }
     async fn enrol(
         &self,
         request: crate::rail::EnrolRequest,
@@ -1936,8 +1952,11 @@ impl Rail for LinkingRail {
                 last_four: None,
             })
         } else {
+            let redirect = request.redirect_uri.unwrap();
             Ok(crate::rail::EnrolOutcome::Continue {
-                url: format!("https://provider.example/auth?state={LINKING_STATE}"),
+                url: format!(
+                    "https://provider.example/auth?state={LINKING_STATE}&redirect_uri={redirect}"
+                ),
             })
         }
     }
@@ -2019,6 +2038,7 @@ async fn an_account_link_is_handed_back_by_its_owner_and_activates_the_instrumen
             &owner(),
             &wire(json!({
                 "label": "Link wallet", "railId": "org.example.linking",
+                "redirectUri": PLUGIN,
                 "scope": {"kind": "vta"}, "policy": limits(5_000, 10_000),
             })),
             now(),
@@ -2110,6 +2130,7 @@ impl LinkingWorld {
                 &owner(),
                 &wire(json!({
                     "label": "Link wallet", "railId": "org.example.linking",
+                "redirectUri": PLUGIN,
                     "scope": {"kind": "vta"}, "policy": limits(5_000, 10_000),
                 })),
                 now(),
@@ -2213,4 +2234,178 @@ async fn a_link_on_a_rail_no_longer_configured_is_still_waiting() {
     let without = world.payments.clone().with_rails(Vec::new());
     let ended = without.end_links_of(OWNER, now()).await.unwrap();
     assert_eq!((ended.ended, ended.waiting), (0, 1));
+}
+
+fn link_request(redirect: Option<&str>) -> Value {
+    let mut request = json!({
+        "label": "Link wallet", "railId": "org.example.linking",
+        "scope": {"kind": "contextTree", "path": "home"}, "policy": limits(5_000, 10_000),
+    });
+    if let Some(redirect) = redirect {
+        request["redirectUri"] = json!(redirect);
+    }
+    request
+}
+
+#[tokio::test]
+async fn an_enrolment_names_a_listed_redirect_exactly_and_keeps_it() {
+    let world = LinkingWorld::new();
+    let enrol = |redirect: Option<&'static str>| {
+        let payments = world.payments.clone();
+        async move {
+            payments
+                .enrol(&owner(), &wire(link_request(redirect)), now())
+                .await
+        }
+    };
+    // Unlisted, near a listed one, and none named with two listed: refused,
+    // each with its own code, and nothing is stored.
+    for (redirect, code) in [
+        (Some("https://evil.example/"), codes::REDIRECT_NOT_ALLOWED),
+        (
+            Some("https://keyring.example/linked/"),
+            codes::REDIRECT_NOT_ALLOWED,
+        ),
+        (
+            Some("https://keyring.example/linked?next=x"),
+            codes::REDIRECT_NOT_ALLOWED,
+        ),
+        (None, codes::REDIRECT_REQUIRED),
+    ] {
+        let refused = enrol(redirect).await;
+        assert!(
+            matches!(refused, Err(ServiceError::Declared(c)) if c == code),
+            "{redirect:?}: {refused:?}"
+        );
+    }
+    assert!(world.stores.instruments().await.unwrap().is_empty());
+
+    let made = json_of(&enrol(Some(KEYRING)).await.unwrap());
+    let url = made["ownerActionUrl"].as_str().unwrap();
+    assert!(url.ends_with(&format!("redirect_uri={KEYRING}")), "{url}");
+    let id = made["instrument"]["instrumentId"].as_str().unwrap();
+    let kept = world.stores.instrument(id).await.unwrap().unwrap();
+    assert_eq!(kept.pending_redirect.as_deref(), Some(KEYRING));
+
+    // One listed: none need be named, and the choice is kept all the same.
+    let rail = Arc::new(LinkingRail {
+        one_redirect: true,
+        ..LinkingRail::default()
+    });
+    let single = world.payments.clone().with_rails(vec![rail]);
+    let made = single
+        .enrol(&owner(), &wire(link_request(None)), now())
+        .await
+        .unwrap();
+    let id = json_of(&made)["instrument"]["instrumentId"].clone();
+    let kept = world.stores.instrument(id.as_str().unwrap()).await;
+    assert_eq!(
+        kept.unwrap().unwrap().pending_redirect.as_deref(),
+        Some(PLUGIN)
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_named_to_a_rail_that_takes_none_is_refused_not_ignored() {
+    let world = World::new();
+    let mut request = link_request(Some(PLUGIN));
+    request["railId"] = json!(crate::simulated::SIMULATED_RAIL_ID);
+    let refused = world.payments.enrol(&owner(), &wire(request), now()).await;
+    assert!(
+        matches!(
+            refused,
+            Err(ServiceError::Declared(codes::REDIRECT_NOT_ALLOWED))
+        ),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_links_page_is_given_again_to_its_owner_only_and_never_once_it_is_over() {
+    let world = LinkingWorld::new();
+    let made = world
+        .payments
+        .enrol(&owner(), &wire(link_request(Some(KEYRING))), now())
+        .await
+        .unwrap();
+    let made = json_of(&made);
+    let id = made["instrument"]["instrumentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ask = || wire(json!({ "instrumentId": id }));
+
+    // The owner: the same page, for the same application.
+    let again = json_of(
+        &world
+            .payments
+            .get_instrument(&owner(), &ask())
+            .await
+            .unwrap(),
+    );
+    assert!(made["ownerActionUrl"].is_string());
+    assert_eq!(again["ownerActionUrl"], made["ownerActionUrl"]);
+
+    // An agent that may read the instrument, one that also may enrol its
+    // own, and the owner without the capability to enrol: no page.
+    let mut reader = owner();
+    reader.did = AGENT;
+    reader.capabilities.instrument_manage = false;
+    let mut manager = owner();
+    manager.did = AGENT;
+    let mut unable = owner();
+    unable.capabilities.instrument_manage = false;
+    for caller in [reader, manager, unable] {
+        let seen = json_of(
+            &world
+                .payments
+                .get_instrument(&caller, &ask())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(seen["instrument"]["status"], "pending");
+        assert!(seen.get("ownerActionUrl").is_none(), "{seen}");
+    }
+
+    // Not in the audit log.
+    let rows = world.audit.prefix_iter_raw(Vec::<u8>::new()).await.unwrap();
+    assert!(
+        rows.iter()
+            .all(|(_, row)| !String::from_utf8_lossy(row).contains(LINKING_STATE))
+    );
+
+    // Active: gone, and so is what the enrolment kept.
+    let payload = json!({"instrumentId": id, "state": LINKING_STATE, "code": "c_1"});
+    world
+        .payments
+        .authorize(&owner(), &wire(payload))
+        .await
+        .unwrap();
+    let active = json_of(
+        &world
+            .payments
+            .get_instrument(&owner(), &ask())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(active["instrument"]["status"], "active");
+    assert!(active.get("ownerActionUrl").is_none());
+    let kept = world.stores.instrument(&id).await.unwrap().unwrap();
+    assert!(kept.pending_redirect.is_none());
+
+    // Ended before it was finished, or deleted: gone as well.
+    let ended = world.enrolled(true).await;
+    world.payments.end_links_of(OWNER, now()).await.unwrap();
+    let deleted = world.enrolled(true).await;
+    world
+        .payments
+        .delete(&owner(), &wire(json!({ "instrumentId": deleted })))
+        .await
+        .unwrap();
+    for (id, status) in [(ended, "suspended"), (deleted, "removed")] {
+        let ask = wire(json!({ "instrumentId": id }));
+        let seen = json_of(&world.payments.get_instrument(&owner(), &ask).await.unwrap());
+        assert_eq!(seen["instrument"]["status"], status);
+        assert!(seen.get("ownerActionUrl").is_none(), "{seen}");
+    }
 }

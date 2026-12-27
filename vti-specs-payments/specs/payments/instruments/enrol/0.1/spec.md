@@ -50,6 +50,16 @@ errorCodes:
     meaning: >-
       The rail's provider could not be reached. Nothing was changed.
     retryable: true
+  - code: payments:redirectNotAllowed
+    meaning: >-
+      The `redirectUri` is not one the Wallet's operator lists for the rail, or the rail takes none. Nothing was
+      enrolled.
+    retryable: false
+  - code: payments:redirectRequired
+    meaning: >-
+      The Wallet's operator lists several redirect addresses for the rail and the request names none. Nothing was
+      enrolled.
+    retryable: false
   - code: payments:cardDataRefused
     meaning: >-
       A member carried what reads as a card number. The Wallet stores and forwards none, and the request was not
@@ -170,6 +180,9 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 2. The Wallet MUST NOT accept a card number, expiry date or security code in any Trust Task. A rail that cannot enrol without one being sent through the Wallet is not a rail this task can use.
 3. An instrument MUST NOT be usable for a payment while it is `pending`.
 4. With `governance`, the instrument is a community instrument. The Wallet MUST refuse the enrolment with `permissionDenied` unless the issuer is one of the administrators who may act in the context `scope` names. From then on the instrument's governors are those administrators, read from the Wallet's access list when each request arrives and never copied onto the instrument: where one administrator stands, that administrator decides alone, exactly as an owner does; where two or more stand, a request that starts or widens spending is held until `approvals` distinct administrators have approved it, the issuer included, and any one of them may stop the instrument, revoke a mandate or a credential, or cancel a payment. Where none stands, the instrument pays nothing. The issuer stays recorded as `owner` and has no more say than any other administrator.
+5. On a rail that enrols by an account link, the provider sends the owner's device, with the authorization, to one redirect address. The Wallet's operator lists the addresses that may be used, one for each application. The Wallet MUST compare `redirectUri` with that list by exact string comparison (RFC 9700 §2.1): no prefix, no pattern, nothing normalised. It MUST refuse any other value with `payments:redirectNotAllowed`, before the instrument is stored or the provider asked. With no `redirectUri`, the Wallet uses the listed address if there is exactly one, and otherwise MUST refuse with `payments:redirectRequired`. A `redirectUri` for a rail that takes none is refused with `payments:redirectNotAllowed`.
+6. The address chosen is bound to the enrolment. Every `ownerActionUrl` given for the instrument carries it, and the Wallet exchanges the code of `payments/instruments/authorize` with it and no other.
+7. `ownerActionUrl` is given to the issuer only. The Wallet MUST NOT write it to a log or an audit record. It can be read again with `payments/instruments/get` while the instrument is `pending`.
 
 ## Errors
 
@@ -177,6 +190,8 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 |---|---|---|
 | `payments:railUnknown` | The Wallet runs no rail with this identifier. | no |
 | `payments:railUnavailable` | The rail's provider could not be reached. Nothing was changed. | yes |
+| `payments:redirectNotAllowed` | The `redirectUri` is not one the Wallet's operator lists for the rail, or the rail takes none. Nothing was enrolled. | no |
+| `payments:redirectRequired` | The Wallet's operator lists several redirect addresses for the rail and the request names none. Nothing was enrolled. | no |
 | `payments:cardDataRefused` | A member carried what reads as a card number. The Wallet stores and forwards none, and the request was not acted on. | no |
 
 The framework's standard codes apply as well: `permissionDenied`, and `malformedRequest` for a payload that does not match the schema.

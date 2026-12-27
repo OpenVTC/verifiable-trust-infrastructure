@@ -465,6 +465,10 @@ struct LinkStateRow {
     enrolment: String,
     owner: String,
     verifier: zeroize::Zeroizing<String>,
+    /// The redirect address it was started with. Absent only from a row
+    /// written before addresses were a list: such an authorization is not
+    /// used, and the owner is given a new one.
+    redirect_uri: Option<String>,
     started_at: std::time::SystemTime,
 }
 
@@ -495,6 +499,7 @@ impl LinkStateRow {
             "enrolment": self.enrolment,
             "owner": self.owner,
             "verifier": self.verifier.as_str(),
+            "redirectUri": self.redirect_uri,
             "startedAt": crate::clock::rfc3339(self.started_at),
         }))
     }
@@ -505,17 +510,19 @@ impl LinkStateRow {
             enrolment: member(&row, "enrolment")?,
             owner: member(&row, "owner")?,
             verifier: zeroize::Zeroizing::new(member(&row, "verifier")?),
+            redirect_uri: row["redirectUri"].as_str().map(str::to_owned),
             started_at: crate::clock::parse(&member(&row, "startedAt")?)
                 .ok_or_else(|| unavailable("a Link authorization's start is not an instant"))?,
         })
     }
 
-    fn into_pending(self) -> PendingGrant {
-        PendingGrant {
+    fn into_pending(self) -> Option<PendingGrant> {
+        Some(PendingGrant {
+            redirect_uri: self.redirect_uri?,
             enrolment: self.enrolment,
             owner: self.owner,
             verifier: self.verifier,
-        }
+        })
     }
 }
 
@@ -583,6 +590,7 @@ impl LinkGrants for KeyspaceLinkGrants {
             enrolment: pending.enrolment.clone(),
             owner: pending.owner,
             verifier: pending.verifier,
+            redirect_uri: Some(pending.redirect_uri),
             started_at: crate::clock::now(),
         };
         self.ks
@@ -614,7 +622,7 @@ impl LinkGrants for KeyspaceLinkGrants {
             .state(&state)
             .await?
             .filter(|row| row.enrolment == enrolment)
-            .map(|row| (state, row.into_pending())))
+            .and_then(|row| Some((state, row.into_pending()?))))
     }
 
     async fn take_pending(&self, state: &str) -> Result<Option<PendingGrant>, RailError> {
@@ -635,7 +643,7 @@ impl LinkGrants for KeyspaceLinkGrants {
         if crate::clock::since(crate::clock::now(), row.started_at) >= LINK_AUTHORIZATION_TTL {
             return Ok(None);
         }
-        Ok(Some(row.into_pending()))
+        Ok(row.into_pending())
     }
 
     async fn grant(&self, grant: &str) -> Result<Option<GrantRecord>, RailError> {
@@ -689,7 +697,7 @@ pub struct LinkAccountRail {
     account: String,
     client_id: String,
     publishable_key: String,
-    redirect_uri: String,
+    redirect_uris: Vec<String>,
     currencies: Vec<Currency>,
     owner_countries: Vec<String>,
     test_mode: bool,
@@ -703,8 +711,11 @@ impl LinkAccountRail {
         grants: KeyspaceLinkGrants,
     ) -> Result<Self, AppError> {
         let invalid = |what: &str| AppError::Config(format!("[payments.link] {what}"));
-        if !config.redirect_uri.starts_with("https://") {
-            return Err(invalid("redirect_uri must be an https URL"));
+        if !vta_payments::link::redirects_ok(&config.redirect_uris) {
+            return Err(invalid(
+                "redirect_uris must list at least one address, each an https URL of at most 512 \
+                 characters with no fragment",
+            ));
         }
         if config.client_id.is_empty() {
             return Err(invalid("client_id must be set"));
@@ -740,7 +751,7 @@ impl LinkAccountRail {
             account: config.account.clone(),
             client_id: config.client_id.clone(),
             publishable_key: config.publishable_key.clone(),
-            redirect_uri: config.redirect_uri.clone(),
+            redirect_uris: config.redirect_uris.clone(),
             currencies,
             owner_countries: config.owner_countries.clone(),
             test_mode: config.test_mode,
@@ -805,7 +816,7 @@ impl LinkAccountRail {
                 client_id: self.client_id.clone(),
                 client_secret: secret,
                 publishable_key: self.publishable_key.clone(),
-                redirect_uri: self.redirect_uri.clone(),
+                redirect_uris: self.redirect_uris.clone(),
                 currencies: self.currencies.clone(),
                 owner_countries: self.owner_countries.clone(),
                 test_mode: self.test_mode,
@@ -831,6 +842,12 @@ impl Rail for LinkAccountRail {
             detail: why,
             test_mode: Some(self.test_mode),
         }
+    }
+
+    /// From the settings, so an address is refused whether or not the
+    /// client secret is set.
+    fn enrolment_redirect(&self, asked: Option<&str>) -> Result<Option<String>, RailError> {
+        vta_payments::link::choose_redirect(&self.redirect_uris, asked).map(Some)
     }
 
     async fn enrol(&self, request: EnrolRequest) -> Result<EnrolOutcome, RailError> {
@@ -1356,6 +1373,7 @@ mod tests {
             enrolment: enrolment.to_owned(),
             owner: owner.to_owned(),
             verifier: zeroize::Zeroizing::new("v".repeat(43)),
+            redirect_uri: "https://wallet.example/linked".to_owned(),
         }
     }
 
@@ -1392,6 +1410,7 @@ mod tests {
             enrolment: "i2".into(),
             owner: "did:key:o".into(),
             verifier: zeroize::Zeroizing::new("v".repeat(43)),
+            redirect_uri: Some("https://wallet.example/linked".into()),
             started_at: crate::clock::sub(crate::clock::now(), LINK_AUTHORIZATION_TTL),
         };
         grants
@@ -1406,6 +1425,25 @@ mod tests {
             .unwrap();
         assert!(grants.pending_for("i2").await.unwrap().is_none());
         assert!(grants.take_pending("s3").await.unwrap().is_none());
+
+        // So is one written before the address was kept with it.
+        let old = LinkStateRow {
+            redirect_uri: None,
+            enrolment: "i3".into(),
+            started_at: crate::clock::now(),
+            ..lapsed
+        };
+        grants
+            .ks
+            .insert_raw("state:s4", std::mem::take(&mut *old.to_bytes().unwrap()))
+            .await
+            .unwrap();
+        grants
+            .ks
+            .insert("enrol:i3", &"s4".to_owned())
+            .await
+            .unwrap();
+        assert!(grants.pending_for("i3").await.unwrap().is_none());
 
         // A grant is kept, read back and forgotten.
         let record = GrantRecord {
@@ -1593,12 +1631,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lapsed_link_is_given_afresh_for_the_same_application() {
+        use vta_payments::rail::EnrolOutcome;
+        let (state, _dir) = build_signing_test_app_state().await;
+        let grants = link_grants(&state);
+        let (plugin, keyring) = ("https://a.example/linked", "https://b.example/linked");
+        let rail = LinkRail::new(
+            ForeignFetch,
+            grants.clone(),
+            LinkConfig {
+                client_id: "client_1".to_owned(),
+                client_secret: zeroize::Zeroizing::new("secret".to_owned()),
+                publishable_key: "pk_test_abc".to_owned(),
+                redirect_uris: vec![plugin.to_owned(), keyring.to_owned()],
+                currencies: vec![Currency::new("USD").unwrap()],
+                owner_countries: vec!["US".to_owned()],
+                test_mode: true,
+            },
+        )
+        .unwrap();
+        let page = || async {
+            let request = EnrolRequest {
+                owner: "did:key:o".to_owned(),
+                idempotency_key: "i1".to_owned(),
+                redirect_uri: Some(keyring.to_owned()),
+            };
+            match rail.enrol(request).await {
+                Ok(EnrolOutcome::Continue { url }) => url,
+                other => panic!("no page: {other:?}"),
+            }
+        };
+        let first = page().await;
+        assert_eq!(page().await, first, "the same page while it lasts");
+
+        let (old, waiting) = grants.pending_for("i1").await.unwrap().unwrap();
+        let lapsed = LinkStateRow {
+            enrolment: waiting.enrolment,
+            owner: waiting.owner,
+            verifier: waiting.verifier,
+            redirect_uri: Some(waiting.redirect_uri),
+            started_at: crate::clock::sub(crate::clock::now(), LINK_AUTHORIZATION_TTL),
+        };
+        grants
+            .ks
+            .insert_raw(
+                format!("state:{old}"),
+                std::mem::take(&mut *lapsed.to_bytes().unwrap()),
+            )
+            .await
+            .unwrap();
+        let fresh = page().await;
+        assert_ne!(fresh, first);
+        let (new, waiting) = grants.pending_for("i1").await.unwrap().unwrap();
+        assert_ne!(new, old);
+        assert_eq!(waiting.redirect_uri, keyring);
+        assert!(
+            grants.take_pending(&old).await.unwrap().is_none(),
+            "the lapsed one links nothing"
+        );
+    }
+
+    #[tokio::test]
     async fn a_link_section_without_countries_or_with_a_plain_redirect_is_refused() {
         let (state, _dir) = build_signing_test_app_state().await;
         for (key, value) in [
             ("owner_countries", json!([])),
             ("owner_countries", json!(["us"])),
-            ("redirect_uri", json!("http://wallet.example/linked")),
+            ("redirect_uris", json!("http://wallet.example/linked")),
+            ("redirect_uris", json!([])),
+            (
+                "redirect_uris",
+                json!(["https://a.example/linked", "http://b.example/linked"]),
+            ),
             ("publishable_key", json!("sk_test_abc")),
             ("currencies", json!([])),
         ] {
@@ -1610,6 +1714,21 @@ mod tests {
                 "{key}"
             );
         }
+        // Several addresses, and which one an enrolment gets, with no secret set.
+        let mut config = serde_json::to_value(link_config(true)).unwrap();
+        config["redirect_uris"] = json!(["https://a.example/linked", "https://b.example/linked"]);
+        let config: crate::config::LinkPaymentsConfig = serde_json::from_value(config).unwrap();
+        let rail = LinkAccountRail::new(&config, key_source(&state), link_grants(&state)).unwrap();
+        let chosen = rail.enrolment_redirect(Some("https://b.example/linked"));
+        assert_eq!(chosen, Ok(Some("https://b.example/linked".to_owned())));
+        assert_eq!(
+            rail.enrolment_redirect(None),
+            Err(RailError::RedirectRequired)
+        );
+        assert_eq!(
+            rail.enrolment_redirect(Some("https://b.example/linked/")),
+            Err(RailError::RedirectNotAllowed)
+        );
         // Countries are required: no default lets everyone in.
         let mut config = serde_json::to_value(link_config(true)).unwrap();
         config.as_object_mut().unwrap().remove("owner_countries");

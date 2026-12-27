@@ -192,7 +192,7 @@ source = "affinidi"
 slug = "payments/instruments/enrol"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/enrol/0.1"
-digest = "sha256:79cf75844bdd74e61e270ca7ea52a17cdb56bfe606fdf56d8df0479d14c96f65"
+digest = "sha256:fbc27e1b4163dc5d9a8488f5e7d96a2d3df68bbc980496e5ddc684ed05832b34"
 
 [[task]]
 source = "affinidi"
@@ -206,7 +206,7 @@ source = "affinidi"
 slug = "payments/instruments/get"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/get/0.1"
-digest = "sha256:e083420f0ebe8abd64e5d0ed510ad2d9cf495abd7be757acf0d82d1d5b9937ec"
+digest = "sha256:df54a027d0d29830cfcbdee042452bbba5b5fb79e3d9dbae6d816e7bb6a002f3"
 
 [[task]]
 source = "affinidi"

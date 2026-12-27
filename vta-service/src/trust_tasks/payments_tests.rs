@@ -233,6 +233,10 @@ fn each_declared_code_is_sent_only_where_its_task_declares_it() {
     assert_declared(uris::INSTRUMENTS_ENROL, "payments:railUnknown");
     assert_declared(uris::INSTRUMENTS_ENROL, "payments:railUnavailable");
     assert_declared(uris::INSTRUMENTS_ENROL, "payments:cardDataRefused");
+    // Driven into in vta-payments' service tests
+    // (`an_enrolment_names_a_listed_redirect_exactly_and_keeps_it`).
+    assert_declared(uris::INSTRUMENTS_ENROL, "payments:redirectNotAllowed");
+    assert_declared(uris::INSTRUMENTS_ENROL, "payments:redirectRequired");
     assert_declared(uris::MANDATES_CREATE, "payments:notApprovable");
     assert_declared(uris::PAY, "payments:busy");
     // Driven into by a wrong state in vta-payments' service tests

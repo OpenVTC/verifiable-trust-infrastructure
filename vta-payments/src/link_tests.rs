@@ -15,7 +15,9 @@ use zeroize::Zeroizing;
 
 use crate::conformance::{self, FaultInjection, Fixture};
 use crate::http::{HttpError, HttpFetch, HttpRequest, HttpResponse};
-use crate::link::{GrantRecord, LinkConfig, LinkGrants, LinkRail, PendingGrant};
+use crate::link::{
+    GrantRecord, LinkConfig, LinkGrants, LinkRail, PendingGrant, choose_redirect, redirects_ok,
+};
 use crate::model::PaymentReference;
 use crate::money::{Currency, Money};
 use crate::rail::{
@@ -24,10 +26,12 @@ use crate::rail::{
 };
 
 const OWNER: &str = "did:example:owner";
+const PLUGIN: &str = "https://plugin.example/payments";
+const KEYRING: &str = "https://keyring.example/linked";
 
 #[derive(Default)]
 struct Grants {
-    pending: Mutex<BTreeMap<String, (String, String, String)>>,
+    pending: Mutex<BTreeMap<String, (String, String, String, String)>>,
     grants: Mutex<BTreeMap<String, (String, String)>>,
 }
 
@@ -40,6 +44,7 @@ impl LinkGrants for &Grants {
                 pending.enrolment,
                 pending.owner,
                 pending.verifier.to_string(),
+                pending.redirect_uri,
             ),
         );
         Ok(())
@@ -53,29 +58,28 @@ impl LinkGrants for &Grants {
             .lock()
             .unwrap()
             .iter()
-            .find(|(_, (e, _, _))| e == enrolment)
-            .map(|(state, (e, o, v))| {
+            .find(|(_, (e, _, _, _))| e == enrolment)
+            .map(|(state, (e, o, v, r))| {
                 (
                     state.clone(),
                     PendingGrant {
                         enrolment: e.clone(),
                         owner: o.clone(),
                         verifier: Zeroizing::new(v.clone()),
+                        redirect_uri: r.clone(),
                     },
                 )
             }))
     }
     async fn take_pending(&self, state: &str) -> Result<Option<PendingGrant>, RailError> {
-        Ok(self
-            .pending
-            .lock()
-            .unwrap()
-            .remove(state)
-            .map(|(enrolment, owner, verifier)| PendingGrant {
+        Ok(self.pending.lock().unwrap().remove(state).map(
+            |(enrolment, owner, verifier, redirect_uri)| PendingGrant {
                 enrolment,
                 owner,
                 verifier: Zeroizing::new(verifier),
-            }))
+                redirect_uri,
+            },
+        ))
     }
     async fn grant(&self, grant: &str) -> Result<Option<GrantRecord>, RailError> {
         Ok(self
@@ -100,7 +104,7 @@ impl LinkGrants for &Grants {
         self.pending
             .lock()
             .unwrap()
-            .retain(|_, (e, _, _)| e != grant);
+            .retain(|_, (e, _, _, _)| e != grant);
         Ok(())
     }
 }
@@ -348,7 +352,7 @@ fn config() -> LinkConfig {
         client_id: "client-1".to_owned(),
         client_secret: Zeroizing::new("secret-1".to_owned()),
         publishable_key: "pk_test_1".to_owned(),
-        redirect_uri: "https://vta.example/payments/link/callback".to_owned(),
+        redirect_uris: vec![PLUGIN.to_owned()],
         currencies: vec![Currency::new("USD").unwrap(), Currency::new("CAD").unwrap()],
         owner_countries: vec!["US".to_owned(), "CA".to_owned()],
         test_mode: true,
@@ -370,6 +374,7 @@ async fn linked<'a>(
         rail.enrol(EnrolRequest {
             owner: OWNER.to_owned(),
             idempotency_key: "enr-1".to_owned(),
+            redirect_uri: None,
         })
     };
     let Ok(EnrolOutcome::Continue { url }) = enrol().await else {
@@ -420,7 +425,7 @@ fn a_configuration_without_a_secret_an_https_redirect_or_a_country_is_refused() 
     let mut no_secret = config();
     no_secret.client_secret = Zeroizing::new(String::new());
     let mut plain = config();
-    plain.redirect_uri = "http://vta.example/cb".to_owned();
+    plain.redirect_uris = vec![PLUGIN.to_owned(), "http://vta.example/cb".to_owned()];
     let mut nowhere = config();
     nowhere.owner_countries.clear();
     let mut lower = config();
@@ -456,6 +461,7 @@ async fn enrolment_is_an_oauth_consent_with_pkce_and_chooses_the_eligible_defaul
         rail.enrol(EnrolRequest {
             owner: owner.to_owned(),
             idempotency_key: "enr-1".to_owned(),
+            redirect_uri: None,
         })
     };
     let Ok(EnrolOutcome::Continue { url }) = enrol(OWNER).await else {
@@ -467,7 +473,7 @@ async fn enrolment_is_an_oauth_consent_with_pkce_and_chooses_the_eligible_defaul
         "payment_methods.agentic userinfo:read"
     );
     assert_eq!(query_value(&url, "code_challenge_method"), "S256");
-    assert_eq!(query_value(&url, "redirect_uri"), config().redirect_uri);
+    assert_eq!(query_value(&url, "redirect_uri"), PLUGIN);
     // A repeat is the same page; another owner under the key is refused.
     assert_eq!(
         enrol(OWNER).await,
@@ -522,6 +528,7 @@ async fn an_account_outside_the_configured_countries_is_refused_and_unlinked() {
         rail.enrol(EnrolRequest {
             owner: OWNER.to_owned(),
             idempotency_key: "enr-1".to_owned(),
+            redirect_uri: None,
         })
     };
     let Ok(EnrolOutcome::Continue { url }) = enrol().await else {
@@ -682,6 +689,7 @@ async fn a_state_answers_only_for_its_own_enrolment_and_a_repeat_after_success_c
         rail.enrol(EnrolRequest {
             owner: OWNER.to_owned(),
             idempotency_key: key.to_owned(),
+            redirect_uri: None,
         })
     };
     let Ok(EnrolOutcome::Continue { url: first }) = start("enr-1").await else {
@@ -746,6 +754,7 @@ async fn forgetting_an_unfinished_enrolment_drops_its_authorization_and_calls_no
         rail.enrol(EnrolRequest {
             owner: OWNER.to_owned(),
             idempotency_key: enrolment.to_owned(),
+            redirect_uri: None,
         })
         .await
         .unwrap();
@@ -756,7 +765,7 @@ async fn forgetting_an_unfinished_enrolment_drops_its_authorization_and_calls_no
         .lock()
         .unwrap()
         .values()
-        .map(|(enrolment, _, _)| enrolment.clone())
+        .map(|(enrolment, ..)| enrolment.clone())
         .collect();
     assert_eq!(waiting, ["enr-2"], "only the forgotten one goes");
     assert!(link.sent().is_empty());
@@ -782,4 +791,94 @@ async fn a_grant_link_would_not_revoke_for_this_client_is_kept_to_try_again() {
     rail.forget_enrolment("enr-1").await.unwrap();
     assert!(grants.grants.lock().unwrap().is_empty());
     assert_eq!(link.state.lock().unwrap().refresh, "revoked");
+}
+
+#[test]
+fn a_redirect_is_a_listed_one_exactly_or_the_only_one() {
+    let two = [PLUGIN.to_owned(), KEYRING.to_owned()];
+    assert_eq!(choose_redirect(&two, Some(KEYRING)).unwrap(), KEYRING);
+    for near in [
+        "https://keyring.example/linked/",
+        "https://keyring.example/linked?x=1",
+        "https://keyring.example/linked#x",
+        "https://keyring.example/linke",
+        "https://keyring.example/linked/../linked",
+        "https://keyring.example/%6Cinked",
+        "https://keyring.example:443/linked",
+        "https://KEYRING.example/linked",
+        "https://keyring.example@evil.example/linked",
+        "https://keyring.example.evil.example/linked",
+        "http://keyring.example/linked",
+        " https://keyring.example/linked",
+        "https://evil.example/",
+        "",
+    ] {
+        assert_eq!(
+            choose_redirect(&two, Some(near)),
+            Err(RailError::RedirectNotAllowed),
+            "{near}"
+        );
+    }
+    assert_eq!(
+        choose_redirect(&two, None),
+        Err(RailError::RedirectRequired)
+    );
+    assert_eq!(choose_redirect(&two[..1], None).unwrap(), PLUGIN);
+    assert_eq!(
+        choose_redirect(&two[..1], Some(KEYRING)),
+        Err(RailError::RedirectNotAllowed)
+    );
+    assert!(!redirects_ok(&[]));
+    assert!(!redirects_ok(&["https://a.example/#x".to_owned()]));
+}
+
+#[tokio::test]
+async fn the_code_is_exchanged_with_the_address_its_enrolment_chose() {
+    let link = FakeLink::new();
+    let grants = Grants::default();
+    let both = || LinkConfig {
+        redirect_uris: vec![PLUGIN.to_owned(), KEYRING.to_owned()],
+        ..config()
+    };
+    let rail = LinkRail::new(&link, &grants, both()).unwrap();
+    let start = |key: &str, redirect: Option<&str>| {
+        rail.enrol(EnrolRequest {
+            owner: OWNER.to_owned(),
+            idempotency_key: key.to_owned(),
+            redirect_uri: redirect.map(str::to_owned),
+        })
+    };
+    // Checked by the rail itself, whatever its caller did; nothing begins.
+    assert_eq!(
+        start("enr-1", Some("https://evil.example/")).await,
+        Err(RailError::RedirectNotAllowed)
+    );
+    assert_eq!(start("enr-1", None).await, Err(RailError::RedirectRequired));
+    assert!(grants.pending.lock().unwrap().is_empty());
+
+    let Ok(EnrolOutcome::Continue { url: other }) = start("enr-2", Some(PLUGIN)).await else {
+        panic!("no consent page");
+    };
+    assert_eq!(query_value(&other, "redirect_uri"), PLUGIN);
+    let Ok(EnrolOutcome::Continue { url }) = start("enr-1", Some(KEYRING)).await else {
+        panic!("no consent page");
+    };
+    assert_eq!(query_value(&url, "redirect_uri"), KEYRING);
+    link.state.lock().unwrap().challenge = Some(query_value(&url, "code_challenge"));
+    let state = query_value(&url, "state");
+
+    // Taken off the list meanwhile: refused, nothing sent, not used up.
+    let narrowed = LinkRail::new(&link, &grants, config()).unwrap();
+    assert_eq!(
+        finish(&narrowed, "enr-1", &state, "code-1").await,
+        Err(RailError::RedirectNotAllowed)
+    );
+    assert!(link.sent().is_empty());
+
+    finish(&rail, "enr-1", &state, "code-1").await.unwrap();
+    let exchange = link.sent().pop().unwrap();
+    assert_eq!(
+        form_value(&exchange.body, "redirect_uri").as_deref(),
+        Some(KEYRING)
+    );
 }

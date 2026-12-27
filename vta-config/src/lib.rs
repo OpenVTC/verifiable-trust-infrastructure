@@ -121,10 +121,15 @@ pub struct LinkPaymentsConfig {
     /// The Stripe publishable key the client was registered with
     /// (`pk_live_…` or `pk_test_…`).
     pub publishable_key: String,
-    /// The registered redirect URI: the page of the owner's application that
-    /// hands the returned state and code to this VTA with
-    /// `payments/instruments/authorize`. HTTPS.
-    pub redirect_uri: String,
+    /// The registered redirect URIs, one for each application that finishes a
+    /// link: its page, which hands the returned state and code to this VTA
+    /// with `payments/instruments/authorize`. HTTPS. An enrolment names the
+    /// one it uses (`redirectUri`), and only an address equal to one listed
+    /// here, character for character, is accepted; it may name none only
+    /// when a single one is listed. Also read from `redirect_uri`, and from a
+    /// single string.
+    #[serde(alias = "redirect_uri", deserialize_with = "one_or_many")]
+    pub redirect_uris: Vec<String>,
     /// The ISO 4217 currencies to pay in. Default `["USD"]`.
     #[serde(default = "default_stripe_currencies")]
     pub currencies: Vec<String>,
@@ -166,6 +171,20 @@ pub struct StripePaymentsConfig {
     /// mode leaves the rail unavailable.
     #[serde(default)]
     pub test_mode: bool,
+}
+
+/// A list of strings, or one string standing for a list of itself.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(de)? {
+        OneOrMany::One(one) => vec![one],
+        OneOrMany::Many(many) => many,
+    })
 }
 
 fn default_stripe_currencies() -> Vec<String> {
@@ -3580,6 +3599,41 @@ mod validate_tests {
         assert_eq!(config.server.rate_limit_burst, 20);
         assert_eq!(config.server.did_log_rate_limit_interval_secs, 3);
         assert_eq!(config.server.did_log_rate_limit_burst, 200);
+    }
+
+    #[test]
+    fn the_link_redirects_are_a_list_and_the_earlier_single_value_still_reads() {
+        let section = |line: &str| {
+            format!(
+                "[payments.link]\ncontext = \"home\"\naccount = \"link\"\n\
+                 client_id = \"c\"\npublishable_key = \"pk_test_1\"\n\
+                 owner_countries = [\"US\"]\n{line}\n"
+            )
+        };
+        let read = |line: &str| toml::from_str::<AppConfig>(&section(line));
+        for (line, expected) in [
+            (
+                "redirect_uri = \"https://a.example/x\"",
+                vec!["https://a.example/x"],
+            ),
+            (
+                "redirect_uris = [\"https://a.example/x\", \"https://b.example/y\"]",
+                vec!["https://a.example/x", "https://b.example/y"],
+            ),
+        ] {
+            let (config, _dir) = load(&section(line));
+            assert!(config.unknown_keys.is_empty(), "{:?}", config.unknown_keys);
+            let link = config.payments.link.expect("the section reads");
+            assert_eq!(link.redirect_uris, expected);
+        }
+        // Neither, or both: refused, never guessed at.
+        assert!(read("").is_err());
+        assert!(
+            read(
+                "redirect_uri = \"https://a.example/x\"\nredirect_uris = [\"https://a.example/x\"]"
+            )
+            .is_err()
+        );
     }
 
     #[test]

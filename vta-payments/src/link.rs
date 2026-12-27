@@ -78,8 +78,10 @@ pub struct LinkConfig {
     /// (`pk_live_…` or `pk_test_…`). Link's consent page and token endpoint
     /// ask for it.
     pub publishable_key: String,
-    /// The registered redirect URI the host's callback listens on.
-    pub redirect_uri: String,
+    /// The redirect addresses registered for the client, one for each
+    /// application of the owner's that finishes a link. An enrolment uses
+    /// exactly one of them ([`choose_redirect`]).
+    pub redirect_uris: Vec<String>,
     /// The currencies to pay in.
     pub currencies: Vec<Currency>,
     /// The countries (ISO 3166-1 alpha-2) an owner's Link account may be in.
@@ -87,6 +89,35 @@ pub struct LinkConfig {
     pub owner_countries: Vec<String>,
     /// Ask Link for test spend requests: no money moves.
     pub test_mode: bool,
+}
+
+/// The longest redirect address taken: percent-encoded into the consent
+/// page's address it still fits `ownerActionUrl`.
+const MAX_REDIRECT: usize = 512;
+
+/// Whether `uris` can be a client's redirect addresses: one at least, each an
+/// HTTPS address of at most 512 characters with no fragment.
+#[must_use]
+pub fn redirects_ok(uris: &[String]) -> bool {
+    !uris.is_empty()
+        && uris.iter().all(|uri| {
+            uri.starts_with("https://") && uri.len() <= MAX_REDIRECT && !uri.contains('#')
+        })
+}
+
+/// The redirect address an enrolment uses. `asked` must equal a listed one,
+/// character for character: no prefix, no wildcard, nothing normalised
+/// (RFC 9700 §2.1). With none asked for, the listed one if there is only one.
+pub fn choose_redirect(listed: &[String], asked: Option<&str>) -> Result<String, RailError> {
+    match (asked, listed) {
+        (Some(asked), _) => listed
+            .iter()
+            .find(|uri| *uri == asked)
+            .cloned()
+            .ok_or(RailError::RedirectNotAllowed),
+        (None, [only]) => Ok(only.clone()),
+        (None, _) => Err(RailError::RedirectRequired),
+    }
 }
 
 /// What the rail is, for the currencies configured. Needs no secret, so a
@@ -125,6 +156,9 @@ pub struct PendingGrant {
     pub owner: String,
     /// The PKCE code verifier.
     pub verifier: Zeroizing<String>,
+    /// The redirect address it was started with. The code is exchanged with
+    /// this one and no other.
+    pub redirect_uri: String,
 }
 
 /// A finished authorization: the owner's Link account, reachable by the
@@ -352,7 +386,7 @@ impl<H: HttpFetch, G: LinkGrants> LinkRail<H, G> {
             && !config.client_secret.is_empty()
             && (config.publishable_key.starts_with("pk_live_")
                 || config.publishable_key.starts_with("pk_test_"))
-            && config.redirect_uri.starts_with("https://")
+            && redirects_ok(&config.redirect_uris)
             && !config.currencies.is_empty()
             && countries_ok;
         if !usable {
@@ -567,13 +601,13 @@ impl<H: HttpFetch, G: LinkGrants> LinkRail<H, G> {
         }
     }
 
-    fn authorize_url(&self, state: &str, verifier: &str) -> String {
+    fn authorize_url(&self, state: &str, verifier: &str, redirect_uri: &str) -> String {
         format!(
             "{LOGIN}/auth?key={}&client_id={}&redirect_uri={}&response_type=code&scope={}\
              &state={}&code_challenge={}&code_challenge_method=S256",
             encode(&self.config.publishable_key),
             encode(&self.config.client_id),
-            encode(&self.config.redirect_uri),
+            encode(redirect_uri),
             encode(SCOPE),
             encode(state),
             challenge(verifier),
@@ -599,6 +633,10 @@ impl<H: HttpFetch, G: LinkGrants> LinkRail<H, G> {
                 )),
             };
         }
+        // An address the operator has since taken off the list is not used.
+        if let Some((_, pending)) = &waiting {
+            choose_redirect(&self.config.redirect_uris, Some(&pending.redirect_uri))?;
+        }
         let Some(pending) = self.grants.take_pending(&enrolment.state).await? else {
             return Err(RailError::Rejected(
                 "no Link authorization of this enrolment is waiting under that state".into(),
@@ -608,7 +646,7 @@ impl<H: HttpFetch, G: LinkGrants> LinkRail<H, G> {
             .token_call(
                 &[
                     ("grant_type", "authorization_code"),
-                    ("redirect_uri", self.config.redirect_uri.as_str()),
+                    ("redirect_uri", pending.redirect_uri.as_str()),
                     ("code", enrolment.code.as_str()),
                     ("code_verifier", pending.verifier.as_str()),
                 ],
@@ -783,6 +821,10 @@ impl<H: HttpFetch, G: LinkGrants> Rail for LinkRail<H, G> {
         descriptor(&self.config.currencies)
     }
 
+    fn enrolment_redirect(&self, asked: Option<&str>) -> Result<Option<String>, RailError> {
+        choose_redirect(&self.config.redirect_uris, asked).map(Some)
+    }
+
     async fn enrol(&self, request: EnrolRequest) -> Result<EnrolOutcome, RailError> {
         let grant = grant_name(&request.idempotency_key)?;
         if let Some(record) = self.grants.grant(grant).await? {
@@ -791,18 +833,23 @@ impl<H: HttpFetch, G: LinkGrants> Rail for LinkRail<H, G> {
             }
             return self.linked(grant).await;
         }
-        // Not finished: the same consent page again, or a new one.
+        let redirect_uri =
+            choose_redirect(&self.config.redirect_uris, request.redirect_uri.as_deref())?;
+        // Not finished: the same consent page again, or, when that has
+        // lapsed or was used up, a new one.
         if let Some((state, pending)) = self.grants.pending_for(grant).await? {
             if pending.owner != request.owner {
                 return Err(RailError::KeyReused);
             }
-            return Ok(EnrolOutcome::Continue {
-                url: self.authorize_url(&state, &pending.verifier),
-            });
+            if pending.redirect_uri == redirect_uri {
+                return Ok(EnrolOutcome::Continue {
+                    url: self.authorize_url(&state, &pending.verifier, &redirect_uri),
+                });
+            }
         }
         let state = random_text()?;
         let verifier = random_text()?;
-        let url = self.authorize_url(&state, &verifier);
+        let url = self.authorize_url(&state, &verifier, &redirect_uri);
         self.grants
             .begin(
                 &state,
@@ -810,6 +857,7 @@ impl<H: HttpFetch, G: LinkGrants> Rail for LinkRail<H, G> {
                     enrolment: grant.to_owned(),
                     owner: request.owner,
                     verifier,
+                    redirect_uri,
                 },
             )
             .await?;

@@ -117,6 +117,12 @@ pub enum RailError {
     /// The rail does not offer the operation.
     #[error("the rail does not support this")]
     Unsupported,
+    /// The address asked for is not one the operator lists for the rail.
+    #[error("the redirect address is not one listed for the rail")]
+    RedirectNotAllowed,
+    /// No address was asked for, and the operator lists several.
+    #[error("several redirect addresses are listed for the rail; name one")]
+    RedirectRequired,
 }
 
 /// A request to start enrolling a payment method.
@@ -126,6 +132,10 @@ pub struct EnrolRequest {
     pub owner: String,
     /// The key that makes a repeat the same enrolment.
     pub idempotency_key: String,
+    /// Where an account link sends the owner's device back to, as
+    /// [`Rail::enrolment_redirect`] chose it when the enrolment began. The
+    /// rail checks it again.
+    pub redirect_uri: Option<String>,
 }
 
 /// What a provider returned to the owner's device after they linked an
@@ -382,6 +392,19 @@ pub trait Rail: Send + Sync {
     /// lack is always ready.
     async fn status(&self) -> RailStatus {
         RailStatus::ready()
+    }
+
+    /// The address an enrolment sends the owner's device back to, given the
+    /// one the owner's application asked for. Asked before anything is
+    /// stored, and the answer is kept with the enrolment. `None` for a rail
+    /// that takes no address from its caller: naming one there is refused,
+    /// never ignored. [`RailError::RedirectNotAllowed`] and
+    /// [`RailError::RedirectRequired`] are the refusals.
+    fn enrolment_redirect(&self, asked: Option<&str>) -> Result<Option<String>, RailError> {
+        match asked {
+            None => Ok(None),
+            Some(_) => Err(RailError::RedirectNotAllowed),
+        }
     }
 
     /// Starts enrolling a payment method. The card goes from the owner's

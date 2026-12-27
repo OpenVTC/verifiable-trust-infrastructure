@@ -288,6 +288,10 @@ pub mod codes {
     /// No authorization of this instrument waits under that state, or the
     /// provider refused the code.
     pub const AUTHORIZATION_REFUSED: &str = "payments:authorizationRefused";
+    /// The redirect address asked for is not listed for the rail.
+    pub const REDIRECT_NOT_ALLOWED: &str = "payments:redirectNotAllowed";
+    /// Several redirect addresses are listed for the rail and none was named.
+    pub const REDIRECT_REQUIRED: &str = "payments:redirectRequired";
 }
 
 /// The `payments.*` audit actions. No other module names one.
@@ -1166,7 +1170,9 @@ impl Payments {
     }
 
     /// Asks the rail whether a pending enrolment has finished, and activates
-    /// the instrument if it has.
+    /// the instrument if it has. Otherwise answers the provider's page the
+    /// owner finishes at, which lets whoever holds it try to link an account
+    /// here: the caller shows it to the owner only, and nothing logs it.
     async fn settle_enrolment(
         &self,
         caller: &Caller<'_>,
@@ -1181,10 +1187,12 @@ impl Payments {
         let request = EnrolRequest {
             owner: record.instrument.owner.clone(),
             idempotency_key: record.instrument.id.clone(),
+            redirect_uri: record.pending_redirect.clone(),
         };
         match rail.enrol(request).await {
             Ok(EnrolOutcome::Continue { url }) => {
-                Ok(guard::check_text(&url).is_ok().then_some(url))
+                let usable = url.starts_with("https://") && guard::check_text(&url).is_ok();
+                Ok(usable.then_some(url))
             }
             Ok(EnrolOutcome::Enrolled {
                 provider_reference,
@@ -1202,6 +1210,7 @@ impl Payments {
                 }];
                 record.instrument.status = InstrumentStatus::Active;
                 record.pending_rail = None;
+                record.pending_redirect = None;
                 self.audit(
                     caller,
                     actions::INSTRUMENT_ACTIVATE,
@@ -1238,9 +1247,19 @@ impl Payments {
         }
         let rail_id = RailId::new(text(&payload, "railId")?)
             .map_err(|_| ServiceError::Malformed("not a rail identifier"))?;
-        if self.rail(&rail_id).is_none() {
+        let Some(rail) = self.rail(&rail_id) else {
             return Err(ServiceError::Declared(codes::RAIL_UNKNOWN));
-        }
+        };
+        // Refused before anything is stored: an account link never starts
+        // towards an address the operator did not list.
+        let pending_redirect = rail
+            .enrolment_redirect(payload.get("redirectUri").and_then(Value::as_str))
+            .map_err(|error| {
+                ServiceError::Declared(match error {
+                    RailError::RedirectRequired => codes::REDIRECT_REQUIRED,
+                    _ => codes::REDIRECT_NOT_ALLOWED,
+                })
+            })?;
         let scope: Scope = serde_json::from_value(payload["scope"].clone())
             .map_err(|_| ServiceError::Malformed("the path does not fit the kind of scope"))?;
         let mut record = InstrumentRecord {
@@ -1261,6 +1280,7 @@ impl Payments {
             freeze: None,
             governance: governance_from_wire(&payload)?,
             pending_rail: Some(rail_id.clone()),
+            pending_redirect,
             scope_since: now,
         };
         if !self.stands(&record).await? {
@@ -1290,7 +1310,7 @@ impl Payments {
         self.stores.put_instrument(&record).await?;
         let owner_action = self.settle_enrolment(caller, &mut record).await?;
         let mut response = json!({ "instrument": self.shown(&record, caller.did).await });
-        if let Some(url) = owner_action.filter(|url| url.starts_with("https://")) {
+        if let Some(url) = owner_action {
             response["ownerActionUrl"] = json!(url);
         }
         to_wire(response)
@@ -1325,7 +1345,9 @@ impl Payments {
     }
 
     /// `payments/instruments/get`. For a pending instrument, asks the rail
-    /// whether enrolment has finished.
+    /// whether enrolment has finished; if not, a party that may finish it
+    /// (one that decides for the instrument and may enrol) is given the
+    /// provider's page again. Any other reader is not told there is one.
     pub async fn get_instrument(
         &self,
         caller: &Caller<'_>,
@@ -1338,14 +1360,22 @@ impl Payments {
         let mut record = self
             .visible(caller, text(&payload, "instrumentId")?, None)
             .await?;
+        let mut owner_action = None;
         if record.instrument.status == InstrumentStatus::Pending {
-            self.settle_enrolment(caller, &mut record).await?;
+            owner_action = self.settle_enrolment(caller, &mut record).await?;
         }
-        to_wire(json!({
+        let mut response = json!({
             "instrument": self.shown(&record, caller.did).await,
             "policy": policy_to_wire(&record.policy),
             "approval": approval_to_wire(&record.approval),
-        }))
+        });
+        if let Some(url) = owner_action
+            && caller.capabilities.instrument_manage
+            && self.decides(&record, caller.did).await
+        {
+            response["ownerActionUrl"] = json!(url);
+        }
+        to_wire(response)
     }
 
     /// `payments/instruments/authorize`. The owner hands in what the rail's
@@ -1654,6 +1684,7 @@ impl Payments {
             // Stopped first, so nothing is authorised while its mandates go.
             record.instrument.status = InstrumentStatus::Deleted;
             record.pending_rail = None;
+            record.pending_redirect = None;
             self.stores.put_instrument(&record).await?;
             for mandate in self.stores.mandates(id).await? {
                 self.stores.remove_mandate(id, &mandate.id).await?;
@@ -2628,6 +2659,9 @@ impl Payments {
                 .rails
                 .retain(|binding| !links(&binding.rail));
             record.pending_rail = record.pending_rail.filter(|rail| !links(rail));
+            if record.pending_rail.is_none() {
+                record.pending_redirect = None;
+            }
             if matches!(
                 record.instrument.status,
                 InstrumentStatus::Active | InstrumentStatus::Pending

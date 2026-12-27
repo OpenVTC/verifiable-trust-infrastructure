@@ -119,6 +119,7 @@ async fn cards(client: &VtaClient, command: Cards) -> Result<(), Box<dyn std::er
             limits,
             approval,
             return_url,
+            redirect_uri,
             community,
             approvals,
             payment_approvals,
@@ -135,6 +136,7 @@ async fn cards(client: &VtaClient, command: Cards) -> Result<(), Box<dyn std::er
                 &limits,
                 approval.as_deref(),
                 return_url.as_deref(),
+                redirect_uri.as_deref(),
                 governance,
             )
             .await

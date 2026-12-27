@@ -73,6 +73,11 @@ pub struct InstrumentRecord {
     /// only while the instrument is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_rail: Option<RailId>,
+    /// The redirect address that enrolment was started with, for a rail that
+    /// links an account. Kept so that a link given again goes to the same
+    /// application. Present only beside `pending_rail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_redirect: Option<String>,
     /// When the instrument was given its scope. A scope names a context as
     /// it existed then: one created later at the same path is not it.
     #[serde(with = "affinidi_time::serde_rfc3339")]
@@ -398,6 +403,7 @@ mod tests {
             freeze: None,
             governance: None,
             pending_rail: None,
+            pending_redirect: None,
             scope_since: now(),
         }
     }

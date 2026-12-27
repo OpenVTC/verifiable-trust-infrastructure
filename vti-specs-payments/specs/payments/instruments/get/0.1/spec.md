@@ -149,6 +149,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 1. An instrument the issuer may not see is answered exactly as one that does not exist.
 2. For an instrument that is `pending`, the Wallet MAY ask the rail's provider whether enrolment has finished and, if it has, answer with the instrument `active`. That is the Wallet catching up with the provider, not a change the issuer made.
+3. While the instrument is `pending` and its provider needs the owner, the Wallet answers `ownerActionUrl`: the address `payments/instruments/enrol` gave or, where that has lapsed or was used up, a fresh one, with the redirect address the enrolment was bound to. The Wallet MUST include it only when the issuer owns the instrument (for a community instrument, decides for it) and holds `PaymentInstrumentManage`; to any other issuer the answer is the same without it, and does not say that it was left out. The Wallet MUST NOT include it once the instrument is in any other state, and MUST NOT write it to a log or an audit record.
 
 ## Errors
 
@@ -167,6 +168,8 @@ The task changes nothing and may be repeated freely.
 ### Data carried
 
 Payment metadata only. No card number, expiry date, security code, credential or token is carried in a request or a response, and a Wallet MUST refuse a request in which any text member carries what reads as a card number (`payments:cardDataRefused`). Text that comes from a seller (a name, a description) is the seller's own words and is untrusted: a consumer shows it as such and never acts on it.
+
+`ownerActionUrl` lets whoever holds it try to link an account of their own to the owner's instrument at the provider, so it goes to the owner alone (rule 3). An owner's application opens it and does not store, log or share it.
 
 ### Correlation
 

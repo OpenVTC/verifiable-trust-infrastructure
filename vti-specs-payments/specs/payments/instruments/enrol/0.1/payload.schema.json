@@ -39,7 +39,14 @@
       "minLength": 9,
       "maxLength": 2048,
       "pattern": "^https://",
-      "description": "Where the provider sends the owner's device when enrolment ends. OPTIONAL."
+      "description": "Where the provider sends the owner's device when enrolment ends. OPTIONAL. A rail that links an account does not use it: that one takes `redirectUri`."
+    },
+    "redirectUri": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 512,
+      "pattern": "^https://",
+      "description": "For a rail that enrols by an account link: the redirect address of the application that will finish it with `payments/instruments/authorize`. It MUST equal, character for character, one the Wallet's operator lists for the rail. OPTIONAL when exactly one is listed; REQUIRED when several are."
     },
     "governance": {
       "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Governance",

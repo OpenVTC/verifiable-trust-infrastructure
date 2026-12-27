@@ -1410,6 +1410,8 @@ pub(crate) enum PaymentCardCommands {
         context: Option<String>,
     },
     /// One card: label, brand, last four digits, limits. Never its number.
+    /// For your own card whose enrolment is not finished, also the
+    /// provider's page to finish it at.
     Show { card: String },
     /// Enrol a card. The answer carries the provider's page where the card
     /// itself is entered, when the provider needs one.
@@ -1436,6 +1438,11 @@ pub(crate) enum PaymentCardCommands {
         /// Where the provider's page sends you back to afterwards.
         #[arg(long, value_name = "URL")]
         return_url: Option<String>,
+        /// For a rail that links an account (Stripe Link): the address you
+        /// are sent to after approving, exactly as the VTA's settings list
+        /// it. Needed when they list more than one.
+        #[arg(long, value_name = "URL")]
+        redirect_uri: Option<String>,
         /// A community card: governed by the administrators of the context
         /// in `--scope` (for `vta`, the unrestricted administrators), not by
         /// you alone. With one administrator they decide

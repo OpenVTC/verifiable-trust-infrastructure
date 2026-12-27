@@ -731,6 +731,7 @@ mod tests {
             rail.enrol(EnrolRequest {
                 owner: "did:example:owner".to_owned(),
                 idempotency_key: "ins_1".to_owned(),
+                redirect_uri: None,
             })
         };
         let open = serde_json::json!({

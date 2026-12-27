@@ -82,7 +82,25 @@ pub async fn cmd_cards_list(client: &VtaClient, context: Option<&str>) -> CliRes
 pub async fn cmd_cards_show(client: &VtaClient, id: &str) -> CliResult {
     let req =
         payload::<pay::instruments::get::v0_1::Payload>("payments/instruments/get", card(id))?;
-    show(&client.payments_instruments_get(&req).await?)
+    let answer = client.payments_instruments_get(&req).await?;
+    show(&answer)?;
+    finish_enrolling(&serde_json::to_value(&answer)?);
+    Ok(())
+}
+
+/// How the owner finishes an enrolment, when an answer names the provider's
+/// page to do it at.
+fn finish_enrolling(answer: &Value) {
+    if answer["ownerActionUrl"].is_string()
+        && let Some(id) = answer["instrument"]["instrumentId"].as_str()
+    {
+        eprintln!(
+            "\nNot finished yet: open the `ownerActionUrl` above in your browser and approve \
+             there. If you are then sent to a page whose address carries a `code`, finish with:\
+             \n\n  pnm payments cards authorize {id}\n\nOtherwise, or for the provider's page \
+             again, use:\n\n  pnm payments cards show {id}"
+        );
+    }
 }
 
 /// A community card's governance, as `cards enrol --community` gives it.
@@ -127,6 +145,7 @@ pub async fn cmd_cards_enrol(
     limits: &str,
     approval: Option<&str>,
     return_url: Option<&str>,
+    redirect_uri: Option<&str>,
     governance: Option<Governance>,
 ) -> CliResult {
     let mut v = json!({
@@ -138,6 +157,9 @@ pub async fn cmd_cards_enrol(
     }
     if let Some(url) = return_url {
         v["returnUrl"] = json!(url);
+    }
+    if let Some(uri) = redirect_uri {
+        v["redirectUri"] = json!(uri);
     }
     if let Some(governance) = governance {
         let mut g = json!({"kind": "administrators"});
@@ -152,17 +174,7 @@ pub async fn cmd_cards_enrol(
     let req = payload::<pay::instruments::enrol::v0_1::Payload>("payments/instruments/enrol", v)?;
     let answer = client.payments_instruments_enrol(&req).await?;
     show(&answer)?;
-    let answer = serde_json::to_value(&answer)?;
-    if answer["ownerActionUrl"].is_string()
-        && let Some(id) = answer["instrument"]["instrumentId"].as_str()
-    {
-        eprintln!(
-            "\nNot finished yet: open the `ownerActionUrl` above in your browser and approve \
-             there. If you are then sent to a page whose address carries a `code`, finish with:\
-             \n\n  pnm payments cards authorize {id}\n\nOtherwise check with:\n\n  \
-             pnm payments cards show {id}"
-        );
-    }
+    finish_enrolling(&serde_json::to_value(&answer)?);
     Ok(())
 }
 
@@ -252,9 +264,9 @@ pub async fn cmd_cards_authorize(
                 if code == "payments:authorizationRefused" || code == "payments:railUnavailable") =>
         {
             Err(format!(
-                "{e}\n\nCheck the card first:\n\n  pnm payments cards show {id}\n\nIf it is still \
-                 pending, the code cannot be used again: remove the card and enrol it anew:\n\n  \
-                 pnm payments cards delete {id}\n  pnm payments cards enrol …"
+                "{e}\n\nThat code cannot be used again. Look at the card:\n\n  \
+                 pnm payments cards show {id}\n\nIf it is still pending, the answer names the \
+                 provider's page to approve at again."
             )
             .into())
         }
@@ -663,6 +675,7 @@ mod tests {
             "scope": scope_arg("tree:home").unwrap(),
             "policy": json_arg("--limits", limits).unwrap(),
             "returnUrl": "https://example.com/done",
+            "redirectUri": "https://example.com/linked",
         });
         enrol["approval"] = json!({"lines": [{"currency": "USD", "proof": "never"}]});
         payload::<pay::instruments::enrol::v0_1::Payload>("enrol", enrol.clone()).unwrap();

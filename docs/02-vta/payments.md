@@ -41,7 +41,37 @@ is used and only a seller in Stripe test mode is paid; with it off (the
 default), only a live key and a seller in live mode. A key of the other mode
 leaves the rail unavailable, and the log says why.
 
-With no `[payments.stripe]` no rail runs: the tasks are served, and nothing
+### The Stripe Link settings
+
+The Link rail pays from the owner's own Link account
+([design](../05-design-notes/payments-link-rail.md)):
+
+```toml
+[payments.link]
+context = "home"                 # the external account holding the client secret
+account = "link"
+client_id = "<your Link OAuth client id>"
+publishable_key = "pk_live_…"
+# One for each app that links an account. Register each with the client too.
+redirect_uris = [
+  "https://<extension-id>.chromiumapp.org/payments",   # the browser plugin
+  "https://wallet.example/linked",                     # another app
+]
+owner_countries = ["US", "CA"]
+```
+
+An app names its own address when it starts a link (`redirectUri` in
+`payments/instruments/enrol`). It must be the same text as a listed one: a
+trailing slash, a query or another letter case is a different address. An
+address that is not listed is refused (`payments:redirectNotAllowed`). An app
+that names none is served only when the list has one address; with several it
+is refused (`payments:redirectRequired`). The address is kept with that
+enrolment, so a page fetched again returns to the same app. Taking an address
+off the list stops enrolments that were using it.
+
+A single address, `redirect_uri = "https://…"`, still works.
+
+With neither `[payments.stripe]` nor `[payments.link]` no rail runs: the tasks are served, and nothing
 can be enrolled or paid. `simulated = true` runs a simulated rail and seller
 for development; no money moves and nothing it records is evidence of a
 payment.
@@ -316,7 +346,7 @@ pnm payments providers
 pnm payments cards enrol --label "Everyday card" --rail <rail id from providers> \
   --scope tree:home --limits @limits.json
 pnm payments cards list
-pnm payments cards show <card>
+pnm payments cards show <card>          # while it is not finished: the provider's page again
 
 # Only for a card that links an account at its provider (Stripe Link): approve
 # on the page `enrol` named, then hand over the address you were sent to.
@@ -341,8 +371,13 @@ pnm payments credentials revoke <card> order-1
 browser to and reads the `state` and `code` in it. It is not shown, and there is
 no flag for it, since a code on the command line stays in the shell's history;
 `--address-file <path>` (`-` for stdin) reads it from elsewhere. The code works
-once and for minutes. If it is refused the card stays pending: delete it and
-enrol again.
+once and for minutes. If it is refused, or the page lapsed (after 30 minutes for
+Stripe Link), the card stays pending: `cards show` gives you the provider's
+page again, a new one if the old can no longer be used. Only the card's owner,
+holding `payment-instrument-manage`, is shown it.
+
+When the VTA lists several redirect addresses for the rail, `cards enrol` needs
+`--redirect-uri` with one of them; you are sent there after approving.
 
 `limits.json`:
 
