@@ -141,6 +141,34 @@ async fn a_backup_round_trips_over_didcomm() {
         .await;
     assert!(wrong.is_err(), "a wrong password opens nothing");
 
+    // The restore is refused with the step-up bound to this upload, and done once it is given.
+    mock.vtc.state.config.write().await.acl.single_admin_mode = true;
+    let (approver_did, _) = did_key_from_seed(0x5c);
+    vtc_service::acl::approver::bind_for_test(&mock.vtc.state, &admin_did, &approver_did)
+        .await
+        .unwrap();
+    let bundle = client.upload_backup(&envelope).await.expect("upload");
+    let refused = client
+        .finalize_backup_import(&bundle, PASSWORD, true)
+        .await
+        .unwrap_err();
+    let step_up = vtc_client::git_ns::step_up_request(&refused)
+        .unwrap_or_else(|| panic!("the refusal carries the step-up: {refused}"));
+    assert_eq!(step_up["subject"].as_str(), Some(admin_did.as_str()));
+    vtc_service::acl::bound_step_up::record_mark_for_test(
+        &mock.vtc.state,
+        &admin_did,
+        "https://trusttasks.org/spec/backup/finalize-import/0.1",
+        &serde_json::json!({ "bundleId": bundle, "confirm": true }),
+    )
+    .await
+    .unwrap();
+    let restored = client
+        .finalize_backup_import(&bundle, PASSWORD, true)
+        .await
+        .expect("restore over DIDComm");
+    assert_eq!(restored["status"], "committed", "{restored}");
+
     client.shutdown().await;
     mock.shutdown().await;
 }

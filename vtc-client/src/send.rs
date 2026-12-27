@@ -167,7 +167,7 @@ impl VtcClient {
     /// or as [`VtcError::NotFound`] where it carries one of the task's
     /// declared codes saying the thing is absent, exactly as over HTTPS.
     #[cfg(feature = "didcomm")]
-    async fn session_task(
+    pub(crate) async fn session_task(
         &self,
         type_uri: &str,
         payload: Value,
