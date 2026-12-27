@@ -786,6 +786,21 @@ the follow-on once the operational ML-DSA-65 key exists.
   transfer v2 inside the message, so they stay post-quantum on a classical
   link; what a classical link still exposes to harvest is message metadata and
   non-secret content.
+- **Sender authentication against a quantum adversary (VTI-KEY-152).** The
+  hybrid envelope gives post-quantum *confidentiality* only: authcrypt
+  authenticates its sender by the classical ECDH-1PU step, and no post-quantum
+  KEM authenticates a sender (RFC 9180 §5; draft-ietf-hpke-pq §7.2). Such a
+  sender signs with a post-quantum key and then encrypts anonymously,
+  `anoncrypt(sign(plaintext))` (`vti_common::didcomm_pack::pack_anoncrypt_signed`).
+  Every VTI receiver accepts that wrapping (`vta_sdk::didcomm_policy`, the
+  VTA's main session, every `SessionHub::new` session and `host_session`); the
+  messaging SDK (0.60.2) reports it as from `from` only when a verified
+  signature is by a key `from` lists under `authentication` and the receiver is
+  named in `to`. The VTA signs its own DIDComm replies this way, with its
+  ML-DSA-65 `authentication` key, only under `[crypto] pq_signed_didcomm`
+  (off by default: the signature is transferable proof the VTA sent the reply,
+  and the browser wallet cannot unpack the wrapping yet). Under it a reply the
+  VTA cannot sign with that key is not sent, never authcrypted instead.
 - `QuantumPosture` (`vta-sdk/src/keys/mod.rs`) gains
   `PostQuantumKeyAgreement` **only** when a published key can actually be used
   for it — its comment already says so.

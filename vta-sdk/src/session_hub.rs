@@ -246,7 +246,13 @@ impl SessionHub {
     /// rather than the TDK's `PublicOnly` default.
     /// [`with_configs`](Self::with_configs) callers choose their own.
     pub async fn new() -> Result<Arc<Self>, Box<dyn std::error::Error>> {
-        Self::with_configs(shared_tdk_config().await?, ATMConfig::builder().build()?).await
+        Self::with_configs(
+            shared_tdk_config().await?,
+            ATMConfig::builder()
+                .with_unpack_policy(crate::didcomm_policy::unpack_policy())
+                .build()?,
+        )
+        .await
     }
 
     /// Build a hub with explicit configuration — for consumers that need custom

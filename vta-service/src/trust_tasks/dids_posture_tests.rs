@@ -1179,6 +1179,12 @@ async fn the_vtas_own_identity_moves_to_hybrid_in_place_and_holds_its_new_keys()
     let h = H::new().await;
     let sa = Caller::super_admin();
     let (did, own) = h.own_with_tsp(&sa, true).await;
+    // Classical: no post-quantum key to sign a DIDComm reply with (VTI-KEY-152).
+    assert!(
+        crate::self_keys::pq_authentication_key(&did, Some(&h.state.webvh_ks), None)
+            .await
+            .is_none()
+    );
     let before = h.document(&did).await;
     let operational = listed(&before, "authentication")[0].clone();
     let messaging = listed(&before, "keyAgreement")[0].clone();
@@ -1220,6 +1226,12 @@ async fn the_vtas_own_identity_moves_to_hybrid_in_place_and_holds_its_new_keys()
     let keys = crate::self_keys::pq_tsp_keys(&did, Some(&h.state.webvh_ks), None).await;
     let ids: Vec<&str> = keys.iter().map(|k| k.vm_id.as_str()).collect();
     assert_eq!(ids, [ml_dsa.as_str(), tsp.as_str()]);
+    // `[crypto] pq_signed_didcomm` signs replies with the ML-DSA-65 key, never
+    // the hybrid TSP key-agreement one (VTI-KEY-152).
+    let signer = crate::self_keys::pq_authentication_key(&did, Some(&h.state.webvh_ks), None)
+        .await
+        .expect("a post-quantum authentication key once hybrid");
+    assert_eq!(signer.vm_id, ml_dsa);
     let secrets = crate::server::load_own_pq_tsp_secrets(
         &did,
         &keys,
