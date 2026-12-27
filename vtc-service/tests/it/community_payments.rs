@@ -1033,6 +1033,14 @@ mod end_to_end {
     /// Link rail with `listed` as the operator's return addresses. Nothing reaches Link:
     /// an enrolment only builds the address of its page.
     async fn linking(listed: &[&str]) -> (MockVta, Fixture) {
+        linking_through(listed, Arc::new).await
+    }
+
+    /// [`linking`], its VTA reached through what `door` makes of the channel.
+    async fn linking_through<C: VtaChannel + 'static>(
+        listed: &[&str],
+        door: impl FnOnce(RealVta) -> Arc<C>,
+    ) -> (MockVta, Fixture) {
         use vta_service::external::{model, static_secret, store};
         let vta = MockVta::start_with(vta_test_support::TestAppOptions {
             provisionable_vta: true,
@@ -1077,7 +1085,7 @@ mod end_to_end {
         store::put(&state.external_accounts_ks, &account)
             .await
             .unwrap();
-        let fix = fixture_on(true, Some(Arc::new(wallet))).await;
+        let fix = fixture_on(true, Some(door(wallet))).await;
         vtc_service::acl::delete_acl_entry(&fix.vtc.state.acl_ks, &fix.bob.did)
             .await
             .unwrap();
@@ -1184,6 +1192,575 @@ mod end_to_end {
             assert_eq!(status, StatusCode::OK, "{named:?}: {enrolled}");
             assert_eq!(returned_to(&enrolled), KEYRING);
         }
+        vta.shutdown().await;
+    }
+
+    // ─── finishing a link ───────────────────────────────────────────────
+
+    /// What the stand-in for Link answers the token call with.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Token {
+        Granted,
+        Refused,
+        Lost,
+    }
+
+    /// Link's OAuth and account endpoints, standing in: what a finished link asks of them.
+    struct FakeLink {
+        token: Mutex<Token>,
+        /// The body of every token call.
+        exchanged: Mutex<Vec<String>>,
+    }
+
+    impl FakeLink {
+        fn on(vta: &MockVta) -> Arc<Self> {
+            let link = Arc::new(Self {
+                token: Mutex::new(Token::Granted),
+                exchanged: Mutex::default(),
+            });
+            vta.ctx
+                .state
+                .payments
+                .stand_in_for_link(Arc::new(LinkDoor(link.clone())));
+            link
+        }
+
+        fn answers(&self, token: Token) {
+            *self.token.lock().unwrap() = token;
+        }
+
+        fn exchanges(&self) -> usize {
+            self.exchanged.lock().unwrap().len()
+        }
+    }
+
+    struct LinkDoor(Arc<FakeLink>);
+
+    #[async_trait]
+    impl vta_payments::http::HttpFetch for LinkDoor {
+        async fn send(
+            &self,
+            request: vta_payments::http::HttpRequest,
+        ) -> Result<vta_payments::http::HttpResponse, vta_payments::http::HttpError> {
+            let (status, body) = match request.url.as_str() {
+                "https://login.link.com/auth/token" => {
+                    let body = String::from_utf8(request.body).unwrap();
+                    assert!(body.contains("client_secret=client-secret"));
+                    self.0.exchanged.lock().unwrap().push(body);
+                    match *self.0.token.lock().unwrap() {
+                        Token::Granted => (
+                            200,
+                            json!({
+                                "access_token": "liwltoken_1", "refresh_token": "liwlrefresh_1",
+                                "token_type": "Bearer", "expires_in": 3600,
+                                "scope": "payment_methods.agentic userinfo:read",
+                            }),
+                        ),
+                        Token::Refused => (400, json!({ "error": "invalid_grant" })),
+                        Token::Lost => return Err(vta_payments::http::HttpError::NoAnswer),
+                    }
+                }
+                "https://api.link.com/userinfo" => (
+                    200,
+                    json!({ "id": "usr_1", "address": { "country": "US" } }),
+                ),
+                "https://api.link.com/payment-details" => (
+                    200,
+                    json!({ "payment_details": [{
+                        "id": "csmrpd_1", "type": "card", "is_default": true,
+                        "capabilities": { "agentic_payments": { "eligible": true } },
+                    }] }),
+                ),
+                other => panic!("the stand-in for Link serves no {other}"),
+            };
+            Ok(vta_payments::http::HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: body.to_string().into_bytes(),
+            })
+        }
+    }
+
+    /// The `state` the provider's page was given.
+    fn state_of(page: &Value) -> String {
+        url::Url::parse(page.as_str().expect("the provider's page"))
+            .unwrap()
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .map(|(_, value)| value.into_owned())
+            .unwrap()
+    }
+
+    /// A card enrolled and not linked yet, and the `state` its page was given.
+    async fn pending_link(fix: &mut Fixture) -> (String, String) {
+        let (status, enrolled) = enrol_link(fix, None).await;
+        assert_eq!(status, StatusCode::OK, "{enrolled}");
+        assert_eq!(enrolled["payload"]["card"]["status"], "pending");
+        (
+            enrolled["payload"]["card"]["cardId"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            state_of(&enrolled["payload"]["ownerActionUrl"]),
+        )
+    }
+
+    const CODE: &str = "acd_ThisIsTheOneTimeCode";
+
+    async fn finishing(by: &Party, card: &str, state: &str, code: &str) -> Value {
+        signed(
+            by,
+            &task("cards/authorize"),
+            json!({ "cardId": card, "state": state, "code": code }),
+        )
+        .await
+    }
+
+    /// The one governor finishes `card`, making the gesture they are asked for.
+    async fn finish(fix: &mut Fixture, card: &str, state: &str, code: &str) -> (StatusCode, Value) {
+        let doc = finishing(&fix.alice, card, state, code).await;
+        let Fixture {
+            vtc,
+            gesturer,
+            alice,
+            ..
+        } = fix;
+        gesturer.send_through(vtc, alice, &[], &doc).await
+    }
+
+    /// `card` as `by` lists it.
+    async fn listed(fix: &Fixture, by: &Party, card: &str) -> Value {
+        let (status, doc) = fix.send(by, "cards/list", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        doc["payload"]["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["cardId"] == card)
+            .unwrap_or_else(|| panic!("{card} is listed: {doc}"))
+            .clone()
+    }
+
+    /// The keyspaces of the community whose rows hold `needle`.
+    async fn kept_in(fix: &Fixture, needle: &str) -> Vec<&'static str> {
+        let mut found = Vec::new();
+        for name in vtc_service::store::keyspaces::ALL {
+            let rows = fix.vtc.store.keyspace(name).unwrap();
+            for (key, value) in rows.prefix_iter_raw(Vec::new()).await.unwrap() {
+                let holds = |raw: &[u8]| raw.windows(needle.len()).any(|w| w == needle.as_bytes());
+                if holds(&key) || holds(&value) {
+                    found.push(*name);
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logged {
+        /// Everything either service logs on this thread while the guard lives.
+        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            let logged = Self::default();
+            let writer = logged.clone();
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+            (logged, guard)
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_community_finishes_linking_a_card_and_keeps_no_code() {
+        let (logged, _guard) = Logged::capture();
+        let (vta, mut fix) = linking(&[KEYRING]).await;
+        let link = FakeLink::on(&vta);
+        let (card, state) = pending_link(&mut fix).await;
+        let shown = listed(&fix, &fix.alice, &card).await;
+        assert_eq!(state_of(&shown["ownerActionUrl"]), state, "{shown}");
+
+        // The gesture first: nothing reaches the provider without it.
+        let doc = finishing(&fix.alice, &card, &state, CODE).await;
+        let (_, asked) = post(&fix.vtc, &doc).await;
+        assert!(
+            crate::common::second_party::step_up_request(&asked).is_some(),
+            "{asked}"
+        );
+        assert!(!asked.to_string().contains(CODE), "{asked}");
+        assert_eq!(link.exchanges(), 0);
+        assert_eq!(kept_in(&fix, CODE).await, Vec::<&str>::new());
+
+        // No other governor is asked, single-administrator mode or not.
+        fix.vtc.state.config.write().await.acl.single_admin_mode = false;
+        fix.gesturer.gesture(&fix.vtc, &fix.alice, &asked).await;
+        let (status, linked) = post(&fix.vtc, &doc).await;
+        assert_eq!(status, StatusCode::OK, "{linked}");
+        assert_eq!(linked["payload"]["card"]["status"], "active", "{linked}");
+        assert!(linked["payload"]["card"].get("ownerActionUrl").is_none());
+        assert_eq!(link.exchanges(), 1);
+        {
+            let sent = link.exchanged.lock().unwrap();
+            assert!(
+                sent[0].contains(&format!("code={CODE}")),
+                "the code as given"
+            );
+        }
+        let shown = listed(&fix, &fix.alice, &card).await;
+        assert_eq!(shown["status"], "active");
+        assert!(shown.get("ownerActionUrl").is_none(), "{shown}");
+
+        // The same document again, and the same authorization in a new one: the card as it
+        // stands, and the provider is not asked again.
+        let (_, again) = post(&fix.vtc, &doc).await;
+        assert_eq!(again["payload"]["card"]["status"], "active", "{again}");
+        let (status, again) = finish(&mut fix, &card, &state, CODE).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["payload"]["card"]["status"], "active", "{again}");
+        assert_eq!(link.exchanges(), 1);
+
+        // Kept nowhere and logged nowhere, with the scans shown to work.
+        assert_eq!(kept_in(&fix, CODE).await, Vec::<&str>::new());
+        assert!(!kept_in(&fix, &card).await.is_empty());
+        for reply in [&linked, &again] {
+            let reply = reply.to_string();
+            assert!(!reply.contains(CODE) && !reply.contains("liwl"), "{reply}");
+        }
+        let log = logged.text();
+        assert!(
+            log.contains("community card link handed to the VTA"),
+            "{log}"
+        );
+        for secret in [CODE, state.as_str(), "liwltoken", "liwlrefresh"] {
+            assert!(!log.contains(secret), "logged: {secret}");
+        }
+        vta.shutdown().await;
+    }
+
+    /// A wallet approver is offered the step-up, and answers it from the sender's own
+    /// device. A hand-off to another device would keep the operation, code and all, for it
+    /// to read, so none is minted.
+    #[tokio::test]
+    async fn a_wallet_approver_answers_with_no_copy_of_the_code_kept_for_it() {
+        let (vta, mut fix) = linking(&[KEYRING]).await;
+        FakeLink::on(&vta);
+        let (card, state) = pending_link(&mut fix).await;
+        let wallet = Party::new();
+        vtc_service::acl::approver::bind_for_test(&fix.vtc.state, &fix.alice.did, &wallet.did)
+            .await
+            .unwrap();
+        // The control: any other step-up of theirs is handed off, and keeps the operation.
+        let (_, asked) = fix
+            .send(&fix.alice, "cards/unfreeze", json!({ "cardId": card }))
+            .await;
+        assert!(
+            asked["payload"]["details"]["stepUpHandoff"].is_object(),
+            "{asked}"
+        );
+        assert!(kept_in(&fix, &card).await.contains(&"step_up_marks"));
+
+        let doc = finishing(&fix.alice, &card, &state, CODE).await;
+        let (_, asked) = post(&fix.vtc, &doc).await;
+        let request = crate::common::second_party::step_up_request(&asked)
+            .unwrap_or_else(|| panic!("a step-up request: {asked}"));
+        assert!(
+            asked["payload"]["details"].get("stepUpHandoff").is_none(),
+            "{asked}"
+        );
+        assert_eq!(kept_in(&fix, CODE).await, Vec::<&str>::new());
+        let st = statement(
+            &wallet,
+            json!({
+                "purpose": "stepUp", "subject": fix.alice.did, "audience": TEST_VTC_DID,
+                "challenge": request["challenge"], "boundTo": request["boundTo"],
+            }),
+        )
+        .await;
+        let answer = json!({
+            "subject": fix.alice.did, "challenge": request["challenge"], "decision": "approved",
+            "evidence": { "kind": "approverSigned", "statement": st },
+        });
+        let (status, ack) = post(
+            &fix.vtc,
+            &signed(&fix.alice, APPROVE_RESPONSE, answer).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        let (_, linked) = post(&fix.vtc, &doc).await;
+        assert_eq!(linked["payload"]["card"]["status"], "active", "{linked}");
+        vta.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_state_links_only_the_card_it_was_made_for() {
+        // Boxed: two communities and their VTAs in one future overflow a test's stack.
+        let (vta, mut fix) = Box::pin(linking(&[KEYRING])).await;
+        let link = FakeLink::on(&vta);
+        let (elsewhere, mut other) = Box::pin(linking(&[KEYRING])).await;
+        let (_, theirs) = pending_link(&mut other).await;
+        let (one, state_one) = pending_link(&mut fix).await;
+        let (two, _) = pending_link(&mut fix).await;
+
+        // Another card's, another community's, and one nobody made.
+        for state in [
+            state_one.as_str(),
+            theirs.as_str(),
+            "kT9xQ2mV7pL4sR8wZ1nB5cD3fH6jK0aY",
+        ] {
+            let (_, refused) = finish(&mut fix, &two, state, CODE).await;
+            assert_eq!(
+                tt_error_code(&refused),
+                "payments:authorizationRefused",
+                "{refused}"
+            );
+            let refused = refused.to_string();
+            assert!(
+                !refused.contains(CODE) && !refused.contains(state),
+                "{refused}"
+            );
+        }
+        // A card this community has no record of, at its VTA or not.
+        let (_, refused) = finish(&mut fix, "ins_elsewhere", &state_one, CODE).await;
+        assert_eq!(
+            tt_error_code(&refused),
+            "payments:instrumentNotFound",
+            "{refused}"
+        );
+        assert_eq!(link.exchanges(), 0, "the provider was never asked");
+        for card in [&one, &two] {
+            assert_eq!(listed(&fix, &fix.alice, card).await["status"], "pending");
+        }
+        // The first card's own authorization is not spent by any of it.
+        let (_, linked) = finish(&mut fix, &one, &state_one, CODE).await;
+        assert_eq!(linked["payload"]["card"]["status"], "active", "{linked}");
+        assert_eq!(listed(&fix, &fix.alice, &two).await["status"], "pending");
+        vta.shutdown().await;
+        elsewhere.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_lost_or_lapsed_authorization_leaves_the_card_pending_with_a_new_page() {
+        let (vta, mut fix) = linking(&[PLUGIN, KEYRING]).await;
+        let link = FakeLink::on(&vta);
+        let (_, enrolled) = enrol_link(&mut fix, Some(KEYRING)).await;
+        let card = enrolled["payload"]["card"]["cardId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut state = state_of(&enrolled["payload"]["ownerActionUrl"]);
+        for (token, code) in [
+            (Token::Refused, "payments:authorizationRefused"),
+            (Token::Lost, "payments:railUnavailable"),
+        ] {
+            link.answers(token);
+            let (_, refused) = finish(&mut fix, &card, &state, CODE).await;
+            assert_eq!(tt_error_code(&refused), code, "{refused}");
+            assert!(!refused.to_string().contains(CODE), "{refused}");
+            // The same one again is refused before the provider is asked.
+            let asked = link.exchanges();
+            let (_, refused) = finish(&mut fix, &card, &state, CODE).await;
+            assert_eq!(
+                tt_error_code(&refused),
+                "payments:authorizationRefused",
+                "{refused}"
+            );
+            assert_eq!(link.exchanges(), asked);
+            // A new page, for the return address the governors approved.
+            let shown = listed(&fix, &fix.alice, &card).await;
+            assert_eq!(shown["status"], "pending");
+            let fresh = state_of(&shown["ownerActionUrl"]);
+            assert_ne!(fresh, state);
+            assert_eq!(
+                returned_to(&json!({ "payload": { "ownerActionUrl": shown["ownerActionUrl"] } })),
+                KEYRING
+            );
+            state = fresh;
+        }
+
+        // Left too long: refused, though the provider would have taken the code.
+        link.answers(Token::Granted);
+        let asked = link.exchanges();
+        vta.ctx.state.payments.lapse_links_for_test().await.unwrap();
+        let (_, refused) = finish(&mut fix, &card, &state, CODE).await;
+        assert_eq!(
+            tt_error_code(&refused),
+            "payments:authorizationRefused",
+            "{refused}"
+        );
+        assert_eq!(link.exchanges(), asked);
+
+        let shown = listed(&fix, &fix.alice, &card).await;
+        let (_, linked) = finish(&mut fix, &card, &state_of(&shown["ownerActionUrl"]), CODE).await;
+        assert_eq!(linked["payload"]["card"]["status"], "active", "{linked}");
+        vta.shutdown().await;
+    }
+
+    /// The VTA behind a line that drops: `before` the request arrives, or `after` the VTA
+    /// has acted and before its answer returns.
+    struct Dropping {
+        vta: RealVta,
+        before: Arc<Mutex<Vec<String>>>,
+        after: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl VtaChannel for Dropping {
+        async fn exchange(
+            &self,
+            type_uri: &str,
+            payload: &Value,
+            timeout: Duration,
+        ) -> Result<TrustTask<Value>, PeerError> {
+            let drops =
+                |list: &Mutex<Vec<String>>| list.lock().unwrap().iter().any(|t| t == type_uri);
+            if drops(&self.before) {
+                return Err(PeerError::Transient("no route".into()));
+            }
+            let answer = self.vta.exchange(type_uri, payload, timeout).await;
+            if drops(&self.after) {
+                return Err(PeerError::Transient("no answer within the timeout".into()));
+            }
+            answer
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vta_that_drops_out_never_makes_a_card_look_linked() {
+        let before = Arc::new(Mutex::new(Vec::new()));
+        let after = Arc::new(Mutex::new(Vec::new()));
+        let (vta, mut fix) = {
+            let (before, after) = (before.clone(), after.clone());
+            linking_through(&[KEYRING], |vta| Arc::new(Dropping { vta, before, after })).await
+        };
+        let link = FakeLink::on(&vta);
+        let (card, state) = pending_link(&mut fix).await;
+
+        // Not reached: the code never left the community, and the answer says so.
+        *before.lock().unwrap() = vec![wallet("instruments/get"), wallet("instruments/authorize")];
+        let (_, refused) = finish(&mut fix, &card, &state, CODE).await;
+        assert_eq!(
+            tt_error_code(&refused),
+            "payments:walletUnavailable",
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("not used"), "{refused}");
+        assert_eq!(link.exchanges(), 0);
+        before.lock().unwrap().clear();
+
+        // Reached, and its answer lost: the code is spent, and the community does not know.
+        *after.lock().unwrap() = vec![wallet("instruments/authorize")];
+        *before.lock().unwrap() = vec![];
+        let (_, refused) = finish(&mut fix, &card, &state, CODE).await;
+        assert_eq!(
+            tt_error_code(&refused),
+            "payments:walletUnavailable",
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("may have used"), "{refused}");
+        assert!(!refused.to_string().contains(CODE), "{refused}");
+        assert_eq!(link.exchanges(), 1);
+        let record = fix
+            .vtc
+            .state
+            .community_payments
+            .card(&card)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.status, "pending",
+            "not known, so not shown as linked"
+        );
+        assert_eq!(kept_in(&fix, CODE).await, Vec::<&str>::new());
+
+        // The same authorization again is safe: the card as it stands, no second exchange.
+        after.lock().unwrap().clear();
+        let (status, linked) = finish(&mut fix, &card, &state, CODE).await;
+        assert_eq!(status, StatusCode::OK, "{linked}");
+        assert_eq!(linked["payload"]["card"]["status"], "active", "{linked}");
+        assert_eq!(link.exchanges(), 1);
+        vta.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_governor_who_enrolled_a_card_finishes_it() {
+        let (vta, mut fix) = linking(&[KEYRING]).await;
+        let link = FakeLink::on(&vta);
+        let (card, state) = pending_link(&mut fix).await;
+        let carol = governor(&fix.vtc).await;
+        fix.gesturer.enrol(&fix.vtc, &carol.did).await;
+
+        // Another governor sees the card, and neither its page nor its finish.
+        let shown = listed(&fix, &carol, &card).await;
+        assert_eq!(shown["status"], "pending");
+        assert!(shown.get("ownerActionUrl").is_none(), "{shown}");
+        for who in [&carol, &fix.member] {
+            let doc = finishing(who, &card, &state, CODE).await;
+            let (_, refused) = post(&fix.vtc, &doc).await;
+            assert_eq!(tt_error_code(&refused), "permissionDenied", "{refused}");
+            assert!(
+                crate::common::second_party::step_up_request(&refused).is_none(),
+                "refused for good, not for a gesture: {refused}"
+            );
+        }
+        // A gesture for one authorization does not answer for another.
+        let doc = finishing(&fix.alice, &card, &state, CODE).await;
+        let (_, asked) = post(&fix.vtc, &doc).await;
+        fix.gesturer.gesture(&fix.vtc, &fix.alice, &asked).await;
+        let doc = finishing(&fix.alice, &card, &state, "acd_another").await;
+        let (_, asked) = post(&fix.vtc, &doc).await;
+        assert!(
+            crate::common::second_party::step_up_request(&asked).is_some(),
+            "{asked}"
+        );
+        assert_eq!(link.exchanges(), 0);
+        vta.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_card_number_or_a_malformed_code_is_refused_unquoted() {
+        const PAN: &str = "4242424242424242";
+        let (vta, mut fix) = linking(&[KEYRING]).await;
+        let link = FakeLink::on(&vta);
+        let (card, state) = pending_link(&mut fix).await;
+        for (card_id, state, code) in [
+            (card.as_str(), state.as_str(), PAN),
+            (card.as_str(), PAN, CODE),
+            (PAN, state.as_str(), CODE),
+        ] {
+            let doc = finishing(&fix.alice, card_id, state, code).await;
+            let (_, refused) = post(&fix.vtc, &doc).await;
+            assert_eq!(
+                tt_error_code(&refused),
+                "payments:cardDataRefused",
+                "{refused}"
+            );
+            assert!(!refused.to_string().contains(PAN), "{refused}");
+        }
+        let doc = finishing(&fix.alice, &card, &state, "acd_with a space").await;
+        let (_, refused) = post(&fix.vtc, &doc).await;
+        assert_eq!(tt_error_code(&refused), "malformedRequest", "{refused}");
+        assert!(!refused.to_string().contains("acd_with"), "{refused}");
+        assert_eq!(link.exchanges(), 0);
+        assert_eq!(kept_in(&fix, PAN).await, Vec::<&str>::new());
         vta.shutdown().await;
     }
 

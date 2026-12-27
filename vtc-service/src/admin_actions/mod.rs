@@ -478,6 +478,14 @@ async fn load(state: &AppState, id: &str) -> Result<Option<ActionRecord>, AppErr
 /// suspended a moment too long, which [`reconcile_suspensions`] lifts at the
 /// next start or sweep — never an open cooling-off whose subject still acts.
 async fn save(state: &AppState, rec: &ActionRecord) -> Result<(), AppError> {
+    // An action keeps the document it was submitted as. One that carries a live credential
+    // is never consent-gated; were it ever, it fails here rather than keep the credential.
+    if crate::trust_tasks::carries_credential(&rec.type_uri) {
+        return Err(AppError::Internal(format!(
+            "`{}` carries a credential and is never kept as an action",
+            rec.type_uri
+        )));
+    }
     // A parked `vtc/storage/credentials/set` holds a sealed credential, which is
     // discarded once the action closes, whichever way it closes
     // (`vtc/storage/credentials/set/0.3`, Retention). Its digest, config and reason

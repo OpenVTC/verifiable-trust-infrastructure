@@ -59,6 +59,7 @@ uri! {
 uri! {
     W_ENROL = instruments::enrol;
     W_GET = instruments::get;
+    W_AUTHORIZE = instruments::authorize;
     W_DELETE = instruments::delete;
     W_POLICY = policy::set;
     W_FREEZE = freeze;

@@ -741,23 +741,25 @@ async fn request_step_up_with(
     // A hand-off only where the subject's own wallet can answer: a step-up
     // approver's statement. A passkey bound to this community's relying party
     // is answered where it is registered, which is never a wallet reading a
-    // trigger link.
-    let handoff = if factors.approvers.is_empty() {
-        None
-    } else {
-        Some(
-            mint_handoff(
-                state,
-                &challenge,
-                admin_did,
-                &request,
-                type_uri,
-                payload,
-                pending.expires_at,
+    // trigger link. None either for an operation that carries a credential: a hand-off
+    // keeps the operation as received, and the credential would be kept with it.
+    let handoff =
+        if factors.approvers.is_empty() || crate::trust_tasks::carries_credential(type_uri) {
+            None
+        } else {
+            Some(
+                mint_handoff(
+                    state,
+                    &challenge,
+                    admin_did,
+                    &request,
+                    type_uri,
+                    payload,
+                    pending.expires_at,
+                )
+                .await?,
             )
-            .await?,
-        )
-    };
+        };
     info!(
         admin = %admin_did,
         task = %type_uri,

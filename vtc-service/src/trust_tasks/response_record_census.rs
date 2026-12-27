@@ -219,3 +219,56 @@ fn no_recorded_response_carries_a_secret_member() {
         recorded_with_secret.join("\n  ")
     );
 }
+
+/// Request members named `code` that are no other service's credential, by the Type URI
+/// prefix they appear under: `(prefix, why)`.
+const REQUEST_CODE_NOT_A_CREDENTIAL: &[(&str, &str)] = &[
+    (
+        "https://trusttasks.org/spec/vtc/badges/claims/redeem/",
+        "this community's own claim code, which the request spends; the task takes no step-up \
+         and is never parked",
+    ),
+    (
+        "https://trusttasks.org/spec/vtc/events/invitations/links/redeem/",
+        "this community's own invitation code, which the request spends; the task takes no \
+         step-up and is never parked",
+    ),
+    (
+        "https://trusttasks.org/spec/git-ns/bridge/result/",
+        "the error code a forge bridge reports a job's failure with",
+    ),
+];
+
+/// Every served request with a member named `code` is one [`super::carries_credential`]
+/// keeps out of the step-up hand-off and the action list, or is listed with the reason.
+#[test]
+fn a_request_carrying_an_authorization_code_is_never_kept() {
+    let mut unlisted = Vec::new();
+    for uri in super::discovery::served_uris() {
+        let Some(schema) = schema_index::schema_for(uri) else {
+            continue;
+        };
+        let schema: Value = serde_json::from_str(schema).unwrap_or_else(|e| panic!("{uri}: {e}"));
+        if reachable_member_names(&schema).contains("code")
+            && !super::carries_credential(uri)
+            && !REQUEST_CODE_NOT_A_CREDENTIAL
+                .iter()
+                .any(|(prefix, _)| uri.starts_with(prefix))
+        {
+            unlisted.push(uri.to_string());
+        }
+    }
+    assert!(
+        unlisted.is_empty(),
+        "these served requests carry a `code`. If it is a credential, add the task to \
+         `carries_credential`; if not, list it with the reason:\n  {}",
+        unlisted.join("\n  ")
+    );
+    #[cfg(feature = "payments")]
+    {
+        let uri = super::payment_tasks::CARDS_AUTHORIZE_TYPE;
+        assert!(super::discovery::served_uris().contains(&uri));
+        assert!(super::carries_credential(uri));
+        assert!(super::carries_credential(&format!("{uri}#request")));
+    }
+}

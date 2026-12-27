@@ -656,6 +656,28 @@ pub(crate) fn records_response(type_uri: &str) -> bool {
         || event_tasks::UNRECORDED_RESPONSES.contains(&type_uri))
 }
 
+/// Whether a request of `type_uri` carries a live credential of another service: a payment
+/// provider's authorization code (`payments/community/cards/authorize`).
+///
+/// Its payload is written to no store. The duplicate-execution record keeps a digest, as
+/// for every request, and a step-up mark the operation's digest; but a step-up hand-off
+/// keeps the operation itself, so none is minted for it
+/// (`crate::acl::bound_step_up`), and the action list keeps the signed document, so it
+/// refuses one (`crate::admin_actions`). The handler answers a payload its schema refuses
+/// without the schema's own words, which quote it. The census in
+/// `trust_tasks::response_record_census` holds every served request with a `code` to this.
+pub(crate) fn carries_credential(type_uri: &str) -> bool {
+    #[cfg(feature = "payments")]
+    {
+        type_uri.split('#').next() == Some(payment_tasks::CARDS_AUTHORIZE_TYPE)
+    }
+    #[cfg(not(feature = "payments"))]
+    {
+        let _ = type_uri;
+        false
+    }
+}
+
 /// This community's response signer, while it has one.
 fn response_signer(state: &AppState) -> Option<&dyn vti_trust_task_server::ResponseSigner> {
     state

@@ -1838,7 +1838,13 @@ When adding a flow, add it here and a line to the root index.
   payment is recorded (`PaymentRecord`) **before** it is sent, under a reference of the
   community's own (`vta_reference`, never the member's); a reused reference for another card,
   group or target is `payments:referenceReused`. Members see their own reference and
-  themselves as the agent, never the community's.
+  themselves as the agent, never the community's. **Finishing an account link**
+  (`cards/authorize`) carries a provider's single-use code: it goes to the VTA and **nowhere
+  else**. The task never parks, mints no step-up hand-off (`trust_tasks::carries_credential`,
+  whose census holds every served request with a `code`), and no refusal quotes the payload.
+  Only the governor who **enrolled** the card finishes it — they choose the account, which the
+  provider never names — and only they are given its page (`ownerActionUrl`). The card's
+  status is the VTA's answer, never assumed from a request that was sent.
 - **Code**: `vtc-service/src/community_payments.rs`,
   `vtc-service/src/trust_tasks/payment_tasks.rs`, `vtc-service/tests/it/community_payments.rs`
   (a stand-in VTA, and `end_to_end` against a real one with a simulated seller). A payment

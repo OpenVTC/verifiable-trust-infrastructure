@@ -4,6 +4,7 @@
 //! | task | who (read now) | how |
 //! |---|---|---|
 //! | `cards/enrol` | `vtc.payments.manage` unqualified | consent-gated ([`Act::ChangePaymentCard`]) |
+//! | `cards/authorize` | the governor who enrolled the card, `vtc.payments.manage` unqualified | their bound step-up; never parked |
 //! | `cards/limits`, `groups/open`, `cards/unfreeze`, `cards/delete` | `vtc.payments.manage` for the card | consent-gated |
 //! | `cards/freeze`, `groups/close` | `vtc.payments.manage` for the card | at once: a stop |
 //! | `cards/list`, `transactions/list` | `vtc.payments.manage` for the card | a read |
@@ -14,6 +15,9 @@
 //! the community's consent threshold of the other approvers for `vtc.payments.manage`
 //! (the requester alone in single-administrator mode); it parks, and runs itself on the
 //! last approval with every check made again. Nothing is sent to the VTA before that.
+//!
+//! `cards/authorize` carries a provider's authorization code, a credential while it
+//! lives: it goes to the VTA and nowhere else ([`super::carries_credential`]).
 //!
 //! A card the caller may not see — no such card, a removed one, one the caller governs
 //! no part of, or (for a member) one not open to a group of theirs now — is the same
@@ -26,11 +30,11 @@ use vti_specs::affinidi::payments::community::{
     approvals::decide::v0_1 as decide, approvers::enrol::finish::v0_1 as approver_finish,
     approvers::enrol::start::v0_1 as approver_start, approvers::list::v0_1 as approver_list,
     approvers::notices::v0_1 as approver_notices, approvers::revoke::v0_1 as approver_revoke,
-    cards::delete::v0_1 as card_delete, cards::enrol::v0_1 as enrol, cards::freeze::v0_1 as freeze,
-    cards::limits::v0_1 as limits, cards::list::v0_1 as cards_list,
-    cards::unfreeze::v0_1 as unfreeze, groups::close::v0_1 as group_close,
-    groups::open::v0_1 as group_open, mine::v0_1 as mine, pay::v0_1 as pay, status::v0_1 as status,
-    transactions::list::v0_1 as transactions,
+    cards::authorize::v0_1 as authorize, cards::delete::v0_1 as card_delete,
+    cards::enrol::v0_1 as enrol, cards::freeze::v0_1 as freeze, cards::limits::v0_1 as limits,
+    cards::list::v0_1 as cards_list, cards::unfreeze::v0_1 as unfreeze,
+    groups::close::v0_1 as group_close, groups::open::v0_1 as group_open, mine::v0_1 as mine,
+    pay::v0_1 as pay, status::v0_1 as status, transactions::list::v0_1 as transactions,
 };
 use vti_trust_task_server::reject::{extended_code, reject_with_code};
 
@@ -56,12 +60,20 @@ const BUSY: &str = "payments:busy";
 const MAX_AMOUNT_REQUIRED: &str = "payments:maxAmountRequired";
 const WALLET_UNAVAILABLE: &str = "payments:walletUnavailable";
 const WALLET_REFUSED: &str = "payments:walletRefused";
+const AUTHORIZATION_REFUSED: &str = "payments:authorizationRefused";
+const RAIL_UNAVAILABLE: &str = "payments:railUnavailable";
 const REDIRECT_NOT_ALLOWED: &str = "payments:redirectNotAllowed";
 const REDIRECT_REQUIRED: &str = "payments:redirectRequired";
+
+/// `cards/authorize`: its request carries an authorization code.
+pub(super) const CARDS_AUTHORIZE_TYPE: &str =
+    <authorize::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// Register the community card tasks.
 pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, enrol::Payload => |state, ctx, doc| handle_enrol(state, ctx, doc));
+    let routes =
+        on!(routes, authorize::Payload => |state, ctx, doc| handle_authorize(state, ctx, doc));
     let routes =
         on!(routes, cards_list::Payload => |state, ctx, doc| handle_cards_list(state, ctx, doc));
     let routes = on!(routes, limits::Payload => |state, ctx, doc| handle_limits(state, ctx, doc));
@@ -273,6 +285,16 @@ fn no_card_data(doc: &Doc) -> Result<(), TrustTaskOutcome> {
 /// The card as it stands, read from the VTA and taken into the record. Without an
 /// answer, the record's own copy.
 async fn read_card(state: &AppState, record: &mut CardRecord) -> (Value, Value) {
+    let (instrument, policy, _) = read_card_and_page(state, record).await;
+    (instrument, policy)
+}
+
+/// [`read_card`], with the provider's page of a card not linked yet. The page is for the
+/// governor who finishes the card and nobody else ([`finishes`]).
+async fn read_card_and_page(
+    state: &AppState,
+    record: &mut CardRecord,
+) -> (Value, Value, Option<Value>) {
     let payments = &state.community_payments;
     match payments
         .ask(cp::W_GET, json!({ "instrumentId": record.card_id }))
@@ -281,9 +303,10 @@ async fn read_card(state: &AppState, record: &mut CardRecord) -> (Value, Value) 
         Ok(got) => {
             absorb(record, &got["instrument"]);
             record.policy = got["policy"].clone();
-            (got["instrument"].clone(), got["policy"].clone())
+            let page = link_page(&got).cloned();
+            (got["instrument"].clone(), got["policy"].clone(), page)
         }
-        Err(_) => (json!({}), record.policy.clone()),
+        Err(_) => (json!({}), record.policy.clone(), None),
     }
 }
 
@@ -405,6 +428,151 @@ async fn handle_enrol(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     card_answer::<enrol::Response>(state, &doc, &mut record, extra).await
 }
 
+/// Whether `actor` is the governor who finishes linking this card: the one who enrolled
+/// it, still holding what enrolling takes. Whoever finishes chooses the account at the
+/// provider, and the other governors consented to this governor's enrolment.
+fn finishes(actor: &AdminActor, record: &CardRecord) -> bool {
+    actor.can(Capability::PaymentsManage, None)
+        && record.enrolled_by.as_deref() == Some(actor.did.as_str())
+}
+
+/// The provider's page for a card not linked yet, from the VTA's answer.
+fn link_page(got: &Value) -> Option<&Value> {
+    (got["instrument"]["status"] == "pending")
+        .then(|| got.get("ownerActionUrl"))
+        .flatten()
+}
+
+/// `cards/authorize`: pass the provider's `state` and `code` to the VTA, which holds what
+/// makes the code usable. No other governor is asked again: this can change nothing of the
+/// enrolment they consented to, and a parked document would keep the code.
+///
+/// Nothing here quotes the payload. The schema's own refusal does, so it is replaced.
+async fn handle_authorize(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let actor =
+        gate!(super::capable_signer(state, ctx, &doc, Capability::PaymentsManage, None).await);
+    if parse_spec_payload::<authorize::Payload>(&doc).is_err() {
+        return super::reject_with(
+            &doc,
+            trust_tasks_rs::RejectReason::MalformedRequest {
+                reason: "the payload is not a `cardId`, `state` and `code` as the provider \
+                         returned them (the detail is withheld: it could quote the code)"
+                    .into(),
+            },
+        );
+    }
+    gate!(no_card_data(&doc));
+    gate!(wallet_context(state, &doc).await);
+    let card_id = str_of(&doc.payload, "cardId").to_string();
+    let record = gate!(reread(state, &doc, &card_id).await);
+    if !finishes(&actor, &record) {
+        return app_error_to_reject(
+            &doc,
+            &AppError::Forbidden(
+                "only the governor who enrolled this card finishes linking it: they choose the \
+                 account at the provider"
+                    .into(),
+            ),
+        );
+    }
+    gate!(
+        bound_gesture(
+            state,
+            &actor.did,
+            &doc,
+            &format!(
+                "finish linking the community payment card `{}`",
+                record.label
+            ),
+        )
+        .await
+    );
+    let payments = &state.community_payments;
+    let _guard = payments.lock().await;
+    let mut record = gate!(reread(state, &doc, &card_id).await);
+    // Asked before the code is sent: a card already linked needs none, and a VTA that is
+    // not there spends none.
+    let got = match payments
+        .ask(cp::W_GET, json!({ "instrumentId": card_id }))
+        .await
+    {
+        Ok(got) => got,
+        Err(WalletError::Unavailable(_)) => {
+            return refuse(
+                &doc,
+                WALLET_UNAVAILABLE,
+                "the community's VTA was not reached, so the authorization was not sent and is \
+                 not used; send it again",
+                None,
+            );
+        }
+        Err(e) => return wallet_reject(&doc, e),
+    };
+    if got["instrument"]["status"] == "pending" {
+        let sent = payments
+            .ask(
+                cp::W_AUTHORIZE,
+                json!({
+                    "instrumentId": card_id,
+                    "state": doc.payload["state"],
+                    "code": doc.payload["code"],
+                }),
+            )
+            .await;
+        match sent {
+            Ok(linked) => absorb(&mut record, &linked["instrument"]),
+            Err(e) => {
+                tracing::info!(card = %card_id, by = %actor.did, "a community card's link was not finished");
+                return authorize_reject(&doc, e);
+            }
+        }
+    }
+    let (instrument, policy, page) = read_card_and_page(state, &mut record).await;
+    tri!(&doc, payments.put_card(&record).await);
+    tracing::info!(card = %card_id, by = %actor.did, status = %record.status, "community card link handed to the VTA");
+    let mut card = governor_view(&record, &instrument, &policy);
+    if let Some(page) = page {
+        card["ownerActionUrl"] = page;
+    }
+    answer::<authorize::Response>(&doc, json!({ "card": card }))
+}
+
+/// Why the VTA did not link the account. The VTA's own words are left out: it was sent the
+/// code, and nothing it says back is worth the chance of repeating it.
+fn authorize_reject(doc: &Doc, e: WalletError) -> TrustTaskOutcome {
+    let (code, message, details) = match e {
+        WalletError::Unavailable(_) => (
+            WALLET_UNAVAILABLE,
+            "the community's VTA did not answer, and may have used the authorization. List the \
+             cards to see whether this one is linked; sending the same authorization again is safe",
+            None,
+        ),
+        WalletError::Refused { code, .. } if code == AUTHORIZATION_REFUSED => (
+            AUTHORIZATION_REFUSED,
+            "no authorization is waiting for this card under that `state`, or the provider refused \
+             the code. Nothing was linked. List the cards for the page to start again from",
+            None,
+        ),
+        WalletError::Refused { code, .. } if code == RAIL_UNAVAILABLE => (
+            RAIL_UNAVAILABLE,
+            "the provider was not reached, and the code may be used up. Nothing is linked yet. \
+             List the cards for the page to start again from",
+            None,
+        ),
+        WalletError::Refused { code, .. } if code == CARD_DATA_REFUSED => (
+            CARD_DATA_REFUSED,
+            "the request carries what reads as a card number; nothing was linked",
+            None,
+        ),
+        WalletError::Refused { code, .. } => (
+            WALLET_REFUSED,
+            "the community's wallet refused; nothing was linked",
+            Some(json!({ "code": code })),
+        ),
+    };
+    refuse(doc, code, message, details)
+}
+
 async fn handle_cards_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
     let actor =
         gate!(super::capable_signer_any(state, ctx, &doc, Capability::PaymentsManage).await);
@@ -421,9 +589,13 @@ async fn handle_cards_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
         {
             continue;
         }
-        let (instrument, policy) = read_card(state, &mut record).await;
+        let (instrument, policy, page) = read_card_and_page(state, &mut record).await;
         tri!(&doc, payments.put_card(&record).await);
-        cards.push(governor_view(&record, &instrument, &policy));
+        let mut card = governor_view(&record, &instrument, &policy);
+        if let Some(page) = page.filter(|_| finishes(&actor, &record)) {
+            card["ownerActionUrl"] = page;
+        }
+        cards.push(card);
     }
     answer::<cards_list::Response>(&doc, json!({ "cards": cards }))
 }
