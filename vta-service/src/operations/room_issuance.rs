@@ -270,7 +270,27 @@ impl Signer for VtaKeySigner<'_> {
     }
 }
 
+/// Whether the key oracle refused the key — it holds none by that id, the
+/// caller may not name it, its policy forbids it, or it is not one that signs —
+/// rather than failing to sign with it.
+fn key_refused(e: &affinidi_data_integrity::DataIntegrityError) -> bool {
+    let mut source = std::error::Error::source(e);
+    while let Some(inner) = source {
+        if let Some(e) = inner.downcast_ref::<AppError>() {
+            return matches!(
+                e,
+                AppError::NotFound(_) | AppError::Forbidden(_) | AppError::Validation(_)
+            );
+        }
+        source = inner.source();
+    }
+    false
+}
+
 /// Sign `credential` as the room, returning it serialised with its proof attached.
+///
+/// A key the oracle will not sign with is [`AppError::Forbidden`], whatever the
+/// cause; anything else that stops a signature is [`AppError::Internal`].
 pub async fn sign_as_room(
     ctx: SigningContext<'_>,
     key_id: &str,
@@ -292,10 +312,15 @@ pub async fn sign_as_room(
         // The whole chain goes to the operator's log under a correlation id the
         // caller is given; it names key ids, contexts and policy state, so it does
         // not go on the wire (VTI-B176).
-        vti_common::error::internal_with_correlation(
+        let opaque = vti_common::error::internal_with_correlation(
             &format!("sign as room `{room_did}` failed"),
             vti_common::error::error_chain(&e),
-        )
+        );
+        match opaque {
+            // The oracle refused the key, which is the caller's to put right.
+            AppError::Internal(message) if key_refused(&e) => AppError::Forbidden(message),
+            other => other,
+        }
     })?;
     credential.credential_mut().proof = Some(proof);
 
@@ -435,6 +460,8 @@ mod tests {
         )
         .await
         .expect_err("an unknown key must not sign");
+
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
 
         // Refused, and the oracle's own refusal (which names the key and the
         // store's verdict) is in the log under the correlation id the caller

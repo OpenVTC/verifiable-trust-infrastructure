@@ -4877,6 +4877,52 @@ mod tests {
         assert!(held_list(&o).await.is_none());
     }
 
+    /// `rooms/owner/{invite,issue-membership,issue-authority}`: a key this agent does not
+    /// hold is `noSigningKey`, not an internal error, and says nothing of the cause.
+    #[tokio::test]
+    async fn issuing_refuses_a_key_the_caller_cannot_name() {
+        use super::super::room_owner as tasks;
+        use vta_sdk::trust_tasks as uris;
+        let o = owner().await;
+        let auth = crate::test_support::super_admin_claims();
+        let payload = serde_json::json!({
+            "roomId": o.room.did, "signingKeyId": "no-such-key", "subject": o.member,
+        });
+        let code = |out: TrustTaskOutcome| {
+            let out = body(out);
+            let message = out["payload"]["message"].as_str().unwrap_or_default();
+            assert!(!message.contains("no-such-key"), "{message}");
+            assert!(message.contains("correlation id urn:uuid:"), "{message}");
+            out["payload"]["code"].clone()
+        };
+        let invited = tasks::handle_invite(
+            &o.state,
+            &auth,
+            request(uris::TASK_ROOMS_OWNER_INVITE_0_1, payload.clone()),
+        )
+        .await;
+        assert_eq!(code(invited), "rooms/owner/invite:noSigningKey");
+        let admitted = tasks::handle_issue_membership(
+            &o.state,
+            &auth,
+            request(uris::TASK_ROOMS_OWNER_ISSUE_MEMBERSHIP_0_1, payload.clone()),
+        )
+        .await;
+        assert_eq!(code(admitted), "rooms/owner/issue-membership:noSigningKey");
+        let mut payload = payload;
+        payload["actions"] = serde_json::json!(["read"]);
+        payload["validUntil"] = serde_json::json!(crate::clock::rfc3339_offset(
+            crate::clock::now() + crate::clock::days(7)
+        ));
+        let granted = tasks::handle_issue_authority(
+            &o.state,
+            &auth,
+            request(uris::TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_2, payload),
+        )
+        .await;
+        assert_eq!(code(granted), "rooms/owner/issue-authority:noSigningKey");
+    }
+
     /// `rooms/owner/revoke/0.1` item 1: an unknown key is `noSigningKey`.
     #[tokio::test]
     async fn revoke_refuses_a_key_the_caller_cannot_name() {
