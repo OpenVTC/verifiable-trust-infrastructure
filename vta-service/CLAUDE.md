@@ -280,8 +280,10 @@ When adding a flow, add it here and a line to the root index.
   ended (once: the swap before it asks no end of its own, #3340 L2). The
   document is read with no fallback (`self_keys::self_keys_strict`) — after a
   raise `#key-0`/`#key-1` are the retired keys — so a failed switch takes
-  out every key held under an id the document does not list (all of them
-  when it cannot be read; withdrawn, retired only where a successful strict
+  out every key held that the document does not list under its id with its
+  public key, compared decoded (#3524; the key an own rotation not yet
+  confirmed on its host replaces stays, as that host still serves it), or all of them
+  when it cannot be read (withdrawn, retired only where a successful strict
   read proves the material unlisted), ends the session, and leaves the switch owed
   (`own_key_switch::switch_owed`): `/readyz` answers 503, a pending own
   rotation stays pending (`refuse_while_switch_owed`; its retry waits), and

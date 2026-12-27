@@ -1206,6 +1206,36 @@ async fn own_head_confirmed(
         == Some(head))
 }
 
+/// Whether a rotation of `vta_did`, this VTA's own, is pending and the head of
+/// its log (`store_did`, the did:webvh log of a did:scid) is not confirmed on
+/// its host: the keys in force are then still the ones the head replaces. A
+/// store that cannot be read answers `false`, which keeps nothing extra.
+pub(crate) async fn own_rotation_unconfirmed(
+    webvh_ks: &KeyspaceHandle,
+    vta_did: &str,
+    store_did: &str,
+) -> bool {
+    if !own_rotation_pending(vta_did) {
+        return false;
+    }
+    let Ok(Some(log)) = webvh_store::get_did_log(webvh_ks, store_did).await else {
+        return false;
+    };
+    let head = state_from_jsonl(&log).ok().and_then(|state| {
+        state
+            .log_entries()
+            .last()
+            .map(|e| e.get_version_id().to_string())
+    });
+    match head {
+        Some(head) => matches!(
+            own_head_confirmed(webvh_ks, store_did, &head).await,
+            Ok(false)
+        ),
+        None => false,
+    }
+}
+
 /// Finish a rotation of this VTA's own hosted DID that is staged but not
 /// confirmed published (#3284 re-review, M1), remote first (R2.1):
 ///
