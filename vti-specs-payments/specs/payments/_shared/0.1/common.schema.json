@@ -897,6 +897,13 @@
           "$ref": "#/$defs/Did",
           "description": "The governor who enrolled it."
         },
+        "ownerActionUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://",
+          "description": "Where the card is linked at the provider, while it is still `pending`. Shown only to the governor who enrolled it, by `payments/community/cards/list` and `payments/community/cards/authorize`: whoever holds it can choose the account."
+        },
         "memberStepUp": {
           "$ref": "#/$defs/MemberStepUp",
           "description": "When a payment the member signs with their own DID asks the member's device. Absent means `off`."

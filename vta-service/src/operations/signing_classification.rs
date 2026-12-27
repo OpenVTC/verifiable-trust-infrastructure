@@ -355,6 +355,13 @@ pub const REGISTRY: &[Classified] = &[
          standing and a step-up bound to the request; the step-up's approval is what \
          VTI-KEY-089 names",
     ),
+    row(
+        "payments/community/cards/authorize",
+        FREE,
+        "a governor's request in its own name to finish linking the card it enrolled, authorized \
+         by the community from the governor's standing and a step-up bound to the request; the \
+         step-up's approval is what VTI-KEY-089 names",
+    ),
     row("payments/instruments/authorize", FREE, OWN_REQUEST),
 ];
 

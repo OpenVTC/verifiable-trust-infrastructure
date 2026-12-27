@@ -45,6 +45,7 @@ errorCodes:
     retryable: true
 related:
   - payments/community/mine
+  - payments/community/cards/authorize
 ---
 
 ## Abstract
@@ -170,6 +171,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 ## Rules
 
 1. The answer lists every card, including `removed` ones, that the issuer governs, each as the Wallet answers its status now; a card the Wallet cannot be asked about is listed as the Community last recorded it.
+2. A `pending` card that is finished by an account link carries its `ownerActionUrl`, and only in the answer to the governor who enrolled it, holding `vtc.payments.manage` unqualified. When the last one lapsed or was refused this is a new one, towards the redirect address the enrolment named.
 
 ## Errors
 

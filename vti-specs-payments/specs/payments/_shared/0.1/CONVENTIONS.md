@@ -40,7 +40,7 @@ official Trust Tasks registry, while the family is specific to agent payments.
 | `payments:railUnknown` | The Wallet runs no rail with this identifier. | no |
 | `payments:railUnavailable` | The rail's provider could not be reached. Nothing was changed. | yes |
 | `payments:cardDataRefused` | A member carried what reads as a card number. The Wallet stores and forwards none, and the request was not acted on. | no |
-| `payments:authorizationRefused` | No authorization the Wallet started for this instrument is waiting under this `state`, or the provider refused the code. Nothing was linked (`payments/instruments/authorize`). | no |
+| `payments:authorizationRefused` | No authorization the Wallet started for this instrument is waiting under this `state`, or the provider refused the code. Nothing was linked (`payments/instruments/authorize`, `payments/community/cards/authorize`). | no |
 | `payments:redirectNotAllowed` | The `redirectUri` is not one the Wallet's operator lists for the rail, character for character, or the rail takes none (`payments/instruments/enrol`, `payments/community/cards/enrol`). Nothing was enrolled. | no |
 | `payments:redirectRequired` | The Wallet's operator lists several redirect addresses for the rail and the request names none (`payments/instruments/enrol`, `payments/community/cards/enrol`). Nothing was enrolled. | no |
 | `payments:notApprovable` | The payment is not waiting for approval, or the terms do not match what it is waiting for. | no |

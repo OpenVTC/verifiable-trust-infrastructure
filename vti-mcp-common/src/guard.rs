@@ -530,6 +530,7 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("payments/community/approvers/notices", Risk::ReadOnly),
     ("payments/community/pay", Risk::Mutating),
     ("payments/community/cards/enrol", Risk::Mutating),
+    ("payments/community/cards/authorize", Risk::Mutating),
     ("payments/community/cards/limits", Risk::Mutating),
     ("payments/community/cards/freeze", Risk::Mutating),
     ("payments/community/cards/unfreeze", Risk::Mutating),

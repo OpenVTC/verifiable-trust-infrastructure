@@ -63,59 +63,66 @@ digest = "sha256:8134fc8fd5734a36fb58bfc8822199a4f36c861935d51e556c0d71302c9092f
 
 [[task]]
 source = "affinidi"
+slug = "payments/community/cards/authorize"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/cards/authorize/0.1"
+digest = "sha256:5ee438bb7acf8894db39c7d30328b2b52bf922dd359d44a6988c8c73755e0dd6"
+
+[[task]]
+source = "affinidi"
 slug = "payments/community/cards/delete"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/cards/delete/0.1"
-digest = "sha256:53d0dfc1e7cb12fc3bf86573c4fdf921eb6290e7fe14e61f9a6659bf7aa36e64"
+digest = "sha256:2f9947cdd222698a147bfefb03e2f20a209d217b5bedc0dc193596181d300eab"
 
 [[task]]
 source = "affinidi"
 slug = "payments/community/cards/enrol"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/cards/enrol/0.1"
-digest = "sha256:35901166a964fca976b7b0c4fdeb216f3201285f2f2af61541356ca51c5832f8"
+digest = "sha256:69caca2c4791c9147982e40eb667a186188ddab2c0b68149a90734e64cae86c6"
 
 [[task]]
 source = "affinidi"
 slug = "payments/community/cards/freeze"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/cards/freeze/0.1"
-digest = "sha256:534037270fed39de73c67af3d8da10c88425228df0b38286d7a5dd66c12d5b46"
+digest = "sha256:63b5001d5865385a50280b2496dd129c0c7d64c98ad74d666a841b10f0ca4ea3"
 
 [[task]]
 source = "affinidi"
 slug = "payments/community/cards/limits"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/cards/limits/0.1"
-digest = "sha256:b8f3ae9d3fda91a82bc08adfd2ebf4750ea701bb570c5037269947a8ea478fe3"
+digest = "sha256:a211f4074036a6e2c5cf2bc297c90910751fa274fa71a9a776376346283cd90a"
 
 [[task]]
 source = "affinidi"
 slug = "payments/community/cards/list"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/cards/list/0.1"
-digest = "sha256:1fe5302a10edce58089202f8ed60f8de027696121ed2727b545ff01bb9f50112"
+digest = "sha256:8dede35440b43d0a00d5050c9a9cfe49683b25c9c42263ac981811706a06c811"
 
 [[task]]
 source = "affinidi"
 slug = "payments/community/cards/unfreeze"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/cards/unfreeze/0.1"
-digest = "sha256:a200ac85a7f47cdac98a6efe8f85a26466a99b5bd4e8a6461be5094e5bf57325"
+digest = "sha256:960006c6aaf980fde72adffb44219ac393f718b707ae0b1cefbe64175d2ef9f7"
 
 [[task]]
 source = "affinidi"
 slug = "payments/community/groups/close"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/groups/close/0.1"
-digest = "sha256:e1917a201d8e18d188a9f23838cb854c384e468b3d023923b293f34846a5a1e9"
+digest = "sha256:34655142b7560ab4d0bc12fdde2dad9bdf862e1a1e106ba59b4220e7fb72e86d"
 
 [[task]]
 source = "affinidi"
 slug = "payments/community/groups/open"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/groups/open/0.1"
-digest = "sha256:105ee4042ddb312cac7bf63713b20222ffb596bf8133ae826da2d20101876f7e"
+digest = "sha256:49de59463feffc9ec02b036ee6431a955502814bef057d821f86c29cf2d956d3"
 
 [[task]]
 source = "affinidi"

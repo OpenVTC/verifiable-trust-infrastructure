@@ -61,6 +61,7 @@ errorCodes:
     retryable: false
 related:
   - payments/community/cards/list
+  - payments/community/cards/authorize
 ---
 
 ## Abstract
@@ -215,6 +216,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 4. The Community records which governor enrolled it.
 5. On a rail that enrols by an account link, the provider returns the cardholder's device, with the authorization, to one redirect address. The Community MUST pass `redirectUri` to its Wallet exactly as the request carries it, and MUST NOT normalise it, replace it or choose one itself. With no `redirectUri` it MUST send none. The Wallet alone decides, by the exact comparison of `payments/instruments/enrol` (rule 5 there), and its refusals are answered as `payments:redirectNotAllowed` and `payments:redirectRequired`.
 6. `redirectUri` is part of what the other governors approve, so it MUST be shown to them with the card's name, rail and limits.
+7. A card that an account link enrols stays `pending` until the governor who enrolled it finishes the link with `payments/community/cards/authorize`.
 
 ## Errors
 
