@@ -96,7 +96,8 @@ pub const RECEIPT_RETENTION: std::time::Duration = std::time::Duration::from_sec
 /// this service takes, since a revealed cast holds a whole ballot.
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
-/// How many omissions are kept for one cast; past it the oldest goes. Each is evidence on its own,
+/// How many omissions, and how many reveals of another cast, are kept for one cast; past it the
+/// oldest of the same kind goes. Each is evidence on its own,
 /// and a client that checks against head after head must not grow the record without end.
 pub(crate) const MAX_OMISSIONS_PER_CAST: usize = 8;
 
@@ -189,7 +190,7 @@ struct VoterCasts {
     #[serde(default)]
     receipts: Vec<Value>,
     /// The evidence behind every `notIncluded` or `revealMismatch` answer (VTI-VOT-053),
-    /// oldest first, at most [`MAX_OMISSIONS_PER_CAST`] a cast.
+    /// oldest first, at most [`MAX_OMISSIONS_PER_CAST`] of each a cast.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     omissions: Vec<Omission>,
 }
@@ -270,6 +271,10 @@ struct Omission {
     reveal: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reveal_inclusion: Option<Value>,
+    /// Whether the answer was `revealMismatch`: evidence no omission takes the place of, since a
+    /// head that merely lags is `notIncluded` too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mismatch: bool,
 }
 
 /// Written by hand: a derived `Debug` would print the receipts' bearer tokens.
@@ -1241,8 +1246,8 @@ async fn proven_issuer(state: &AppState, doc: &Value) -> std::result::Result<Str
 
 /// Keep the head, proofs and entries that made a `notIncluded` or `revealMismatch` answer, with the
 /// receipts of the cast they are about (`vta/pcs/voter/receipt`: evidence against the ballot box,
-/// VTI-VOT-053). The same evidence is kept once, and no more than [`MAX_OMISSIONS_PER_CAST`] for one
-/// cast.
+/// VTI-VOT-053). The same evidence is kept once, and no more than [`MAX_OMISSIONS_PER_CAST`] of each
+/// kind for one cast.
 async fn keep_omission(
     state: &AppState,
     key: &str,
@@ -1273,9 +1278,10 @@ async fn keep_omission(
     if casts.omissions.contains(&omission) {
         return Ok(());
     }
-    let of_cast = |o: &Omission| o.entry_hash == omission.entry_hash;
-    while casts.omissions.iter().filter(|o| of_cast(o)).count() >= MAX_OMISSIONS_PER_CAST {
-        let Some(oldest) = casts.omissions.iter().position(of_cast) else {
+    let alike =
+        |o: &Omission| o.entry_hash == omission.entry_hash && o.mismatch == omission.mismatch;
+    while casts.omissions.iter().filter(|o| alike(o)).count() >= MAX_OMISSIONS_PER_CAST {
+        let Some(oldest) = casts.omissions.iter().position(alike) else {
             break;
         };
         casts.omissions.remove(oldest);
@@ -1543,6 +1549,7 @@ pub async fn receipt(
             entry: committed.cloned(),
             reveal: given.reveal.cloned(),
             reveal_inclusion: given.reveal_inclusion.cloned(),
+            mismatch: checked == Checked::RevealMismatch,
         };
         keep_omission(state, &key, rec.seed_id, omission).await?;
     }

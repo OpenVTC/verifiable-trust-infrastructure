@@ -623,9 +623,9 @@ async fn a_dishonest_reveal_is_found_and_kept() {
         let out = v.check(&vta, &receipt, &wrong).await;
         assert_eq!(ok(&out)["status"], "revealMismatch", "{what}");
     }
-    let kept = kept(&vta, &v).await;
-    assert_eq!(kept.len(), 3);
-    for o in &kept {
+    let shown = kept(&vta, &v).await;
+    assert_eq!(shown.len(), 3);
+    for o in &shown {
         assert_eq!(o["entry"], honest[1], "the commitment it signed for");
         assert_eq!(o["reveal"]["kind"], "revealedCast");
         assert!(o.get("revealInclusion").is_some() && o.get("checkpoint").is_some());
@@ -646,6 +646,24 @@ async fn a_dishonest_reveal_is_found_and_kept() {
         ok(&v.check(&vta, &lying, &own).await)["status"],
         "revealMismatch"
     );
+
+    // However many heads omit the cast after that, what shows the mismatches stays.
+    let max = crate::operations::pcs_voter::MAX_OMISSIONS_PER_CAST;
+    for _ in 0..=max {
+        let p = v.ask(
+            json!({ "electionId": ID, "receipt": receipt, "entry": honest[1],
+            "checkpoint": v.head_of(&honest[..1]).await, "inclusion": path(&honest, 1) }),
+        );
+        let out = vta.send(uris::TASK_VTA_PCS_VOTER_RECEIPT_0_2, p).await;
+        assert_eq!(ok(&out)["status"], "notIncluded");
+    }
+    let mine_kept: Vec<_> = kept(&vta, &v)
+        .await
+        .into_iter()
+        .filter(|o| o["entry"] == honest[1])
+        .collect();
+    let mismatches = mine_kept.iter().filter(|o| o["mismatch"] == true).count();
+    assert_eq!((mismatches, mine_kept.len()), (3, 3 + max));
 
     // The reveal shown is not in the head the ballot box signed.
     let at = 1;
