@@ -1465,6 +1465,160 @@ mod hybrid_replies {
         assert!(crate::operations::own_key_switch::switch_owed(&h.did));
     }
 
+    /// The own keys of a hybrid VTA by kind, and fresh material of the same
+    /// kind under the same id.
+    fn stale_of_every_kind(
+        h: &H,
+    ) -> Vec<(String, affinidi_tdk::secrets_resolver::secrets::Secret)> {
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+        use vta_sdk::keys::KeyType;
+        h.doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| {
+                let id = m["id"].as_str().unwrap().to_string();
+                if !h.ids("authentication").contains(&id) && !h.ids("keyAgreement").contains(&id) {
+                    return None;
+                }
+                let kind = KeyType::from_public_multibase(m["publicKeyMultibase"].as_str()?)?;
+                let mut stale = match kind {
+                    KeyType::Ed25519 => Secret::generate_ed25519(None, None),
+                    KeyType::X25519 => Secret::generate_x25519(None, None).unwrap(),
+                    KeyType::MlDsa65 => Secret::generate_ml_dsa_65(None, None),
+                    KeyType::MlKem1024 => Secret::generate_ml_kem_1024(None, None),
+                    KeyType::MlKem768X25519 => Secret::generate_mlkem768_x25519(None, None),
+                    other => panic!("an own key of an unexpected kind: {other}"),
+                };
+                stale.id = id.clone();
+                Some((id, stale))
+            })
+            .collect()
+    }
+
+    /// Run a switch that fails with the own document readable: the record of
+    /// one key it lists (`ml_dsa`) cannot be read. The record is put back.
+    async fn fail_a_switch(h: &H, ml_dsa: &str) {
+        let record = crate::self_keys::pq_tsp_keys(&h.did, Some(&h.state.webvh_ks), None)
+            .await
+            .into_iter()
+            .find(|k| k.vm_id == ml_dsa)
+            .expect("the ML-DSA key is a TSP key")
+            .record_id;
+        let key = crate::keys::store_key(&record);
+        let kept = h.state.keys_ks.get_raw(key.clone()).await.unwrap().unwrap();
+        h.state
+            .keys_ks
+            .insert_raw(key.clone(), b"not a record".to_vec())
+            .await
+            .unwrap();
+        crate::operations::own_key_switch::mark_owed(&h.did);
+        crate::operations::own_key_switch::switch_to_own_document(
+            &h.did,
+            &crate::server::own_key_stores(&h.state),
+            &h.state,
+            "test",
+        )
+        .await
+        .expect_err("a listed key cannot be loaded");
+        h.state.keys_ks.insert_raw(key, kept).await.unwrap();
+    }
+
+    /// #3524, VTI-KEY-125: a failed switch withdraws a secret held under an id
+    /// the document lists when the document lists other material there, for
+    /// every kind of own key; and every key it lists as held stays in force.
+    #[tokio::test]
+    async fn a_failed_switch_withdraws_a_listed_id_holding_other_material() {
+        use crate::operations::own_identity::{own_secret_retired, replace_own_secrets};
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let (h, ml_dsa) = H::hybrid().await;
+        let kinds = stale_of_every_kind(&h);
+        assert_eq!(kinds.len(), 5, "one of each kind: {}", h.doc);
+        let mut survived = Vec::new();
+        for (id, stale) in &kinds {
+            let genuine = h.held(id).await.expect("held");
+            assert_eq!(genuine.get_key_type(), stale.get_key_type(), "{id}");
+            for resolver in crate::operations::own_identity::OwnSecretHolders::holders(&h.state) {
+                resolver.insert(stale.clone()).await;
+            }
+
+            fail_a_switch(&h, &ml_dsa).await;
+
+            let kind = stale.get_key_type();
+            if h.held(id).await.is_some() || !own_secret_retired(stale) {
+                survived.push(kind);
+                continue;
+            }
+            assert!(
+                !own_secret_retired(&genuine),
+                "{kind:?}: the listed key is not"
+            );
+            assert!(!h.state.own_keys.snapshot().held.contains(id), "{id}");
+            for (other, _) in kinds.iter().filter(|(other, _)| other != id) {
+                assert!(
+                    h.held(other).await.is_some(),
+                    "{other} is listed as held, and was withdrawn with {kind:?}"
+                );
+            }
+            // As it was, for the next kind.
+            replace_own_secrets(&h.state, &[], &[genuine], false).await;
+        }
+        assert!(survived.is_empty(), "held under a listed id: {survived:?}");
+    }
+
+    /// #3524: while an own rotation is not confirmed on its host, the stored
+    /// document lists the successor and the host still serves the key held.
+    /// A switch that fails then keeps that key, which completes the rotation;
+    /// once the head is confirmed, it is withdrawn.
+    #[tokio::test]
+    async fn a_failed_switch_keeps_the_key_an_unconfirmed_rotation_replaces() {
+        use crate::operations::did_webvh::set_own_rotation_pending;
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let (h, ml_dsa) = H::hybrid().await;
+        let ks = &h.state.webvh_ks;
+        let id = h.operational();
+        let (_, held) = stale_of_every_kind(&h)
+            .into_iter()
+            .find(|(k, _)| *k == id)
+            .unwrap();
+        // The state an unconfirmed in-place rotation leaves: the document
+        // lists another key under the id than the one held and recorded.
+        for resolver in crate::operations::own_identity::OwnSecretHolders::holders(&h.state) {
+            resolver.insert(held.clone()).await;
+        }
+        let key = crate::keys::store_key(&id);
+        let mut record: crate::keys::KeyRecord =
+            h.state.keys_ks.get(key.clone()).await.unwrap().unwrap();
+        record.public_key = held.get_public_keymultibase().unwrap();
+        h.state.keys_ks.insert(key, &record).await.unwrap();
+        let mut did = crate::webvh_store::get_did(ks, &h.did)
+            .await
+            .unwrap()
+            .unwrap();
+        did.server_id = "host".into();
+        crate::webvh_store::store_did(ks, &did).await.unwrap();
+        crate::webvh_store::set_published_version(ks, &h.did, "0-earlier")
+            .await
+            .unwrap();
+        set_own_rotation_pending(&h.did, true);
+
+        fail_a_switch(&h, &ml_dsa).await;
+        assert!(h.held(&id).await.is_some(), "the key in force stays held");
+        assert!(!crate::operations::own_identity::own_secret_retired(&held));
+
+        let log = crate::webvh_store::get_did_log(ks, &h.did)
+            .await
+            .unwrap()
+            .unwrap();
+        let head: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        crate::webvh_store::set_published_version(ks, &h.did, head["versionId"].as_str().unwrap())
+            .await
+            .unwrap();
+        fail_a_switch(&h, &ml_dsa).await;
+        assert!(h.held(&id).await.is_none(), "the head is served: withdrawn");
+        set_own_rotation_pending(&h.did, false);
+    }
+
     /// A change to the own document committed by a path other than the apply
     /// — the reconciler completing a stalled posture change, a restart between
     /// publish and install — leaves the ML-DSA key the replies require not
