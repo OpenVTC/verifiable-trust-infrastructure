@@ -12515,6 +12515,8 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "trust-tasks-rs",
  "url",
  "vta-sdk",

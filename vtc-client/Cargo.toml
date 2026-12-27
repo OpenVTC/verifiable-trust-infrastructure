@@ -29,7 +29,7 @@ mls = ["vti-rooms/mls"]
 # already owns session setup, `thid` demultiplexing, retry and reply-proof
 # verification, and a second copy of that in this crate would be a second thing
 # to keep correct.
-didcomm = ["vta-sdk/client", "vta-sdk/didcomm"]
+didcomm = ["vta-sdk/client", "vta-sdk/didcomm", "dep:tracing"]
 # The same, over TSP. Additive to `didcomm`: a TSP leg rides an existing DIDComm
 # session rather than replacing it (VTI #803/#810).
 tsp = ["didcomm", "vta-sdk/tsp"]
@@ -70,9 +70,12 @@ url = { workspace = true }
 affinidi-time = { workspace = true }
 # A room read waits out a short `Retry-After` before asking again (`rooms::room_task`).
 tokio = { workspace = true }
+# The warning when a community's TSP session cannot be opened (`connect`).
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true
