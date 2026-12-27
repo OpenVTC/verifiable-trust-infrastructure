@@ -286,7 +286,7 @@ pub async fn switch_to_own_document(
     holders: &dyn OwnSecretHolders,
     channel: &str,
 ) -> Result<Option<SwitchedOwnKeys>, String> {
-    switch_to_own_document_ending(vta_did, stores, holders, channel)
+    switch_to_own_document_ending(vta_did, stores, holders, channel, false)
         .await
         .map_err(|f| f.why)
 }
@@ -298,11 +298,15 @@ struct SwitchFailed {
     session_ended: bool,
 }
 
+/// [`switch_to_own_document`]; `after_replace` when a published change's keys
+/// were just replaced in place ([`switch_after_replace`]), so that unchanged
+/// ids alone do not say the right keys are held.
 async fn switch_to_own_document_ending(
     vta_did: &str,
     stores: &OwnKeyStores<'_>,
     holders: &dyn OwnSecretHolders,
     channel: &str,
+    after_replace: bool,
 ) -> Result<Option<SwitchedOwnKeys>, SwitchFailed> {
     let Some(live) = holders.live_keys() else {
         return Ok(None);
@@ -338,6 +342,10 @@ async fn switch_to_own_document_ending(
     if !switch_owed(vta_did)
         && now.signing.as_deref() == Some(listed.authentication.vm_id.as_str())
         && now.key_agreement == listed_ka
+        // A completion that promoted some records in an earlier attempt has
+        // installed only the rest: a key still held under an id the document
+        // lists with another one is replaced by the switch below.
+        && !(after_replace && holds_an_unlisted_key(vta_did, stores, holders).await)
     {
         // The ids stand, but an in-place posture change may have changed
         // what replies' post-quantum proof is read from.
@@ -386,17 +394,41 @@ async fn switch_to_own_document_ending(
                 between.await;
             }
         }
+        // A key is loaded by its record, and a record can lag the document: a
+        // rotation confirmed on its host whose records are not promoted yet
+        // leaves the replaced key's record active under the listed id. So each
+        // key loaded is compared, under the lock too, with the one the
+        // document lists there. A record promoted meanwhile is loaded again.
+        let loaded = next.secrets.clone();
+        let other_key = std::sync::Mutex::new(None);
         let at = || async {
             let now =
                 crate::self_keys::own_document_state(vta_did, stores.webvh_ks, stores.webs_ks)
                     .await;
-            if now.version.as_deref() == Some(loaded_at.as_str()) {
-                Ok(Some(now.reply_pq))
-            } else {
-                Err(own_identity::DocumentMoved)
+            if now.version.as_deref() != Some(loaded_at.as_str()) {
+                return Err(own_identity::DocumentMoved);
             }
+            let listed = listed_own_keys_now(vta_did, stores).await;
+            if let Some(secret) = loaded.iter().find(|s| !listed.lists(&s.id, s)) {
+                *other_key.lock().unwrap_or_else(|p| p.into_inner()) = Some(secret.id.clone());
+                return Err(own_identity::DocumentMoved);
+            }
+            Ok(Some(now.reply_pq))
         };
-        match own_identity::switch_own_keys_at(holders, next, at).await {
+        let switched = own_identity::switch_own_keys_at(holders, next, at).await;
+        let other_key = other_key.into_inner().unwrap_or_else(|p| p.into_inner());
+        match switched {
+            Err(own_identity::DocumentMoved) if other_key.is_some() => {
+                let id = other_key.unwrap_or_default();
+                refused = format!(
+                    "the record of {id} names another key than the own document lists there"
+                );
+                tracing::warn!(
+                    did = %vta_did, attempt, key_id = %id,
+                    "a key record of this VTA does not name the key its own document lists; \
+                     loading again"
+                );
+            }
             Err(own_identity::DocumentMoved) => {
                 tracing::info!(
                     did = %vta_did, attempt,
@@ -488,8 +520,9 @@ async fn listed_material(
     Some(material)
 }
 
-/// The keys the own document lists, read strictly now, for a failed switch to
-/// compare what is held with; nothing when it cannot be read.
+/// The keys the own document lists, read strictly now, for a switch to compare
+/// what it loaded, or what is held when it fails, with; nothing when it cannot
+/// be read.
 ///
 /// While an own did:webvh rotation is not confirmed on its host, the stored
 /// document already lists the successor and the host still serves the
@@ -508,9 +541,7 @@ async fn listed_own_keys_now(
     let listed = match (listed, stores.webvh_ks) {
         (Ok(mut listed), Some(webvh_ks)) => {
             let store_did = crate::self_keys::key_record_did_for(vta_did, Some(webvh_ks)).await;
-            if crate::operations::did_webvh::own_rotation_unconfirmed(webvh_ks, vta_did, &store_did)
-                .await
-            {
+            if crate::operations::did_webvh::own_head_unconfirmed(webvh_ks, &store_did).await {
                 for id in listed.ids() {
                     let Some(fragment) = vta_sdk::node_keys::fragment(&id) else {
                         continue;
@@ -533,6 +564,22 @@ async fn listed_own_keys_now(
         (listed, _) => listed,
     };
     listed.unwrap_or_default()
+}
+
+/// Whether a secret is held under an id the own document lists with another
+/// key. `false` for a `did:key`, for holders that are no running VTA's, and
+/// where the document cannot be read.
+async fn holds_an_unlisted_key(
+    vta_did: &str,
+    stores: &OwnKeyStores<'_>,
+    holders: &dyn OwnSecretHolders,
+) -> bool {
+    let Some(live) = holders.live_keys() else {
+        return false;
+    };
+    let listed = listed_own_keys_now(vta_did, stores).await;
+    let ids: Vec<String> = live.snapshot().held.iter().cloned().collect();
+    own_identity::holds_other_material(holders, &ids, &listed).await
 }
 
 /// A periodic check that the running VTA holds the keys its own document
@@ -690,7 +737,7 @@ pub async fn switch_after_replace(
     channel: &str,
     session_end_owed: bool,
 ) -> Result<Option<SwitchedOwnKeys>, String> {
-    let outcome = switch_to_own_document_ending(vta_did, stores, holders, channel).await;
+    let outcome = switch_to_own_document_ending(vta_did, stores, holders, channel, true).await;
     match &outcome {
         Ok(Some(switched)) if switched.session_ended => {}
         Ok(_) => {

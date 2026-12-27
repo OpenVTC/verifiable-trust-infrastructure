@@ -1346,6 +1346,26 @@ pub(crate) async fn withdraw_unlisted_own_secrets<F, Fut>(
     withdraw_unlisted_of(holders, &held, &listed).await;
 }
 
+/// Whether some holder has, under one of `ids`, a key other than the one
+/// `listed` lists there. An id it does not list is not looked at.
+pub(crate) async fn holds_other_material(
+    holders: &dyn OwnSecretHolders,
+    ids: &[String],
+    listed: &crate::self_keys::ListedOwnKeys,
+) -> bool {
+    let _serialised = OWN_SECRETS_LOCK.lock().await;
+    for resolver in holders.holders() {
+        for id in ids.iter().filter(|id| listed.names(id)) {
+            if let Some(secret) = held_secret(std::slice::from_ref(&resolver), id).await
+                && !listed.lists(id, &secret)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Withdraw each secret held under one of `ids` that `listed` does not list
 /// there, re-issue the pushes it signed and end the live session. The caller
 /// holds [`OWN_SECRETS_LOCK`].
