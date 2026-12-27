@@ -1097,7 +1097,11 @@ async fn remember_cast(
         rec.seed_id,
         &casts,
     )
-    .await
+    .await?;
+    // On the disk before the cast is anywhere: a vote counted after a power loss that took this
+    // record would have a receipt nothing recognises.
+    state.pcs_engine_ks.persist().await?;
+    Ok(())
 }
 
 /// `vta/pcs/vote-encrypted`: `vta/pcs/vote` for the sealed and tallied-encrypted levels — the

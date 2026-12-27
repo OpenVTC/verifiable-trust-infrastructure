@@ -957,6 +957,9 @@ pub async fn decrypt(
             state.pcs.pcs_engine_ks.insert(key.clone(), &rec).await?;
         }
     }
+    // On the disk before any partial is made, so that a power loss cannot lead to a second set of
+    // targets. On a repeat too: the first may have failed here.
+    state.pcs.pcs_engine_ks.persist().await?;
     let st: TrusteeState =
         load_secret_json(&state.pcs, &key, TRUSTEE_STATE_TYPE, rec.seed_id).await?;
     let text = Zeroizing::new(st.key_share.ok_or(PcsError::KeyNotHeld)?);
