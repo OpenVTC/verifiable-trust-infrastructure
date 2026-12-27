@@ -408,65 +408,6 @@ impl CreateRoomTerms {
     }
 }
 
-#[cfg(test)]
-mod create_terms_tests {
-    use super::*;
-
-    fn request(extra: serde_json::Value) -> CreateRoomBody {
-        let mut body = serde_json::json!({
-            "roomId": "did:webvh:QmRoom:rooms.example",
-            "ownerDid": "did:key:z6MkOwner",
-            "visibility": "attributed",
-        });
-        body.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        serde_json::from_value(body).expect("a request the schema admits")
-    }
-
-    #[test]
-    fn unstated_terms_are_the_defaults() {
-        let t = CreateRoomTerms::from_request(&request(serde_json::json!({}))).unwrap();
-        assert_eq!(t.visibility, Visibility::Attributed);
-        assert_eq!(t.retention_policy, crate::RetentionPolicy::Chained);
-        assert_eq!(t.anchor_cadence, crate::AnchorCadence::default());
-        assert_eq!(t.retention_days, None);
-    }
-
-    #[test]
-    fn stated_terms_are_kept() {
-        let t = CreateRoomTerms::from_request(&request(serde_json::json!({
-            "visibility": "open",
-            "retentionPolicy": "fromJoin",
-            "anchorCadence": "renewal",
-            "retentionDays": 30,
-            "ext": { "org.example": {} },
-        })))
-        .unwrap();
-        assert_eq!(t.visibility, Visibility::Open);
-        assert_eq!(t.retention_policy, crate::RetentionPolicy::FromJoin);
-        assert_eq!(t.anchor_cadence, crate::AnchorCadence::Renewal);
-        assert_eq!(t.retention_days, Some(30));
-    }
-
-    #[test]
-    fn retention_beyond_what_a_host_holds_is_refused_not_truncated() {
-        let r = request(serde_json::json!({ "retentionDays": u64::from(u32::MAX) + 1 }));
-        assert!(CreateRoomTerms::from_request(&r).is_err());
-    }
-
-    #[test]
-    fn a_member_the_specification_does_not_declare_is_refused() {
-        let body = serde_json::json!({
-            "roomId": "did:webvh:QmRoom:rooms.example",
-            "ownerDid": "did:key:z6MkOwner",
-            "visibility": "attributed",
-            "retentionFor": 30,
-        });
-        assert!(serde_json::from_value::<CreateRoomBody>(body).is_err());
-    }
-}
-
 /// `rooms/create/0.2#response`, without the `recordRetention` echo a host adds
 /// ([`crate::record_tasks::create_v2_response`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -945,4 +886,63 @@ pub struct CommitsResponse {
 pub struct MintEpochResponse {
     pub room_id: String,
     pub epoch: u32,
+}
+
+#[cfg(test)]
+mod create_terms_tests {
+    use super::*;
+
+    fn request(extra: serde_json::Value) -> CreateRoomBody {
+        let mut body = serde_json::json!({
+            "roomId": "did:webvh:QmRoom:rooms.example",
+            "ownerDid": "did:key:z6MkOwner",
+            "visibility": "attributed",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(body).expect("a request the schema admits")
+    }
+
+    #[test]
+    fn unstated_terms_are_the_defaults() {
+        let t = CreateRoomTerms::from_request(&request(serde_json::json!({}))).unwrap();
+        assert_eq!(t.visibility, Visibility::Attributed);
+        assert_eq!(t.retention_policy, crate::RetentionPolicy::Chained);
+        assert_eq!(t.anchor_cadence, crate::AnchorCadence::default());
+        assert_eq!(t.retention_days, None);
+    }
+
+    #[test]
+    fn stated_terms_are_kept() {
+        let t = CreateRoomTerms::from_request(&request(serde_json::json!({
+            "visibility": "open",
+            "retentionPolicy": "fromJoin",
+            "anchorCadence": "renewal",
+            "retentionDays": 30,
+            "ext": { "org.example": {} },
+        })))
+        .unwrap();
+        assert_eq!(t.visibility, Visibility::Open);
+        assert_eq!(t.retention_policy, crate::RetentionPolicy::FromJoin);
+        assert_eq!(t.anchor_cadence, crate::AnchorCadence::Renewal);
+        assert_eq!(t.retention_days, Some(30));
+    }
+
+    #[test]
+    fn retention_beyond_what_a_host_holds_is_refused_not_truncated() {
+        let r = request(serde_json::json!({ "retentionDays": u64::from(u32::MAX) + 1 }));
+        assert!(CreateRoomTerms::from_request(&r).is_err());
+    }
+
+    #[test]
+    fn a_member_the_specification_does_not_declare_is_refused() {
+        let body = serde_json::json!({
+            "roomId": "did:webvh:QmRoom:rooms.example",
+            "ownerDid": "did:key:z6MkOwner",
+            "visibility": "attributed",
+            "retentionFor": 30,
+        });
+        assert!(serde_json::from_value::<CreateRoomBody>(body).is_err());
+    }
 }
