@@ -535,6 +535,24 @@ fn vot_054_a_restart_shows_no_more_and_takes_nothing_back() {
     assert_eq!(s.size(at("12:20:00")), 2);
 }
 
+/// A step that waited for the election across the hour is taken after the hour's batch, so the
+/// batch never shows an entry of the hour it opens. One that waited across the close is still in time.
+#[test]
+fn vot_054_a_step_that_waited_across_the_hour_is_not_in_its_batch() {
+    let mut s = Setup::new(sealed());
+    let taken = |s: &Setup, arrived, now| s.bb.taken_at(COMMUNITY, ID, arrived, now);
+    let late = taken(&s, at("09:59:59"), at("10:00:02"));
+    s.enrol(1, late).unwrap();
+    assert_eq!(s.size(at("10:00:03")), 0);
+    assert_eq!(s.size(at("11:00:00")), 1);
+    let close = |time: &str| t(&format!("2026-11-07T{time}Z"));
+    let (before, after) = (close("18:19:59"), close("18:20:01"));
+    assert_eq!(taken(&s, before, after), before);
+    assert_eq!(taken(&s, after, close("18:20:02")), close("18:20:02"));
+    // Nor is there anything to put right for an election not held here.
+    assert_eq!(s.bb.taken_at(COMMUNITY, "other", before, after), before);
+}
+
 #[test]
 fn vot_054_a_clock_set_back_publishes_nothing_until_it_catches_up() {
     let mut s = Setup::new(sealed());

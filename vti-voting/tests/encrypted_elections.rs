@@ -281,7 +281,7 @@ impl Run {
     fn status(&mut self, now: &str) -> Value {
         let sel = self.sel();
         self.bb
-            .trustees_status(Caller::Did(TRUSTEES[0]), &sel, t(now))
+            .trustees_status_at(TaskVersion::V0_5, Caller::Did(TRUSTEES[0]), &sel, t(now))
             .unwrap()
     }
 
@@ -1234,7 +1234,10 @@ fn vot_066_a_0_5_election_is_decrypted_only_once_its_ticket_count_allows_it() {
                 status["ticketCount"]["payload"]["ticketsIssued"],
                 json!(tickets)
             );
-            assert!(r.status(AFTER).get("ticketCount").is_none());
+            // Never without it: 0.1, which cannot carry it, says which version can.
+            let f = r.bb.trustees_status(who, &sel, t(AFTER)).unwrap_err();
+            assert_eq!((f.local, f.standard), ("unsupportedVersion", true));
+            assert!(f.reason.contains("voting/trustees/status/0.2"));
             if tickets == 9 {
                 assert_eq!(r.authorize_none().unwrap_err().local, "belowCrowdFloor");
                 assert_eq!(r.decrypt_unasked().local, "notDecrypting");

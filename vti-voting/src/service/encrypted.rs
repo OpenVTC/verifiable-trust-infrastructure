@@ -11,8 +11,8 @@ use vti_specs::voting::{
     ballot::cast_encrypted::v0_1 as cast_encrypted,
     trustees::{
         authorize::v0_1 as authorize, confirm::v0_1 as confirm, deal::v0_1 as deal,
-        decrypt::v0_1 as decrypt, enrol::v0_1 as enrol, justify::v0_1 as justify,
-        status::v0_1 as status, status::v0_2 as status_v0_2,
+        decrypt::v0_1 as decrypt, decrypt::v0_2 as decrypt_v0_2, enrol::v0_1 as enrol,
+        justify::v0_1 as justify, status::v0_1 as status, status::v0_2 as status_v0_2,
     },
 };
 
@@ -774,15 +774,31 @@ impl BallotBox {
     /// `voting/trustees/decrypt` (VTI-VOT-063).
     ///
     /// # Errors
-    /// `permissionDenied`, `electionUnknown`, `notDecrypting`, `partialInvalid`;
-    /// `belowCrowdFloor` and `belowTextThreshold`, which `voting/trustees/decrypt/0.2` orders after
-    /// the missing authorization that either of them causes.
+    /// `permissionDenied`, `electionUnknown`, `notDecrypting`, `partialInvalid`.
     pub fn trustees_decrypt(
         &mut self,
         signer: &str,
         request: &Value,
         now: SystemTime,
     ) -> Result<Value, Failure> {
+        self.trustees_decrypt_at(TaskVersion::Earlier, signer, request, now)
+    }
+
+    /// [`Self::trustees_decrypt`], answered in the form of `version`. The partials are held to the
+    /// same rules under either.
+    ///
+    /// # Errors
+    /// As [`Self::trustees_decrypt`]; under `voting/trustees/decrypt/0.2` also `belowCrowdFloor`
+    /// and `belowTextThreshold`, which it orders after the missing authorization that either of
+    /// them causes.
+    pub fn trustees_decrypt_at(
+        &mut self,
+        version: TaskVersion,
+        signer: &str,
+        request: &Value,
+        now: SystemTime,
+    ) -> Result<Value, Failure> {
+        // The two versions' payloads are the same.
         let payload = &request["payload"];
         let _: decrypt::Payload = parse_payload(payload)?;
         let (e, trustee) = self.trustee_election(signer, payload, "/trustee", now)?;
@@ -807,7 +823,11 @@ impl BallotBox {
             return Err(Failure::task("notDecrypting", why));
         }
         // No authorization is taken where this fails, nor restored: a second lock.
-        e.disclosable()?;
+        e.disclosable().map_err(|withheld| match version {
+            // It declares no code for this (CONVENTIONS §10).
+            TaskVersion::Earlier => Failure::standard("permissionDenied", withheld.to_string()),
+            TaskVersion::V0_5 => withheld.into(),
+        })?;
         // Taken by a copy, kept once journalled, as a ceremony's step is (`trustee_step`).
         let mut round = e
             .decryption
@@ -823,7 +843,11 @@ impl BallotBox {
             e.decryption = Some(round);
             e.disclose(now)?;
         }
-        respond::<decrypt::Response>(Self::trustee_answer(e, now))
+        let answer = Self::trustee_answer(e, now);
+        match version {
+            TaskVersion::Earlier => respond::<decrypt::Response>(answer),
+            TaskVersion::V0_5 => respond::<decrypt_v0_2::Response>(answer),
+        }
     }
 
     /// `voting/trustees/status`. A trustee the manifest names reads it on any board: it cannot
@@ -842,10 +866,12 @@ impl BallotBox {
 
     /// [`Self::trustees_status`], answered in the form of `version`: `voting/trustees/status/0.2`
     /// carries the community's ticket count, which a trustee's VTA checks itself before it
-    /// decrypts (VTI-VOT-066).
+    /// decrypts (VTI-VOT-066). Once the board holds that count, `voting/trustees/status/0.1`, which
+    /// has no member for it, is refused `unsupportedVersion`: a trustee answered without it would
+    /// not learn that there is a floor to check.
     ///
     /// # Errors
-    /// As [`Self::trustees_status`].
+    /// As [`Self::trustees_status`]; `unsupportedVersion` as above.
     pub fn trustees_status_at(
         &mut self,
         version: TaskVersion,
@@ -904,6 +930,14 @@ impl BallotBox {
             answer["authorization"] = a.clone();
         }
         if version == TaskVersion::Earlier {
+            if e.ticket_count.is_some() {
+                return Err(Failure::standard(
+                    "unsupportedVersion",
+                    "this election was registered under voting/election/register/0.5, and its \
+                     board holds the community's ticket count; read it with \
+                     voting/trustees/status/0.2",
+                ));
+            }
             return respond::<status::Response>(answer);
         }
         if let Some((_, request)) = &e.ticket_count {
