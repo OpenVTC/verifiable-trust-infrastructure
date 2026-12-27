@@ -2,6 +2,30 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.73.0...vta-keys-v0.74.0) — 2026-12-27
+
+
+### Added
+
+- **vta-sdk**: Add the mlkem1024p384 key type ([#3495](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3495))
+
+* feat(vta-sdk): add the mlkem1024p384 key type
+
+  Adds KeyType::MlKem1024P384, the JOSE HPKE-10-KE (MLKEM1024-P384)
+  post-quantum hybrid key-agreement key of keys/_shared/0.6.
+
+  - No multicodec exists for it: both prefixes are empty and the key is never
+    chosen by prefix (`from_public_multibase` skips empty-prefix types). Both
+    halves are `u` + unpadded base64url: the public key (1,665 bytes) and the
+    32-byte seed.
+  - Listed from keys/_shared/0.6; the older `listed_before_*` helpers exclude it.
+  - Bundle loaders skip the key with a warning, as for any type without a
+    loader, so the other keys in a bundle still load; loading it directly, or
+    as a verifier key, is refused. No derivation, custody or DID publication
+    yet.
+
+
+
 ## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.72.0...vta-keys-v0.73.0) — 2026-12-26
 
 

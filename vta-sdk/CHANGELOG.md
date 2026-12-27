@@ -2,6 +2,208 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.120.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.119.0...vta-sdk-v0.120.0) — 2026-12-27
+
+
+### Added
+
+- **vta-sdk**: Add the mlkem1024p384 key type ([#3495](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3495))
+
+* feat(vta-sdk): add the mlkem1024p384 key type
+
+  Adds KeyType::MlKem1024P384, the JOSE HPKE-10-KE (MLKEM1024-P384)
+  post-quantum hybrid key-agreement key of keys/_shared/0.6.
+
+  - No multicodec exists for it: both prefixes are empty and the key is never
+    chosen by prefix (`from_public_multibase` skips empty-prefix types). Both
+    halves are `u` + unpadded base64url: the public key (1,665 bytes) and the
+    32-byte seed.
+  - Listed from keys/_shared/0.6; the older `listed_before_*` helpers exclude it.
+  - Bundle loaders skip the key with a warning, as for any type without a
+    loader, so the other keys in a bundle still load; loading it directly, or
+    as a verifier key, is refused. No derivation, custody or DID publication
+    yet.
+
+- **vta-sdk**: Mint a level-5 client did:peer (ML-DSA-87, optional TSP key) ([#3478](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3478))
+
+`mint_pq_client_peer` mints Ed25519 + ML-DSA-65 + X25519 + ML-KEM-1024 +
+  an MLKEM768-X25519 TSP key. A client that needs NIST level 5 (CNSA 2.0)
+  had no way to sign with ML-DSA-87 or to drop the level-3 TSP key.
+
+  - `PqSignatureLevel` (non_exhaustive) and `mint_pq_client_peer_with(
+    mediator, level, with_tsp_key)`. `mint_pq_client_peer` delegates with
+    (ML-DSA-65, TSP key): its output is unchanged.
+  - `HolderKey::with_ml_dsa_87` signs the proof set [eddsa-jcs-2022,
+    mldsa87-jcs-2024]; `pq_client_holder_key` picks the ML-DSA-87 entry when
+    the bundle has one. The `pq` posture check already accepts any ML-DSA proof.
+  - A DIDComm-only ML-DSA-87 identity is about 5,900 characters (7,600 with
+    the TSP key), inside the 8,192 limit and the mediator's 4,096 counted bytes.
+  - `ClientIdentity::from_bundle`, the `connect_*_bundle` constructors and
+    `SessionStore` stay ML-DSA-65 only. An ML-DSA-87 bundle is refused
+    (`from_bundle` yields none, the constructors return a validation error)
+    so it never becomes an Ed25519-only identity.
+  - docs: cold-start says `upgrade-pq` goes through the VTA's mediator
+    ([#3471](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3471)), still mints ML-DSA-65, and names the new function.
+
+  `pnm auth upgrade-pq` is unchanged (ML-DSA-65). Tests: `-p vta-sdk -p
+  pnm-cli --lib` did_peer, trust_task_sign, resolver, client; clippy, fmt,
+  check-docs; `cargo check -p vta-service`. Not run: a live mediator or
+  DIDComm session, the e2e pq_session_upgrade test.
+
+- **vta-service**: VTI-KEY-152 — receivers accept anoncrypt(sign); opt-in post-quantum signed DIDComm replies ([#3527](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3527))
+
+VTI-KEY-152, as amended by trustoverip/dtgwg-vti-spec#227. **Stacked on #3516** (messaging SDK 0.60, mediator 0.72.0): review and merge that first, then this one retargets to `main`.
+
+  ## Why
+  No post-quantum KEM authenticates a sender (RFC 9180 §5, draft-ietf-hpke-pq §7.2). Authcrypt authenticates its sender with its classical ECDH-1PU step, even inside the hybrid `ECDH-1PU+MLKEM1024` envelope. Where a sender's authentication has to resist a quantum adversary, the spec has it sign with a post-quantum key first and then encrypt anonymously: `anoncrypt(sign(plaintext))`.
+
+  ## Receiving (on)
+  - `vta_sdk::didcomm_policy::unpack_policy()` is the SDK default plus `AnoncryptSignPlaintext`.
+  - The VTA's main messaging session, every `SessionHub::new` session and `vti_common::host_session` now unpack under it.
+  - Messaging SDK 0.60.2 (affinidi/affinidi-tdk-rs#1285) reports such a message as from its `from` only when both hold:
+    - a verified signature is by a key `from` lists under `authentication`;
+    - the receiver is named in `to`.
+
+    Otherwise the message has no authenticated sender, and the inbound gate refuses it as it refuses anoncrypt.
+  - `bind_authcrypt_sender` (REST `/auth`, vault unseal) still accepts authcrypt only.
+
+  ## Sending (off by default)
+  - `vti_common::didcomm_pack::pack_anoncrypt_signed` signs with a named `authentication` key, then anoncrypts.
+  - The authcrypt-only census now also fails on a signer named anywhere outside that module.
+  - `[crypto] pq_signed_didcomm` (default `false`) packs the VTA's DIDComm replies this way, both live and held, using its own ML-DSA-65 `authentication` key (`self_keys::pq_authentication_key`).
+    - Under it, a reply the VTA cannot sign with that key is not sent. It is never authcrypted instead.
+    - Boot warns, with `security_alert`, when the own DID lists no such key.
+  - It stays off by default for two reasons:
+    - the signature is transferable proof that the VTA sent the reply;
+    - the browser wallet's DIDComm library cannot unpack this wrapping yet.
+
+  ## Not in this PR
+  - Other senders (VTC, collector, push engine, room host) still send authcrypt.
+  - The VTC's own receiving session is not widened. Neither are the collector, watch-address and transient-handshake sessions.
+  - The browser wallet / JS DIDComm library cannot unpack `anoncrypt(sign)` yet.
+
+  ## Tests
+  - `didcomm_policy` unit test.
+  - `didcomm_pack`: a packed message is anoncrypt over a JWS; the default policy refuses it; the VTI policy unpacks it with the signer as `from`; a signer other than `from` is refused.
+  - `[crypto] pq_signed_didcomm` defaults off and round-trips.
+  - The own identity's posture test asserts `pq_authentication_key` finds no key under classical and the ML-DSA-65 key once hybrid.
+  - Census.
+  - Locally: 101 targeted tests pass; clippy `-D warnings` is clean on vta-sdk, vti-common and vta-service; the workspace check and `check-docs.py` are clean.
+
+- **vta-service**: Context-did-create lets a service set a minted DID on a context with none (VTI-CTX-043) ([#3536](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3536))
+
+A service owner, or a sub-service it delegated to, holding the new additive
+  capability context-did-create may make the did:webvh (or did:scid) identity a
+  create mints its context's primary DID, on a context in its reach that has no
+  primary DID, without an administrator. Only when the VTA derives every key from
+  the context's own base and builds the document itself: a create naming a key,
+  document, log or template is refused. A sub-service holds it only while every
+  writer up to the service root does (service::chain_holds). The set is a
+  compare-and-set on the context record and audited context.primary_did_set
+  before the write; refusals are audited context.did_create_denied with a
+  security alert. Changing or clearing that DID stays administrative.
+
+  Entry-bound, delegable in a service, listed additive in vti-common and vta-sdk;
+  pnm's service-owner notice says what it adds.
+
+- Receipts only to senders with standing, on messaging-sdk 0.60, affinidi-tdk 0.62 and delivery 0.4 (VTI-TRN-061) ([#3516](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3516))
+
+Prerequisite for VTI-KEY-152 (signed-anoncrypt senders), split out by decision: this PR moves the stack and installs the receipt policy; KEY-152 builds on it.
+
+  ## What
+
+  `affinidi-messaging-delivery` 0.4 sends **no** delivery receipt until the node installs a `ReceiptPolicy` (VTI-TRN-061: a receipt goes only to a transport-authenticated sender holding an ACL entry or a relationship of the kind VTI-NTF-030 / NTF-034 counts, charged to its VTI-TRN-029 bound; allow-all is forbidden). Every messaging service now installs one.
+
+  | Service | Policy | Standing |
+  |---|---|---|
+  | VTA main session, collector persona sessions, watch addresses | `messaging::receipt_policy::VtaReceiptPolicy` | live ACL entry by the sign-in rule (disabled/wiped device: none); membership or relationship credential in force, any context; `[notifications] accept_from`. **Not** `accept_any`. |
+  | VTC | `notifications::inbox::VtcReceiptPolicy` | the NTF-034 policy: live ACL entry, acknowledged network membership, relationship in force with the community DID |
+  | vta-sdk `DIDCommSession` | `PeerReceiptPolicy` | the peer node the session is for, compared as an identity |
+  | VTA transient handshake | none | its only peer is the VTA itself |
+
+  Budget (VTI-TRN-029): a sender with a live ACL entry, or (VTA) one named in `accept_from`, is answered without any lookup charge. The credential or relationship lookup for any other sender is charged to the bound of senders without standing *before* the lookup. A standing found that way is remembered for 60 s (`vti_common::standing_cache`, positive answers only, 4,096 parties at most), so a community pushing to a member's VTA is not charged to that shared bound on every receipt and strangers asking for receipts cannot starve it. The receipt itself is charged to the sender's own share. A refused charge declines the receipt.
+
+- **vta-service**: Services — service-owner, reach, sub-service delegations, context-messaging-release (VTI-CTX-039 – 042, 044, 045) ([#3509](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3509))
+
+* feat(vta-service): context-messaging-release releases a context DID's messaging keys alone (VTI-CTX-044)
+
+  Adds the additive capability `context-messaging-release` (spec #227,
+  VTI-CTX-044): through `vta/contexts/secrets` 2.0, the private keys the
+  key-role record gives the `messaging` role and whose only relationship is
+  `keyAgreement` — never a key that signs, never the update authority.
+
+  - Bound exactly as `context-secrets-release` (VTI-CTX-031 via VTI-CTX-044):
+    `RELEASE_CAPABILITIES` drives the one-context scope check, the change
+    authority, the hand-off exclusion, the holder-of-record lifecycle and the
+    backup restore check for both.
+  - Every other key is left out before any refusal reads it, so a DID with no
+    messaging key (a level-1 identity) is answered with an empty `secrets`
+    array, never `failedPrecondition` (VTI-CTX-044 item 2).
+  - Precedence `key-export`, then `context-secrets-release`, then this
+    (VTI-CTX-044 item 4); audit rows name the authority relied on.
+  - Reuses the release path, the decryption hold and the holder rows.
+
+  Service-owner reach (VTI-CTX-040) follows once writer departure
+  (VTI-ACL-074 - 079) lands.
+
+- **vta-sdk**: The client of vta/contexts/secrets/2.0, a context DID's keys sealed v3 to a fresh key ([#3508](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3508))
+
+#3476 added the VTA's `vta/contexts/secrets/2.0` handler; the SDK had no client for it (`fetch_context_secrets` and the detached pair were 1.0 only). This adds one, following the client side of `external/credentials/issue/0.5`, which already seals v3 to a `sealingKey` its request names.
+
+  ## What it adds (vta-sdk, `client` + `sealed-transfer`)
+
+  - **`VtaClient::fetch_context_secrets_sealed(context_id, expected_did)`**:
+    - makes a fresh ML-KEM-1024 key pair for each call (`ContextSecretsSealingKey`; the decapsulation key is zeroized on drop and never appears in `Debug`);
+    - builds the 2.0 payload through the generated type;
+    - signs it and sends it over the client's own transport (TSP > DIDComm > HTTPS), not through `dispatch_trust_task`: the reply is bound to the request it answers before anything in it is read (below);
+    - opens the answer, destroying the decapsulation key with it.
+
+    A transport's resend sends the same document, so the same key. `retry_safety` already classifies 2.0 `RetrySafe`.
+  - **`DetachedTrustTasks::context_secrets_sealed_request` / `open_context_secrets_sealed_reply`**: the request (`DetachedContextSecretsRequest`, not `Clone`) holds the sealing key in memory. `open_context_secrets_sealed_reply` takes it `&mut`: a reply shown to be the VTA's answer (a release or a verified refusal) ends the request and destroys the key (producer item 1), so a second answer to the same document is refused; a reply that is not shown to be the answer leaves the key, so the genuine one still opens. `is_answered()` tells which.
+  - **`ContextSecretsRelease::check_against(&did_document)`** (producer item 6): the document's `id` is the DID; every `active` key's `keyId` names a verification method of it (under `verificationMethod` or embedded in a relationship, absolute or relative id); and for every key the document names, the public key derived from the released private key is the method's (`publicKeyMultibase`, either encoding, or a `publicKeyJwk` whose `kty` and `crv`/`alg` name the key's own algorithm: `OKP` Ed25519 / X25519, `EC` P-256, `AKP` ML-DSA-44/65/87 with `pub`; ML-KEM keys are compared by `publicKeyMultibase` only, and a JWK for one is a refusal; `mlkem768x25519` from its base64url seed, chosen by `keyType`). One derivation per key type: an `x25519` key is its scalar, never an Ed25519 seed read as one. Fails closed on a method it cannot compare. Every caveat (method docs, types, README, integration guide, detached opener) now points at it.
+  - **`open_context_secrets_response`**: the one opener, holding the spec's producer rules. Any failure discards the whole bundle and returns no key. A bundle opens only if:
+    - `sealedSecrets` is exactly one v3 bundle to the request's key (`open_bundle_v3`; v2 and v1 are refused unopened);
+    - the cleartext is `SealedPayloadV1::ContextSecrets`;
+    - its `did` and `bundleVersion` equal the signed response's;
+    - the DID is `expected_did`, when the caller gives one;
+    - `bundleDigest` equals the SHA-256 of the RFC 8785 form of the opened `secrets` (`serde_json_canonicalizer` into a zeroizing buffer, as the handler computes it);
+    - every `keyId` is a DID URL under the DID;
+    - `holdUntil` is present on exactly the `retiring` keys. The schema cannot state this rule; the spec's Definitions do.
+
+    The opener uses `PinnedOnlyPolicy::CallerHasIndependentTrustAnchor`: the anchor is the verified `#response` proof (Conformance item 10).
+  - **`ContextSecretsRelease`** (`#[non_exhaustive]`):
+    - holds the zeroizing `ContextSecretsSealed`, the recomputed digest, `bundle_version()` and `did()`;
+    - `keys()` yields each `ReleasedKey` (with a hand-written `Debug` that never shows the private key) and its `ReleasedKeyState`: `Staged`, `Active` or `Retiring { hold_until: SystemTime }`, with `may_sign()` and `keep_at(now)`. A state this build does not know refuses the bundle rather than installing a key it cannot honour;
+    - an empty `secrets` array is `is_empty()`, an answer and never an error.
+
+  ## Consumer API additions (from the webvh 2.0 client)
+
+  - `ReleasedKey::private_key_zeroizing() -> Zeroizing<String>`: an owned copy of the private key that is zeroized on drop. `private_key_multibase()` stays.
+  - `ReleasedKey::sdk_key_type() -> Option<vta_sdk::keys::KeyType>`: a test holds every schema key type to the SDK enum.
+  - `VtaClient::fetch_context_secrets_sealed_within(context_id, expected_did, timeout)`. The default stays 30 s.
+  - `ContextSecretsRelease::from_cleartext_for_tests` (feature `test-support`): a release built from a cleartext the caller makes, held to the cleartext rules (DID URLs, each named once, `holdUntil` on exactly the `retiring` keys).
+  - `ContextSecretsRelease::shows_holder_of_record()` and `shows_withdrawn(key_id, held_as)`: 2.0 producer item 7 as tf#1686 states it. A newer release that carries a `staged` or `retiring` key was made to the holder of record, and every key it leaves out is withdrawn (a `retiring` key before its `holdUntil` included). Any other release shows only which keys are `active`: a held `active` key it leaves out is withdrawn, a held `staged` or `retiring` one is not. The docs say the same, and that `bundleVersion` counts the DID's whole key set, so it can rise while a caller's keys and `bundleDigest` stay the same.
+
+  ## Typed refusals
+
+- **acl**: A removal that is not a revocation suspends under removed, never revoked (VTI-ACL-078) ([#3529](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3529))
+
+* build(vti-specs-core): pin acl/show 0.6, acl/list 0.7, acl/revoke 0.5 and acl/suspended/list 0.2
+
+  The AclEntry 0.6 versions (trustoverip/dtgwg-trust-tasks-tf#1685), fetched
+  from the published registry with `trust-tasks update` for these slugs only,
+  beside the versions already pinned. AclEntry 0.6 adds the suspension causes
+  `removed` and `authorityRemoved` (acl/_shared/0.6 CONVENTIONS §15 item 8).
+  The registry marks the older acl/list, acl/revoke, acl/show,
+  acl/suspended/list and acl/swap-key bundles superseded; those bundles are
+  refreshed in place.
+
+  acl/swap-key/0.4 is not pinned: it extends 0.3, which this VTA does not
+  serve (a single-use, audience-bound object or string `linkProof`, the
+  `claimLapsed` refusal), and serving it would claim those.
+
+
+
 ## [0.119.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.118.0...vta-sdk-v0.119.0) — 2026-12-26
 
 
