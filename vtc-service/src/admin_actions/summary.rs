@@ -1339,6 +1339,7 @@ pub const TEMPLATES: &[Template] = &[
             f("label", "/label", "text"),
             f("rail", "/railId", "text"),
             f("limits", "/policy/lines", "text"),
+            f("returnAddress", "/redirectUri", "text"),
         ],
     },
     Template {
@@ -1749,7 +1750,7 @@ pub const PINNED: &[(&str, &str, &str)] = &[
     (
         KIND_PAYMENT_CARD_ENROL,
         PAYMENT_CARD_ENROL,
-        "zQmdLgA84epVDerTh8gfy92G9Qi7Qtc7HpdDFZZhq7MhXE6",
+        "zQmdZHHuwtccENmoUcdUz5V4ctjnd3Pm41vsoQKuUWP7nf6",
     ),
     (
         KIND_PAYMENT_CARD_LIMITS,

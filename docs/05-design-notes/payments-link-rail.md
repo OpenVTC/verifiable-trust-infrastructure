@@ -201,6 +201,12 @@ Built 2026-12-26:
   choice is kept on the instrument (`InstrumentRecord::pending_redirect`) and
   with the authorization. `returnUrl` is a different thing: where the browser
   goes when enrolment ends, which this rail does not use.
+- **A community names one too.** `payments/community/cards/enrol` takes the same
+  `redirectUri`. The VTC shows it to the approving governors and sends it on
+  unchanged; it holds no list and never picks one, so the comparison stays in
+  the VTA, whose two refusals the VTC answers under their own codes. Open: the
+  VTC has no task that sends `payments/instruments/authorize` as the community,
+  so a community's link can be started but not finished.
 - **A lapsed page can be fetched again.** `instruments/get` answers
   `ownerActionUrl` for a `pending` instrument: the same page while its
   authorization waits (30 minutes), else a new one. Only a caller that decides

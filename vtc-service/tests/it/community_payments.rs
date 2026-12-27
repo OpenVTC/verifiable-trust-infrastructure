@@ -458,6 +458,52 @@ async fn enrolling_a_card_waits_for_another_governor_and_sends_nothing_before() 
     assert_eq!(c["enrolledBy"], json!(fix.alice.did));
 }
 
+/// The return address is shown to the other governor before they approve, and goes to the
+/// VTA exactly as it was approved. Named by nobody, it is not made up here.
+#[tokio::test]
+async fn a_return_address_is_approved_with_the_card_and_sent_unchanged() {
+    const RETURN: &str = "https://Keyring.example/Linked?app=1";
+    let mut fix = fixture().await;
+    fix.enrol().await;
+    let sent = fix.vta.calls_of("instruments/enrol");
+    assert!(sent[0].get("redirectUri").is_none(), "{}", sent[0]);
+
+    let named = json!({
+        "label": "Link", "railId": "com.stripe.link", "policy": policy(), "redirectUri": RETURN,
+    });
+    let doc = signed(&fix.alice, &task("cards/enrol"), named.clone()).await;
+    let (_, first) = post(&fix.vtc, &doc).await;
+    fix.gesturer.gesture(&fix.vtc, &fix.alice, &first).await;
+    let (_, parked) = post(&fix.vtc, &doc).await;
+    let action = crate::common::second_party::parked_action(&parked).expect("parked");
+    let (_, shown) = crate::common::second_party::show_action(&fix.vtc, &fix.bob, &action).await;
+    assert_eq!(
+        shown["payload"]["action"]["summary"]["fields"]["returnAddress"]["value"], RETURN,
+        "{shown}"
+    );
+    assert_eq!(fix.vta.calls_of("instruments/enrol").len(), 1);
+
+    let (status, reply) = fix.through("cards/enrol", named).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let sent = fix.vta.calls_of("instruments/enrol");
+    assert_eq!(sent.last().unwrap()["redirectUri"], RETURN);
+
+    // A member of the community who governs no card may not choose one.
+    let before = sent.len();
+    let (_, refused) = fix
+        .send(
+            &fix.member,
+            "cards/enrol",
+            json!({
+                "label": "Link", "railId": "com.stripe.link", "policy": policy(),
+                "redirectUri": RETURN,
+            }),
+        )
+        .await;
+    assert_eq!(tt_error_code(&refused), "permissionDenied", "{refused}");
+    assert_eq!(fix.vta.calls_of("instruments/enrol").len(), before);
+}
+
 #[tokio::test]
 async fn without_payments_configured_every_task_is_wallet_unavailable() {
     let fix = fixture_with(false).await;
@@ -912,7 +958,10 @@ mod end_to_end {
     /// `community` context, grants the community what an owner and its own agent need,
     /// and prices the seller's items.
     async fn community_vta() -> (MockVta, RealVta) {
-        let vta = MockVta::start().await;
+        community_vta_on(MockVta::start().await).await
+    }
+
+    async fn community_vta_on(vta: MockVta) -> (MockVta, RealVta) {
         let sk = SigningKey::from_bytes(&COMMUNITY_SEED);
         let vm = format!("{TEST_VTC_DID}#key-0");
         vta.seed_did_document(
@@ -945,22 +994,17 @@ mod end_to_end {
         vta_service::acl::store_acl_entry(&vta.ctx.acl_ks, &entry)
             .await
             .unwrap();
-        let seller = vta
-            .ctx
-            .state
-            .payments
-            .simulated_seller
-            .as_ref()
-            .expect("a test VTA runs the simulated seller");
-        let usd = |n| Money::new(n, Currency::new("USD").unwrap());
-        seller.set_price(&format!("{SHOP}/pens"), usd(800), "pens");
-        seller.set_price(&format!("{SHOP}/chair"), usd(1_250), "a chair");
-        seller.set_price(&format!("{SHOP}/paper"), usd(900), "paper");
-        seller.set_price(
-            &format!("{SHOP}/train"),
-            Money::new(1_500, Currency::new("EUR").unwrap()),
-            "a train ticket",
-        );
+        if let Some(seller) = vta.ctx.state.payments.simulated_seller.as_ref() {
+            let usd = |n| Money::new(n, Currency::new("USD").unwrap());
+            seller.set_price(&format!("{SHOP}/pens"), usd(800), "pens");
+            seller.set_price(&format!("{SHOP}/chair"), usd(1_250), "a chair");
+            seller.set_price(&format!("{SHOP}/paper"), usd(900), "paper");
+            seller.set_price(
+                &format!("{SHOP}/train"),
+                Money::new(1_500, Currency::new("EUR").unwrap()),
+                "a train ticket",
+            );
+        }
 
         let token = vta
             .ctx
@@ -980,6 +1024,167 @@ mod end_to_end {
         );
         client.set_token_async(token).await;
         (vta, RealVta(client))
+    }
+
+    const PLUGIN: &str = "https://plugin.example/payments";
+    const KEYRING: &str = "https://keyring.example/linked";
+
+    /// A community of one governor (so a refusal is answered at once), its VTA running the
+    /// Link rail with `listed` as the operator's return addresses. Nothing reaches Link:
+    /// an enrolment only builds the address of its page.
+    async fn linking(listed: &[&str]) -> (MockVta, Fixture) {
+        use vta_service::external::{model, static_secret, store};
+        let vta = MockVta::start_with(vta_test_support::TestAppOptions {
+            provisionable_vta: true,
+            payments: Some(
+                serde_json::from_value(json!({ "link": {
+                    "context": "community", "account": "link",
+                    "client_id": "client_1", "publishable_key": "pk_test_abc",
+                    "redirect_uris": listed, "owner_countries": ["US"], "test_mode": true,
+                } }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        })
+        .await;
+        let (vta, wallet) = community_vta_on(vta).await;
+        let state = &vta.ctx.state;
+        let seed_id = store::store_secret(
+            &state.external_secrets_ks,
+            &state.keys_ks,
+            &state.key_engine,
+            "community",
+            "link",
+            b"client-secret",
+        )
+        .await
+        .unwrap();
+        let mut account: model::AccountRecord = serde_json::from_value(json!({
+            "id": "link", "label": "Link", "context": "community",
+            "settings": {
+                "model": "static-secret", "driver": static_secret::LINK_DRIVER,
+                "baseUrl": static_secret::LINK_BASE_URL,
+            },
+            "state": "active", "providerSetupRequired": false,
+            "createdAt": "2026-12-18T00:00:00Z", "updatedAt": "2026-12-18T00:00:00Z",
+        }))
+        .unwrap();
+        account.secret = Some(model::SecretInfo {
+            fingerprint: "test".into(),
+            set_at: std::time::SystemTime::now(),
+            seed_id,
+        });
+        store::put(&state.external_accounts_ks, &account)
+            .await
+            .unwrap();
+        let fix = fixture_on(true, Some(Arc::new(wallet))).await;
+        vtc_service::acl::delete_acl_entry(&fix.vtc.state.acl_ks, &fix.bob.did)
+            .await
+            .unwrap();
+        fix.vtc.state.config.write().await.acl.single_admin_mode = true;
+        (vta, fix)
+    }
+
+    /// The one governor enrols a Link card, naming `redirect`.
+    async fn enrol_link(fix: &mut Fixture, redirect: Option<&str>) -> (StatusCode, Value) {
+        let mut payload = json!({
+            "label": "Link", "railId": vta_payments::link::LINK_RAIL_ID, "policy": group_policy(),
+        });
+        if let Some(redirect) = redirect {
+            payload["redirectUri"] = json!(redirect);
+        }
+        let doc = signed(&fix.alice, &task("cards/enrol"), payload).await;
+        let Fixture {
+            vtc,
+            gesturer,
+            alice,
+            ..
+        } = fix;
+        gesturer.send_through(vtc, alice, &[], &doc).await
+    }
+
+    /// The `redirect_uri` the provider's page was given, percent-decoded.
+    fn returned_to(enrolled: &Value) -> String {
+        let page = enrolled["payload"]["ownerActionUrl"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the provider's page: {enrolled}"));
+        url::Url::parse(page)
+            .unwrap()
+            .query_pairs()
+            .find(|(name, _)| name == "redirect_uri")
+            .map(|(_, value)| value.into_owned())
+            .unwrap()
+    }
+
+    async fn assert_no_cards(fix: &Fixture) {
+        let (_, listed) = fix.send(&fix.alice, "cards/list", json!({})).await;
+        assert_eq!(listed["payload"]["cards"], json!([]), "{listed}");
+    }
+
+    #[tokio::test]
+    async fn a_community_names_one_of_several_listed_return_addresses() {
+        let (vta, mut fix) = linking(&[PLUGIN, KEYRING]).await;
+        // Unlisted, and each close to a listed one.
+        for near in [
+            "https://evil.example/linked",
+            "https://keyring.example/linked/",
+            "https://keyring.example/linke",
+            "https://keyring.example/linked?next=x",
+            "https://keyring.example/linked#x",
+            "https://KEYRING.example/linked",
+            "https://keyring.example:443/linked",
+            "https://keyring.example/linked ",
+            "https://keyring.example/%6cinked",
+            "https://keyring.example@evil.example/linked",
+        ] {
+            let (_, refused) = enrol_link(&mut fix, Some(near)).await;
+            assert_eq!(
+                tt_error_code(&refused),
+                "payments:redirectNotAllowed",
+                "{near}: {refused}"
+            );
+        }
+        // None named: refused, saying what to do, and never sent to the first listed.
+        let (_, refused) = enrol_link(&mut fix, None).await;
+        assert_eq!(
+            tt_error_code(&refused),
+            "payments:redirectRequired",
+            "{refused}"
+        );
+        let message = refused["payload"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("several") && message.contains("`redirectUri`"),
+            "{refused}"
+        );
+        // The operator's list is not given away.
+        assert!(!refused.to_string().contains("plugin.example"), "{refused}");
+        assert_no_cards(&fix).await;
+
+        for listed in [KEYRING, PLUGIN] {
+            let (status, enrolled) = enrol_link(&mut fix, Some(listed)).await;
+            assert_eq!(status, StatusCode::OK, "{enrolled}");
+            assert_eq!(enrolled["payload"]["card"]["status"], "pending");
+            assert_eq!(returned_to(&enrolled), listed);
+        }
+        vta.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn with_one_listed_return_address_naming_it_is_optional() {
+        let (vta, mut fix) = linking(&[KEYRING]).await;
+        let (_, refused) = enrol_link(&mut fix, Some(PLUGIN)).await;
+        assert_eq!(
+            tt_error_code(&refused),
+            "payments:redirectNotAllowed",
+            "{refused}"
+        );
+        assert_no_cards(&fix).await;
+        for named in [None, Some(KEYRING)] {
+            let (status, enrolled) = enrol_link(&mut fix, named).await;
+            assert_eq!(status, StatusCode::OK, "{named:?}: {enrolled}");
+            assert_eq!(returned_to(&enrolled), KEYRING);
+        }
+        vta.shutdown().await;
     }
 
     /// A group policy narrower than the card's: 10.00 a payment.

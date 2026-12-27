@@ -875,7 +875,12 @@ impl MockVta {
     /// VTA DID is not resolvable. For an e2e that drives a full
     /// `provision_integration`, use [`start_provisionable`](Self::start_provisionable).
     pub async fn start() -> MockVta {
-        Self::serve(build_test_app().await).await
+        Self::start_with(TestAppOptions::default()).await
+    }
+
+    /// [`start`](Self::start) with the app built from `opts`.
+    pub async fn start_with(opts: TestAppOptions) -> MockVta {
+        Self::serve(build_test_app_with(opts).await).await
     }
 
     /// Like [`start`](Self::start) but with a real, self-resolving `did:key`
@@ -917,13 +922,7 @@ impl MockVta {
             provisionable_vta: true,
             preseed_did_docs: vec![(server_did.clone(), server_doc)],
             webvh_servers: vec![(Self::WEBVH_SERVER_ID.to_string(), server_did)],
-            atm: None,
-            vta_transport: None,
-            operation_rate_limit_per_sec: None,
-            operation_rate_limit_per_subject_per_sec: None,
-            operation_budget_clock: None,
-            attestation_trust: None,
-            data_dir: None,
+            ..Default::default()
         };
         let mut mock = Self::serve(build_test_app_with(opts).await).await;
         mock.webvh_host = Some(host);

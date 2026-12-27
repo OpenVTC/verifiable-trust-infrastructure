@@ -281,7 +281,7 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
     "zQmdLkFUd8giwGZH79H1htDfCrSxJWE9mKwpSSkbhhQRjGy",
   // Community payment cards (the draft `payments/community/*` family, feature `payments`).
   [pinKey("payments.card.enrol", "https://trust-tasks.affinidi.com/spec/payments/community/cards/enrol/0.1")]:
-    "zQmdLgA84epVDerTh8gfy92G9Qi7Qtc7HpdDFZZhq7MhXE6",
+    "zQmdZHHuwtccENmoUcdUz5V4ctjnd3Pm41vsoQKuUWP7nf6",
   [pinKey("payments.card.limits", "https://trust-tasks.affinidi.com/spec/payments/community/cards/limits/0.1")]:
     "zQmfBZe8GaxUQGKdS2puzWTVHXHDMcK6RnYxDrFDxcfRxgD",
   [pinKey("payments.card.groupOpen", "https://trust-tasks.affinidi.com/spec/payments/community/groups/open/0.1")]:

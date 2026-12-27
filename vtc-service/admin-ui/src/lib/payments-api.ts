@@ -135,7 +135,7 @@ export interface CardAnswer {
 }
 
 export function enrolCard(
-  body: { label: string; railId: string; policy: Policy },
+  body: { label: string; railId: string; policy: Policy; redirectUri?: string },
   confirmGesture: ConfirmGesture,
 ): Promise<CardAnswer> {
   return postSignedWithStepUp<CardAnswer>(PAYMENTS_TASK.enrol, body, confirmGesture);
@@ -255,6 +255,10 @@ export function paymentsRefusalHint(code: string | undefined): string | null {
       return "The request carried what reads as a card number, so nothing was stored or sent. A card number is entered only on the provider's page.";
     case "payments:maxAmountRequired":
       return "This card asks the member's device for their payments, so a payment must name the most the member agrees to pay.";
+    case "payments:redirectRequired":
+      return "The community's VTA lists several return addresses for this rail. Ask its operator which one to use, and give it as the return address.";
+    case "payments:redirectNotAllowed":
+      return "The return address must equal one the VTA's operator listed for this rail, character for character. A rail that links no account takes none.";
     case "payments:walletRefused":
       return "The community's VTA refused the change; its reason is below.";
     default:

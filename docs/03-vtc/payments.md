@@ -73,6 +73,28 @@ cnm payments transactions <card-id>
 Amounts are in minor units (cents). Every limit is required: there is no
 unlimited.
 
+**A return address, for a provider that links an account (Stripe Link).** The
+VTA's operator lists the addresses the provider may return the cardholder to
+([The Stripe Link settings](../02-vta/payments.md#the-stripe-link-settings)).
+Name yours with `--redirect-uri` (in the console, *Return address*):
+
+```bash
+cnm payments cards enrol --label "Team card" --rail <rail> --limits limits.json \
+  --redirect-uri https://wallet.example/linked
+```
+
+It must be the same text as a listed one. The other administrators see it before
+they approve, and the community passes it to the VTA unchanged: only the VTA has
+the list. An address that is not listed is refused
+(`payments:redirectNotAllowed`). Leave it out only when the VTA lists one;
+with several the enrolment is refused (`payments:redirectRequired`). Both are
+answered once the change is approved and runs, and nothing is enrolled.
+
+> **Not built: finishing a link for a community card.** The code the provider
+> returns must be handed to the VTA by the card's owner, which is the community,
+> and no community task does that yet. Such a card stays `pending` and pays
+> nothing.
+
 **Changes that can start or widen spending wait for approval:** enrolling,
 changing limits, opening a card to a group, lifting a freeze and deleting. Each
 takes your passkey gesture, then the consent of the other administrators who

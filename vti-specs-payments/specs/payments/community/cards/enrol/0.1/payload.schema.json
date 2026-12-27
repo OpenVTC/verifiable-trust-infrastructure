@@ -24,6 +24,13 @@
     "policy": {
       "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/Policy",
       "description": "The card's limits, over everything paid with it."
+    },
+    "redirectUri": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 512,
+      "pattern": "^https://",
+      "description": "For a rail that enrols by an account link: the redirect address the provider returns the cardholder's device to. The Community passes it to its Wallet unchanged. It MUST equal, character for character, one the Wallet's operator lists for the rail. OPTIONAL when exactly one is listed; REQUIRED when several are."
     }
   },
   "$defs": {

@@ -280,11 +280,21 @@ function EnrolForm() {
   const queryClient = useQueryClient();
   const [label, setLabel] = useState("");
   const [railId, setRailId] = useState("dev.simulated");
+  const [redirectUri, setRedirectUri] = useState("");
   const [line, setLine] = useState<LimitsLine>(startingLimits("USD", 5_000, 20_000, 10));
   const [providerPage, setProviderPage] = useState<string | null>(null);
   const problem = limitsProblem(line);
   const enrol = useMutation({
-    mutationFn: () => enrolCard({ label: label.trim(), railId: railId.trim(), policy: { lines: [line] } }, gestureFromConfirm(confirm)),
+    mutationFn: () =>
+      enrolCard(
+        {
+          label: label.trim(),
+          railId: railId.trim(),
+          policy: { lines: [line] },
+          ...(redirectUri.trim() ? { redirectUri: redirectUri.trim() } : {}),
+        },
+        gestureFromConfirm(confirm),
+      ),
     onSuccess: (r) => {
       toast.push("success", "Card enrolled.");
       setProviderPage(r.ownerActionUrl ?? null);
@@ -310,6 +320,18 @@ function EnrolForm() {
         </Field>
         <Field label="Rail" hint="The rail that holds the card at the VTA: dev.simulated for testing, or a provider's.">
           <input value={railId} onChange={(e) => setRailId(e.target.value)} />
+        </Field>
+        <Field
+          label="Return address (optional)"
+          hint="Only for a provider that links an account. Exactly as the VTA's operator listed it; needed when several are listed."
+        >
+          <input
+            type="url"
+            pattern="https://.*"
+            value={redirectUri}
+            maxLength={512}
+            onChange={(e) => setRedirectUri(e.target.value)}
+          />
         </Field>
         <LimitsEditor line={line} onChange={setLine} />
         {problem && <p className="field-error">{problem}</p>}

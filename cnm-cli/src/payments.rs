@@ -98,6 +98,11 @@ pub enum CardsCommands {
         /// The card's limits, a JSON file (`limits-init` writes one).
         #[arg(long)]
         limits: PathBuf,
+        /// Where the provider returns the cardholder, for a rail that links an account
+        /// (Stripe Link). It must equal an address the VTA's operator listed, exactly. Needed
+        /// when the VTA lists several.
+        #[arg(long)]
+        redirect_uri: Option<String>,
     },
     /// Replace a card's limits. Waits for approval.
     Limits {
@@ -333,10 +338,11 @@ async fn run_command(command: PaymentsCommands, vtc: &Connected, keyring_key: &s
                 label,
                 rail,
                 limits,
+                redirect_uri,
             } => {
                 let policy = read_json(&limits)?;
                 let enrolled = c
-                    .payments_cards_enrol(&label, &rail, policy, &key)
+                    .payments_cards_enrol(&label, &rail, policy, redirect_uri.as_deref(), &key)
                     .await
                     .map_err(fail)?;
                 if is_json_output() {
@@ -542,6 +548,13 @@ fn suggested_fix(code: &str) -> Option<String> {
         "payments:cardDataRefused" => "the request carried what reads as a card number, and \
              nothing was stored or sent. A card number is only ever entered at the provider's \
              page that enrolling answers."
+            .into(),
+        "payments:redirectRequired" => "the community's VTA lists several return addresses for \
+             this rail. Ask its operator which one to use, and name it with `--redirect-uri`."
+            .into(),
+        "payments:redirectNotAllowed" => "`--redirect-uri` must equal an address the VTA's \
+             operator listed for this rail, character for character. A rail that links no \
+             account takes none."
             .into(),
         _ => return None,
     })

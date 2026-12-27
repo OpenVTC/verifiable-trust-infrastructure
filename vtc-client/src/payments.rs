@@ -161,22 +161,27 @@ impl VtcClient {
     /// The answer's `ownerActionUrl`, when present, is the provider's page where the card is
     /// entered — the card number goes there, never through the community.
     ///
+    /// `redirect_uri` is for a rail that links an account: the address the provider returns
+    /// the cardholder to, equal to one the VTA's operator lists. `None` is enough when one is
+    /// listed.
+    ///
     /// # Errors
     /// [`VtcError::Parked`] while it waits for approval; [`VtcError::InvalidPayload`] out of
-    /// schema; the VTC's refusal otherwise (`walletUnavailable`, `walletRefused`, …).
+    /// schema; the VTC's refusal otherwise (`walletUnavailable`, `walletRefused`,
+    /// `redirectNotAllowed`, `redirectRequired`, …).
     pub async fn payments_cards_enrol(
         &self,
         label: &str,
         rail_id: &str,
         policy: Value,
+        redirect_uri: Option<&str>,
         key: &HolderKey,
     ) -> Result<cards_enrol::Response, VtcError> {
-        self.payments_task(
-            task::CARDS_ENROL,
-            json!({ "label": label, "railId": rail_id, "policy": policy }),
-            key,
-        )
-        .await
+        let mut body = json!({ "label": label, "railId": rail_id, "policy": policy });
+        if let Some(redirect) = redirect_uri {
+            body["redirectUri"] = json!(redirect);
+        }
+        self.payments_task(task::CARDS_ENROL, body, key).await
     }
 
     /// `payments/community/cards/list/0.1` — the cards the signer governs.

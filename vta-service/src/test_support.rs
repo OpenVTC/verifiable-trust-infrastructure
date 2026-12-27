@@ -1142,6 +1142,11 @@ pub struct TestAppOptions {
     /// `None` (the default): no FIDO metadata and no roots.
     pub attestation_trust: Option<Arc<vti_passkey::AttestationTrustStore>>,
 
+    /// The `[payments]` settings. `None` (the default): the simulated rail and
+    /// seller.
+    #[cfg(feature = "payments")]
+    pub payments: Option<vta_config::PaymentsConfig>,
+
     /// A store directory the caller owns and keeps, for a test that builds the
     /// app twice over the same disk — a restart (#2402). `None` (the default)
     /// is a fresh temporary directory owned by the returned context, as every
@@ -1616,12 +1621,16 @@ async fn build_test_app_sealed_with(
         store.keyspace(crate::keyspaces::AUDIT_KEY).unwrap(),
     );
     let state = crate::server::AppState {
-        // The simulated rail and seller: a test VTA moves no money.
+        // The simulated rail and seller unless a test names others: a test VTA
+        // moves no money.
         #[cfg(feature = "payments")]
         payments: crate::operations::payments::PaymentsState::build(
             |name| store.keyspace(name),
             audit_sink.clone(),
-            &vta_config::PaymentsConfig::simulated_for_tests(),
+            &opts
+                .payments
+                .clone()
+                .unwrap_or_else(vta_config::PaymentsConfig::simulated_for_tests),
             crate::operations::payments::StripeKeySource {
                 accounts: store.keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS).unwrap(),
                 secrets: store.keyspace(crate::keyspaces::EXTERNAL_SECRETS).unwrap(),

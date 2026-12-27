@@ -98,6 +98,26 @@ describe("the Payment cards page", () => {
     expect(screen.getByRole("heading", { name: "Enrol a card" })).toBeTruthy();
   });
 
+  it("sends a return address only when one is given", async () => {
+    const requests = mockFetch(routes(true, [taskRoute(PAYMENTS_TASK.enrol, { card })]));
+    renderWithProviders(<Payments />, { route: "/payments", path: "/payments/*", whoami: GOVERNOR });
+    fireEvent.change(await screen.findByLabelText(/^Name/), { target: { value: "Link" } });
+    fireEvent.click(screen.getByRole("button", { name: "Enrol" }));
+    await waitFor(() => expect(sentPayloads(requests, PAYMENTS_TASK.enrol)).toHaveLength(1));
+    expect(sentPayloads(requests, PAYMENTS_TASK.enrol)[0]).not.toHaveProperty("redirectUri");
+
+    fireEvent.change(screen.getByLabelText(/^Return address/), {
+      target: { value: "https://keyring.example/linked" },
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Enrol" })).toHaveProperty("disabled", false));
+    fireEvent.click(screen.getByRole("button", { name: "Enrol" }));
+    await waitFor(() => expect(sentPayloads(requests, PAYMENTS_TASK.enrol)).toHaveLength(2));
+    expect(sentPayloads(requests, PAYMENTS_TASK.enrol)[1]).toHaveProperty(
+      "redirectUri",
+      "https://keyring.example/linked",
+    );
+  });
+
   it("freezes at once and approves a waiting payment", async () => {
     const requests = mockFetch(
       routes(true, [

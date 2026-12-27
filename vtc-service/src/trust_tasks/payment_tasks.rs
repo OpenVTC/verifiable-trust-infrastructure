@@ -56,6 +56,8 @@ const BUSY: &str = "payments:busy";
 const MAX_AMOUNT_REQUIRED: &str = "payments:maxAmountRequired";
 const WALLET_UNAVAILABLE: &str = "payments:walletUnavailable";
 const WALLET_REFUSED: &str = "payments:walletRefused";
+const REDIRECT_NOT_ALLOWED: &str = "payments:redirectNotAllowed";
+const REDIRECT_REQUIRED: &str = "payments:redirectRequired";
 
 /// Register the community card tasks.
 pub(super) fn register(routes: Routes) -> Routes {
@@ -121,6 +123,22 @@ fn wallet_reject(doc: &Doc, e: WalletError) -> TrustTaskOutcome {
         WalletError::Refused { code, message } if code == "payments:busy" => {
             refuse(doc, BUSY, message, None)
         }
+        // The VTA's own list decides the return address; its refusals keep their codes,
+        // so a governor learns what to change.
+        WalletError::Refused { code, .. } if code == REDIRECT_NOT_ALLOWED => refuse(
+            doc,
+            REDIRECT_NOT_ALLOWED,
+            "`redirectUri` is not a return address the community's VTA lists for this rail, \
+             character for character, or the rail takes none; nothing was enrolled",
+            None,
+        ),
+        WalletError::Refused { code, .. } if code == REDIRECT_REQUIRED => refuse(
+            doc,
+            REDIRECT_REQUIRED,
+            "the community's VTA lists several return addresses for this rail: name one of \
+             them in `redirectUri`; nothing was enrolled",
+            None,
+        ),
         WalletError::Refused { code, message } => refuse(
             doc,
             WALLET_REFUSED,
@@ -350,21 +368,19 @@ async fn handle_enrol(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     let payments = &state.community_payments;
     let _guard = payments.lock().await;
     let p = &doc.payload;
-    let enrolled = ask!(
-        &doc,
-        payments
-            .ask(
-                cp::W_ENROL,
-                json!({
-                    "label": p["label"],
-                    "railId": p["railId"],
-                    "scope": { "kind": "contextTree", "path": context },
-                    "policy": p["policy"],
-                    "approval": approval_for(&p["policy"]),
-                }),
-            )
-            .await
-    );
+    let mut request = json!({
+        "label": p["label"],
+        "railId": p["railId"],
+        "scope": { "kind": "contextTree", "path": context },
+        "policy": p["policy"],
+        "approval": approval_for(&p["policy"]),
+    });
+    // Exactly as the governors approved it. Only the VTA knows its list, so nothing is
+    // checked, corrected or filled in here.
+    if let Some(redirect) = p.get("redirectUri") {
+        request["redirectUri"] = redirect.clone();
+    }
+    let enrolled = ask!(&doc, payments.ask(cp::W_ENROL, request).await);
     let instrument = &enrolled["instrument"];
     let mut record = CardRecord {
         card_id: str_of(instrument, "instrumentId").to_string(),

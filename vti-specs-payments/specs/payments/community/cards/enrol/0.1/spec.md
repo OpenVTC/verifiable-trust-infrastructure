@@ -51,6 +51,14 @@ errorCodes:
     meaning: >-
       The Community's Wallet refused the step. Its own code is carried in `details.code`. Nothing was recorded.
     retryable: false
+  - code: payments:redirectNotAllowed
+    meaning: >-
+      The `redirectUri` is not one the operator of the Community's Wallet lists for the rail, character for character, or the rail takes none. Nothing was enrolled.
+    retryable: false
+  - code: payments:redirectRequired
+    meaning: >-
+      The operator of the Community's Wallet lists several redirect addresses for the rail and the request names none. Nothing was enrolled.
+    retryable: false
 related:
   - payments/community/cards/list
 ---
@@ -205,6 +213,8 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 2. The Community MUST NOT accept, store or forward a card number, expiry date or security code: they are given to the provider at `ownerActionUrl`, never to the Community.
 3. The card is open to no group until `payments/community/groups/open` opens it to one.
 4. The Community records which governor enrolled it.
+5. On a rail that enrols by an account link, the provider returns the cardholder's device, with the authorization, to one redirect address. The Community MUST pass `redirectUri` to its Wallet exactly as the request carries it, and MUST NOT normalise it, replace it or choose one itself. With no `redirectUri` it MUST send none. The Wallet alone decides, by the exact comparison of `payments/instruments/enrol` (rule 5 there), and its refusals are answered as `payments:redirectNotAllowed` and `payments:redirectRequired`.
+6. `redirectUri` is part of what the other governors approve, so it MUST be shown to them with the card's name, rail and limits.
 
 ## Errors
 
@@ -213,6 +223,8 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 | `payments:cardDataRefused` | A member carried what reads as a card number. The Community stores and forwards none, and the request was not acted on. | no |
 | `payments:walletUnavailable` | The Community's Wallet did not answer. Nothing was recorded; the same request may be sent again. | yes |
 | `payments:walletRefused` | The Community's Wallet refused the step. Its own code is carried in `details.code`. Nothing was recorded. | no |
+| `payments:redirectNotAllowed` | The `redirectUri` is not one the operator of the Community's Wallet lists for the rail, character for character, or the rail takes none. Nothing was enrolled. | no |
+| `payments:redirectRequired` | The operator of the Community's Wallet lists several redirect addresses for the rail and the request names none. Nothing was enrolled. | no |
 
 The framework's standard codes apply as well: `permissionDenied`, and `malformedRequest` for a payload that does not match the schema.
 

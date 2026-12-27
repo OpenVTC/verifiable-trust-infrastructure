@@ -73,7 +73,7 @@ source = "affinidi"
 slug = "payments/community/cards/enrol"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/cards/enrol/0.1"
-digest = "sha256:f9c2a6cc557d29d56ee629e8b5491b4edc8d8830fddd91f12fd9cd428b3dba40"
+digest = "sha256:35901166a964fca976b7b0c4fdeb216f3201285f2f2af61541356ca51c5832f8"
 
 [[task]]
 source = "affinidi"
