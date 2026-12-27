@@ -10,12 +10,14 @@
 //! each test gives the integration a resolver holding a document that does.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
 use affinidi_messaging_test_mediator::TestMediator;
 use ed25519_dalek::SigningKey;
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vta_sdk::client::{CreateDidWebvhRequest, SurfaceTransport};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_key::ed25519_multibase_pubkey;
@@ -302,5 +304,216 @@ async fn rotation_and_key_release_work_over_tsp() {
         .expect_err("the service holds the keys now");
     client.shutdown().await;
     assert!(matches!(refused, VtaError::Conflict(_)), "{refused:?}");
+    s.mock.shutdown().await;
+}
+
+/// Stands between the clients and a mediator, at the address its DID names, to
+/// count the websockets open to it and to stop answering on them.
+struct Front {
+    /// Websockets open now. Not every connection: an HTTP client keeps idle
+    /// ones for a while, and those are no session.
+    open: Arc<AtomicUsize>,
+    /// Upgraded connections (websockets) made so far.
+    websockets: Arc<AtomicUsize>,
+    /// Forward nothing to the mediator once a websocket is up, on any
+    /// connection: sessions are accepted, and nothing sent on them arrives.
+    mute_after_upgrade: Arc<AtomicBool>,
+}
+
+impl Front {
+    /// A mediator behind a front, and its DID.
+    async fn spawn() -> (Self, affinidi_messaging_test_mediator::TestMediatorHandle) {
+        // The DID names the first instance's address, which the front takes
+        // over; the replica answers for the same DID behind it.
+        let first = TestMediator::spawn().await.unwrap();
+        let (address, identity) = (first.bound_addr(), first.replica_identity());
+        first.shutdown();
+        let _ = first.join().await;
+        let mediator = TestMediator::builder()
+            .replica_of(identity)
+            .spawn()
+            .await
+            .unwrap();
+        let front = Self {
+            open: Arc::default(),
+            websockets: Arc::default(),
+            mute_after_upgrade: Arc::default(),
+        };
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        let behind = mediator.bound_addr();
+        let (open, websockets, mute) = (
+            front.open.clone(),
+            front.websockets.clone(),
+            front.mute_after_upgrade.clone(),
+        );
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let (open, websockets, mute) = (open.clone(), websockets.clone(), mute.clone());
+                tokio::spawn(async move {
+                    if let Ok(mut server) = tokio::net::TcpStream::connect(behind).await
+                        && relay(&mut client, &mut server, &websockets, &open, &mute).await
+                    {
+                        open.fetch_sub(1, SeqCst);
+                    }
+                });
+            }
+        });
+        (front, mediator)
+    }
+
+    fn open(&self) -> usize {
+        self.open.load(SeqCst)
+    }
+
+    /// Wait until every websocket is closed, and see that it stays so: a
+    /// session left behind reconnects.
+    async fn stays_closed(&self, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.open() > 0 {
+            assert!(Instant::now() < deadline, "{what}: {} open", self.open());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(self.open(), 0, "{what}: a session reconnected");
+        }
+    }
+}
+
+/// Copy both ways until either side closes. Whether it became a websocket.
+async fn relay(
+    client: &mut tokio::net::TcpStream,
+    server: &mut tokio::net::TcpStream,
+    websockets: &AtomicUsize,
+    open: &AtomicUsize,
+    mute: &AtomicBool,
+) -> bool {
+    let mut is_up = false;
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_server, mut to_server) = server.split();
+    let (mut up, mut down) = (vec![0; 16_384], vec![0; 16_384]);
+    loop {
+        tokio::select! {
+            n = from_client.read(&mut up) => match n {
+                Ok(n) if n > 0 => {
+                    if mute.load(SeqCst) && websockets.load(SeqCst) > 0 {
+                        continue;
+                    }
+                    if to_server.write_all(&up[..n]).await.is_err() { return is_up }
+                }
+                _ => return is_up,
+            },
+            n = from_server.read(&mut down) => match n {
+                Ok(n) if n > 0 => {
+                    if down[..n].starts_with(b"HTTP/1.1 101") {
+                        websockets.fetch_add(1, SeqCst);
+                        open.fetch_add(1, SeqCst);
+                        is_up = true;
+                    }
+                    if to_client.write_all(&down[..n]).await.is_err() { return is_up }
+                }
+                _ => return is_up,
+            },
+        }
+    }
+}
+
+/// A credential for a VTA that nobody runs, behind `mediator`.
+async fn nobody_behind(
+    mediator: &affinidi_messaging_test_mediator::TestMediatorHandle,
+    seed: u8,
+    allow: &str,
+) -> VtaServiceConfig {
+    let (did, key) = did_key_from_seed(seed);
+    let (vta_did, _) = did_key_from_seed(seed + 1);
+    for did in [&did, &vta_did] {
+        mediator.register_local_did(did).await.unwrap();
+    }
+    let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    let mut doc = serde_json::to_value(resolver.resolve(&vta_did).await.unwrap().doc).unwrap();
+    doc["service"] = json!([
+        { "id": format!("{vta_did}#tsp"), "type": "TSPTransport",
+          "serviceEndpoint": { "uri": mediator.did() } },
+        { "id": format!("{vta_did}#didcomm"), "type": "DIDCommMessaging",
+          "serviceEndpoint": { "uri": mediator.did() } },
+    ]);
+    resolver
+        .add_did_document(&vta_did, serde_json::from_value(doc).unwrap())
+        .await;
+    let mut config = VtaServiceConfig::new(CredentialBundle::new(did, key, vta_did), "ctx1");
+    config.context.did_resolver = Some(Arc::new(resolver));
+    config.context.transport_preference = TransportPreference::Allow(allow.parse().unwrap());
+    config
+}
+
+/// The deadline passes part way through a connect, at many points of it: no
+/// session is left reconnecting for the credential's DID, whether it is the
+/// step's own deadline or the caller that stops waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connect_cut_short_leaves_no_session() {
+    common::init_tracing();
+    for (seed, transport) in [(0x50, "tsp"), (0x60, "didcomm")] {
+        let (front, mediator) = Front::spawn().await;
+        let config = nobody_behind(&mediator, seed, transport).await;
+        // Until the session is up, then into waiting for the answer.
+        for ms in (0..400).step_by(20).chain([600, 1_000, 2_000]) {
+            let mut cut = config.clone();
+            cut.auth.timeout = Some(Duration::from_millis(ms));
+            startup(&cut, &NoCache).await.map(|_| ()).unwrap_err();
+            let dropped = startup(&config, &NoCache);
+            let _ = tokio::time::timeout(Duration::from_millis(ms), dropped).await;
+        }
+        assert!(
+            front.websockets.load(SeqCst) > 2,
+            "{transport}: some were cut after the session was up"
+        );
+        front.stays_closed(transport).await;
+        mediator.shutdown();
+    }
+}
+
+/// The mediator accepts the TSP session and then goes quiet, so neither the
+/// relationship nor a request ever completes: an error in time, and nothing
+/// left connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mediator_that_goes_quiet_leaves_no_session() {
+    common::init_tracing();
+    let (front, mediator) = Front::spawn().await;
+    front.mute_after_upgrade.store(true, SeqCst);
+    let mut config = nobody_behind(&mediator, 0x70, "tsp").await;
+    config.auth.timeout = Some(Duration::from_secs(4));
+    for _ in 0..2 {
+        front.websockets.store(0, SeqCst);
+        let started = Instant::now();
+        startup(&config, &NoCache).await.map(|_| ()).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(front.websockets.load(SeqCst), 1, "the session was accepted");
+    }
+    front.stays_closed("tsp").await;
+    mediator.shutdown();
+}
+
+/// A TSP mediator that accepts connections and never says anything costs TSP's
+/// share of the time, and DIDComm still answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_tsp_mediator_leaves_time_for_didcomm() {
+    let mute = TestMediator::spawn().await.unwrap();
+    let (address, did) = (mute.bound_addr(), mute.did().to_string());
+    mute.shutdown();
+    let _ = mute.join().await;
+    let silent = tokio::net::TcpListener::bind(address).await.unwrap();
+    let held = tokio::spawn(async move {
+        let mut connections = Vec::new();
+        while let Ok((connection, _)) = silent.accept().await {
+            connections.push(connection);
+        }
+    });
+    let s = setup(0x3a, "tsp,didcomm", None, |m| (Some(did), live(m))).await;
+    let started = Instant::now();
+    assert_eq!(chosen(&s).await, SurfaceTransport::Didcomm);
+    assert!(started.elapsed() < Duration::from_secs(25));
+    held.abort();
     s.mock.shutdown().await;
 }

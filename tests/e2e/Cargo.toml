@@ -58,7 +58,7 @@ affinidi-secrets-resolver = { workspace = true }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-sdk = { workspace = true, features = ["default"] }
 
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
 tempfile = { workspace = true }
 reqwest = { workspace = true }
 ed25519-dalek = { workspace = true }

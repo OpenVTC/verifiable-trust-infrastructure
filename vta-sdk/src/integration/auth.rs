@@ -31,6 +31,7 @@ use std::collections::VecDeque;
 use tokio::time::Instant;
 
 use crate::client::VtaClient;
+use crate::connect_teardown::Teardown;
 use crate::error::VtaError;
 use crate::protocol::matching::Protocol;
 
@@ -221,16 +222,29 @@ pub(super) async fn first_to_answer<Q: Ask + Sync>(
             Err(_) => step.timed_out("connecting to the VTA"),
             Ok(Err(e)) => e,
             Ok(Ok(client)) => {
+                // The connects clean up after themselves when cancelled part
+                // way; from here to the return the session is ours to close if
+                // our own caller stops waiting.
+                let closing = client.clone();
+                let teardown = Teardown::arm(
+                    &config.auth.credential.did,
+                    "integration client",
+                    async move { closing.shutdown().await },
+                );
                 let outcome = tokio::time::timeout_at(until, question.ask(&client, next.is_none()))
                     .await
                     .unwrap_or_else(|_| Err(step.timed_out("waiting for the VTA's answer")));
                 match outcome {
-                    Ok(answer) => return Ok((client, answer)),
+                    Ok(answer) => {
+                        teardown.disarm();
+                        return Ok((client, answer));
+                    }
                     Err(e) => {
                         // Dropping it instead would leave its session
                         // reconnecting, and the next connect for this DID
                         // would duel with it at the mediator.
                         client.shutdown().await;
+                        teardown.disarm();
                         if !went_unanswered(&e) {
                             return Err(e);
                         }
