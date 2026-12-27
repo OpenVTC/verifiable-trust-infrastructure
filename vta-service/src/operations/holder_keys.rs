@@ -285,6 +285,107 @@ async fn keys_for_record(
     })
 }
 
+/// The signing material for presenting an **ISO mdoc**.
+///
+/// Separate from [`HolderKeys`] because an mdoc's holder is a *key*, not a DID:
+/// there is no subject to resolve, and the two things that must be signed are
+/// different from every other format's.
+#[derive(Debug)]
+pub struct MdocHolderKeys {
+    /// The `did:key` the device key resolves to. Names the consent receipt's
+    /// `dpv:hasDataSubject`, which must be the DID whose key signs it —
+    /// `ConsentRecord::verify_proof` binds the two.
+    pub device_did: String,
+    /// The P-256 device key, held by custody: it signs the consent receipt
+    /// under `ecdsa-jcs-2019` and the COSE_Sign1 `DeviceAuth` that binds the
+    /// presentation to the verifier's session.
+    pub signer: HolderSigner,
+}
+
+/// Resolve the VTA-managed **mdoc device key** named by `key_id`, gated by the
+/// caller's ACL exactly as [`resolve_holder_keys`] is.
+///
+/// `key_id` comes off the stored credential's `MDOC_DEVICE_KEY_TAG`, recorded at
+/// receive — an mdoc carries no subject DID to look one up from, and #990
+/// refuses at receive any mdoc whose device key this VTA does not hold, so a
+/// stored one always resolves here.
+pub async fn resolve_mdoc_device_keys(
+    keys_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+) -> Result<MdocHolderKeys, AppError> {
+    let record: KeyRecord = keys_ks
+        .get(crate::keys::store_key(key_id))
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "mdoc device key `{key_id}` is not managed by this VTA"
+            ))
+        })?;
+
+    if record.key_type != KeyType::P256 {
+        return Err(AppError::Validation(format!(
+            "mdoc device key `{key_id}` is {:?}, but ISO 18013-5 device keys are P-256",
+            record.key_type
+        )));
+    }
+    if record.status != KeyStatus::Active {
+        return Err(AppError::Validation(format!(
+            "mdoc device key `{key_id}` is not active"
+        )));
+    }
+    if record.origin != KeyOrigin::Derived {
+        return Err(AppError::Validation(
+            "imported mdoc device keys are not supported for presentation yet".into(),
+        ));
+    }
+
+    // ── Privilege boundary: only sign with a key in an authorised context. ──
+    // Same gate as `resolve_holder_keys`; without it a caller could present
+    // another context's mdoc by naming its device key.
+    match &record.context_id {
+        Some(ctx) => auth.require_context(ctx)?,
+        None => auth.require_super_admin()?,
+    }
+
+    // A key bound to a role of an identity is held to its role (VTI-KEY-110,
+    // VTI-KEY-113, VTI-VTA-009): a holder's presentation is general signing,
+    // which an `attestation`, `update` or `messaging` key never does.
+    crate::operations::key_custody::require_key_use(
+        keys_ks,
+        audit,
+        &auth.did,
+        &record.key_id,
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
+        "holder-keys",
+    )
+    .await?;
+
+    let key = crate::operations::key_custody::derive_record_key(
+        contexts_ks,
+        keys_ks,
+        engine,
+        audit,
+        &auth.did,
+        &record,
+        "holder-keys",
+    )
+    .await?;
+
+    // The device key's canonical `did:key`, so the receipt has a subject that
+    // resolves to the key that signed it.
+    let device_did = format!("did:key:{}", record.public_key);
+    let vm = format!("{device_did}#{}", record.public_key);
+
+    Ok(MdocHolderKeys {
+        device_did,
+        signer: HolderSigner::new(key, vm)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,105 +697,4 @@ mod tests {
         };
         assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
     }
-}
-
-/// The signing material for presenting an **ISO mdoc**.
-///
-/// Separate from [`HolderKeys`] because an mdoc's holder is a *key*, not a DID:
-/// there is no subject to resolve, and the two things that must be signed are
-/// different from every other format's.
-#[derive(Debug)]
-pub struct MdocHolderKeys {
-    /// The `did:key` the device key resolves to. Names the consent receipt's
-    /// `dpv:hasDataSubject`, which must be the DID whose key signs it —
-    /// `ConsentRecord::verify_proof` binds the two.
-    pub device_did: String,
-    /// The P-256 device key, held by custody: it signs the consent receipt
-    /// under `ecdsa-jcs-2019` and the COSE_Sign1 `DeviceAuth` that binds the
-    /// presentation to the verifier's session.
-    pub signer: HolderSigner,
-}
-
-/// Resolve the VTA-managed **mdoc device key** named by `key_id`, gated by the
-/// caller's ACL exactly as [`resolve_holder_keys`] is.
-///
-/// `key_id` comes off the stored credential's `MDOC_DEVICE_KEY_TAG`, recorded at
-/// receive — an mdoc carries no subject DID to look one up from, and #990
-/// refuses at receive any mdoc whose device key this VTA does not hold, so a
-/// stored one always resolves here.
-pub async fn resolve_mdoc_device_keys(
-    keys_ks: &KeyspaceHandle,
-    contexts_ks: &KeyspaceHandle,
-    engine: &crate::keys::engine::KeyEngine,
-    audit: &vta_audit::SharedAuditSink,
-    auth: &AuthClaims,
-    key_id: &str,
-) -> Result<MdocHolderKeys, AppError> {
-    let record: KeyRecord = keys_ks
-        .get(crate::keys::store_key(key_id))
-        .await?
-        .ok_or_else(|| {
-            AppError::NotFound(format!(
-                "mdoc device key `{key_id}` is not managed by this VTA"
-            ))
-        })?;
-
-    if record.key_type != KeyType::P256 {
-        return Err(AppError::Validation(format!(
-            "mdoc device key `{key_id}` is {:?}, but ISO 18013-5 device keys are P-256",
-            record.key_type
-        )));
-    }
-    if record.status != KeyStatus::Active {
-        return Err(AppError::Validation(format!(
-            "mdoc device key `{key_id}` is not active"
-        )));
-    }
-    if record.origin != KeyOrigin::Derived {
-        return Err(AppError::Validation(
-            "imported mdoc device keys are not supported for presentation yet".into(),
-        ));
-    }
-
-    // ── Privilege boundary: only sign with a key in an authorised context. ──
-    // Same gate as `resolve_holder_keys`; without it a caller could present
-    // another context's mdoc by naming its device key.
-    match &record.context_id {
-        Some(ctx) => auth.require_context(ctx)?,
-        None => auth.require_super_admin()?,
-    }
-
-    // A key bound to a role of an identity is held to its role (VTI-KEY-110,
-    // VTI-KEY-113, VTI-VTA-009): a holder's presentation is general signing,
-    // which an `attestation`, `update` or `messaging` key never does.
-    crate::operations::key_custody::require_key_use(
-        keys_ks,
-        audit,
-        &auth.did,
-        &record.key_id,
-        vta_key_roles::key_use::KeyUse::GeneralSigning,
-        "holder-keys",
-    )
-    .await?;
-
-    let key = crate::operations::key_custody::derive_record_key(
-        contexts_ks,
-        keys_ks,
-        engine,
-        audit,
-        &auth.did,
-        &record,
-        "holder-keys",
-    )
-    .await?;
-
-    // The device key's canonical `did:key`, so the receipt has a subject that
-    // resolves to the key that signed it.
-    let device_did = format!("did:key:{}", record.public_key);
-    let vm = format!("{device_did}#{}", record.public_key);
-
-    Ok(MdocHolderKeys {
-        device_did,
-        signer: HolderSigner::new(key, vm)?,
-    })
 }
