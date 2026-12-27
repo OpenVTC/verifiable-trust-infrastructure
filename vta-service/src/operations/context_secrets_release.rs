@@ -2339,9 +2339,7 @@ pub async fn deliver(
     // recorded before they leave, as 1.0 records it (VTI-KEY-227, VTI-KEY-233).
     if plan.authority == Authority::KeyExport
         && !secrets.is_empty()
-        && crate::webvh_store::mark_secrets_exported(deps.webvh_ks, &plan.did, &plan.binding)
-            .await
-            .is_err()
+        && record_exported(deps, auth, &plan).await.is_err()
     {
         zeroize_all(&mut secrets);
         refusal.record("export-unrecorded", None).await;
@@ -2512,6 +2510,25 @@ impl Released {
             .map(|s| s.key_id().to_string())
             .collect()
     }
+}
+
+/// Record a release under `key-export`: the DID's marker, and the credential
+/// that took the keys (`dids::holder_record`).
+#[cfg(feature = "webvh")]
+async fn record_exported(
+    deps: &ExportDeps<'_>,
+    auth: &AuthClaims,
+    plan: &ReleasePlan,
+) -> Result<(), AppError> {
+    crate::webvh_store::mark_secrets_exported(deps.webvh_ks, &plan.did, &plan.binding).await?;
+    super::dids::holder_record::record_taken(
+        deps.webvh_ks,
+        &plan.did,
+        Some(&auth.did),
+        None,
+        &plan.binding,
+    )
+    .await
 }
 
 /// The 2.0 cleartext (`ContextSecretsPayload`) of `secrets`, with each key's

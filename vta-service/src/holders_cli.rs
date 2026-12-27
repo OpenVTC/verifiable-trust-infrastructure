@@ -1,0 +1,218 @@
+//! `vta holders …`: the offline view and correction of holder records
+//! (VTI-KEY-226, VTI-KEY-227; `operations::dids::holder_record`).
+//!
+//! With no running VTA and no operator authentication, as every `vta` offline
+//! surface: whoever holds the filesystem holds this, and fjall's file lock
+//! refuses it while the VTA is up. Not for TEE deployments.
+//!
+//! - `list [<did>]`: every DID held outside this VTA or owned by another
+//!   party — its owner, each holder with what it last proved it loaded, and
+//!   the evidence that names nobody.
+//! - `clear <did> [--credential <did>] --reason <text>`: forget holders that
+//!   are gone.
+//! - `set-owner <did> --vta <did> | --service <did> | --this-vta --reason
+//!   <text>`: hand the DID's key changes over, or take them back.
+
+use std::path::PathBuf;
+
+use vta_key_roles::plan::PlanSubject;
+
+use crate::cli_store::{BREAK_GLASS_ACTOR, BREAK_GLASS_CHANNEL, CliStore};
+use crate::config::AppConfig;
+use crate::operations::did_webvh::holder_guard::{self, Evidence, GuardStores, same_identity};
+use crate::operations::dids::holder_record::{self, Correction, HolderRecord, Owner};
+use crate::operations::dids::plans::PlanStore;
+use crate::store::KeyspaceHandle;
+
+type CliResult = Result<(), Box<dyn std::error::Error>>;
+
+/// The keyspaces a holder record is read from and written to.
+struct Stores {
+    webvh: KeyspaceHandle,
+    collection: KeyspaceHandle,
+    audit_rows: KeyspaceHandle,
+    acl: KeyspaceHandle,
+    audit: vta_audit::SharedAuditSink,
+}
+
+impl Stores {
+    fn open(cs: &CliStore) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            webvh: cs.keyspace(crate::keyspaces::WEBVH)?,
+            collection: cs.keyspace(crate::keyspaces::COLLECTION)?,
+            audit_rows: cs.keyspace(crate::keyspaces::AUDIT)?,
+            acl: cs.keyspace(crate::keyspaces::ACL)?,
+            audit: cs.audit_sink()?,
+        })
+    }
+
+    fn guard<'a>(&'a self, config: &'a AppConfig) -> GuardStores<'a> {
+        GuardStores::offline(
+            &self.webvh,
+            &self.collection,
+            &self.acl,
+            &self.audit_rows,
+            &self.audit,
+            holder_guard::mediator_did(config),
+        )
+    }
+}
+
+fn when(at: u64) -> String {
+    i64::try_from(at)
+        .ok()
+        .and_then(affinidi_time::from_unix_seconds)
+        .and_then(|t| vta_sdk::tt_time::rfc3339_offset(t).ok())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// One record, as `list` prints it.
+fn describe(r: &HolderRecord) -> String {
+    let mut out = format!("{}\n  owner:      {}", r.did, r.row.owner);
+    for h in &r.entries {
+        out += &format!(
+            "\n  holder:     {} (ACL entry {}, context-secrets-release)",
+            h.subject, h.entry
+        );
+        if let Some(at) = h.first_released_at {
+            out += &format!("\n    since:    {}", when(at));
+        }
+        out += &match &h.confirmed {
+            Some(c) => format!("\n    proved:   {} at {}", c.keys.join(", "), when(c.at)),
+            None => "\n    proved:   nothing yet".to_string(),
+        };
+    }
+    for t in &r.row.taken {
+        out += &format!(
+            "\n  took keys:  {}{} (through {}; first {}, last {})",
+            t.credential.as_deref().unwrap_or("an unnamed holder"),
+            t.kind
+                .as_deref()
+                .map(|k| format!(", a {k}"))
+                .unwrap_or_default(),
+            t.through,
+            when(t.first_at),
+            when(t.last_at),
+        );
+    }
+    for e in &r.evidence {
+        out += &format!("\n  evidence:   {}", e.describe());
+    }
+    if !r.is_held() {
+        out += "\n  held:       by nobody outside this VTA, as far as it is recorded";
+    }
+    if let Some(at) = r.row.cleared_at {
+        out += &format!("\n  cleared:    by an operator at {}", when(at));
+    }
+    out
+}
+
+/// `vta holders list [<did>]`.
+pub async fn run_list(config_path: Option<PathBuf>, did: Option<String>) -> CliResult {
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let stores = Stores::open(&cs)?;
+    let records = match did {
+        Some(did) => vec![holder_record::read(stores.guard(&config), &did).await?],
+        None => holder_record::list(stores.guard(&config)).await?,
+    };
+    if records.is_empty() {
+        println!("No DID is recorded as held outside this VTA.");
+    }
+    for r in &records {
+        println!("{}", describe(r));
+    }
+    Ok(())
+}
+
+/// `vta holders clear <did> [--credential <did>] --reason <text>`.
+pub async fn run_clear(
+    config_path: Option<PathBuf>,
+    did: String,
+    credential: Option<String>,
+    reason: String,
+) -> CliResult {
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let stores = Stores::open(&cs)?;
+    let result = holder_record::clear(
+        stores.guard(&config),
+        &did,
+        credential.as_deref(),
+        Correction {
+            actor: BREAK_GLASS_ACTOR,
+            channel: BREAK_GLASS_CHANNEL,
+            reason: &reason,
+        },
+    )
+    .await;
+    cs.persist().await?;
+    let left = result?;
+    println!("Cleared.\n{}", describe(&left));
+    if !left.entries.is_empty() {
+        println!(
+            "The holders listed by ACL entry stay: remove the entry's context-secrets-release \
+             capability to end them."
+        );
+    }
+    if left.evidence.contains(&Evidence::Transport) {
+        println!("It is this VTA's own mediator, which always counts as a holder.");
+    }
+    Ok(())
+}
+
+/// `vta holders set-owner <did> … --reason <text>`. Refused for this VTA's
+/// own identity, and while a change to the DID is being applied: its entry may
+/// be published already, and only this VTA can finish it.
+pub async fn run_set_owner(
+    config_path: Option<PathBuf>,
+    did: String,
+    owner: Owner,
+    reason: String,
+) -> CliResult {
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let stores = Stores::open(&cs)?;
+    let log_did = crate::webvh_store::log_did_for(&stores.webvh, &did)
+        .await?
+        .unwrap_or_else(|| did.clone());
+    if owner.other().is_some() {
+        let own = match config.vta_did.as_deref() {
+            Some(v) => {
+                let log = crate::webvh_store::log_did_for(&stores.webvh, v).await?;
+                same_identity(v, &did) || log.is_some_and(|l| same_identity(&l, &log_did))
+            }
+            None => false,
+        };
+        if own {
+            return Err("this VTA's own identity is always its own to change".into());
+        }
+        let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
+        let plans = PlanStore::new(&plans_ks);
+        let subject = PlanSubject::Identity {
+            did: log_did.clone(),
+        };
+        if let Some(plan) = plans.in_flight_for(&subject).await?.first() {
+            return Err(format!(
+                "a change to {did} ({}) is being applied: start the VTA and let it finish, or \
+                 see `vta key-roles plans list`, then hand it over",
+                plan.preview_id
+            )
+            .into());
+        }
+    }
+    let result = holder_record::set_owner(
+        stores.guard(&config),
+        &did,
+        owner,
+        Correction {
+            actor: BREAK_GLASS_ACTOR,
+            channel: BREAK_GLASS_CHANNEL,
+            reason: &reason,
+        },
+    )
+    .await;
+    cs.persist().await?;
+    println!("{}", describe(&result?));
+    Ok(())
+}

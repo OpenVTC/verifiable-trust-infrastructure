@@ -523,6 +523,9 @@ async fn upgrade(
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
+    // Another owner's change to make (VTI-KEY-226): at the preview and again
+    // at the apply.
+    holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri).await?;
     // A raise replaces every level-1 key in the entry that publishes the new
     // ones — the key-agreement key a holder outside this VTA decrypts with
     // included — so it strands that holder until it reloads (VTI-KEY-233,

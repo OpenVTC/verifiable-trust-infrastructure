@@ -14,6 +14,8 @@
 //! update, rotate, delete, its log or key event log) stays with its method's
 //! own operations.
 
+#[cfg(feature = "webvh")]
+pub mod holder_record;
 pub mod plans;
 pub mod primary;
 pub mod role_keys;

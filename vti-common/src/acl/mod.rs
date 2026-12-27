@@ -1820,9 +1820,10 @@ pub use revocation::{
     revoke_acl_entry_if_unchanged, subject_revoked, undo_revocation,
 };
 pub use secrets_holder::{
-    CAPABILITY_REMOVAL_PREFIX, CapabilityRemoval, HOLDER_GENERATION_PREFIX, SECRETS_HOLDER_PREFIX,
-    SecretsHolder, clear_capability_removal, is_secrets_holder, list_capability_removals,
-    list_secrets_holders, mark_secrets_holder, remove_secrets_holders_of_entry, secrets_holders,
+    CAPABILITY_REMOVAL_PREFIX, CapabilityRemoval, ConfirmedKeys, HOLDER_GENERATION_PREFIX,
+    SECRETS_HOLDER_PREFIX, SecretsHolder, clear_capability_removal, confirm_secrets_holder,
+    is_secrets_holder, list_capability_removals, list_secrets_holders, mark_secrets_holder,
+    remove_secrets_holders_of_entry, secrets_holders,
 };
 
 /// Retrieve an ACL entry by DID.

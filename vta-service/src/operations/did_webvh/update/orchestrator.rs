@@ -625,6 +625,17 @@ pub(super) async fn refuse_key_role_identity(
     record: &vta_sdk::webvh::WebvhDidRecord,
     channel: &str,
 ) -> Result<(), UpdateDidWebvhError> {
+    match crate::operations::dids::holder_record::refuse_other_owner(webvh_ks, &record.did).await {
+        Ok(()) => {}
+        Err(crate::error::AppError::Conflict(why)) => {
+            return Err(UpdateDidWebvhError::Conflict(why));
+        }
+        Err(e) => {
+            return Err(UpdateDidWebvhError::Persistence(format!(
+                "read the holder record: {e}"
+            )));
+        }
+    }
     let plans = crate::operations::dids::plans::PlanStore::new(plans_ks);
     if let Err(why) = crate::operations::did_webvh::key_role_append::refuse_in_flight(
         &plans,

@@ -298,8 +298,8 @@ answer to who that is, so the owner is modelled explicitly, per DID:
 | **A service owner** | A service that rotates its own keys with no VTA: a did-hosting daemon in self-managed mode, which generates its keys and signs its own log | The service | Treats the DID as foreign for key changes (refuses `notOwner`). Such a DID stays at level 1: key roles need a VTA to hold the `attestation` and the routine `update` key (VTI-KEY-072, VTI-KEY-113). |
 
 The owner is a field of the holder record (below), set when the DID is minted
-or provisioned, and changed only by an explicit, audited hand-over (`pnm
-did-mgmt dids owner set`), never inferred from who last published
+or provisioned, and changed only by an explicit, audited hand-over (`vta
+holders set-owner`, offline), never inferred from who last published
 (VTI-KEY-226).
 
 #### A VTA-provisioned service DID is owned by the VTA (2026-12-23)
@@ -360,21 +360,29 @@ keys, plays the holder.
 
 ### The holder record
 
-There is one record per held DID, in the owner's store (a `dids` keyspace
-prefix, for example `holder:<did>`):
+There is one record per held DID, in the owner's store. It is put together when
+it is read (`operations::dids::holder_record`), so it cannot disagree with the
+evidence each release already leaves:
 
 ```text
-holder:<did> → {
-  owner,          // this-vta | vta:<did> | service:<did>   (who drives rotation)
-  context,        // the context whose secrets the holder fetches
-  holder,         // the integration's credential DID (did:key)
-  kind,           // mediator | vtc | witness | voting | room-host | registry | other
-  selfMediated,   // true when the VTA's own transport runs through it
-  transport,      // how a notice reaches it: tsp | didcomm | none (poll only, or sealed bundle only)
+webvh ▸ holder:<log DID> → {
+  owner,          // this VTA | another VTA | a service   (who drives rotation)
+  taken: [ {      // credentials that took the keys outside context-secrets-release
+    credential,   // absent for an offline export, sealed to a one-time key
+    kind,         // the template's kind, where provisioning said it
+    through, firstAt, lastAt } ],
+  clearedAt,      // an operator said nobody holds what was released until then
+}
+acl ▸ acl-secrets-holder:<entryId>\0<DID> → {   // context-secrets-release
+  entry, subject, did, firstReleasedAt,
   confirmed: { keys: [kid…], bundleDigest, at },   // last proven possession
-  source,         // provision-integration | contexts-reprovision | first secrets fetch
 }
 ```
+
+What the first draft also stored is derived instead: the context is the
+identity's, `selfMediated` is the VTA's configured mediator, and the transport
+to a holder is chosen when a notice is sent. Only a holder with an ACL row can
+prove anything, because its row goes with its entry (VTI-CTX-032).
 
 **When it is written:**
 
@@ -383,8 +391,18 @@ holder:<did> → {
 - on the first `vta/contexts/secrets` fetch by a credential, since fetching is
   evidence that the credential operates the DID.
 
-`selfMediated` is set when the DID equals the VTA's configured mediator DID. An
-operator can list and correct the record with `pnm did-mgmt dids holders`.
+An operator lists and corrects the record offline, with the VTA stopped:
+
+- `vta holders list [<did>]`: owner, holders, what each last proved, and the
+  evidence that names nobody.
+- `vta holders clear <did> [--credential <did>] --reason <text>`: forget a
+  holder that is gone. Audited. The next key change no longer allows for it, so
+  a holder that is still running is cut off by that change.
+- `vta holders set-owner <did> --vta <did> | --service <did> | --this-vta
+  --reason <text>`: record a hand-over. While another party owns the DID this
+  VTA refuses to write its log (`vta/dids:notOwner`). Refused while a change is
+  being applied. A restore from a backup made before the hand-over forgets it:
+  record it again before starting the VTA, or two parties can write one log.
 
 ### The phases
 

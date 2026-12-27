@@ -85,11 +85,16 @@ impl Family {
 /// holds (`vta/dids/keys/revoke`, `vta/dids/upgrade` only).
 pub const LAST_KEY_OF_ROLE: &str = "vta/dids:lastKeyOfRole";
 
+/// This VTA does not own the DID's key changes (VTI-KEY-226, `vta/dids/*`
+/// only): `details.owner` names the party that does.
+pub const NOT_OWNER: &str = "vta/dids:notOwner";
+
 /// Every code a held-key refusal can carry.
-pub const CODES: [&str; 5] = [
+pub const CODES: [&str; 6] = [
     "vta/dids:heldElsewhere",
     "vta/dids:wouldStrandTransport",
     LAST_KEY_OF_ROLE,
+    NOT_OWNER,
     "vta/webvh:heldElsewhere",
     "vta/webvh:wouldStrandTransport",
 ];
@@ -127,6 +132,25 @@ impl<'a> GuardStores<'a> {
             acl_ks: &state.acl_ks,
         }
     }
+
+    /// From the keyspaces an offline command opened.
+    pub fn offline(
+        webvh_ks: &'a KeyspaceHandle,
+        collection_ks: &'a KeyspaceHandle,
+        acl_ks: &'a KeyspaceHandle,
+        audit_ks: &'a KeyspaceHandle,
+        audit: &'a vta_audit::SharedAuditSink,
+        mediator_did: Option<&'a str>,
+    ) -> Self {
+        Self {
+            webvh_ks,
+            collection_ks,
+            audit_ks,
+            audit,
+            mediator_did,
+            acl_ks,
+        }
+    }
 }
 
 /// The configured mediator DID, when one is set.
@@ -162,7 +186,7 @@ impl Evidence {
         }
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match self {
             Self::Transport => "it is the mediator this VTA connects through".into(),
             Self::Provisioned => "it was provisioned for an integration".into(),
@@ -230,10 +254,15 @@ pub async fn holding(
     {
         evidence.push(Evidence::Transport);
     }
-    for f in &forms {
-        if crate::operations::collection::is_provisioned(stores.collection_ks, f).await? {
-            evidence.push(Evidence::Provisioned);
-            break;
+    // The operator's corrections (`holder_record::clear`): what was recorded
+    // until then no longer says the keys are held. An unreadable row refuses.
+    let record = crate::operations::dids::holder_record::row(stores.webvh_ks, log_did).await?;
+    if record.counts_provisioned() {
+        for f in &forms {
+            if crate::operations::collection::is_provisioned(stores.collection_ks, f).await? {
+                evidence.push(Evidence::Provisioned);
+                break;
+            }
         }
     }
     for f in &forms {
@@ -267,33 +296,13 @@ pub async fn holding(
     if !evidence
         .iter()
         .any(|e| matches!(e, Evidence::Provisioned | Evidence::SecretsExported(_)))
-        && audited_export(stores.audit_ks, &forms).await?
+        && crate::operations::dids::holder_record::Exports::load(stores.audit_ks)
+            .await?
+            .any(&forms, record.cleared_at)
     {
         evidence.push(Evidence::AuditedExport);
     }
     Ok(Holding { evidence })
-}
-
-async fn audited_export(audit_ks: &KeyspaceHandle, forms: &[&str]) -> Result<bool, AppError> {
-    Ok(
-        crate::operations::audit::successful_rows(audit_ks, "key.secret_export")
-            .await?
-            .iter()
-            // A release under `context-secrets-release` is evidenced by its
-            // holder-of-record record alone, which goes with its entry
-            // (VTI-CTX-032); its rows must not hold the DID for ever.
-            .filter(|row| {
-                !row.detail.as_deref().is_some_and(|d| {
-                    d.contains(&format!(
-                        "authority={}",
-                        crate::operations::context_secrets_release::AUTHORITY
-                    ))
-                })
-            })
-            .filter_map(|row| row.resource.as_deref())
-            .filter_map(|key_id| key_id.split_once('#').map(|(d, _)| d))
-            .any(|d| forms.iter().any(|f| same_identity(f, d))),
-    )
 }
 
 /// Whether `type_uri` is a §22 version (`vta/dids/_shared/0.6`): it declares
@@ -335,7 +344,7 @@ pub struct Refusal {
     pub code: &'static str,
     /// What is refused and why, without the code.
     pub message: String,
-    /// `holders` and `safeSequence` (§22.5).
+    /// `holders` and `safeSequence` (§22.5), or `owner` ([`NOT_OWNER`]).
     pub details: Value,
     /// Whether the request's version declares `code`.
     pub declared: bool,
@@ -484,6 +493,26 @@ pub async fn check(
             Ok(())
         }
     }
+}
+
+/// Refuse a change to `log_did` while another party owns its key changes
+/// (VTI-KEY-226), whatever the change: a second author would fork the log. No
+/// acknowledgement overrides it. In the form `type_uri` takes, as [`check`].
+pub async fn check_owner(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    type_uri: &str,
+) -> Result<(), CheckError> {
+    use crate::operations::dids::holder_record::{not_owner, other_owner};
+    let Some(owner) = other_owner(webvh_ks, log_did).await? else {
+        return Ok(());
+    };
+    Err(CheckError::Refused(Refusal {
+        code: NOT_OWNER,
+        message: not_owner(log_did, &owner),
+        details: json!({ "owner": owner.other() }),
+        declared: declares(type_uri, NOT_OWNER),
+    }))
 }
 
 /// Why [`check`] refused: the guard's refusal, or a store error reading

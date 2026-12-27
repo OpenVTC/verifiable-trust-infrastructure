@@ -541,6 +541,11 @@ async fn rotate(
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
+    // Another owner's change to make (VTI-KEY-226): at the preview and again
+    // at the apply.
+    super::holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri)
+        .await
+        .map_err(AppError::from)?;
     // CONVENTIONS §3.1: a level-1 identity is rotated by its method's own
     // tasks (`vta/webvh/dids/rotate-keys`) until it is raised; never guessed.
     let identity =

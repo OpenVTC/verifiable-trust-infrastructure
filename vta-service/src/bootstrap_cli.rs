@@ -713,6 +713,16 @@ pub async fn run_provision_integration(
         crate::operations::collection::mark_provisioned(&state.collection_ks, did)
             .await
             .map_err(|e| format!("record the integration as provisioned: {e}"))?;
+        #[cfg(feature = "webvh")]
+        crate::operations::dids::holder_record::record_taken(
+            &state.webvh_ks,
+            did,
+            Some(&output.summary.admin_did),
+            output.summary.template_kind.as_deref(),
+            "provision-integration (offline)",
+        )
+        .await
+        .map_err(|e| format!("record the integration's holder: {e}"))?;
     }
 
     // 6. Persist nonce-store writes + any other fjall flushes. The

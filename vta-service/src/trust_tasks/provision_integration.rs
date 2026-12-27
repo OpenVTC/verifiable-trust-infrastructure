@@ -205,11 +205,24 @@ pub(super) async fn handle_request(
     };
     // The integration's holder collects for its DID; the VTA never does
     // (VTI-NTF-080 item 2). Recorded before the bundle is answered.
-    if let Some(did) = output.summary.integration_did.as_deref()
-        && let Err(e) =
+    if let Some(did) = output.summary.integration_did.as_deref() {
+        if let Err(e) =
             crate::operations::collection::mark_provisioned(&state.collection_ks, did).await
-    {
-        return app_error_to_reject(&doc, e);
+        {
+            return app_error_to_reject(&doc, e);
+        }
+        #[cfg(feature = "webvh")]
+        if let Err(e) = crate::operations::dids::holder_record::record_taken(
+            &state.webvh_ks,
+            did,
+            Some(&output.summary.admin_did),
+            output.summary.template_kind.as_deref(),
+            "provision-integration",
+        )
+        .await
+        {
+            return app_error_to_reject(&doc, e);
+        }
     }
 
     let body = ProvisionIntegrationResponse {
