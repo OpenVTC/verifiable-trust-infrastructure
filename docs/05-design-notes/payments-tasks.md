@@ -460,6 +460,10 @@ Design: payments.md §10, *Community cards in a VTC* (decided 2026-12-17).
     of every step-up approver read (`live_approvers`), offered only by the member's
     payment step-up. Portal: *Your approval devices* (list, remove). Verify:
     `community_payments::a_member_enrols_their_own_payment_approver_and_it_answers_only_their_payments`.
+  - Done (2026-12-26): a community finishes linking an account,
+    `payments/community/cards/authorize/0.1` (53 pins), in `cnm` and the console.
+    Verify: `community_payments::end_to_end::a_community_finishes_linking_a_card_and_keeps_no_code`
+    and the refusals beside it.
 - [x] **V6 — End to end**: a VTC and its VTA with a simulated seller.
   `vtc-service/tests/it/community_payments.rs` `end_to_end`: the community signs to a real
   VTA (`MockVta`, payments on) as its own DID; enrol, open a group, a payment captured at the

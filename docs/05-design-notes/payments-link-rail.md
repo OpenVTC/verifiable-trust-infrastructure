@@ -190,6 +190,7 @@ Any owner's app that finishes a link does this:
 |---|---|---|
 | Browser plugin console, **Payments** | Built on its `payments` branch | `https://<extension-id>.chromiumapp.org/payments` |
 | `pnm payments cards authorize` | Built: the owner pastes the address | Any page that shows its own address |
+| `cnm payments cards authorize`, and the VTC console's card page | Built: the governor who enrolled the card pastes the address | Any page that shows its own address |
 | Keyring | Not built; needs steps 1–5 and an app link (Universal Link or App Link, never a custom scheme, which another app can claim) | Keyring's to choose |
 
 Built 2026-12-26:
@@ -204,9 +205,17 @@ Built 2026-12-26:
 - **A community names one too.** `payments/community/cards/enrol` takes the same
   `redirectUri`. The VTC shows it to the approving governors and sends it on
   unchanged; it holds no list and never picks one, so the comparison stays in
-  the VTA, whose two refusals the VTC answers under their own codes. Open: the
-  VTC has no task that sends `payments/instruments/authorize` as the community,
-  so a community's link can be started but not finished.
+  the VTA, whose two refusals the VTC answers under their own codes.
+- **A community finishes one.** `payments/community/cards/authorize` takes the
+  `state` and `code` from the governor who enrolled the card, with their bound
+  step-up and no second consent, and the VTC sends `instruments/authorize` as
+  the community. The VTC first asks the VTA whether the card is still
+  `pending`, so a VTA that is not there spends no code. The code is kept in no
+  VTC store: the task is never parked, and no step-up hand-off is minted for it
+  (`carries_credential`). Only the enroller may finish because whoever does
+  chooses the account, and Link returns nothing the other governors could
+  compare. `cards/list` gives the enroller the page again, as
+  `instruments/get` does.
 - **A lapsed page can be fetched again.** `instruments/get` answers
   `ownerActionUrl` for a `pending` instrument: the same page while its
   authorization waits (30 minutes), else a new one. Only a caller that decides

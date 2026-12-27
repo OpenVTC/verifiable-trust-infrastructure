@@ -90,10 +90,57 @@ the list. An address that is not listed is refused
 with several the enrolment is refused (`payments:redirectRequired`). Both are
 answered once the change is approved and runs, and nothing is enrolled.
 
-> **Not built: finishing a link for a community card.** The code the provider
-> returns must be handed to the VTA by the card's owner, which is the community,
-> and no community task does that yet. Such a card stays `pending` and pays
-> nothing.
+**Finishing the link.** The card stays `pending`, and pays nothing, until the
+administrator who enrolled it links the account:
+
+1. Open the provider's page and approve there. `cards enrol` gives it once the
+   change is approved, and `cards list` gives it again while the card is
+   `pending`, to you only.
+2. The provider sends your browser on to the return address. The page may look
+   empty or fail to load. Copy its whole address: it carries a `state` and a
+   one-time `code`.
+3. Hand it over at once (the code lasts about ten minutes, the provider's page
+   thirty):
+
+   ```bash
+   cnm payments cards authorize <card-id>
+   ```
+
+   It asks for the address without showing it; `--address-file` reads it from a
+   file. No flag takes it, so it is not in your shell history. In the console,
+   use *Finish linking the card* on the card's page.
+
+It takes your passkey gesture, bound to that request, and no other
+administrator is asked again: they approved the card's name, rail, limits and
+return address, and finishing can change none of them. It is never put in the
+action list. The *approve on your phone* link is not offered for it, because the community
+would have to keep the code for the phone to read. So make the gesture with a
+passkey, or with a wallet in the same browser. An administrator whose only
+step-up factor is a wallet on another device cannot finish a link until they
+hold a step-up passkey as well.
+
+> **The account is the finisher's choice.** The card spends from whichever
+> account is signed in to at the provider, and the provider tells the community
+> nothing that identifies it. So only the administrator who enrolled the card
+> can finish it, and the others are trusting that person's choice of account.
+> If that administrator leaves, delete the card and enrol it again.
+
+The community passes the `code` to its VTA and keeps it nowhere: not in a log,
+the audit trail, the action list, a step-up hand-off or a refusal. If it does
+not work:
+
+| Answer | What happened | What to do |
+|---|---|---|
+| `payments:authorizationRefused` | The `state` is not this card's or lapsed, or the provider refused the code | Take the page from `cards list` and start again |
+| `payments:railUnavailable` | The provider was not reached; the code may be used up | The same |
+| `payments:walletUnavailable` | The community's VTA was not reached. The message says whether the code was sent | Send the same address again: a card that was linked is answered as it stands |
+
+A card is shown as active only once the VTA says it is.
+
+**An enrolment that was waiting for approval before this version must be made
+again.** One raised before enrolments could name a return address can no longer
+be shown to its approvers as it now reads. Cancel it (`cnm actions cancel`) and
+enrol the card again.
 
 **Changes that can start or widen spending wait for approval:** enrolling,
 changing limits, opening a card to a group, lifting a freeze and deleting. Each
@@ -135,7 +182,7 @@ gives the VTA a one-off mandate for exactly that payment; declining cancels it.
 
 *Payment cards* (under Membership) shows the cards you govern, for anyone holding
 `vtc.payments.manage`, and only when the VTC serves them. A card's page has its
-groups (open one, close one now), its payments (approve or decline one waiting
+finish-linking form while it waits for one, its groups (open one, close one now), its payments (approve or decline one waiting
 for a governor), its limits, and freeze, lift and delete. The same rules as
 `cnm`: changes that widen spending ask your passkey and then wait in the action
 list; stops are at once.
