@@ -811,8 +811,9 @@ crate a workspace member (the CI cache treats non-members as dependencies).
 The **required** checks on `main` are `DCO`, `branch rules`, and the cheap
 gates: `Format`, `lockfile resolves`, `lockfile self-pins`, `cargo-deny`,
 `authorization-context types`, `commit lint` and `Clippy` (#2647). Every
-**test** job — `Test (workspace)`, `Test (VTC)`, the Feature combos, Mobile,
-Enclave, Docker — is advisory, so a PR still merges on a red suite as readily
+**test** job — `Test (workspace)` (the verdict of its two halves, unit, and
+bins and integration), `Test (VTC)`, the Feature combos, Mobile, Enclave,
+Docker — is advisory, so a PR still merges on a red suite as readily
 as a green one. A required job skipped by its `affects` gate counts as passing.
 Read the run's own jobs (`gh api repos/.../actions/runs/<id>/jobs`), not the
 rollup. And don't assume a red `main` is your regression — check when it went
