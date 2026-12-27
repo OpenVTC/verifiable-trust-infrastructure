@@ -69,7 +69,8 @@ Layer 1 (longest internal chain 1):
                                    vti-specs-vtc, vti-specs-vtn
 
 Layer 2 (longest internal chain 2):
-  vta-sdk                        → vta-signing, vti-specs, vti-specs-rooms
+  vta-sdk                        → vta-signing, vti-specs, vti-specs-rooms,
+                                   vti-specs-vta
 
 Layer 3 (longest internal chain 3):
   vta-hcp-client                 → vta-sdk
