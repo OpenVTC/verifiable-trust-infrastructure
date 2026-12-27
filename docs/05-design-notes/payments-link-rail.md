@@ -188,7 +188,7 @@ Any owner's app that finishes a link does this:
 
 | App | State | Redirect address to register and list |
 |---|---|---|
-| Browser plugin console, **Payments** | Built on its `payments` branch | `https://<extension-id>.chromiumapp.org/payments` |
+| Browser plugin console, **Payments** | Built on its `payments` branch. A link that stops is kept; the owner continues it (step 5) or gives up and removes it (user decision, 2026-12-27) | `https://<extension-id>.chromiumapp.org/payments` |
 | `pnm payments cards authorize` | Built: the owner pastes the address | Any page that shows its own address |
 | `cnm payments cards authorize`, and the VTC console's card page | Built: the governor who enrolled the card pastes the address | Any page that shows its own address |
 | Keyring | Not built; needs steps 1–5 and an app link (Universal Link or App Link, never a custom scheme, which another app can claim) | Keyring's to choose |
