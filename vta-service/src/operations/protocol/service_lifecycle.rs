@@ -38,6 +38,8 @@ use vta_sdk::protocol::services::validate_service_url;
 
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
+use crate::error::AppError;
+use crate::operations::config::CONFIG_FILE_REFUSED;
 use crate::operations::did_webvh::{UpdateDidWebvhError, UpdateDidWebvhOptions, update_did_webvh};
 use crate::operations::protocol::document::DocumentPatchError;
 use crate::operations::protocol::invariant::{
@@ -65,6 +67,8 @@ pub(crate) trait ServiceLifecycle {
     const ENABLE_TELEMETRY: TelemetryKind;
     /// Telemetry kind emitted on a successful update.
     const UPDATE_TELEMETRY: TelemetryKind;
+    /// Is "enabled" kept in the config file, rather than the runtime state?
+    const ENABLED_IN_CONFIG_FILE: bool = false;
 
     /// Validate + canonicalize the operator-supplied advertised value,
     /// returning the canonical form to publish or an error message.
@@ -198,6 +202,13 @@ pub(crate) async fn publish_patch<E: From<UpdateDidWebvhError>>(
                 .map_err(E::from)
         }
     }
+}
+
+/// Log why the config file could not be written, and return what the caller is
+/// told: the cause names the file's path.
+pub(crate) fn config_file_failure(cause: &AppError, told: &str) -> String {
+    tracing::error!(error = %cause, "the config file cannot be updated");
+    told.to_string()
 }
 
 /// Enable preconditions: the service must be OFF in both the live config and
@@ -347,6 +358,14 @@ where
 
     let state =
         check_enable_preconditions::<S, E>(deps.config, deps.webvh_ks, deps.webs_ks).await?;
+
+    // Before anything is published: a config file that cannot take the change
+    // refuses the enable while there is still nothing to undo.
+    if S::ENABLED_IN_CONFIG_FILE {
+        crate::operations::config::check_config_file(deps.config)
+            .await
+            .map_err(|e| E::config_persistence(config_file_failure(&e, CONFIG_FILE_REFUSED)))?;
+    }
 
     // Snapshot BEFORE the runtime mutation (spec §3.5a): pre-state is "off".
     snapshot::write(deps.snapshot_ks, S::snapshot_disabled())
@@ -517,6 +536,7 @@ impl ServiceLifecycle for WebauthnService {
     const KIND: ServiceKind = ServiceKind::Webauthn;
     const ENABLE_TELEMETRY: TelemetryKind = TelemetryKind::ServicesWebauthnEnable;
     const UPDATE_TELEMETRY: TelemetryKind = TelemetryKind::ServicesWebauthnUpdate;
+    const ENABLED_IN_CONFIG_FILE: bool = true;
 
     fn validate(input: &str) -> Result<String, String> {
         validate_service_url(input)

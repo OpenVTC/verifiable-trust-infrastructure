@@ -55,21 +55,29 @@ pub(super) async fn handle_update(
     .await
     {
         Ok(body) => success_response(&doc, body),
-        // The file is the operator's: read-only, missing, or no longer TOML.
-        // Not a fault of this service, and not one a retry clears.
-        Err(e @ (AppError::Io(_) | AppError::Config(_))) => {
-            tracing::error!(error = %e, "config/patch refused: the config file cannot be updated");
+        Err(e) => config_write_error_to_reject(&doc, e),
+    }
+}
+
+/// The refusal of a task that changes the config file. The file is the
+/// operator's: read-only, missing, or no longer TOML is not a fault of this
+/// service, and not one a retry clears.
+pub(super) fn config_write_error_to_reject(
+    doc: &TrustTask<Value>,
+    e: AppError,
+) -> TrustTaskOutcome {
+    match e {
+        AppError::Io(_) | AppError::Config(_) => {
+            tracing::error!(error = %e, "the config file cannot be updated");
             reject_with(
-                &doc,
+                doc,
                 RejectReason::TaskFailed {
-                    reason: "this VTA cannot write its config file, so nothing was changed; \
-                             the VTA's log says why"
-                        .into(),
+                    reason: operations::config::CONFIG_FILE_REFUSED.into(),
                     details: None,
                 },
             )
         }
-        Err(e) => app_error_to_reject(&doc, e),
+        e => app_error_to_reject(doc, e),
     }
 }
 

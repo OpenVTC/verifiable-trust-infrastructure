@@ -40,7 +40,10 @@ use super::helpers::{
     success_response,
 };
 use super::room_group::declared;
+use affinidi_tdk::messaging::ATM;
 use trust_tasks_rs::RejectReason;
+use vti_specs::vault::proxy_login::v0_2::error_codes as proxy_login_codes;
+use vti_specs::vault::release::v0_2::error_codes as release_codes;
 
 /// Archival-lifecycle view selector on `vault/list`. Omitted → `Active`
 /// (archived and soft-deleted entries are hidden from the normal listing).
@@ -238,6 +241,27 @@ fn envelope_unsupported(
             "supportedEnvelopes": supported,
         })),
     )
+}
+
+/// What seals a released secret or a session to the caller: the packer
+/// `init_auth` builds and this VTA's own DID. A VTA whose messaging is not set
+/// up has neither, so it can emit no envelope, and is refused as that with
+/// `code`, the task's `envelopeUnsupported`.
+async fn secret_sealer<'a>(
+    state: &'a AppState,
+    doc: &TrustTask<Value>,
+    code: trust_tasks_rs::DeclaredErrorCode,
+) -> Result<(&'a ATM, String), TrustTaskOutcome> {
+    let vta_did = state.config.read().await.vta_did.clone();
+    match (state.atm.as_ref(), vta_did) {
+        (Some(atm), Some(vta_did)) => Ok((atm, vta_did)),
+        _ => Err(reject_with_code(
+            doc,
+            declared(code),
+            "this VTA cannot seal a secret to you: its messaging is not set up",
+            Some(serde_json::json!({ "supportedEnvelopes": [] })),
+        )),
+    }
 }
 
 impl SealedEnvelope {
@@ -1604,6 +1628,14 @@ pub(super) async fn handle_release(
         return r;
     }
 
+    // Before the daily quota below, so a release this VTA cannot answer does not
+    // use one up.
+    let (atm, vta_did) = match secret_sealer(state, &doc, release_codes::ENVELOPE_UNSUPPORTED).await
+    {
+        Ok(sealer) => sealer,
+        Err(r) => return r,
+    };
+
     // Context policy is a resource-bound guardrail: release (secret export) is
     // gated by the entry's context regardless of the actor — even the
     // super-admin — so a fleet/owner-set policy binds every release. Resolved
@@ -1645,32 +1677,6 @@ pub(super) async fn handle_release(
 
     // Step-up gate (P0.13): honour an operator-configured `vault/release`
     // Step-up (vault/release floor) is enforced centrally by the PDP gate.
-
-    // ATM + vta_did readiness — checked here so the error is clearly
-    // "infrastructure not configured" rather than a packing failure mid-flow.
-    let atm = match state.atm.as_ref() {
-        Some(atm) => atm,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "ATM not configured — server cannot pack DIDComm envelopes".into(),
-                },
-            );
-        }
-    };
-    let vta_did = match state.config.read().await.vta_did.clone() {
-        Some(d) => d,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "vta_did not configured — server cannot identify itself as signer"
-                        .into(),
-                },
-            );
-        }
-    };
 
     // Seal the secret to the holder (operations layer; P2.4). The seal step
     // camelCases the `VaultSecret.kind` sealed inside the JWE — the edge
@@ -1782,31 +1788,11 @@ pub(super) async fn handle_proxy_login(
 
     // Step-up (vault/proxy-login floor) is enforced centrally by the PDP gate.
 
-    // ATM + vta_did readiness — checked here so the error is clearly
-    // "infrastructure not configured" rather than a packing failure mid-flow.
-    let atm = match state.atm.as_ref() {
-        Some(atm) => atm,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "ATM not configured — server cannot pack DIDComm envelopes".into(),
-                },
-            );
-        }
-    };
-    let vta_did = match state.config.read().await.vta_did.clone() {
-        Some(d) => d,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "vta_did not configured — server cannot identify itself as signer"
-                        .into(),
-                },
-            );
-        }
-    };
+    let (atm, vta_did) =
+        match secret_sealer(state, &doc, proxy_login_codes::ENVELOPE_UNSUPPORTED).await {
+            Ok(sealer) => sealer,
+            Err(r) => return r,
+        };
 
     // Driver dispatch + session-blob sealing (operations layer; P2.4). The
     // typed `ProxyLoginError` maps back to the canonical spec reject codes.
@@ -3131,6 +3117,75 @@ mod tsp_unseal_tests {
         let envelope = json!({ "envelope": "tspMessage", "message": "not-a-real-tsp-message" });
         let (code, payload) = refusal(&state, envelope).await;
         assert_eq!(code, "unavailable", "{payload}");
+    }
+}
+
+/// A VTA whose messaging is not set up cannot seal a secret or a session to the
+/// caller. It says so in each task's `envelopeUnsupported`, and a refused
+/// release does not use up the context's daily quota.
+#[cfg(test)]
+mod unsealable_answer_tests {
+    use super::*;
+    use crate::test_support::{build_signing_test_app_state, super_admin_claims};
+    use serde_json::json;
+    use vta_sdk::context_policy::ContextPolicy;
+
+    fn payload(out: TrustTaskOutcome) -> Value {
+        let body: Value = serde_json::from_slice(&out.body).unwrap();
+        body["payload"].clone()
+    }
+
+    fn doc(uri: &str) -> TrustTask<Value> {
+        TrustTask::new(
+            format!("urn:uuid:{}", Uuid::new_v4()),
+            uri.parse().unwrap(),
+            json!({ "entryId": "entry-1" }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_release_or_proxy_login_is_refused_where_no_messaging_is_set_up() {
+        use vta_sdk::trust_tasks::{TASK_VAULT_PROXY_LOGIN_0_2, TASK_VAULT_RELEASE_0_2};
+        let (state, _dir) = build_signing_test_app_state().await;
+        let mut context = crate::contexts::create_context(&state.contexts_ks, "vaulted", "Vaulted")
+            .await
+            .unwrap();
+        context.context_policy = Some(ContextPolicy {
+            quotas: serde_json::from_value(json!({ "perDay": { "vault/release": 1 } })).unwrap(),
+            ..ContextPolicy::unrestricted()
+        });
+        crate::contexts::store_context(&state.contexts_ks, &context)
+            .await
+            .unwrap();
+        let entry: StoredVaultEntry = serde_json::from_value(json!({
+            "entry": {
+                "id": "entry-1",
+                "contextId": "vaulted",
+                "targets": [{ "kind": "web-origin", "origin": "https://example.com" }],
+                "label": "test entry",
+                "secretKind": "password",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "version": 1,
+            },
+            "secret": { "kind": "password", "password": "hunter2" },
+        }))
+        .unwrap();
+        put_stored_vault_entry(&state.vault_ks, &entry)
+            .await
+            .unwrap();
+        let auth = super_admin_claims();
+
+        for _ in 0..2 {
+            let out = handle_release(&state, &auth, doc(TASK_VAULT_RELEASE_0_2)).await;
+            let p = payload(out);
+            assert_eq!(p["code"], "vault/release:envelopeUnsupported", "{p}");
+            assert_eq!(p["details"], json!({ "supportedEnvelopes": [] }));
+        }
+        let out = handle_proxy_login(&state, &auth, doc(TASK_VAULT_PROXY_LOGIN_0_2)).await;
+        let p = payload(out);
+        assert_eq!(p["code"], "vault/proxy-login:envelopeUnsupported", "{p}");
+        assert_eq!(p["details"], json!({ "supportedEnvelopes": [] }));
     }
 }
 
