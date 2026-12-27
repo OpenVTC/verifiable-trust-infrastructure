@@ -120,6 +120,10 @@ pub struct VoterRecord {
     /// from before this was kept has none: [`RuleSet::Earlier`].
     #[serde(default, skip_serializing_if = "RuleSet::is_earlier")]
     pub rules: RuleSet,
+    /// Whether `manifest_digest` was assumed: the request named none, and the manifest has another
+    /// under the other rule. A later one that names it corrects this while no ticket is held.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub digest_assumed: bool,
     pub voting_key: String,
     pub ballot_box: String,
     #[serde(with = "affinidi_time::serde_rfc3339")]
@@ -716,6 +720,31 @@ fn settle(
     }
 }
 
+/// Whether a registration names the digest that `held` was registered without: the same manifest and
+/// voting key, before a ticket. The request `held` made is of no use: the digest is hashed into it,
+/// and the community knows the election by the other. Anything else that differs is another
+/// election.
+fn corrects(
+    held: &VoterRecord,
+    manifest: &Value,
+    registration: Registration<'_>,
+    voting_key: &str,
+) -> Result<bool> {
+    let Registration::V0_6 {
+        manifest_digest: Some(named),
+        ..
+    } = registration
+    else {
+        return Ok(false);
+    };
+    if held.ticket_held || !held.digest_assumed || held.voting_key != voting_key {
+        return Ok(false);
+    }
+    let assumed = digest_to_record(manifest, None)?.digest;
+    Ok(rules::digest_multibase(&assumed) == held.manifest_digest
+        && rules::digest_from_multibase(named) != Some(assumed))
+}
+
 /// `vta/pcs/voter/register`: the blinded ticket request under this election's voter key,
 /// creating the key on first use — and, with a `member`, the request to the community signed as
 /// that member.
@@ -738,9 +767,24 @@ pub async fn register(
     let digest_text = rules::digest_multibase(&digest);
     let election_id = manifest.election_id.as_str().to_string();
     let key = voter_key(context_id, community, &election_id);
+    let digest_assumed = matches!(
+        registration,
+        Registration::V0_6 {
+            manifest_digest: None,
+            ..
+        }
+    ) && !digest_to_record(manifest_value, None)?.ambiguous;
 
     let _guard = write_lock().await;
-    if let Some(existing) = record(state, &key).await? {
+    let existing = record(state, &key).await?;
+    // A corrected election keeps its voter key, and gets another request.
+    let corrected = match &existing {
+        Some(e) if corrects(e, manifest_value, registration, &voting_key)? => {
+            Some((e.path.clone(), e.seed_id))
+        }
+        _ => None,
+    };
+    if let Some(existing) = existing.filter(|_| corrected.is_none()) {
         // Register 0.6 asks first whether the ticket is held (item 7), the versions before it
         // whether the election is the same.
         let held_first = matches!(registration, Registration::V0_6 { .. });
@@ -783,7 +827,10 @@ pub async fn register(
         return Ok(answer);
     }
 
-    let (path, seed_id) = allocate_member_path(&super::pcs::PcsDeps::of(state), context_id).await?;
+    let (path, seed_id) = match corrected {
+        Some(kept) => kept,
+        None => allocate_member_path(&super::pcs::PcsDeps::of(state), context_id).await?,
+    };
     let seed = member_seed(
         &super::pcs::PcsDeps::of(state),
         caller,
@@ -821,6 +868,7 @@ pub async fn register(
         election_id: election_id.clone(),
         manifest_digest: digest_text.clone(),
         rules: rule_set,
+        digest_assumed,
         voting_key,
         ballot_box: manifest.ballot_box.as_str().to_string(),
         voting_closes: manifest.voting_closes_at.system_time(),

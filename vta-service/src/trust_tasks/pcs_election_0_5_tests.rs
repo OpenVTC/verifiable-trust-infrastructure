@@ -1001,6 +1001,68 @@ async fn the_new_versions_vote_in_an_earlier_election() {
     assert_eq!(choices(&v.result().unwrap()), json!({ "yes": 1, "no": 0 }));
 }
 
+/// A registration that did not name the digest of an earlier election can be corrected by one that
+/// does, until the ticket is held, and then votes. No other change is taken for a correction.
+#[tokio::test]
+async fn a_digest_left_out_can_be_named_until_the_ticket_is_held() {
+    let register = uris::TASK_VTA_PCS_VOTER_REGISTER_0_6;
+    let changed = "vta/pcs/voter/register:electionChanged";
+    let vta = Vta::new().await;
+    let mut v = Vote::new(open(), None);
+    let wrong = ok(&vta.send(register, v.register(json!({}))).await);
+    let digest = digest_multibase(&v.digest);
+    assert_ne!(wrong["manifestDigest"], digest);
+
+    // Not by a version that cannot name it, nor with another question or another voting key.
+    let out = vta
+        .send(uris::TASK_VTA_PCS_VOTER_REGISTER_0_5, v.register(json!({})))
+        .await;
+    assert_eq!(code(&out), changed);
+    let mut other = v.manifest.clone();
+    other["questions"][0]["options"][1]["key"] = json!("never");
+    let whole = vti_voting::rules::manifest_digest(&other).unwrap();
+    let p = json!({ "manifest": other, "manifestDigest": digest_multibase(&whole) });
+    assert_eq!(code(&vta.send(register, v.register(p)).await), changed);
+    let another = Registrar::generate(&v.community.0, &mut v.rng).unwrap();
+    let key = another.public_text(&v.election()).unwrap();
+    let p = json!({ "manifestDigest": digest,
+                    "parameters": { "suite": "ps-ddh-bls12381", "votingKey": key } });
+    assert_eq!(code(&vta.send(register, v.register(p)).await), changed);
+
+    let named = json!({ "manifestDigest": digest });
+    let right = ok(&vta.send(register, v.register(named.clone())).await);
+    assert_eq!(right["request"]["id"], wrong["request"]["id"], "one key");
+    assert_ne!(right["request"]["request"], wrong["request"]["request"]);
+    // Named once, it is settled: a repeat has the same request, and another digest is a change.
+    let again = ok(&vta.send(register, v.register(named.clone())).await);
+    assert_eq!(again, right);
+    let out = vta.send(register, v.register(json!({}))).await;
+    assert_eq!(code(&out), changed);
+
+    v.ticket(&vta, &right).await;
+    let out = vta.send(register, v.register(named)).await;
+    assert_eq!(code(&out), "vta/pcs/voter/register:ticketHeld");
+    let voted = ok(&vta.send(uris::TASK_VTA_PCS_VOTE_0_6, v.vote("yes")).await);
+    v.cast(&voted["castDocument"]).await;
+    v.close();
+    assert_eq!(choices(&v.result().unwrap()), json!({ "yes": 1, "no": 0 }));
+}
+
+/// Nor once a ticket was issued for the digest assumed.
+#[tokio::test]
+async fn a_held_ticket_is_never_given_up_for_another_digest() {
+    let vta = Vta::new().await;
+    let mut v = Vote::new(open(), Some(10));
+    let register = uris::TASK_VTA_PCS_VOTER_REGISTER_0_6;
+    let registered = ok(&vta.send(register, v.register(json!({}))).await);
+    v.ticket(&vta, &registered).await;
+    let whole = vti_voting::rules::manifest_digest(&v.manifest).unwrap();
+    let named = json!({ "manifestDigest": digest_multibase(&whole) });
+    let out = vta.send(register, v.register(named)).await;
+    assert_eq!(code(&out), "vta/pcs/voter/register:ticketHeld");
+    ok(&vta.send(uris::TASK_VTA_PCS_VOTE_0_6, v.vote("yes")).await);
+}
+
 /// Records exactly as the version before this wrote them: a voter who took the ticket and cast
 /// with that build votes again, and checks both, with this one.
 #[tokio::test]
