@@ -284,7 +284,8 @@ async fn did_create_refused(
 /// while the context still has none: a compare-and-set on the record as read
 /// here, so of two racing creates one sets it and the other is refused — a
 /// second would otherwise change a primary DID, which is administrative.
-/// Audited before the write (item 4); an audit sink that refuses withholds it.
+/// Audited (item 4) as `requested` before the write, which an audit sink that
+/// refuses withholds, then with how the write ended.
 #[allow(clippy::too_many_arguments)]
 pub async fn set_primary_if_unset(
     contexts_ks: &vti_common::store::KeyspaceHandle,
@@ -308,22 +309,33 @@ pub async fn set_primary_if_unset(
              (VTI-CTX-043)"
         )));
     }
+    let detail = format!("entry={entry_id} did={did} authority=context-did-create (VTI-CTX-043)");
     vta_audit::record_with_detail_or_withhold(
         audit_sink,
         PRIMARY_DID_SET_ACTION,
         actor,
         Some(context_id),
-        "success",
+        "requested",
         Some(channel),
         Some(context_id),
-        Some(&format!(
-            "entry={entry_id} did={did} authority=context-did-create (VTI-CTX-043)"
-        )),
+        Some(&detail),
     )
     .await?;
     ctx.did = Some(did.to_string());
     ctx.updated_at = now;
-    if !crate::contexts::store_context_if_unchanged(contexts_ks, &ctx, raw).await? {
+    let set = crate::contexts::store_context_if_unchanged(contexts_ks, &ctx, raw).await?;
+    vta_audit::record_with_detail_best_effort(
+        audit_sink,
+        PRIMARY_DID_SET_ACTION,
+        actor,
+        Some(context_id),
+        if set { "success" } else { "conflict" },
+        Some(channel),
+        Some(context_id),
+        Some(&detail),
+    )
+    .await;
+    if !set {
         return Err(AppError::Conflict(format!(
             "context `{context_id}` changed while {did} was being created; {did} was created \
              but is not yet its primary DID (VTI-CTX-043)"

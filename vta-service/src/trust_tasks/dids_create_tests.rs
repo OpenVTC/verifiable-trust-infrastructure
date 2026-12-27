@@ -932,9 +932,14 @@ async fn vti_key_180_an_administrators_creation_still_names_nothing() {
 /// A service's preview on a context with no primary DID, its plan claimed under
 /// the grant a lease ago by an apply that stopped: the apply request, the DID.
 async fn interrupted_service_create(h: &H, auth: &AuthClaims) -> (Value, String) {
-    let (_, b) = h.send_as(auth, payload()).await;
+    interrupted_create_of(h, auth, payload()).await
+}
+
+/// [`interrupted_service_create`] of the creation `p` asks for.
+async fn interrupted_create_of(h: &H, auth: &AuthClaims, mut p: Value) -> (Value, String) {
+    let (status, b) = h.send_as(auth, p.clone()).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
     let id = b["payload"]["preview"]["previewId"].as_str().unwrap();
-    let mut p = payload();
     p["previewId"] = json!(id);
     let plans = PlanStore::new(&h.state.dids_plans_ks);
     let plan = plans.get(id).await.unwrap().unwrap();
@@ -1020,6 +1025,87 @@ async fn vti_key_180_a_grant_withdrawn_before_publishing_is_not_resumed() {
             .unwrap()
             .is_none()
     );
+}
+
+/// R2.1: a sub-service's creation that stopped once its publishing had started
+/// is finished by the same request, though the service owner above it has lost
+/// `context-did-create` since. Not yet published, it is refused.
+#[tokio::test]
+async fn r2_1_a_sub_service_create_resumes_after_its_owner_loses_the_grant() {
+    use vti_common::acl::Capability;
+    const OWNER: &str = "did:key:zOwner";
+    const CHILD: &str = "vtc-example/agent";
+    let h = H::new(129).await;
+    crate::operations::contexts::create_context(
+        &h.state.contexts_ks,
+        &h.state.acl_ks,
+        &h.auth(),
+        "agent",
+        "Agent".into(),
+        None,
+        Some(CONTEXT.into()),
+        "test",
+    )
+    .await
+    .unwrap();
+    let owner = |caps: Vec<Capability>| {
+        let mut e = crate::acl::AclEntry::new(OWNER, crate::acl::Role::Initiator, "did:key:zRoot")
+            .with_contexts(vec![CONTEXT.into()])
+            .with_capabilities(caps);
+        e.entry_id = Some("owner-entry".into());
+        e
+    };
+    let writer = owner(opener());
+    let mut sub = crate::acl::AclEntry::new(&h.caller, crate::acl::Role::Initiator, OWNER)
+        .with_contexts(vec![CHILD.into()])
+        .with_capabilities(vec![Capability::ContextDidCreate])
+        .written_by(&writer);
+    sub.sub_service = true;
+    for entry in [&writer, &sub] {
+        vti_common::acl::store_acl_entry(&h.state.acl_ks, entry)
+            .await
+            .unwrap();
+    }
+    let auth = AuthClaims {
+        role: crate::acl::Role::Initiator,
+        allowed_contexts: vec![CHILD.into()],
+        ..h.auth()
+    };
+    let mut create = payload();
+    create["contextId"] = json!(CHILD);
+    let (request, did) = interrupted_create_of(&h, &auth, create).await;
+    let child_did = || async {
+        crate::contexts::get_context(&h.state.contexts_ks, CHILD)
+            .await
+            .unwrap()
+            .unwrap()
+            .did
+    };
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &owner(vec![Capability::ServiceOwner]))
+        .await
+        .unwrap();
+
+    let (status, b) = h.send_as(&auth, request.clone()).await;
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(child_did().await, None);
+
+    PlanStore::new(&h.state.dids_plans_ks)
+        .record_publish_attempt(
+            request["previewId"].as_str().unwrap(),
+            affinidi_time::unix_seconds(crate::clock::now()),
+        )
+        .await
+        .unwrap();
+    // Another request under the same plan is still judged by the grant.
+    let mut other = request.clone();
+    other["label"] = json!("another");
+    let (status, b) = h.send_as(&auth, other).await;
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{b}");
+
+    let (status, b) = h.send_as(&auth, request).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    assert_eq!(b["payload"]["did"], json!(did));
+    assert_eq!(child_did().await, Some(did));
 }
 
 /// R2.1: the reconciler finishing a service's stopped creation sets the primary

@@ -335,25 +335,36 @@ pub async fn create_key_role_identity(
     refuse_unlisted_key_types(&request.type_uri, &requests)?;
 
     let dry_run = request.payload.dry_run.unwrap_or(false);
-    let mut service_entry = if dry_run {
-        None
+    let apply_id = request.payload.preview_id.as_deref().filter(|_| !dry_run);
+    // A stopped apply that may have published is finished without asking the
+    // grant again; anything else is judged by the grant as it stands.
+    let judge = || async {
+        if let Some(id) = apply_id
+            && resumes_granted(deps, plans_ks, auth, &request, id, now).await?
+        {
+            return Ok::<_, KeyRoleCreateError>((true, None));
+        }
+        Ok((false, service_grant(deps, auth, context_id).await?))
+    };
+    let (resumes, mut service_entry) = if dry_run {
+        (false, None)
     } else {
-        service_grant(deps, auth, context_id).await?
+        judge().await?
     };
     // One apply under a grant per context at a time, so of two services'
     // creations the second finds the primary DID the first set before it
-    // publishes: the grant is asked again under the lock.
-    let _applying = if service_entry.is_some() && request.payload.preview_id.is_some() {
+    // publishes: both are asked again under the lock.
+    let _applying = if apply_id.is_some() && (resumes || service_entry.is_some()) {
         let guard = super::concurrency::DID_UPDATE_LOCKS
             .acquire(&format!("context-primary:{context_id}"))
             .await;
-        service_entry = service_grant(deps, auth, context_id).await?;
+        (_, service_entry) = judge().await?;
         Some(guard)
     } else {
         None
     };
     // A dry run never applies, whatever `previewId` it carries.
-    match request.payload.preview_id.as_deref().filter(|_| !dry_run) {
+    match apply_id {
         None => {
             let response = preview(
                 deps, plans_ks, auth, &request, &ctx, level, &template, &requests, &params, now,
@@ -1278,9 +1289,44 @@ fn needs_step_up(level: KeyAssuranceLevel, under_grant: bool) -> bool {
         && !(under_grant && level < KeyAssuranceLevel::Recoverable)
 }
 
+/// Whether `request` is the resend of a creation claimed under a service's
+/// grant whose identity may be published. It is finished though the grant no
+/// longer stands, at the caller's entry or any above it (VTI-CTX-042): refused,
+/// a published identity would be left without its record. The lease is not
+/// judged here; the claim does that. A plan handed back after a failed send is
+/// not one: it is judged by the grant again, and the plan sweep holds it for
+/// the reconciler if its host turns out to serve the entry.
+async fn resumes_granted(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    request: &Request,
+    preview_id: &str,
+    now: i64,
+) -> Result<bool, KeyRoleCreateError> {
+    let plans = PlanStore::new(plans_ks);
+    let Some(plan) = plans.get(preview_id).await? else {
+        return Ok(false);
+    };
+    let digest = digest(request)?;
+    let resend = ApplyRequest {
+        type_uri: &request.type_uri,
+        caller: &auth.did,
+        request_digest: &digest,
+        current_version_id: None,
+    };
+    if plan.service_entry.is_none() || plan.check_resume(&resend, now, 0).is_err() {
+        return Ok(false);
+    }
+    Ok(may_be_published(deps, &plans, &plan).await?)
+}
+
 /// Whether the identity of a stopped creation may already be published: its
 /// record is here (a commit writes it only after publishing), or a send to its
-/// hosting service was attempted.
+/// hosting service was attempted. The attempt is counted before the send, so a
+/// crash between the two reads as published, and a resend may then publish for
+/// the first time after the grant was withdrawn: the safe side, since the
+/// other would abandon an identity that is out.
 async fn may_be_published(
     deps: &CreateDidWebvhDeps<'_>,
     plans: &PlanStore<'_>,
