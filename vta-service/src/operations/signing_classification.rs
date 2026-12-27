@@ -348,6 +348,14 @@ pub const REGISTRY: &[Classified] = &[
     row("vtc/events/speakers/decline", FREE, OWN_REQUEST),
     row("vtc/members/admit", FREE, OWN_REQUEST),
     row("vtn/membership/acknowledge", FREE, OWN_REQUEST),
+    row(
+        "payments/community/approvals/decide",
+        FREE,
+        "a governor's request in its own name, authorized by the community from the governor's \
+         standing and a step-up bound to the request; the step-up's approval is what \
+         VTI-KEY-089 names",
+    ),
+    row("payments/instruments/authorize", FREE, OWN_REQUEST),
 ];
 
 /// Last slug segments that make a pinned type approval-shaped, so the census
