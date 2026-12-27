@@ -9,7 +9,7 @@
 // shown here — enrolling answers the provider's page where it is entered.
 
 import { minorDigits } from "@/lib/money";
-import { useState } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { memberStepUpLabel, memberStepUpProblem, type MemberStepUp } from "@/lib/member-step-up";
 import { Link, Route, Routes, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -28,6 +28,7 @@ import { useNameBook } from "@/lib/names";
 import {
   PAYMENTS_KEY,
   PAYMENTS_MANAGE,
+  authorizeCard,
   cardNumberLabel,
   closeToGroup,
   decidePayment,
@@ -41,6 +42,7 @@ import {
   listTransactions,
   openToGroup,
   paymentsRefusalHint,
+  readReturnedAddress,
   setLimits,
   startingLimits,
   unfreezeCard,
@@ -110,7 +112,7 @@ function statusLabel(status: string): string {
     case "frozen":
       return "Frozen";
     case "pending":
-      return "Waiting for the card to be entered";
+      return "Waiting for the card to be linked";
     case "removed":
       return "Removed";
     default:
@@ -349,6 +351,7 @@ function EnrolForm() {
               open the provider's page
             </a>
           </p>
+          <p>If it links an account there, finish it from the card's own page in the list above.</p>
         </div>
       )}
       <Refusal title="Not enrolled" error={enrol.error} />
@@ -380,6 +383,9 @@ function CardPage({ cardId }: { cardId: string }) {
       )}
       {card && (
         <>
+          {card.status === "pending" && card.ownerActionUrl && (
+            <LinkSection card={card} page={card.ownerActionUrl} />
+          )}
           <CardSummary card={card} />
           <GroupsSection card={card} />
           <Transactions card={card} />
@@ -388,6 +394,72 @@ function CardPage({ cardId }: { cardId: string }) {
         </>
       )}
     </>
+  );
+}
+
+/**
+ * Finish a card whose provider links an account (`cards/authorize`): the administrator opens
+ * the provider's page, approves, and gives the address of the page they were sent on to.
+ *
+ * That address carries a one-time code. It is typed into a masked field no React state holds,
+ * read once, and the field emptied before anything is sent; the code goes in the request's
+ * body only. Nothing here navigates to it or stores it, and it is given to no mutation, whose
+ * cache would keep it.
+ */
+function LinkSection({ card, page }: { card: CommunityCard; page: string }) {
+  const confirm = useConfirm();
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const address = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  async function finish(e: FormEvent) {
+    e.preventDefault();
+    const typed = address.current?.value ?? "";
+    if (address.current) address.current.value = "";
+    if (!typed || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { card: now } = await authorizeCard(card.cardId, readReturnedAddress(typed, page), gestureFromConfirm(confirm));
+      if (now.status === "active") toast.push("success", "Card linked.");
+      else setError(new Error("The provider has not finished yet. Look again in a moment."));
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+      void queryClient.invalidateQueries({ queryKey: PAYMENTS_KEY });
+    }
+  }
+  return (
+    <section className="card">
+      <h2>Finish linking the card</h2>
+      <p>
+        You enrolled this card, so you finish it: the account you approve with at the provider is the one the card
+        spends from. The other administrators are not shown which account it is.
+      </p>
+      <ol>
+        <li>
+          <a href={page} target="_blank" rel="noopener noreferrer">
+            Open the provider's page
+          </a>{" "}
+          and approve there.
+        </li>
+        <li>You are sent on to another page. It may look empty or fail to load. Copy its whole address.</li>
+        <li>Paste it here at once: it carries a code that soon expires and works one time.</li>
+      </ol>
+      <form className="form-stack" onSubmit={(e) => void finish(e)}>
+        <Field label="Address of the page you were sent to">
+          <input ref={address} type="password" autoComplete="off" spellCheck={false} />
+        </Field>
+        <div className="form-actions">
+          <button type="submit" className="primary" disabled={busy}>
+            Finish linking
+          </button>
+        </div>
+      </form>
+      <Refusal title="Not linked" error={error} />
+    </section>
   );
 }
 

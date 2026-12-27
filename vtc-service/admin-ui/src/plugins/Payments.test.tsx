@@ -7,7 +7,8 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { GROUPS_LIST_TASK } from "@/lib/groups";
-import { PAYMENTS_TASK, limitsProblem, startingLimits } from "@/lib/payments-api";
+import { PAYMENTS_TASK, authorizeCard, limitsProblem, readReturnedAddress, startingLimits } from "@/lib/payments-api";
+import { postSignedWithStepUp } from "@/lib/signed-act";
 import { Payments } from "@/plugins/payments";
 import {
   NAME_BOOK_ROUTES,
@@ -26,7 +27,7 @@ vi.mock("@/lib/api", async (original) => ({
 }));
 vi.mock("@/lib/signed-act", async (original) => ({
   ...(await original<typeof import("@/lib/signed-act")>()),
-  postSignedWithStepUp: (await import("@/test/signed-read")).unsignedTask,
+  postSignedWithStepUp: vi.fn((await import("@/test/signed-read")).unsignedTask),
 }));
 
 const DISCOVERY = "https://trusttasks.org/spec/trust-task-discovery/0.3";
@@ -135,6 +136,81 @@ describe("the Payment cards page", () => {
         { cardId: CARD, reference: "vtc-abc", decision: "approve" },
       ]),
     );
+  });
+});
+
+describe("finishing a link", () => {
+  const STATE = "kT9xQ2mV7pL4sR8wZ1nB5cD3";
+  const CODE = "acd_ThisIsTheOneTimeCode";
+  const PAGE = `https://login.link.com/auth?redirect_uri=${encodeURIComponent("https://keyring.example/linked")}&state=${STATE}`;
+  const RETURNED = `https://keyring.example/linked?state=${STATE}&code=${CODE}`;
+  const pending = { ...card, brand: undefined, lastFour: undefined, status: "pending", groups: [], ownerActionUrl: PAGE };
+
+  it("sends the state and code once, and keeps the address nowhere", async () => {
+    const requests = mockFetch([
+      taskRoute(PAYMENTS_TASK.authorize, { card: { ...pending, status: "active" } }),
+      taskRoute(PAYMENTS_TASK.list, { cards: [pending] }),
+      ...routes(),
+    ]);
+    renderWithProviders(<Payments />, { route: `/payments/${CARD}`, path: "/payments/*", whoami: GOVERNOR });
+    const page = await screen.findByRole("link", { name: "Open the provider's page" });
+    expect(page.getAttribute("href")).toBe(PAGE);
+    const field = (await screen.findByLabelText(/^Address of the page/)) as HTMLInputElement;
+    expect(field.type).toBe("password");
+    const before = window.location.href;
+    fireEvent.change(field, { target: { value: RETURNED } });
+    fireEvent.click(screen.getByRole("button", { name: "Finish linking" }));
+    expect(field.value).toBe("");
+    await waitFor(() =>
+      expect(sentPayloads(requests, PAYMENTS_TASK.authorize)).toEqual([{ cardId: CARD, state: STATE, code: CODE }]),
+    );
+    expect(window.location.href).toBe(before);
+    expect(document.body.innerHTML).not.toContain(CODE);
+    expect(JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage })).not.toContain(CODE);
+  });
+
+  it("offers it to nobody the community gave no page to", async () => {
+    mockFetch([taskRoute(PAYMENTS_TASK.list, { cards: [{ ...pending, ownerActionUrl: undefined }] }), ...routes()]);
+    renderWithProviders(<Payments />, { route: `/payments/${CARD}`, path: "/payments/*", whoami: GOVERNOR });
+    expect(await screen.findByText("Waiting for the card to be linked")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Finish linking" })).toBeNull();
+  });
+
+  it("reads only the page's own return address and state, and quotes neither", () => {
+    expect(readReturnedAddress(` ${RETURNED} `, PAGE)).toEqual({ state: STATE, code: CODE });
+    for (const wrong of [
+      "not an address",
+      PAGE,
+      RETURNED.replace("keyring.example", "evil.example"),
+      RETURNED.replace("/linked", "/other"),
+      RETURNED.replace("https:", "http:"),
+      RETURNED.replace(STATE, "another-state-entirely"),
+      `${RETURNED}&code=second`,
+      `${RETURNED}&error=access_denied`,
+      RETURNED.replace(`&code=${CODE}`, ""),
+    ]) {
+      let said = "";
+      try {
+        readReturnedAddress(wrong, PAGE);
+      } catch (e) {
+        said = (e as Error).message;
+      }
+      expect(said, wrong).not.toBe("");
+      expect(said).not.toContain(CODE);
+      expect(said).not.toContain(STATE);
+    }
+  });
+
+  it("throws a refusal without the document that carried the code", async () => {
+    vi.mocked(postSignedWithStepUp).mockRejectedValueOnce({
+      status: 422,
+      code: "payments:authorizationRefused",
+      message: "refused",
+      document: { payload: { code: CODE } },
+    });
+    const refusal = await authorizeCard(CARD, { state: STATE, code: CODE }, async () => true).catch((e: unknown) => e);
+    expect(refusal).toMatchObject({ code: "payments:authorizationRefused" });
+    expect(JSON.stringify(refusal)).not.toContain(CODE);
   });
 });
 

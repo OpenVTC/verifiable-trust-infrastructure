@@ -20,6 +20,7 @@ import { memberStepUpWire, type MemberStepUp } from "./member-step-up";
 // Spelled out in full: the list-limit census and the VTC's console census match the literal.
 export const PAYMENTS_TASK = {
   enrol: "https://trust-tasks.affinidi.com/spec/payments/community/cards/enrol/0.1",
+  authorize: "https://trust-tasks.affinidi.com/spec/payments/community/cards/authorize/0.1",
   list: "https://trust-tasks.affinidi.com/spec/payments/community/cards/list/0.1",
   limits: "https://trust-tasks.affinidi.com/spec/payments/community/cards/limits/0.1",
   freeze: "https://trust-tasks.affinidi.com/spec/payments/community/cards/freeze/0.1",
@@ -85,6 +86,9 @@ export interface CommunityCard {
   groups: CardGroup[];
   freeze?: { by: string; at: string; reason?: string };
   enrolledBy?: string;
+  /** While `pending`, and only for the governor who enrolled it: the provider's page where
+   *  they link the card. */
+  ownerActionUrl?: string;
   /** Whether a member's own payments ask their device (rule 11). Absent: off. */
   memberStepUp?: MemberStepUp;
 }
@@ -139,6 +143,65 @@ export function enrolCard(
   confirmGesture: ConfirmGesture,
 ): Promise<CardAnswer> {
   return postSignedWithStepUp<CardAnswer>(PAYMENTS_TASK.enrol, body, confirmGesture);
+}
+
+/** What a provider sent the governor's browser back with. The code is a credential while it
+ *  lives: hold it in a local, send it, and let it go. */
+export interface ReturnedAuthorization {
+  state: string;
+  code: string;
+}
+
+/** The one value of `name` in an address, or null when it is absent or given twice. */
+function only(params: URLSearchParams, name: string): string | null {
+  const all = params.getAll(name);
+  return all.length === 1 ? all[0]! : null;
+}
+
+/**
+ * Read the address of the page `ownerActionUrl` (the provider's) sent the browser on to: only
+ * the return address that page was given, and only its own `state`. No message repeats a
+ * value of the address.
+ */
+export function readReturnedAddress(address: string, ownerActionUrl: string): ReturnedAuthorization {
+  let url: URL;
+  try {
+    url = new URL(address.trim());
+  } catch {
+    throw new Error("That is not an address. Copy the whole address of the page you were sent to.");
+  }
+  const page = new URL(ownerActionUrl).searchParams;
+  const back = only(page, "redirect_uri");
+  const own = back ? new URL(back) : null;
+  if (!own || url.protocol !== "https:" || url.host !== own.host || url.pathname !== own.pathname) {
+    throw new Error("That is not the page the provider sends you to after you approve. Copy that page's address.");
+  }
+  const state = only(url.searchParams, "state");
+  if (!state || state !== only(page, "state")) {
+    throw new Error("That address answers another link, or an older page of this one. Open the provider's page here again.");
+  }
+  if (url.searchParams.has("error")) {
+    throw new Error("The provider did not link the account. Open its page again to retry.");
+  }
+  const code = only(url.searchParams, "code");
+  if (!code) throw new Error("The address carries no code. Copy the whole address of the page you were sent to.");
+  return { state, code };
+}
+
+/** Finish linking a card this administrator enrolled (`cards/authorize`): takes their gesture
+ *  and never parks. A refusal is thrown without the document that was sent, which holds the
+ *  code. */
+export async function authorizeCard(
+  cardId: string,
+  { state, code }: ReturnedAuthorization,
+  confirmGesture: ConfirmGesture,
+): Promise<CardAnswer> {
+  try {
+    return await postSignedWithStepUp<CardAnswer>(PAYMENTS_TASK.authorize, { cardId, state, code }, confirmGesture);
+  } catch (e) {
+    if (e && typeof e === "object" && "document" in e) delete (e as { document?: unknown }).document;
+    throw e;
+  }
 }
 
 /** The card's limits, and — when given — its `memberStepUp`, which replaces the card's
@@ -255,6 +318,10 @@ export function paymentsRefusalHint(code: string | undefined): string | null {
       return "The request carried what reads as a card number, so nothing was stored or sent. A card number is entered only on the provider's page.";
     case "payments:maxAmountRequired":
       return "This card asks the member's device for their payments, so a payment must name the most the member agrees to pay.";
+    case "payments:authorizationRefused":
+      return "The account was not linked, and that code cannot be used again. If the card is still waiting, open the provider's page here again.";
+    case "payments:railUnavailable":
+      return "The provider was not reached, and the code may be used up. If the card is still waiting, open the provider's page here again.";
     case "payments:redirectRequired":
       return "The community's VTA lists several return addresses for this rail. Ask its operator which one to use, and give it as the return address.";
     case "payments:redirectNotAllowed":
