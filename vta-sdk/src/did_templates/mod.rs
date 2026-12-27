@@ -80,6 +80,10 @@ pub const SCHEMA_VERSION_MAX: u32 = 2;
 /// The `schemaVersion` at which the `keys` block became expressible.
 pub const SCHEMA_VERSION_KEYS_BLOCK: u32 = 2;
 
+/// The witnesses a DID would be created with. Refused until that is supported:
+/// see [`render`].
+const WITNESSES_VAR: &str = "WITNESSES";
+
 /// Placeholder names supplied automatically by the renderer. They cannot
 /// appear in a template's `requiredVars` or `optionalVars` — callers and
 /// templates declare only the things the renderer doesn't already know.

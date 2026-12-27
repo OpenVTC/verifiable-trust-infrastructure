@@ -39,9 +39,9 @@ pub enum UpdateDidWebvhError {
     #[error("invalid document: {0}")]
     InvalidDocument(String),
 
-    /// Caller-supplied witness configuration is invalid (witness DID
-    /// did not resolve, malformed witness entry, …).
-    #[error("invalid witness configuration: {0}")]
+    /// Witnesses this VTA does not support yet: the caller names some, or the
+    /// log's next entry needs proofs by those it already names.
+    #[error("witnesses not supported: {0}")]
     InvalidWitness(String),
 
     /// Caller-supplied watcher URL is invalid (parse error, wrong

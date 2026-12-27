@@ -141,6 +141,9 @@ pub async fn rotate_did_webvh_keys(
     let last = state.log_entries().last().ok_or_else(|| {
         UpdateDidWebvhError::Library(format!("DID {} has no log entries", record.did))
     })?;
+    // Refused here, before any key is minted or staged, as well as in the
+    // update it would end in.
+    super::validate::refuse_witnessed_log(&record.did, &state)?;
     // Pinned for the append below: a concurrent update between this read and
     // the append is refused, so two rotations cannot both promote keys for the
     // same method ids.
