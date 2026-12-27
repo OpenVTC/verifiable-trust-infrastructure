@@ -58,8 +58,10 @@ use super::helpers::{
 /// another, not a stream.
 #[cfg(not(test))]
 pub(crate) const MOVED_COALESCE: Duration = Duration::from_secs(3);
+/// Shorter for tests, but far longer than the few signed sets of a test burst take: at
+/// 50 ms a slow CI runner closed the window mid-burst and sent two notices.
 #[cfg(test)]
-pub(crate) const MOVED_COALESCE: Duration = Duration::from_millis(50);
+pub(crate) const MOVED_COALESCE: Duration = Duration::from_secs(1);
 
 /// The counter of sets that moved a marker — the one thing about markers this VTA records
 /// for its own operation (Recipient item 9): a total, with no room, member or time.
