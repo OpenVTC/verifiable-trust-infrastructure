@@ -3599,6 +3599,73 @@ async fn vti_ctx_044_only_messaging_keys_are_released() {
     assert_eq!(recorded[0].subject, HOLDER);
 }
 
+/// VTI-CTX-043, VTI-CTX-044: a service holding both capabilities opens a
+/// context unattended — it creates the context's level-2 primary DID and takes
+/// that DID's `messaging` keys, and no other, with no administrator or step-up.
+#[tokio::test]
+async fn vti_ctx_044_a_service_takes_the_messaging_keys_of_the_did_it_created() {
+    let h = H::new().await;
+    entry(
+        &h,
+        HOLDER,
+        &[CONTEXT],
+        vec![
+            Capability::ServiceOwner,
+            Capability::ContextDidCreate,
+            Capability::ContextMessagingRelease,
+        ],
+    )
+    .await
+    .unwrap();
+    let service = auth_as(HOLDER, Role::Initiator, &[CONTEXT]);
+    let create = |payload: Value| async {
+        body(
+            &crate::trust_tasks::dids_create::handle_create(
+                &h.state,
+                &service,
+                doc_with(HOLDER, CREATE, payload),
+            )
+            .await,
+        )
+    };
+    let mut payload = json!({
+        "contextId": CONTEXT,
+        "method": "webvh",
+        "template": "vtc-key-roles",
+        "templateVars": { "URL": "https://vtc.example" },
+        "assuranceLevel": 2,
+        "methodParameters": { "url": "https://vtc.example/" },
+    });
+    let b = create(payload.clone()).await;
+    payload["previewId"] = b["payload"]["preview"]["previewId"].clone();
+    let b = create(payload).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    let did = b["payload"]["did"].as_str().unwrap();
+
+    let (out, rows) = fetch(&h, &service).await;
+    let out = out.unwrap();
+    assert!(!out.is_empty(), "the DID has messaging keys");
+    assert_eq!(rows.released().await, out);
+
+    let document = h.document(did).await;
+    let ids = |relationship: &str| -> Vec<String> {
+        document[relationship]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|id| id.as_str().unwrap().rsplit('#').next().unwrap().to_string())
+            .collect()
+    };
+    for kid in &out {
+        assert!(kid.starts_with(did), "{kid}");
+        let fragment = kid.rsplit('#').next().unwrap().to_string();
+        assert!(ids("keyAgreement").contains(&fragment), "{kid}");
+        for signing in ["authentication", "assertionMethod", "capabilityInvocation"] {
+            assert!(!ids(signing).contains(&fragment), "{kid} in {signing}");
+        }
+    }
+}
+
 /// VTI-CTX-044 item 2: a DID with no key the capability releases — a level-1
 /// identity, which has no key-role record — is answered empty, never
 /// `failedPrecondition` (which would tell the holder to destroy its keys) and

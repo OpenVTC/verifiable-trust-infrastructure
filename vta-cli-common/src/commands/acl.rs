@@ -142,8 +142,8 @@ pub fn service_grant_notice(capabilities: &[String], contexts: &[String]) -> Opt
     if names("context-did-create") {
         notice.push_str(
             " With context-did-create it can give any context in reach that has no DID a new \
-             did:webvh or did:scid identity of the VTA's minting as its primary DID; changing \
-             that DID later stays with an administrator (VTI-CTX-043).",
+             did:webvh or did:scid identity of the VTA's minting as its primary DID, with no \
+             further approval of each; changing that DID later stays with an administrator (VTI-CTX-043).",
         );
     }
     Some(notice)

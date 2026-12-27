@@ -335,6 +335,23 @@ pub async fn create_key_role_identity(
     refuse_unlisted_key_types(&request.type_uri, &requests)?;
 
     let dry_run = request.payload.dry_run.unwrap_or(false);
+    let mut service_entry = if dry_run {
+        None
+    } else {
+        service_grant(deps, auth, context_id).await?
+    };
+    // One apply under a grant per context at a time, so of two services'
+    // creations the second finds the primary DID the first set before it
+    // publishes: the grant is asked again under the lock.
+    let _applying = if service_entry.is_some() && request.payload.preview_id.is_some() {
+        let guard = super::concurrency::DID_UPDATE_LOCKS
+            .acquire(&format!("context-primary:{context_id}"))
+            .await;
+        service_entry = service_grant(deps, auth, context_id).await?;
+        Some(guard)
+    } else {
+        None
+    };
     // A dry run never applies, whatever `previewId` it carries.
     match request.payload.preview_id.as_deref().filter(|_| !dry_run) {
         None => {
@@ -344,11 +361,23 @@ pub async fn create_key_role_identity(
             )
             .await?;
             Ok(KeyRoleCreate::Previewed {
-                held: !dry_run && requires_bound_step_up(KeyChange::Create, level),
+                held: !dry_run && needs_step_up(level, service_entry.is_some()),
                 response,
             })
         }
-        Some(preview_id) => apply(deps, plans_ks, auth, &request, preview_id, level, now).await,
+        Some(preview_id) => {
+            apply(
+                deps,
+                plans_ks,
+                auth,
+                &request,
+                preview_id,
+                level,
+                now,
+                service_entry.as_deref(),
+            )
+            .await
+        }
     }
 }
 
@@ -1206,7 +1235,70 @@ fn apply_refusal(r: ApplyRefusal) -> KeyRoleCreateError {
     }
 }
 
+/// The entry whose `context-did-create` makes this creation the primary DID of
+/// `context_id` (VTI-CTX-043). `None` for an administrator, a context that
+/// already has a primary DID, or an entry without the capability: the creation
+/// then names nothing, and is approved as any other.
+async fn service_grant(
+    deps: &CreateDidWebvhDeps<'_>,
+    auth: &AuthClaims,
+    context_id: &str,
+) -> Result<Option<String>, AppError> {
+    let Some(acl_ks) = deps.acl_ks else {
+        return Ok(None);
+    };
+    let has_primary = crate::contexts::get_context(deps.contexts_ks, context_id)
+        .await?
+        .is_none_or(|ctx| ctx.did.is_some());
+    if has_primary || auth.require_admin().is_ok() {
+        return Ok(None);
+    }
+    // A key-role creation derives every key itself, under the context's own
+    // base, and its template supplies only non-key members (CONVENTIONS §4).
+    let mints_every_key = true;
+    crate::operations::dids::primary::context_did_create_entry(
+        acl_ks,
+        deps.contexts_ks,
+        auth,
+        deps.audit,
+        context_id,
+        "did:webvh",
+        mints_every_key,
+        CHANNEL,
+    )
+    .await
+}
+
+/// Whether a creation at `level` waits for a human's step-up. VTI-KEY-180 only
+/// recommends one at level 2, and `context-did-create` exists so that a service
+/// can open a context unattended (VTI-CTX-043's rationale); level 3 requires
+/// one whoever asks.
+fn needs_step_up(level: KeyAssuranceLevel, under_grant: bool) -> bool {
+    requires_bound_step_up(KeyChange::Create, level)
+        && !(under_grant && level < KeyAssuranceLevel::Recoverable)
+}
+
+/// Whether the identity of a stopped creation may already be published: its
+/// record is here (a commit writes it only after publishing), or a send to its
+/// hosting service was attempted.
+async fn may_be_published(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans: &PlanStore<'_>,
+    plan: &vta_key_roles::plan::Plan,
+) -> Result<bool, AppError> {
+    if plans.observation(&plan.preview_id).await?.publish_attempts > 0 {
+        return Ok(true);
+    }
+    match creation_target(plan) {
+        Some(target) => Ok(webvh_store::get_did(deps.webvh_ks, &target.did)
+            .await?
+            .is_some()),
+        None => Ok(false),
+    }
+}
+
 /// Apply the plan `preview_id` (CONVENTIONS §6.1 items 1 – 3).
+#[allow(clippy::too_many_arguments)]
 async fn apply(
     deps: &CreateDidWebvhDeps<'_>,
     plans_ks: &KeyspaceHandle,
@@ -1215,6 +1307,7 @@ async fn apply(
     preview_id: &str,
     level: KeyAssuranceLevel,
     now: i64,
+    service_entry: Option<&str>,
 ) -> Result<KeyRoleCreate, KeyRoleCreateError> {
     let plans = PlanStore::new(plans_ks);
     let digest = digest(request)?;
@@ -1224,12 +1317,11 @@ async fn apply(
         request_digest: &digest,
         current_version_id: None,
     };
-    let step_up = requires_bound_step_up(KeyChange::Create, level);
 
     // Not approved yet: held for the step-up bound to this plan, once the
     // request is shown to be the one the plan is for. Any other answer is
     // left to the claim, which checks the same things under compare-and-set.
-    if step_up
+    if needs_step_up(level, service_entry.is_some())
         && let Some(plan) = plans.get(preview_id).await?
         && plan.approval.is_none()
         && plan.check_apply(&apply_request, now).is_ok()
@@ -1237,7 +1329,10 @@ async fn apply(
         return Ok(KeyRoleCreate::AwaitingStepUp(Box::new(plan)));
     }
 
-    let claimed = match plans.claim(preview_id, &apply_request, now).await {
+    let claimed = match plans
+        .claim_under(preview_id, &apply_request, service_entry, now)
+        .await
+    {
         Ok(c) => c,
         Err(ClaimError::Refused(ApplyRefusal::Stale(StaleReason::Applied))) => {
             match plans
@@ -1253,8 +1348,12 @@ async fn apply(
         Err(ClaimError::Store(e)) => return Err(e.into()),
     };
     // The approval is read off the plan as claimed: one that raced the claim
-    // is not taken on trust from the earlier read.
-    if step_up && claimed.plan().approval.is_none() {
+    // is not taken on trust from the earlier read. The grant a stopped apply
+    // was claimed under counts only once its identity may be published;
+    // before that it must still stand.
+    let under_grant = claimed.plan().service_entry.is_some()
+        && (service_entry.is_some() || may_be_published(deps, &plans, claimed.plan()).await?);
+    if needs_step_up(level, under_grant) && claimed.plan().approval.is_none() {
         let plan = claimed.plan().clone();
         plans.release(claimed).await?;
         return Ok(KeyRoleCreate::AwaitingStepUp(Box::new(plan)));
@@ -1349,6 +1448,10 @@ async fn commit(
     };
     store_created(deps.webvh_ks, context_id, prepared, true).await?;
 
+    // Before the plan completes: a failure leaves it claimed, for the same
+    // request or the reconciler to finish.
+    settle_primary(deps.contexts_ks, deps.audit, &plan, &prepared.did, CHANNEL).await?;
+
     // No webvh key handles: they are what the single-key update path signs
     // with, and a key-role identity's update key signs only through the
     // chokepoint as `KeyUse::HistoryEntry`, in the key-role log append
@@ -1426,6 +1529,32 @@ async fn commit(
         "newVersionId": prepared.version_id,
         "publication": publication,
     })))
+}
+
+/// Make a creation claimed under a service's grant its context's primary DID;
+/// any other names nothing.
+async fn settle_primary(
+    contexts_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    plan: &vta_key_roles::plan::Plan,
+    did: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    let (Some(entry_id), PlanSubject::Creation { context_id }) =
+        (plan.service_entry.as_deref(), &plan.subject)
+    else {
+        return Ok(());
+    };
+    crate::operations::dids::primary::settle_service_primary(
+        contexts_ks,
+        audit,
+        &plan.caller,
+        entry_id,
+        context_id,
+        did,
+        channel,
+    )
+    .await
 }
 
 /// The DID record and its log for a creation whose entry is durable where it
@@ -1528,10 +1657,13 @@ pub fn creation_target(plan: &Plan) -> Option<CreationTarget> {
 /// Finish a claimed creation whose commit stopped after writing the DID
 /// record — published, since a creation commits only once its entry is
 /// durable where it is published (R2.1): the record and log kept or written
-/// again, then its keys activated and the plan spent, as the commit would
-/// have. Returns the first entry, for the resolver.
+/// again, its context's primary DID set where a service's grant said so, then
+/// its keys activated and the plan spent, as the commit would have. Returns
+/// the first entry, for the resolver.
 pub(crate) async fn finish_creation(
     webvh_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
     keys_ks: &KeyspaceHandle,
     plans: &PlanStore<'_>,
     claimed: ClaimedPlan,
@@ -1549,6 +1681,14 @@ pub(crate) async fn finish_creation(
         .map_err(|e| AppError::Internal(format!("the creation plan's entry: {e}")))?
         .ok_or_else(|| AppError::Internal("the creation plan holds no entry".into()))?;
     store_created(webvh_ks, &context_id, &prepared, false).await?;
+    settle_primary(
+        contexts_ks,
+        audit,
+        claimed.plan(),
+        &prepared.did,
+        "reconciler",
+    )
+    .await?;
     match activate_and_complete(plans, keys_ks, claimed, &prepared.did).await {
         Ok(_) => Ok(prepared.log_entry),
         Err(ActivateError::Store(e)) => Err(e),

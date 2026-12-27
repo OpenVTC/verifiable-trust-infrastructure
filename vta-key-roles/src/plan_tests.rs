@@ -541,3 +541,12 @@ fn vti_key_180_every_change_is_held_for_a_bound_step_up() {
         }
     }
 }
+
+/// VTI-KEY-180: a decline ends an earlier claim's grant with the hold.
+#[test]
+fn vti_key_180_a_decline_clears_the_service_grant() {
+    let mut p = plan();
+    p.service_entry = Some("entry-1".into());
+    p.decline(&p.caller.clone(), p.created_at).unwrap();
+    assert_eq!(p.service_entry, None);
+}

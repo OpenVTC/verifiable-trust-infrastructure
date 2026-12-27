@@ -774,8 +774,15 @@ pub async fn reconcile_creation(
         .is_some()
     {
         // The commit stopped after writing the record: published, finish it.
-        let log_entry =
-            super::key_roles::finish_creation(deps.webvh_ks, deps.keys_ks, &plans, claimed).await?;
+        let log_entry = super::key_roles::finish_creation(
+            deps.webvh_ks,
+            deps.contexts_ks,
+            deps.audit,
+            deps.keys_ks,
+            &plans,
+            claimed,
+        )
+        .await?;
         plans.forget_observation(preview_id).await?;
         super::refresh_resolver_doc_from_log(
             deps.did_resolver,

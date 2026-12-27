@@ -676,7 +676,17 @@ pnm acl create --did <service-did> --role initiator --contexts gw \
   Only a did:webvh (or its did:scid presentation) that the VTA mints in that
   create, every key derived under the context's own base and key agreement
   on its own key: a create naming a signing or key-agreement key, a
-  document, a log or a template is refused. The set is audited
+  document, a log or a template is refused.
+
+  A create through `vta/webvh/dids/create` makes a level-1 identity, which has
+  no `messaging` key for `context-messaging-release` to release. A service that
+  needs those keys creates a level-2 identity with `vta/dids/create`: preview,
+  then apply with the `previewId`. On a context in its reach with no primary
+  DID the new identity becomes it, and no step-up is asked for: VTI-KEY-180
+  recommends one at level 2, and this grant is for opening contexts
+  unattended (VTI-CTX-043).
+
+  The set is audited
   `context.primary_did_set` (entry, context, DID); a refusal
   `context.did_create_denied`, with a security alert. A sub-service holds
   the capability only while every writer up to the service root still does.
