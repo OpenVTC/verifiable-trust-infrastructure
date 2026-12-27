@@ -2672,9 +2672,43 @@ impl AppConfig {
     pub fn save(&self) -> Result<(), AppError> {
         let contents = toml::to_string_pretty(self)
             .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
-        std::fs::write(&self.config_path, contents).map_err(AppError::Io)?;
-        Ok(())
+        write_config_file(&self.config_path, &contents).map_err(AppError::Io)
     }
+}
+
+/// Write `contents` to the config file, putting back what it held when that
+/// fails part way (a full disk), so the VTA can still start from it. A file
+/// that was not there before is removed again.
+///
+/// In place rather than by rename: the file may be a single bind mount, which
+/// cannot be renamed over. A process killed during the write can therefore
+/// still leave a short file.
+pub fn write_config_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    replace_file(path, |path| std::fs::write(path, contents))
+}
+
+fn replace_file(
+    path: &std::path::Path,
+    write: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let before = match std::fs::read(path) {
+        Ok(before) => Some(before),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    write(path).inspect_err(|_| {
+        let put_back = match before {
+            Some(before) => std::fs::write(path, before),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        if let Err(e) = put_back {
+            tracing::error!(path = %path.display(), error = %e,
+                "the config file could not be put back after a failed write");
+        }
+    })
 }
 
 #[cfg(test)]
@@ -3309,6 +3343,29 @@ mod validate_tests {
         let written = config.to_runtime_toml().expect("serialise");
         assert!(written.contains("from-file"), "{written}");
         assert!(!written.contains("from-env"), "{written}");
+    }
+
+    /// A write that stops part way leaves the file as it was, or absent when
+    /// there was none.
+    #[test]
+    fn a_partial_write_puts_the_old_file_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let partial = |path: &std::path::Path| {
+            std::fs::write(path, "[mess")?;
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        };
+
+        let err = replace_file(&path, partial).expect_err("the write failed");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!path.exists());
+
+        std::fs::write(&path, "vta_name = \"before\"\n").expect("write");
+        replace_file(&path, partial).expect_err("the write failed");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "vta_name = \"before\"\n"
+        );
     }
 
     #[test]

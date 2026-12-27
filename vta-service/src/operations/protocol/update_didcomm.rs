@@ -40,11 +40,15 @@ use crate::messaging::handshake::{
     HandshakeError, HandshakeOptions, ListenerProver, mediator_handshake,
 };
 use crate::messaging::registry::{MediatorBinding, MediatorListenerRegistry, RegistryError};
+use crate::operations::config::{
+    CONFIG_FILE_REFUSED, CONFIG_FILE_REFUSED_AFTER_PUBLISH, change_config, check_config_file,
+};
 use crate::operations::did_webvh::UpdateDidWebvhError;
 use crate::operations::protocol::document::{
     DocumentPatchError, current_didcomm_service, with_didcomm_service,
 };
 use crate::operations::protocol::preconditions::VtaDocBacking;
+use crate::operations::protocol::service_lifecycle::config_file_failure;
 use crate::operations::protocol::{OpContext, PROTOCOL_LOCK, ServiceOpDeps};
 use crate::store::KeyspaceHandle;
 
@@ -208,6 +212,12 @@ pub async fn update_didcomm(
     )
     .await?;
 
+    // Before the mediator or the DID document is touched: a config file that
+    // cannot take the change refuses the move with nothing to undo.
+    check_config_file(deps.config).await.map_err(|e| {
+        UpdateDidcommError::ConfigPersistence(config_file_failure(&e, CONFIG_FILE_REFUSED))
+    })?;
+
     // 2. Persist snapshot BEFORE any side-effecting I/O per spec
     //    §3.5a. Mirrors `update_rest`'s ordering. The handshake
     //    below is read-only on the VTA side, but if it fails
@@ -256,7 +266,10 @@ pub async fn update_didcomm(
     >(deps, auth, &backing, &vta_did, patched, channel)
     .await?;
 
-    // Persist config: messaging.mediator_did = new.
+    // Persist config: messaging.mediator_did = new. Before the listener moves,
+    // so a failure here (the disk filled up since the check above) keeps this
+    // VTA on the prior mediator, in the file and in memory. The document
+    // already names the new one: `services didcomm rollback` puts it back.
     persist_new_mediator(
         deps.config,
         &resolved.mediator_did,
@@ -398,8 +411,7 @@ async fn persist_new_mediator(
     mediator_endpoint: &str,
     setup_acl: bool,
 ) -> Result<(), UpdateDidcommError> {
-    let (contents, path) = {
-        let mut cfg = config.write().await;
+    change_config(config, |cfg| {
         cfg.messaging = Some(MessagingConfig {
             mediator_url: mediator_endpoint.to_string(),
             mediator_did: mediator_did.to_string(),
@@ -410,15 +422,15 @@ async fn persist_new_mediator(
                 .as_ref()
                 .is_some_and(|m| m.drain_inbox_on_start),
         });
-        let contents = cfg
-            .to_runtime_toml()
-            .map_err(|e| UpdateDidcommError::ConfigPersistence(e.to_string()))?;
-        let path = cfg.config_path.clone();
-        (contents, path)
-    };
-    std::fs::write(&path, contents)
-        .map_err(|e| UpdateDidcommError::ConfigPersistence(e.to_string()))?;
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| {
+        UpdateDidcommError::ConfigPersistence(config_file_failure(
+            &e,
+            CONFIG_FILE_REFUSED_AFTER_PUBLISH,
+        ))
+    })
 }
 
 async fn best_effort_endpoint(resolver: &DIDCacheClient, mediator_did: &str) -> String {
