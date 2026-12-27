@@ -257,7 +257,7 @@ FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c60
 
 # Every package this adds is pinned, its dependencies included (#2653): the
 # base digest fixes what the image starts from, but `apk add` reads the live
-# v3.24 index, so an unpinned package republished there would change the
+# v3.25 index, so an unpinned package republished there would change the
 # runtime layer, and PCR0 with it, between two builds of the same commit — and
 # a rebuilt enclave would no longer match the PCR0 its KMS key policy names.
 #
@@ -265,10 +265,10 @@ FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c60
 # one of these is updated upstream the build FAILS ("unable to select
 # packages") instead of silently picking the new one. That is the intent: PCR0
 # moves only with a commit. Take the new versions from
-# https://pkgs.alpinelinux.org/packages?branch=v3.24&arch=x86_64 and move the
+# https://pkgs.alpinelinux.org/packages?branch=v3.25&arch=x86_64 and move the
 # pins (and the `FROM` digest, when Dependabot has not) in one PR.
 #
-# `libc6-compat` used to be listed as well; in Alpine 3.24 it is only a name
+# `libc6-compat` used to be listed as well; in Alpine 3.25 it is only a name
 # gcompat provides, so pinning gcompat pins it. libssl3 / libcrypto3 (socat,
 # ca-certificates) come from the base image at its digest.
 #
@@ -279,16 +279,16 @@ FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c60
 # every rebuild. Nothing in the enclave runs apk or reads its log.
 RUN apk --no-logfile add --no-cache \
         ca-certificates=20261020-r0 \
-        socat=1.8.1.3-r0 \
+        socat=1.8.1.3-r1 \
         readline=8.3.3-r1 \
-        libncursesw=6.6_p20260516-r0 \
-        ncurses-terminfo-base=6.6_p20260516-r0 \
+        libncursesw=6.6_p20261114-r0 \
+        ncurses-terminfo-base=6.6_p20261114-r0 \
         jq=1.8.2-r0 \
         oniguruma=6.9.10-r0 \
-        gcompat=1.1.0-r4 \
+        gcompat=1.1.0-r5 \
         musl-obstack=1.2.3-r2 \
-        libucontext=1.5.1-r0 \
-        libgcc=15.2.0-r5 \
+        libucontext=1.5.2-r0 \
+        libgcc=15.2.0-r9 \
     && rm -rf /var/cache/apk/*
 
 # Copy the VTA enclave binary and glibc compat stub
