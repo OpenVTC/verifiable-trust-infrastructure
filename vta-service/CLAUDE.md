@@ -287,7 +287,11 @@ When adding a flow, add it here and a line to the root index.
   read proves the material unlisted), ends the session, and leaves the switch owed
   (`own_key_switch::switch_owed`): `/readyz` answers 503, a pending own
   rotation stays pending (`refuse_while_switch_owed`; its retry waits), and
-  `retry_owed_switch` is the one retry owner, bounded. `switch_own_keys`
+  `retry_owed_switch` is the one retry owner, bounded. Keys load by record,
+  and each must be the key the document lists under its id (or, while the
+  head is unconfirmed on its host, the one it replaces); a retry first
+  promotes the records of a rotation already confirmed
+  (`server::retry_own_key_switch`). `switch_own_keys`
   refuses retired material, so no retry brings an old key back. Never clear
   `RETIRED_OWN_SECRETS`.
   **Raising the VTA's own identity** (`vta/dids/upgrade/1.3` or `1.5` only,
