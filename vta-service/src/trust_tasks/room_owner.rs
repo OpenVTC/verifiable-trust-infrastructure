@@ -99,19 +99,25 @@ pub(super) async fn refuse_retired_room(
     if let Err(e) = retiring {
         return Err(app_error_to_reject(doc, e));
     }
-    let uri = doc.type_uri.to_string();
     let message = format!("this agent will not act for room `{room_id}`: it holds no key for it");
+    Err(refuse_signing_key(doc, message))
+}
+
+/// Refuse for want of a key this agent will sign as the room with: the task's own
+/// `noSigningKey` where it declares one, `permissionDenied` otherwise.
+fn refuse_signing_key(doc: &TrustTask<Value>, message: String) -> TrustTaskOutcome {
+    let uri = doc.type_uri.to_string();
     let declared = vti_specs::schema_index::error_codes_for(&uri)
         .into_iter()
         .flatten()
         .find(|c| c.local() == "noSigningKey")
         .copied();
-    Err(match declared {
+    match declared {
         Some(code) => {
             super::helpers::reject_with_code(doc, super::room_group::declared(code), message, None)
         }
         None => app_error_to_reject(doc, vti_common::error::AppError::Forbidden(message)),
-    })
+    }
 }
 
 /// Give the credential an `id` before signing.
@@ -147,6 +153,9 @@ async fn issue(
                 serde_json::json!({ "credential": serialised, "credentialId": id }),
             )
         }
+        // One answer whatever the cause, which is in the log under the id the message
+        // carries: it may be a policy or another context's key.
+        Err(vti_common::error::AppError::Forbidden(message)) => refuse_signing_key(doc, message),
         Err(e) => app_error_to_reject(doc, e),
     }
 }

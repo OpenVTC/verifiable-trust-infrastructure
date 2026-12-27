@@ -709,11 +709,13 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_2, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_5, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_6, RetrySafe),
     // Signs a read as the member and keeps nothing: a repeat is another signed read.
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_2, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_6, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_7, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_8, RetrySafe),
     // ── Member events engine (`vta/pcs/member/*`) ───────────────────────
     // Each request draws fresh blinding state and replaces the last for its classes, so a
     // retry must get the original document, whose answer the kept state unblinds.
@@ -743,8 +745,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_VOTE_0_2, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTE_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTE_0_4, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_0_6, RetrySafe),
     // Keeping a receipt already kept stores nothing new.
     (trust_tasks::TASK_VTA_PCS_VOTER_RECEIPT_0_1, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTER_RECEIPT_0_2, RetrySafe),
     // A read of what is kept: a repeat is the same answer.
     (trust_tasks::TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1, RetrySafe),
     // As vote: a new encrypted cast each time, and its response, kept, would tie the
@@ -752,6 +756,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_4, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_5, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_6, RetrySafe),
     // The trustee role: the transport key and the dealing are fixed on first use and
     // derived again after, so a repeat is the same enrolment or dealing re-signed —
     // which the ballot box answers as the first. keys keeps a share that is a
@@ -759,20 +764,26 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_ENROL_0_2, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_ENROL_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_ENROL_0_4, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_TRUSTEE_ENROL_0_5, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_DEAL_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_DEAL_0_4, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_DEAL_0_5, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_TRUSTEE_DEAL_0_6, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_KEYS_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_KEYS_0_4, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_KEYS_0_5, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_TRUSTEE_KEYS_0_6, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_4, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_5, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_6, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_DECRYPT_0_2, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_TRUSTEE_DECRYPT_0_3, RetrySafe),
     // Signs a read as the trustee and keeps nothing.
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_READ_0_2, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_READ_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_TRUSTEE_READ_0_4, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_TRUSTEE_READ_0_5, RetrySafe),
     // ── Witnessed party (`vta/witness/*`) ───────────────────────────────
     // Each step is safe to repeat (`vta/_shared/0.6/CONVENTIONS.md` §5): a
     // repeated open is an unsent, expiring session; a repeated present builds a

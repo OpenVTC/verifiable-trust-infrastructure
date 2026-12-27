@@ -1171,7 +1171,8 @@ impl OwnSecretHolders for Vec<ThreadedSecretsResolver> {
 }
 
 /// The secret `id` names in the first holder holding it: what a replacement
-/// or a switch retires, read before it leaves them.
+/// or a switch retires, read before it leaves them, and what a failed switch
+/// compares with the key the document lists.
 async fn held_secret(resolvers: &[ThreadedSecretsResolver], id: &str) -> Option<Secret> {
     for resolver in resolvers {
         if let Some(secret) = resolver.get_secret(id).await {
@@ -1320,26 +1321,109 @@ pub(crate) async fn hold_missing_own_secrets(
 /// [`OWN_SECRETS_LOCK`].
 pub async fn withdraw_own_secrets(holders: &dyn OwnSecretHolders, ids: &[String]) {
     let _serialised = OWN_SECRETS_LOCK.lock().await;
-    let resolvers = holders.holders();
-    for id in ids {
-        if let Some(secret) = held_secret(&resolvers, id).await {
-            let material = retired_material_of(&secret);
-            if !retired_own().contains(&material) {
-                withdrawn_own().insert(material);
+    withdraw_unlisted_of(holders, ids, &crate::self_keys::ListedOwnKeys::default()).await;
+}
+
+/// [`withdraw_own_secrets`] for every secret held that `listed` does not list
+/// under its id **with its public key** (VTI-KEY-125, #3524): an id the
+/// document still lists keeps the key it lists there, and no other.
+///
+/// `listed` reads the document under [`OWN_SECRETS_LOCK`], where what is held
+/// is compared with it: a rotation that publishes and installs a successor
+/// under the same id meanwhile is either read with its successor held or
+/// installs it after, so the successor is never taken for the unlisted key.
+pub(crate) async fn withdraw_unlisted_own_secrets<F, Fut>(
+    holders: &dyn OwnSecretHolders,
+    live: &LiveOwnKeys,
+    listed: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = crate::self_keys::ListedOwnKeys>,
+{
+    let _serialised = OWN_SECRETS_LOCK.lock().await;
+    let listed = listed().await;
+    let held: Vec<String> = live.snapshot().held.iter().cloned().collect();
+    withdraw_unlisted_of(holders, &held, &listed).await;
+}
+
+/// Whether some holder has, under one of `ids`, a key other than the one
+/// `listed` lists there. An id it does not list is not looked at.
+pub(crate) async fn holds_other_material(
+    holders: &dyn OwnSecretHolders,
+    ids: &[String],
+    listed: &crate::self_keys::ListedOwnKeys,
+) -> bool {
+    let _serialised = OWN_SECRETS_LOCK.lock().await;
+    for resolver in holders.holders() {
+        for id in ids.iter().filter(|id| listed.names(id)) {
+            if let Some(secret) = held_secret(std::slice::from_ref(&resolver), id).await
+                && !listed.lists(id, &secret)
+            {
+                return true;
             }
+        }
+    }
+    false
+}
+
+/// Withdraw each secret held under one of `ids` that `listed` does not list
+/// there, re-issue the pushes it signed and end the live session. The caller
+/// holds [`OWN_SECRETS_LOCK`].
+async fn withdraw_unlisted_of(
+    holders: &dyn OwnSecretHolders,
+    ids: &[String],
+    listed: &crate::self_keys::ListedOwnKeys,
+) {
+    let mut ids: std::collections::BTreeSet<&String> = ids.iter().collect();
+    let mut unlisted = Vec::new();
+    let mut in_force = Vec::new();
+    let mut stale = std::collections::BTreeSet::new();
+    for resolver in holders.holders() {
+        for id in &ids {
+            if let Some(secret) = held_secret(std::slice::from_ref(&resolver), id).await {
+                if listed.lists(id, &secret) {
+                    in_force.push(retired_material_of(&secret));
+                } else {
+                    stale.insert(*id);
+                    unlisted.push(retired_material_of(&secret));
+                }
+            }
+        }
+    }
+    ids.retain(|id| stale.contains(id) || !listed.names(id));
+    for material in unlisted {
+        // A withdrawal refuses material whatever id it is held under: one also
+        // held where the document lists it stays in force, and only the
+        // unlisted id goes.
+        if !in_force.iter().any(|kept| kept.same_key(&material))
+            && !retired_own().contains(&material)
+        {
+            withdrawn_own().insert(material);
         }
     }
     for _ in 0..2 {
         for resolver in holders.holders() {
-            for id in ids {
-                resolver.remove_secret(id).await;
+            for id in &ids {
+                let kept = held_secret(std::slice::from_ref(&resolver), id)
+                    .await
+                    .is_some_and(|secret| listed.lists(id, &secret));
+                if !kept {
+                    resolver.remove_secret(id).await;
+                }
             }
         }
     }
     if let Some(live) = holders.live_keys() {
-        live.note_held(ids, &[]);
+        let resolvers = holders.holders();
+        let mut gone = Vec::new();
+        for id in &ids {
+            if held_secret(&resolvers, id).await.is_none() {
+                gone.push((*id).clone());
+            }
+        }
+        live.note_held(&gone, &[]);
     }
-    for id in ids {
+    for id in &ids {
         if let Some((did, _)) = id.split_once('#') {
             set_own_push_reissue_due(did, true);
         }
@@ -2080,5 +2164,38 @@ mod tests {
             "cleared"
         );
         assert!(!own_material_refused("z6MkHeld"));
+    }
+
+    /// #3524: a withdrawal refuses material under any id, so material also
+    /// held where the document lists it is not withdrawn with the unlisted
+    /// copy: only that copy goes. What is held is compared under the lock.
+    #[tokio::test]
+    async fn an_unlisted_copy_of_a_listed_key_goes_alone() {
+        let did = format!("did:webvh:copy-{}.example", uuid::Uuid::new_v4().simple());
+        let (listed_id, copy_id) = (format!("{did}#key-0"), format!("{did}#old"));
+        let genuine = Secret::generate_ed25519(Some(&listed_id), None);
+        let mut copy = genuine.clone();
+        copy.id = copy_id.clone();
+        let (resolver, _t) = ThreadedSecretsResolver::new(None).await;
+        resolver.insert(genuine.clone()).await;
+        resolver.insert(copy).await;
+        let holders = vec![resolver.clone()];
+        let live = LiveOwnKeys::new(OwnKeyIds::new(
+            Some(listed_id.clone()),
+            None,
+            [copy_id.clone()],
+        ));
+        let document = serde_json::json!({ "verificationMethod": [{
+            "id": listed_id,
+            "publicKeyMultibase": genuine.get_public_keymultibase().unwrap(),
+        }] });
+        withdraw_unlisted_own_secrets(&holders, &live, || async {
+            assert!(OWN_SECRETS_LOCK.try_lock().is_err(), "read under the lock");
+            crate::self_keys::ListedOwnKeys::of(&did, &document)
+        })
+        .await;
+        assert!(resolver.get_secret(&copy_id).await.is_none());
+        assert!(resolver.get_secret(&listed_id).await.is_some());
+        assert!(!own_secret_retired(&genuine), "the listed key signs on");
     }
 }

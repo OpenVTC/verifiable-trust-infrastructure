@@ -59,6 +59,7 @@ pub use orchestrator::{
     plan_did_webvh_update, update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub use plan::UpdatePlan;
+pub(crate) use rotate::own_head_unconfirmed;
 pub(crate) use rotate::{
     HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
 };

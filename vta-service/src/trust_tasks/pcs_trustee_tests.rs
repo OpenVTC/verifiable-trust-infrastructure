@@ -472,6 +472,7 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1#response",
         "issuer": box_did,
+        "recipient": cast_doc["issuer"],
         "issuedAt": crate::clock::rfc3339_secs(now()),
         "payload": receipt_payload,
     }))
@@ -835,6 +836,19 @@ async fn the_trustee_tasks_refuse_with_the_codes_their_specifications_declare() 
         ),
     )
     .await);
+    // Parameters that do not decode, or of another community: the caller's fault, and a code of
+    // the framework's, as the task declares none.
+    let mut undecodable = ve(&m, &fake_steps, ballot("ana"));
+    undecodable.payload["parameters"]["votingKey"] = json!("z3ZeMb8yW1fRq2Rr5b6tHn7Kx9Lp2Vd");
+    let other = Registrar::generate(community(), &mut rng).unwrap();
+    let mut another = ve(&m, &fake_steps, ballot("ana"));
+    another.payload["parameters"] = params_for(&other, &m);
+    for request in [undecodable, another] {
+        assert_eq!(
+            code(&handle_vote_encrypted(&state, &auth, request).await),
+            "taskFailed"
+        );
+    }
     let mut open_m = m.clone();
     open_m["secrecy"] = json!("open");
     open_m["electionId"] = json!("open-2027");

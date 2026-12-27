@@ -786,31 +786,37 @@ digest = "sha256:fe787e851dfbdf0872c98af5ddcd30fd1fd37b640d23e8cb9af127269c642df
 slug = "vtc/elections/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.1"
-digest = "sha256:5043b4b765e5f3277cbd714ecf260e6e00d5a9ca4834b56a207c5de2e2c92435"
+digest = "sha256:732dda36feb370fe6a95d16ee63560aee917731b549aaa518858a7faf44a4dfc"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.2"
-digest = "sha256:68dbdde8bedebdc69dfb61e35ca698dcb22a4d509f0b940751f5506b6f2520b7"
+digest = "sha256:9de5e2d49e733466bf2e4976e0fe5265b2ffb8d812416514d4cdc418467cb572"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.3"
-digest = "sha256:a6f9c1c5fa9a26d0d0f88f0cfbb8f86d7133be45bb4cdf738b40ae83a3577b1e"
+digest = "sha256:82b2eb25d2c18a0bf31ae42913b49dc53114c2da4dcb22e2d21e9457353f9bf4"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.6"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.6"
-digest = "sha256:080d7844d9b6317400f162b41f1d91535f15ce3591b8537d5e28d11ead1b08ff"
+digest = "sha256:11b77115b8ca9e389adb9e6d66739786adfd9435e5057effd20d88b475586750"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.7"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.7"
-digest = "sha256:5b79c421757ae16bda42ed8b05cc353abb910e71f019e0f31f92676391927a79"
+digest = "sha256:c5e3d56e755498ec58061b3702911294865ad2b88e3a1fc61083bd78005c95cc"
+
+[[task]]
+slug = "vtc/elections/show"
+version = "0.8"
+type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.8"
+digest = "sha256:728dce355243b7256b932d8195d58670e26d7783c3ed49335acd4eb00747b387"
 
 [[task]]
 slug = "vtc/elections/tickets/issue"

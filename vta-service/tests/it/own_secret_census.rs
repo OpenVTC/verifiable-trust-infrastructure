@@ -39,7 +39,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         3,
         "own_secret itself: the door, refusing a retired own key before it reads; \
          held_secret, which reads a key a replacement or a switch is about to take out of the \
-         holders only to retire its material (RETIRED_OWN_SECRETS); and \
+         holders only to retire its material (RETIRED_OWN_SECRETS), and a failed switch \
+         compares with the key the document lists to decide what to withdraw; and \
          hold_missing_own_secrets, which reads whether a holder already has a key only to \
          leave it as it is — nothing is signed with what any of them reads",
     ),
