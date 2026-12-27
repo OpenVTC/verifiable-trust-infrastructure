@@ -81,11 +81,13 @@ that is every pinned Type URI (`vti_specs::schema_index`). At run time:
   registry's type) is outside the classification, except that a gated slug is
   refused under any authority.
 
-Today the census requires a row only for an *approval-shaped* pinned slug: an
-approval verb in its last segment, a `decision` or `evidence` payload member, or
-an approval document to `vta_sdk`'s proof-purpose rule. Recognising approvals by
-shape is a heuristic, so decision 2 extends the census to every newly pinned
-type.
+Two censuses hold it. One requires a row for every *approval-shaped* pinned slug:
+an approval verb in its last segment, a `decision` or `evidence` payload member,
+or an approval document to `vta_sdk`'s proof-purpose rule. Recognising approvals
+by shape is a heuristic, so the other (decision 2) requires a decision for every
+newly pinned type, whatever its shape: a gated row, or a line with a reason in
+`signing_decisions.txt`. That one counts versions, because a new version's
+payload can become an approval. Only a gated row covers a slug's later versions.
 
 ### 2. Make the dangerous output unconstructable without the check
 
@@ -190,7 +192,7 @@ is added to the rule's door list. Name each test after the requirement it holds
 
 | Rule | VTA | DID hosting service |
 |---|---|---|
-| 1. Signing registry | built: `vta-service` `operations::signing_classification`, read by every document-signing door; `every_approval_shaped_pinned_type_is_classified`. Planned: a decision for each newly pinned type | n/a |
+| 1. Signing registry | built: `vta-service` `operations::signing_classification`, read by every document-signing door; `every_approval_shaped_pinned_type_is_classified`; `operations::signing_decision_census`, a decision for each newly pinned type | n/a |
 | 2. Typestate | built: `VerifiedUserVerification` in the vault's signer. Planned: `KeyFor<P>` | planned: `KeyFor<P>` from the shared gate |
 | 3. Key gate | built: `operations::key_custody`, the own-secret resolver, and backed-up tombstones for the path or material of deleted keys. Planned: the shared crate | built: `server::revocation` (persisted set, deletion, union on restore). Planned: deletion only on verified evidence, then the shared crate |
 | 4. Fail closed | review checklist item; existing `schema_index` census | review checklist item; an unreadable set or log is an error |
@@ -207,6 +209,8 @@ is added to the rule's door list. Name each test after the requirement it holds
 2. **A pinned task type with no row stays allowed at run time, and CI requires a
    decision for each newly pinned type.** Types pinned before the check exists
    are recorded as a baseline.
+   Built: `operations::signing_decision_census`. The baseline is frozen by digest,
+   so it can only shrink.
    Reason: refusing them would break ordinary signing or need about 1,000 rows
    at once; deciding at pin time costs one line and does not depend on an
    approval looking like one.
@@ -228,11 +232,12 @@ is added to the rule's door list. Name each test after the requirement it holds
 ## Order of work
 
 Done: the signing registry and its doors' census; the hosting service's persisted
-revoked set and door census.
+revoked set and door census; the CI decision for each newly pinned type
+(decision 2).
 
 1. **Hosting service: suspend instead of delete** on an unverified document
    (decision 1). No spec change.
-2. **CI decision for each newly pinned type** (decision 2). No spec change.
+2. **CI decision for each newly pinned type** (decision 2). Done. No spec change.
 3. **Separate sign-in capability** (decision 5). **Spec first**: the VTI
    specification and the Trust Tasks capability registry, with a migration for
    existing grants; then the VTA.
