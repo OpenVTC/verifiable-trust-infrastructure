@@ -11819,7 +11819,7 @@ dependencies = [
 
 [[package]]
 name = "vta-cli-common"
-version = "0.93.0"
+version = "0.93.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-time",
@@ -12124,7 +12124,7 @@ dependencies = [
 
 [[package]]
 name = "vta-sdk"
-version = "0.120.0"
+version = "0.120.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12199,7 +12199,7 @@ dependencies = [
 
 [[package]]
 name = "vta-service"
-version = "0.113.0"
+version = "0.113.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12517,7 +12517,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-client"
-version = "0.75.0"
+version = "0.75.1"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-time",
@@ -12572,7 +12572,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-service"
-version = "0.60.0"
+version = "0.60.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -13103,7 +13103,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vta"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -13111,7 +13111,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtc"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -13174,7 +13174,7 @@ dependencies = [
 
 [[package]]
 name = "vti-voting"
-version = "0.50.0"
+version = "0.50.1"
 dependencies = [
  "affinidi-time",
  "ark-serialize",
