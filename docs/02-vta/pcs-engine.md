@@ -136,8 +136,8 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
   is known by the digest of its manifest's *projection*, which leaves the texts out (CONVENTIONS
   §10.1); an earlier one by the digest of the whole manifest. `voter/register/0.6` takes the digest
   the election was registered under as `manifestDigest`. Without it, the election is taken for one
-  registered under 0.5; until the ticket is held, registering again with the digest corrects that.
-  A digest of neither form is `manifestMismatch`.
+  registered under 0.5, and naming the other digest later is `electionChanged`, so a client always
+  names it. A digest of neither form is `manifestMismatch`.
 - **A small group vote** (`smallGroup`, VTI-VOT-067) is registered for only with
   `smallGroupConfirmed: true`: the member was told that others may work out their vote, and
   agreed. Without it the engine refuses `smallGroupNotConfirmed`, and no client may send it on its
