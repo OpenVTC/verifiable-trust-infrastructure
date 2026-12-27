@@ -3,10 +3,9 @@
 //! Provides a single startup pattern for any service that manages its DID and
 //! secrets through a VTA:
 //!
-//! 1. Authenticate to the VTA. Tier order is determined by
-//!    [`TransportPreference`]: DIDComm first when a mediator is available
-//!    (identity-native, no separate auth round-trip), with lightweight REST
-//!    + session-REST as fallbacks.
+//! 1. Authenticate to the VTA over the transports [`TransportPreference`]
+//!    allows, in the order TSP, DIDComm, REST, each used when the VTA offers it
+//!    and given up for the next when the VTA does not answer on it.
 //! 2. Fetch the latest [`DidSecretsBundle`] from the VTA context.
 //! 3. Cache the bundle locally for offline resilience.
 //! 4. If the VTA is unreachable, load the last cached bundle.
@@ -48,8 +47,12 @@ pub mod cache;
 pub use auth::authenticate;
 pub use cache::SecretCache;
 
+#[cfg(feature = "session")]
+use crate::client::VtaClient;
 use crate::did_secrets::DidSecretsBundle;
 use crate::error::VtaError;
+#[cfg(feature = "session")]
+use crate::protocol::matching::Protocol;
 use std::time::Duration;
 
 /// Default timeout for the entire VTA startup flow (auth + secret fetch).
@@ -104,12 +107,13 @@ pub struct VtaContextConfig {
     /// "DIDCommMessaging"`) using [`Self::did_resolver`] if supplied,
     /// or a one-shot default resolver otherwise. When no mediator DID
     /// is ultimately available (unset + auto-resolve returned `None`
-    /// or failed), the tier sequence falls through to REST — unless
-    /// [`TransportPreference::DidCommOnly`] forces an error.
+    /// or failed), the DIDComm step is left out.
+    ///
+    /// The TSP mediator is always read from the VTA's DID document
+    /// (`TSPTransport`), whether or not this is set.
     #[cfg(feature = "session")]
     pub mediator_did: Option<String>,
-    /// Which transport the integration layer should try first, and
-    /// whether it may fall back. Default is
+    /// Which transports the integration layer may use. Default is
     /// [`TransportPreference::Auto`].
     #[cfg(feature = "session")]
     pub transport_preference: TransportPreference,
@@ -188,30 +192,157 @@ impl VtaServiceConfig {
     }
 }
 
-/// Transport selection policy for [`authenticate`].
+/// Which transports [`authenticate`] and [`startup`] may use.
 ///
-/// The actual tier sequence is derived from this preference plus whether
-/// [`VtaServiceConfig::mediator_did`] is set — see
-/// [`decide_transport`](auth::decide_transport) for the matrix.
+/// The order is always the workspace's, TSP, then DIDComm, then REST; a
+/// preference only narrows it. TSP takes part when this build has the `tsp`
+/// feature and the VTA's DID document advertises it.
 #[cfg(feature = "session")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransportPreference {
-    /// Try DIDComm first when a `mediator_did` is configured; fall back to
-    /// REST on DIDComm failure. When `mediator_did` is unset, go straight
-    /// to REST. The sensible default for integrations that already speak
-    /// DIDComm for their primary workload (mediators) while keeping REST
-    /// as a safety net for pure-consumer deployments.
+    /// Every transport: the same as `Allow(AllowedTransports::ALL)`.
     #[default]
     Auto,
-    /// Skip DIDComm entirely; use REST. For integrations whose workload
-    /// is occasional / boot-time and who don't want the cost of a
-    /// persistent DIDComm channel.
+    /// REST only: no mediator is used. For integrations whose workload is
+    /// occasional or boot-time, or that are themselves the mediator the VTA is
+    /// reached through.
     PreferRest,
-    /// Require DIDComm. Error when `mediator_did` is unset or the DIDComm
-    /// channel fails — do **not** fall back to REST. For environments
-    /// that intentionally don't expose the REST endpoint publicly.
+    /// DIDComm only. An error when no mediator is known or DIDComm fails.
+    ///
+    /// The client keeps the credential's URL for its REST-only calls
+    /// ([`health`](crate::client::VtaClient::health)). To rule REST out
+    /// altogether, use [`Allow`](Self::Allow).
     DidCommOnly,
+    /// Only these transports. Without REST among them the VTA's REST API is
+    /// never called, not by the returned client either, and no VTA URL is
+    /// needed.
+    Allow(AllowedTransports),
+}
+
+#[cfg(feature = "session")]
+impl TransportPreference {
+    fn allowed(self) -> AllowedTransports {
+        match self {
+            Self::Auto => AllowedTransports::ALL,
+            Self::PreferRest => AllowedTransports::only(Protocol::Rest),
+            Self::DidCommOnly => AllowedTransports::only(Protocol::Didcomm),
+            Self::Allow(allowed) => allowed,
+        }
+    }
+}
+
+/// A non-empty set of transports, for [`TransportPreference::Allow`].
+///
+/// It has no order of its own: the transports are always tried as TSP,
+/// DIDComm, REST. Parses from and prints as a comma-separated list
+/// (`tsp,didcomm`), for a service's own setting:
+///
+/// ```
+/// use vta_sdk::integration::{AllowedTransports, TransportPreference};
+/// use vta_sdk::protocol::matching::Protocol;
+///
+/// let never_rest: AllowedTransports = "tsp,didcomm".parse()?;
+/// assert!(!never_rest.contains(Protocol::Rest));
+/// let preference = TransportPreference::Allow(never_rest);
+/// # Ok::<(), vta_sdk::error::VtaError>(())
+/// ```
+#[cfg(feature = "session")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AllowedTransports {
+    tsp: bool,
+    didcomm: bool,
+    rest: bool,
+}
+
+#[cfg(feature = "session")]
+impl AllowedTransports {
+    /// TSP, DIDComm and REST.
+    pub const ALL: Self = Self {
+        tsp: true,
+        didcomm: true,
+        rest: true,
+    };
+
+    /// `protocol` alone.
+    #[must_use]
+    pub const fn only(protocol: Protocol) -> Self {
+        Self {
+            tsp: matches!(protocol, Protocol::Tsp),
+            didcomm: matches!(protocol, Protocol::Didcomm),
+            rest: matches!(protocol, Protocol::Rest),
+        }
+    }
+
+    /// These transports and `protocol`.
+    #[must_use]
+    pub const fn and(self, protocol: Protocol) -> Self {
+        let other = Self::only(protocol);
+        Self {
+            tsp: self.tsp || other.tsp,
+            didcomm: self.didcomm || other.didcomm,
+            rest: self.rest || other.rest,
+        }
+    }
+
+    /// Whether `protocol` may be used.
+    #[must_use]
+    pub const fn contains(self, protocol: Protocol) -> bool {
+        match protocol {
+            Protocol::Tsp => self.tsp,
+            Protocol::Didcomm => self.didcomm,
+            Protocol::Rest => self.rest,
+        }
+    }
+
+    /// The transports, in the order they are tried.
+    pub fn iter(self) -> impl Iterator<Item = Protocol> {
+        Protocol::PREFERENCE_ORDER
+            .into_iter()
+            .filter(move |p| self.contains(*p))
+    }
+}
+
+#[cfg(feature = "session")]
+impl std::fmt::Display for AllowedTransports {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, protocol) in self.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            f.write_str(protocol.as_str())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "session")]
+impl std::str::FromStr for AllowedTransports {
+    type Err = VtaError;
+
+    /// A comma-separated list of `tsp`, `didcomm` and `rest`, in any order.
+    /// Anything else, and an empty list, is refused: a misspelt name skipped
+    /// over would leave a set the operator did not write.
+    fn from_str(list: &str) -> Result<Self, VtaError> {
+        let mut allowed: Option<Self> = None;
+        for name in list.split(',').map(str::trim) {
+            let protocol = Protocol::PREFERENCE_ORDER
+                .into_iter()
+                .find(|p| p.as_str() == name)
+                .ok_or_else(|| {
+                    VtaError::Validation(format!(
+                        "\"{name}\" is not a transport: list one or more of tsp, didcomm and \
+                         rest, separated by commas"
+                    ))
+                })?;
+            allowed = Some(match allowed {
+                Some(set) => set.and(protocol),
+                None => Self::only(protocol),
+            });
+        }
+        // `split` yields at least one item, so the loop set it or returned.
+        allowed.ok_or_else(|| VtaError::Validation("no transport is listed".into()))
+    }
 }
 
 /// Whether secrets were loaded live from the VTA or from the local cache.
@@ -271,12 +402,12 @@ pub struct StartupResult {
     /// The authenticated VTA client, if secrets were fetched live.
     /// `None` when secrets came from the local cache.
     ///
-    /// Its live DIDComm mediator session (if any) has **already been shut
+    /// Its live mediator session (if any) has **already been shut
     /// down** by [`startup`] — the client is retained only for
     /// REST-backed follow-up calls such as [`health`](crate::client::VtaClient::health),
     /// which never touch the live session. Do **not** rely on it for
-    /// further DIDComm round-trips; open a fresh scoped client
-    /// ([`with_didcomm`](crate::client::VtaClient::with_didcomm)) for those.
+    /// further TSP or DIDComm round-trips; open a fresh client
+    /// ([`authenticate`]) for those.
     pub client: Option<crate::client::VtaClient>,
 }
 
@@ -334,7 +465,11 @@ impl From<VtaError> for VtaIntegrationError {
 /// authorization denial vs. transient unreachability) should use
 /// [`startup_with_reason`].
 ///
-/// The DIDComm session used to fetch the bundle is **transient**: it is
+/// The bundle is fetched over the first transport the VTA answers on (see
+/// [`TransportPreference`]). The VTA refusing the request is an answer, so it
+/// is not repeated on another transport.
+///
+/// The mediator session used to fetch the bundle is **transient**: it is
 /// shut down before this function returns, so no auto-reconnecting
 /// mediator socket outlives the call. See [`StartupResult::client`].
 pub async fn startup(
@@ -344,6 +479,17 @@ pub async fn startup(
     startup_with_reason(config, cache)
         .await
         .map(|(result, _reason)| result)
+}
+
+/// The secrets bundle of a context.
+struct ContextSecrets<'a>(&'a str);
+
+impl auth::Ask for ContextSecrets<'_> {
+    type Answer = DidSecretsBundle;
+
+    async fn ask(&self, client: &VtaClient, _last: bool) -> Result<DidSecretsBundle, VtaError> {
+        client.fetch_did_secrets_bundle(self.0).await
+    }
 }
 
 /// Like [`startup`], but also reports **why** it fell back to the cache.
@@ -363,21 +509,16 @@ pub async fn startup_with_reason(
     config: &VtaServiceConfig,
     cache: &(impl SecretCache + ?Sized),
 ) -> Result<(StartupResult, Option<FallbackReason>), VtaIntegrationError> {
-    let timeout = config.auth.timeout.unwrap_or(DEFAULT_STARTUP_TIMEOUT);
     let context_id = &config.context.id;
 
-    let vta_result = tokio::time::timeout(timeout, async {
-        let client = authenticate(config).await?;
-        let bundle = client
-            .fetch_did_secrets_bundle(context_id)
-            .await
-            .map_err(VtaIntegrationError::from)?;
-        Ok::<_, VtaIntegrationError>((client, bundle))
-    })
-    .await;
+    let started = tokio::time::Instant::now();
+    // Bounded by the configured timeout inside, step by step, and not by a
+    // timeout around it: dropped part way it would leave the mediator session
+    // it holds reconnecting.
+    let vta_result = auth::first_to_answer(config, &ContextSecrets(context_id)).await;
 
     match vta_result {
-        Ok(Ok((client, bundle))) => {
+        Ok((client, bundle)) => {
             if bundle.secrets.is_empty() {
                 // Tear the transient session down before bailing — the
                 // early return would otherwise drop `client` without
@@ -417,8 +558,17 @@ pub async fn startup_with_reason(
                 None,
             ))
         }
-        Ok(Err(e)) => {
-            let reason = FallbackReason::from_vta_error(&e);
+        Err(e) => {
+            let e = VtaIntegrationError::from(e);
+            let reason = match FallbackReason::from_vta_error(&e) {
+                FallbackReason::Unreachable
+                    if started.elapsed()
+                        >= config.auth.timeout.unwrap_or(DEFAULT_STARTUP_TIMEOUT) =>
+                {
+                    FallbackReason::Timeout
+                }
+                reason => reason,
+            };
             tracing::warn!(
                 context = context_id,
                 error = %e,
@@ -428,16 +578,6 @@ pub async fn startup_with_reason(
             load_from_cache(cache, context_id)
                 .await
                 .map(|result| (result, Some(reason)))
-        }
-        Err(_elapsed) => {
-            tracing::warn!(
-                context = context_id,
-                timeout_secs = timeout.as_secs(),
-                "VTA startup timed out; attempting fallback to last-known cached bundle",
-            );
-            load_from_cache(cache, context_id)
-                .await
-                .map(|result| (result, Some(FallbackReason::Timeout)))
         }
     }
 }
@@ -561,6 +701,29 @@ mod tests {
                 key_type: KeyType::Ed25519,
                 private_key_multibase: "z3weSampleSecret".into(),
             }],
+        }
+    }
+
+    #[test]
+    fn allowed_transports_parse_in_any_order_and_print_in_one() {
+        for (written, printed) in [
+            ("tsp,didcomm", "tsp,didcomm"),
+            ("didcomm, tsp", "tsp,didcomm"),
+            ("rest,didcomm,tsp,tsp", "tsp,didcomm,rest"),
+            ("rest", "rest"),
+        ] {
+            let allowed: AllowedTransports = written.parse().expect(written);
+            assert_eq!(allowed.to_string(), printed);
+        }
+        assert_eq!(TransportPreference::Auto.allowed(), AllowedTransports::ALL);
+    }
+
+    #[test]
+    fn a_list_that_is_not_all_transports_is_refused() {
+        for written in ["", "tsp,", "DIDComm", "tsp,https", "auto"] {
+            written
+                .parse::<AllowedTransports>()
+                .expect_err("not a list of transports");
         }
     }
 

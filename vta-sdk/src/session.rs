@@ -3428,25 +3428,35 @@ pub async fn resolve_mediator_did_with_resolver(
     vta_did: &str,
     resolver: &DIDCacheClient,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    advertised_mediators(vta_did, resolver)
+        .await
+        .map(|(_tsp, didcomm)| didcomm)
+}
+
+/// The mediator DIDs a VTA's document names for TSP (`TSPTransport`) and for
+/// DIDComm (`DIDCommMessaging`), in that order. An endpoint that is not a DID
+/// is not a mediator to route through, so it is left out.
+pub(crate) async fn advertised_mediators(
+    vta_did: &str,
+    resolver: &DIDCacheClient,
+) -> Result<(Option<String>, Option<String>), Box<dyn std::error::Error>> {
+    use crate::protocol::matching::{DIDCOMM_SERVICE_TYPE, TSP_SERVICE_TYPE};
+
     let resolved = resolver
         .resolve(vta_did)
         .await
         .map_err(|e| format!("DID resolution failed: {e}"))?;
-
-    for svc in &resolved.doc.service {
-        if svc.type_.iter().any(|t| t == "DIDCommMessaging")
-            && let Some(did) = svc
-                .service_endpoint
-                .get_uris()
-                .into_iter()
-                .map(|u| u.trim_matches('"').to_string())
-                .find(|u| u.starts_with("did:"))
-        {
-            return Ok(Some(did));
-        }
-    }
-
-    Ok(None)
+    let mediator = |service_type: &str| {
+        resolved
+            .doc
+            .service
+            .iter()
+            .filter(|svc| svc.type_.iter().any(|t| t == service_type))
+            .flat_map(|svc| svc.service_endpoint.get_uris())
+            .map(|uri| uri.trim_matches('"').to_string())
+            .find(|uri| uri.starts_with("did:"))
+    };
+    Ok((mediator(TSP_SERVICE_TYPE), mediator(DIDCOMM_SERVICE_TYPE)))
 }
 
 /// A reusable DIDComm session for sending multiple trust-pings through

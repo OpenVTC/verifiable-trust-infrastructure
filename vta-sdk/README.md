@@ -117,12 +117,10 @@ impl SecretCache for MyCache {
     async fn load(&self) -> Result<Option<DidSecretsBundle>, Box<dyn Error>> { /* ... */ }
 }
 
-// 2. Configure and start
-let config = VtaServiceConfig {
-    credential: std::fs::read_to_string("credential.b64")?,
-    context: "my-service".into(),
-    url_override: None,
-};
+// 2. Configure and start. The VTA is reached over TSP, then DIDComm, then REST;
+//    `config.context.transport_preference` narrows that.
+let credential = serde_json::from_str(&std::fs::read_to_string("credential.json")?)?;
+let config = VtaServiceConfig::new(credential, "my-service");
 
 let result = startup(&config, &MyCache).await?;
 // result.did      — your service's DID

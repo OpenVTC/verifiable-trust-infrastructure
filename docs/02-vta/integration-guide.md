@@ -103,11 +103,10 @@ use vta_sdk::integration::{startup, VtaServiceConfig, SecretSource};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::init();
 
-    let config = VtaServiceConfig {
-        credential: load_credential()?,   // Load from env, file, or secret manager
-        context: "my-service".into(),
-        url_override: None,               // Use the URL embedded in the credential
-    };
+    let config = VtaServiceConfig::new(
+        load_credential()?,               // Load from env, file, or secret manager
+        "my-service",
+    );
 
     let cache = FileCache {
         path: "/var/lib/my-service/vta-secrets.cache".into(),
@@ -131,14 +130,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### What `startup()` Does
 
-1. **Authenticates** to the VTA using the credential bundle (lightweight REST
-   auth with automatic fallback to DIDComm session auth)
+1. **Connects** to the VTA over the first transport it answers on, in the order
+   TSP, DIDComm, REST (see below)
 2. **Fetches** the latest `DidSecretsBundle` from the VTA context
 3. **Caches** the bundle locally via your `SecretCache` implementation
 4. **Falls back** to the cached bundle if the VTA is unreachable
 
 On first run (no cache), the VTA must be reachable. On subsequent runs, the
 service can start with cached secrets and refresh them later.
+
+### Which transports are used
+
+`startup()` and `authenticate()` read the VTA's DID document and try, in this
+order:
+
+| Transport | Used when |
+|---|---|
+| TSP | the `tsp` feature is on and the document has a `TSPTransport` service naming a mediator |
+| DIDComm | the document has a `DIDCommMessaging` service naming a mediator, or `context.mediator_did` is set |
+| REST | the credential or `auth.url_override` has a URL |
+
+When the VTA does not answer on one, the next is tried, and a warning with
+`event = "transport_downgrade"` is logged. Each gets an equal share of the time
+left (`auth.timeout`, 30 seconds by default). A refusal from the VTA is an
+answer: it is returned, not retried on another transport.
+
+To narrow the choice, set `context.transport_preference`. A service whose VTA
+has no public REST API allows the other two:
+
+```rust,ignore
+use vta_sdk::integration::TransportPreference;
+
+config.context.transport_preference = TransportPreference::Allow("tsp,didcomm".parse()?);
+```
+
+The VTA's URL is then never contacted, and the credential does not need one.
 
 ## Step 5: Use Keys for Signing
 
@@ -859,7 +885,8 @@ complete API reference.
     └─────────┘   └────────────┘
 ```
 
-1. On startup, `vta_sdk::integration::startup()` authenticates and fetches secrets.
+1. On startup, `vta_sdk::integration::startup()` connects over TSP, DIDComm or REST and
+   fetches secrets.
 2. Fresh secrets are cached locally via your `SecretCache` implementation.
 3. If the VTA is unreachable, cached secrets are loaded instead.
 4. Your application uses the DID and keys for signing, DIDComm, or other operations.
