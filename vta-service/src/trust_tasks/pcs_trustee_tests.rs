@@ -472,6 +472,7 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1#response",
         "issuer": box_did,
+        "recipient": cast_doc["issuer"],
         "issuedAt": crate::clock::rfc3339_secs(now()),
         "payload": receipt_payload,
     }))

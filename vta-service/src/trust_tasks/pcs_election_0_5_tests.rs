@@ -640,13 +640,8 @@ async fn a_dishonest_reveal_is_found_and_kept() {
     let mut p = receipt["payload"].clone();
     p["entryHash"] = path(&own, 1)["entryHash"].clone();
     p["entry"] = own[1].clone();
-    let lying = signed(
-        "ballot/cast/0.2#response",
-        &v.ballot_box,
-        "did:key:z6MkX",
-        p,
-    )
-    .await;
+    let to = voted["castDocument"]["issuer"].as_str().unwrap();
+    let lying = signed("ballot/cast/0.2#response", &v.ballot_box, to, p).await;
     assert_eq!(
         ok(&v.check(&vta, &lying, &own).await)["status"],
         "revealMismatch"
@@ -683,6 +678,71 @@ async fn a_dishonest_reveal_is_found_and_kept() {
     // And the honest board holds.
     let out = v.check(&vta, &receipt, &honest).await;
     assert_eq!(ok(&out)["status"], "revealed");
+}
+
+/// A ballot box that drops a revote and answers it with the first cast's place on the board has not
+/// counted it: `revealMismatch` where the board commits, `notIncluded` where it holds the cast. One
+/// that answers a second cast of the same ballot, or the same cast again, so is honest.
+#[tokio::test]
+async fn a_revote_answered_with_the_cast_before_it_is_not_called_counted() {
+    for (floor, included, says) in [
+        (Some(10), "included", "revealMismatch"),
+        (None, "notIncluded", "notIncluded"),
+    ] {
+        let vta = Vta::new().await;
+        let mut v = Vote::new(open(), floor);
+        let named = json!({ "manifestDigest": digest_multibase(&v.digest) });
+        let registered = ok(&vta
+            .send(uris::TASK_VTA_PCS_VOTER_REGISTER_0_6, v.register(named))
+            .await);
+        v.ticket(&vta, &registered).await;
+        let mut casts = Vec::new();
+        for choice in ["no", "no", "yes"] {
+            let a = ok(&vta.send(uris::TASK_VTA_PCS_VOTE_0_6, v.vote(choice)).await);
+            casts.push(a["castDocument"].clone());
+        }
+        let first = v.cast(&casts[0]).await;
+        let resent = v.cast(&casts[0]).await;
+        let same = v.cast(&casts[1]).await;
+        for r in [&resent, &same] {
+            assert_eq!(r["payload"]["outcome"], "alreadyCounted");
+            assert_eq!(r["payload"]["entryHash"], first["payload"]["entryHash"]);
+        }
+        // The third never reaches the board.
+        let uri = "ballot/cast/0.2#response";
+        let answer = first["payload"].clone();
+        let to = casts[2]["issuer"].as_str().unwrap();
+        let dropped = signed(uri, &v.ballot_box, to, answer.clone()).await;
+        let nobodys = signed(uri, &v.ballot_box, "did:key:z6MkX", answer).await;
+        for _ in 0..9 {
+            v.other_voter("no");
+        }
+        v.close();
+        let entries = v.entries();
+        // Until it is revealed, a commitment does not say which cast it is of.
+        let out = v.check(&vta, &dropped, &entries).await;
+        assert_eq!(ok(&out)["status"], included);
+        if floor.is_some() {
+            v.count(12).await;
+        }
+        let entries = v.entries();
+        let honest = if floor.is_some() {
+            "revealed"
+        } else {
+            "included"
+        };
+        for r in [&first, &resent, &same] {
+            assert_eq!(ok(&v.check(&vta, r, &entries).await)["status"], honest);
+        }
+        let before = kept(&vta, &v).await.len();
+        assert_eq!(ok(&v.check(&vta, &dropped, &entries).await)["status"], says);
+        let kept = kept(&vta, &v).await;
+        assert!(kept.len() > before);
+        assert_eq!(kept.last().unwrap()["recipient"], to, "says whose it was");
+        let out = v.check(&vta, &nobodys, &entries).await;
+        assert_eq!(code(&out), "vta/pcs/voter/receipt:receiptInvalid");
+        assert_eq!(choices(&v.result().unwrap()), json!({ "yes": 0, "no": 10 }));
+    }
 }
 
 async fn kept(vta: &Vta, v: &Vote) -> Vec<Value> {

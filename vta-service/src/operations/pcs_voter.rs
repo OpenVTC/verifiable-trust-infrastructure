@@ -181,6 +181,10 @@ struct VoterCasts {
     /// The SHA-256 multihash of each such cast's canonical form: how its reveal is recognised.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cast_digests: Vec<String>,
+    /// Which of these casts was sent as which one-time key, so a receipt is held to the cast it
+    /// answers. A cast from before this was kept is in `leaves` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sent: Vec<SentCast>,
     /// Receipts as received, kept whole: each carries a bearer token for a private board.
     #[serde(default)]
     receipts: Vec<Value>,
@@ -190,7 +194,50 @@ struct VoterCasts {
     omissions: Vec<Omission>,
 }
 
+/// One cast this engine built, and the key it was signed with: the `recipient` of its receipt.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SentCast {
+    /// The one-time `did:key`. Its private half is never kept (VTI-VOT-003).
+    issuer: String,
+    /// The cast's board leaf hash, as in [`VoterCasts::leaves`].
+    leaf: String,
+    /// [`ballot_mac`]: equal for two casts of the same ballot, which the ballot box counts once and
+    /// answers with the first one's receipt (voting/ballot/cast item 10).
+    ballot: String,
+}
+
+/// An HMAC of the ballot under the ticket, for telling whether two casts carry the same one. Not a
+/// plain hash: there are so few ballots that anyone could find the one it is of. The ticket goes
+/// when voting closes, and then nobody can.
+fn ballot_mac(ticket: &str, ballot: &Value) -> Result<String> {
+    use hmac::{KeyInit, Mac};
+    let mut mac = <hmac::Hmac<Sha256> as KeyInit>::new_from_slice(ticket.as_bytes())
+        .map_err(|e| AppError::Internal(format!("ballot mac: {e}")))?;
+    mac.update(b"vti/vote/same-ballot/0.1\0");
+    mac.update(&jcs(ballot)?);
+    Ok(rules::digest_multibase(&mac.finalize().into_bytes().into()))
+}
+
 impl VoterCasts {
+    fn sent_as(&self, issuer: &str) -> Option<&SentCast> {
+        self.sent.iter().find(|c| c.issuer == issuer)
+    }
+
+    /// Whether every cast this engine built is known by the key it was sent as.
+    fn all_sent_known(&self) -> bool {
+        self.sent.len() == self.leaves.len()
+    }
+
+    /// The cast `recipient` was made for, where the one at `leaf` is another cast with another
+    /// ballot: the ballot box answered this cast as if it were that one. `None` too where either
+    /// is a cast from before [`Self::sent`] was kept, of which nothing can be said.
+    fn answered_with_another(&self, recipient: &str, leaf: &str) -> Option<&SentCast> {
+        let asked = self.sent_as(recipient)?;
+        let named = self.sent.iter().find(|c| c.leaf == leaf)?;
+        (asked.ballot != named.ballot).then_some(asked)
+    }
+
     /// Whether `revealed` is a cast this engine built, exactly. A cast built before digests were
     /// kept is known by the leaf hash of its `cast` entry, which binds as much.
     fn built(&self, revealed: &Value) -> Result<bool> {
@@ -209,6 +256,9 @@ impl VoterCasts {
 struct Omission {
     /// The cast's board leaf hash: what its receipts name as `entryHash`.
     entry_hash: String,
+    /// The one-time key the receipt answers, which says which cast it was given for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient: Option<String>,
     /// The signed head, whole, exactly as received.
     checkpoint: Value,
     inclusion: Value,
@@ -229,6 +279,7 @@ impl std::fmt::Debug for VoterCasts {
             .field("leaves", &self.leaves.len())
             .field("tags", &self.tags.len())
             .field("cast_digests", &self.cast_digests.len())
+            .field("sent", &self.sent.len())
             .field("receipts", &self.receipts.len())
             .field("omissions", &self.omissions.len())
             .finish()
@@ -997,27 +1048,37 @@ pub async fn vote(
         .map_err(|e| PcsError::App(AppError::Internal(format!("cast: {e}"))))?;
 
     let document = sign_as_one_time_key(&rec, cast_type(version), &cast, now).await?;
-    remember_cast(state, &rec, &key, "cast", &cast).await?;
+    let ballot = ballot_mac(&ticket_text, ballot_value)?;
+    remember_cast(state, &rec, &key, "cast", &document, ballot).await?;
     Ok(json!({ "castDocument": document, "tag": cast["tag"] }))
 }
 
-/// Record what a cast this engine built is recognised by, wrapped: the leaf hash of its board
-/// entry; and its tag and digest, for a ballot box that commits it first and reveals it later
-/// (vote/0.6 item 11). Recorded at every version, since the version says nothing of the ballot box.
+/// Record what the cast in `document` is recognised by, wrapped: the leaf hash of its board entry;
+/// its tag and digest, for a ballot box that commits it first and reveals it later (vote/0.6
+/// item 11); and the key it is signed with, which its receipt is addressed to. Recorded at every version, since the version says nothing of the ballot box.
 async fn remember_cast(
     state: &AppState,
     rec: &VoterRecord,
     key: &str,
     kind: &str,
-    cast: &Value,
+    document: &Value,
+    ballot: String,
 ) -> Result<()> {
+    let cast = &document["payload"]["cast"];
+    let issuer = document["issuer"]
+        .as_str()
+        .ok_or_else(|| PcsError::App(AppError::Internal("a cast without its issuer".into())))?;
     let tag = cast["tag"]
         .as_str()
         .ok_or_else(|| PcsError::App(AppError::Internal("a cast without its tag".into())))?;
     let mut casts = load_casts(state, key, rec.seed_id).await?;
-    casts
-        .leaves
-        .push(entry_hash_of(&json!({ "kind": kind, "cast": cast }))?);
+    let leaf = entry_hash_of(&json!({ "kind": kind, "cast": cast }))?;
+    casts.sent.push(SentCast {
+        issuer: issuer.to_string(),
+        leaf: leaf.clone(),
+        ballot,
+    });
+    casts.leaves.push(leaf);
     if !casts.tags.iter().any(|t| t == tag) {
         casts.tags.push(tag.to_string());
     }
@@ -1122,7 +1183,8 @@ pub async fn vote_encrypted(
         .cast_encrypted_wire(&params, &ticket, &form, &mut rng)
         .map_err(|e| PcsError::App(AppError::Internal(format!("cast: {e}"))))?;
     let document = sign_as_one_time_key(&rec, encrypted_cast_type(version), &cast, now).await?;
-    remember_cast(state, &rec, &key, "encryptedCast", &cast).await?;
+    let ballot = ballot_mac(&ticket_text, ballot_value)?;
+    remember_cast(state, &rec, &key, "encryptedCast", &document, ballot).await?;
     Ok(json!({ "castDocument": document, "tag": cast["tag"] }))
 }
 
@@ -1394,6 +1456,7 @@ pub async fn receipt(
             "not signed by the registered ballot box".into(),
         ));
     }
+    let recipient = receipt["recipient"].as_str().unwrap_or_default();
     let payload = &receipt["payload"];
     if payload["electionId"].as_str() != Some(election_id) {
         return Err(PcsError::ReceiptInvalid("for another election".into()));
@@ -1425,6 +1488,13 @@ pub async fn receipt(
                     .into(),
             ));
         }
+        // Each cast goes out under a key of its own, which the ballot box's answer is addressed
+        // to: a receipt for nobody's says nothing of which cast it answers.
+        if casts.sent_as(recipient).is_none() && casts.all_sent_known() {
+            return Err(PcsError::ReceiptInvalid(
+                "not addressed to the key of any cast this engine built".into(),
+            ));
+        }
         if !casts.receipts.contains(receipt) {
             casts.receipts.push(receipt.clone());
             store_secret_json(
@@ -1444,23 +1514,30 @@ pub async fn receipt(
     };
     let head = signed_head(state, &rec, checkpoint, version).await?;
     // Item 7.2 before 7.3: a head too small to hold the cast omits it, whatever path came with
-    // it — the ballot box answers no inclusion read for a leaf past the head.
-    let mut checked =
-        if leaf_index < head.tree_size && in_head(&head, leaf_index, &entry_hash, inclusion)? {
-            Checked::Included
-        } else {
-            Checked::NotIncluded
-        };
+    // it — the ballot box answers no inclusion read for a leaf past the head. Item 7.4 takes the
+    // leaf recorded for the cast the receipt answers, which a dropped revote's does not name.
+    let leaf = casts
+        .answered_with_another(recipient, &entry_hash)
+        .map_or(entry_hash.as_str(), |asked| asked.leaf.as_str());
+    let mut checked = if leaf_index < head.tree_size && in_head(&head, leaf_index, leaf, inclusion)?
+    {
+        Checked::Included
+    } else {
+        Checked::NotIncluded
+    };
     if checked == Checked::Included
         && let (Some(reveal), Some(path)) = (given.reveal, given.reveal_inclusion)
     {
         let committed =
             committed.ok_or_else(|| evidence("the entry is not the committed cast's"))?;
-        checked = check_reveal(&casts, &head, leaf_index, committed, reveal, path)?;
+        checked = check_reveal(
+            &casts, recipient, &head, leaf_index, committed, reveal, path,
+        )?;
     }
     if matches!(checked, Checked::NotIncluded | Checked::RevealMismatch) {
         let omission = Omission {
             entry_hash,
+            recipient: receipt["recipient"].as_str().map(str::to_string),
             checkpoint: checkpoint.clone(),
             inclusion: inclusion.clone(),
             entry: committed.cloned(),
@@ -1478,8 +1555,13 @@ pub async fn receipt(
 
 /// Receipt/0.2 item 8: whether the `revealedCast` entry `reveal` is in the head, and opens the
 /// committed entry at `leaf_index` as a cast this engine built.
+///
+/// It is to be the cast sent as `recipient`, or another of the same ballot. A ballot box that drops
+/// a revote and answers it with the earlier cast shows a cast this engine did build, and so passes
+/// item 8.3 as written; but not the one it was asked to count.
 fn check_reveal(
     casts: &VoterCasts,
+    recipient: &str,
     head: &SignedHead,
     leaf_index: u64,
     committed: &Value,
@@ -1495,8 +1577,10 @@ fn check_reveal(
     if !in_head(head, at, &entry_hash_of(reveal)?, inclusion)? {
         return Ok(Checked::NotIncluded);
     }
+    let leaf = entry_hash_of(&json!({ "kind": "cast", "cast": reveal["cast"] }))?;
     if commitment::check_reveal(leaf_index, committed, reveal).is_err()
         || !casts.built(&reveal["cast"])?
+        || casts.answered_with_another(recipient, &leaf).is_some()
     {
         return Ok(Checked::RevealMismatch);
     }

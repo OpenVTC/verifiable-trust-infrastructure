@@ -249,10 +249,11 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
     let before = bb.board_head(BoxCaller::Anonymous, &sel, now).unwrap();
     let receipt_payload = bb.cast(&cast_doc["payload"], now).unwrap();
     assert_eq!(receipt_payload["outcome"], "counted");
-    let receipt = signed(
+    let receipt = signed_to(
         "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
         &box_did,
         &box_signer,
+        cast_doc["issuer"].as_str(),
         receipt_payload.clone(),
     )
     .await;
@@ -634,10 +635,11 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
     )
     .unwrap();
     let receipt_payload = bb.cast(&voted["castDocument"]["payload"], now).unwrap();
-    let receipt = signed(
+    let receipt = signed_to(
         "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
         &box_did,
         &box_signer,
+        voted["castDocument"]["issuer"].as_str(),
         receipt_payload.clone(),
     )
     .await;
@@ -1345,13 +1347,16 @@ impl Counted {
         for choice in ["yes", "no"] {
             let voted =
                 ok(&handle_vote(state, auth, vote_doc(&params, &m, ballot(&m, choice))).await);
-            receipts.push(bb.cast(&voted["castDocument"]["payload"], now).unwrap());
+            let answer = bb.cast(&voted["castDocument"]["payload"], now).unwrap();
+            receipts.push((voted["castDocument"]["issuer"].clone(), answer));
         }
-        let receipt = signed(
+        let (to, answer) = receipts.remove(0);
+        let receipt = signed_to(
             "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
             &box_did,
             &box_signer,
-            receipts.remove(0),
+            to.as_str(),
+            answer,
         )
         .await;
         Self {
