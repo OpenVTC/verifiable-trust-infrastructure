@@ -919,8 +919,10 @@ fn carries_personal_state(type_uri: &str) -> bool {
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2
 }
 
-/// Whether a task's request carries a voter's ballot and its response the cast built from it:
-/// `vta/pcs/vote` and `vta/pcs/vote-encrypted`. The engine keeps a cast's hashes and never the
+/// Whether a task's request or response can carry a voter's ballot, or what finds it on the board:
+/// `vta/pcs/vote` and `vta/pcs/vote-encrypted`, and the voter's receipts — a
+/// `vta/pcs/voter/receipt` request holds the cast as revealed and its tag, its response the board
+/// position, and `vta/pcs/voter/receipts/list` answers every receipt with its bearer token. The engine keeps a cast's hashes and never the
 /// ballot (`vta/pcs/vote` *Retention*), so such a response is never kept for redelivery — it
 /// would hold the ballot, or the tag that finds it on the board, beside the caller — and a
 /// schema error, which quotes the offending value, is not logged. A client whose response was
@@ -929,9 +931,11 @@ fn carries_personal_state(type_uri: &str) -> bool {
 ///
 /// By family rather than by version, so a version served later is covered from its first day.
 fn carries_ballot(type_uri: &str) -> bool {
-    const FAMILIES: [&str; 2] = [
+    const FAMILIES: [&str; 4] = [
         "https://trusttasks.org/spec/vta/pcs/vote/",
         "https://trusttasks.org/spec/vta/pcs/vote-encrypted/",
+        "https://trusttasks.org/spec/vta/pcs/voter/receipt/",
+        "https://trusttasks.org/spec/vta/pcs/voter/receipts/",
     ];
     FAMILIES.iter().any(|family| type_uri.starts_with(family))
 }
