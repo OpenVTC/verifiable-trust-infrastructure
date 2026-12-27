@@ -838,38 +838,49 @@ vta/pcs/tokens/request/0.1
 vta/pcs/trustee/deal/0.3
 vta/pcs/trustee/deal/0.4
 vta/pcs/trustee/deal/0.5
+vta/pcs/trustee/deal/0.6 = a trustee's client asks its own VTA, which checks the caller's access to the context; the dealing is the VTA's own
 vta/pcs/trustee/decrypt/0.2
+vta/pcs/trustee/decrypt/0.3 = a trustee's client asks its own VTA, which checks the caller's access to the context; what may be decrypted is the community's signed authorization inside it, which the VTA verifies
 vta/pcs/trustee/enrol/0.2
 vta/pcs/trustee/enrol/0.3
 vta/pcs/trustee/enrol/0.4
+vta/pcs/trustee/enrol/0.5 = a trustee's client asks its own VTA, which checks the caller's access to the context; it records the election's rules and decides nothing for a third party
 vta/pcs/trustee/justify/0.3
 vta/pcs/trustee/justify/0.4
 vta/pcs/trustee/justify/0.5
+vta/pcs/trustee/justify/0.6 = a trustee's client asks its own VTA, which checks the caller's access to the context; the justification is the VTA's own
 vta/pcs/trustee/keys/0.3
 vta/pcs/trustee/keys/0.4
 vta/pcs/trustee/keys/0.5
+vta/pcs/trustee/keys/0.6 = a trustee's client asks its own VTA, which checks the caller's access to the context; it returns the election's keys
 vta/pcs/trustee/read/0.2
 vta/pcs/trustee/read/0.3
 vta/pcs/trustee/read/0.4
+vta/pcs/trustee/read/0.5 = a trustee's client asks its own VTA, which checks the caller's access to the context; it only reads
 vta/pcs/verify-attestation/0.1
 vta/pcs/vetter/recover/0.1
 vta/pcs/vetter/show/0.1
 vta/pcs/vote/0.2
 vta/pcs/vote/0.3
 vta/pcs/vote/0.4
+vta/pcs/vote/0.6 = a member's client asks its own VTA, which checks the caller's access to the context; the ballot box takes the VTA's attestation, never this document
 vta/pcs/vote-encrypted/0.3
 vta/pcs/vote-encrypted/0.4
 vta/pcs/vote-encrypted/0.5
+vta/pcs/vote-encrypted/0.6 = a member's client asks its own VTA, which checks the caller's access to the context; the ballot box takes the VTA's attestation, never this document
 vta/pcs/voter/accept/0.1
 vta/pcs/voter/read/0.2
 vta/pcs/voter/read/0.3
 vta/pcs/voter/read/0.6
 vta/pcs/voter/read/0.7
+vta/pcs/voter/read/0.8 = a member's client asks its own VTA to make a read of the community; it only reads
 vta/pcs/voter/receipt/0.1
+vta/pcs/voter/receipt/0.2 = a member's client asks its own VTA to check a receipt; it only reads
 vta/pcs/voter/receipts/list/0.1
 vta/pcs/voter/register/0.2
 vta/pcs/voter/register/0.3
 vta/pcs/voter/register/0.5
+vta/pcs/voter/register/0.6 = a member's client asks its own VTA, which checks the caller's access to the context; smallGroupConfirmed is that client's word that it told the member, taken for no more than that whoever signs, and reaches no third party
 vta/restore/status/0.1
 vta/services/disable/1.1
 vta/services/drain/cancel/1.0
@@ -1048,6 +1059,7 @@ vtc/elections/show/0.2
 vtc/elections/show/0.3
 vtc/elections/show/0.6
 vtc/elections/show/0.7
+vtc/elections/show/0.8 = a request to read an election; it only reads
 vtc/elections/tickets/issue/0.1
 vtc/elections/tickets/issue/0.3
 vtc/elections/tombstones/show/0.1
