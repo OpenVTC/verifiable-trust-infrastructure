@@ -386,10 +386,7 @@ async fn switch_to_own_document_ending(
         };
         #[cfg(test)]
         {
-            let between = BETWEEN_LOAD_AND_STORE
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take();
+            let between = between_load_and_store().remove(vta_did);
             if let Some(between) = between {
                 between.await;
             }
@@ -475,11 +472,20 @@ const MAX_SWITCH_LOADS: u32 = 3;
 #[cfg(test)]
 type Between = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
+/// Run once by the next switch of the DID it is keyed by, between its load and
+/// its store: a test makes the own document move there. Keyed, because tests
+/// share one process under `cargo test`, and another test's switch must not
+/// take it.
 #[cfg(test)]
-/// Run once by the next switch between its load and its store: a test makes
-/// the own document move there.
-pub(crate) static BETWEEN_LOAD_AND_STORE: std::sync::Mutex<Option<Between>> =
-    std::sync::Mutex::new(None);
+static BETWEEN_LOAD_AND_STORE: LazyLock<Mutex<HashMap<String, Between>>> =
+    LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn between_load_and_store() -> std::sync::MutexGuard<'static, HashMap<String, Between>> {
+    BETWEEN_LOAD_AND_STORE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
 
 /// [`listed_material`] of a strict read made now: every public key the own
 /// document lists — the authentication, assertion and key-agreement keys, the
