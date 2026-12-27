@@ -38,6 +38,7 @@ registry = "https://trusttasks.org"
 "hcp/grants/request" = ["0.1", "0.2", "0.3"]
 "hcp/grants/revoke" = "0.1"
 "hcp/grants/revoked" = "0.1"
+"hcp/grants/vta-answer" = "0.1"
 "hcp/import" = ["0.1", "0.2"]
 "hcp/import/finalize" = "0.1"
 "hcp/import/initiate" = "0.1"

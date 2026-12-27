@@ -40,6 +40,23 @@
 //! idempotency key and reply-proof verification. A second copy of that here
 //! would be a second thing to keep correct.
 //!
+//! ## HTTPS replies are verified
+//!
+//! A reply over HTTPS is believed only if its proof checks out ([`ReplyRefusal`]
+//! says how it can fail): every proof in it verifies, it was made with the
+//! `authentication` key of **this client's own community DID** (not another
+//! DID's), its `threadId` is the id of the document this client sent, and its
+//! cryptosuite is one of [`ACCEPTED_SUITES`] (`eddsa-jcs-2022`, or a set with
+//! `mldsa44-jcs-2024`, `mldsa65-jcs-2024` or `mldsa87-jcs-2024` in which every
+//! member must verify). Anything else is [`VtcError::UnverifiedReply`], a
+//! refusal rather than a degraded read, and an error reply that carries a proof
+//! is held to the same rule so a forged refusal cannot steer a fallback. An
+//! error reply with no proof (a proxy's page, the VTC's own rate limiter) is
+//! [`VtcError::HttpStatus`]: its status, with a body no refusal reader parses. The DID is resolved through the SDK's resolver
+//! ([`VtcClient::with_reply_resolver`] supplies another). Before this check
+//! existed, **HTTPS replies were not verified**; the session transports always
+//! were, by `VtaClient`.
+//!
 //! ## Any DID method can be the holder
 //!
 //! [`VtcClient::submit_join_as`] takes a [`HolderKey`] and so signs as any DID
@@ -108,12 +125,16 @@ pub mod elections;
 pub mod git_ns;
 pub mod members;
 pub mod payments;
+mod reply;
 pub mod rooms;
 mod send;
 pub mod signin;
 pub mod step_up;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use connect::SessionIdentity;
+pub use reply::{ACCEPTED_SUITES, ReplyRefusal, UnsignedBody};
 pub use send::{VtcTransport, supported_type_uris};
 
 /// The Trust Task type URI of each admin verb this client sends as a signed
@@ -329,8 +350,28 @@ pub enum VtcError {
     )]
     NotAuthenticated,
     /// The VTC returned a non-success HTTP status.
+    ///
+    /// Over HTTPS, `body` is a refusal document whose proof verified as the
+    /// community's (or this client's own description of a local failure);
+    /// a refusal with no proof is [`HttpStatus`](Self::HttpStatus) instead.
     #[error("VTC returned HTTP {status}: {body}")]
     Http { status: u16, body: String },
+    /// An HTTPS request was refused with a non-success status and a body that
+    /// is not a document the community signed: not JSON (a proxy's `502`), or
+    /// JSON with no proof (the VTC's own rate limiter's `429`, its
+    /// `client_address` `403` / `400`, which it cannot sign before admitting
+    /// the request).
+    ///
+    /// Only the status is believed. The body is kept for display and is never
+    /// read as a refusal: no code, step-up or `unsupportedType` is taken from
+    /// it, so whoever answers on the wire cannot steer a caller with it.
+    #[error("VTC returned HTTP {status} with an unsigned body (not read as its answer): {body}")]
+    HttpStatus {
+        /// The HTTP status.
+        status: u16,
+        /// The body, for display only.
+        body: UnsignedBody,
+    },
     /// A request URL could not be built.
     #[error("invalid request url: {0}")]
     Url(String),
@@ -432,6 +473,22 @@ pub enum VtcError {
         /// The `trust-task-error` document, serialized.
         document: String,
     },
+    /// A reply received over HTTPS was not believed: it carries no proof that
+    /// verifies as the community's DID, or it is not the answer to the request
+    /// that was sent. The reply was discarded; `reason` says which rule failed.
+    ///
+    /// Not a refusal by the community. A caller must not read it as "the
+    /// request did not happen": the community may have acted before the answer
+    /// was lost or altered, so check state before sending it again.
+    #[error("the reply from {vtc_did} (HTTP {status}) was not believed: {reason}")]
+    UnverifiedReply {
+        /// The community this client is bound to.
+        vtc_did: String,
+        /// The HTTP status the reply came with.
+        status: u16,
+        /// The rule the reply failed.
+        reason: ReplyRefusal,
+    },
     /// The operation was not refused: it needs other administrators'
     /// approval, and the VTC parked it in its action list
     /// (`trust-task-next-step/0.1`, VTI-APV-017). It completes itself when
@@ -444,6 +501,21 @@ pub enum VtcError {
         /// The VTC's own sentence, e.g. "Sent for approval — 1 of 2 …".
         message: String,
     },
+}
+
+impl VtcError {
+    /// The HTTP status of a refusal received over HTTPS: [`Self::Http`] (a
+    /// verified refusal, or a local decode failure) or [`Self::HttpStatus`]
+    /// (an unsigned one). `None` for every other error.
+    ///
+    /// For a caller that acts on the status alone (a `429` to wait on, a `403`
+    /// to explain), whichever of the two carried it.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } | Self::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
 }
 
 /// `trust-task-next-step/0.1` — what the VTC answers a parked operation with.
@@ -822,6 +894,9 @@ pub struct VtcClient {
     ///
     /// Never printed: `VtcClient`'s `Debug` reports only whether one is held.
     signer: Option<HolderKey>,
+    /// Where the keys a reply's proof names are resolved, when not the
+    /// process's shared resolver ([`with_reply_resolver`](Self::with_reply_resolver)).
+    reply_resolver: Option<vta_sdk::trust_task_proof::TrustTaskVmResolver>,
     /// A messaging session to the VTC, when this client has one.
     ///
     /// Present only on a client built by [`connect_didcomm`](Self::connect_didcomm)
@@ -907,6 +982,7 @@ impl VtcClient {
             base_url,
             vtc_did: vtc_did.to_string(),
             signer: Some(signer),
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -927,6 +1003,7 @@ impl VtcClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             vtc_did: vtc_did.to_string(),
             signer: Some(key),
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -951,6 +1028,7 @@ impl VtcClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             vtc_did: vtc_did.to_string(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -1054,6 +1132,7 @@ impl VtcClient {
                 .to_string(),
             vtc_did: vtc_did.to_string(),
             signer,
+            reply_resolver: None,
             documents: Some(documents),
             session_did: Some(client_did.to_string()),
         }
@@ -1172,6 +1251,7 @@ impl VtcClient {
         declared: &[trust_tasks_rs::DeclaredErrorCode],
         max_bytes: usize,
     ) -> Result<serde_json::Value, VtcError> {
+        let request_id = reply::request_id_of_text(&doc)?;
         let resp = self
             .http
             .post(format!("{}/trust-tasks", self.base_url))
@@ -1187,20 +1267,18 @@ impl VtcClient {
                 body: e.to_string(),
             })?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        let response_doc: trust_tasks_rs::TrustTask<serde_json::Value> =
-            match serde_json::from_str(&text) {
-                Ok(d) => d,
-                Err(e) if (200..300).contains(&status) => {
-                    return Err(VtcError::Http {
-                        status,
-                        body: format!(
-                            "unexpected response (not a Trust Task document): {e}: {text}"
-                        ),
-                    });
-                }
-                Err(_) => return Err(VtcError::Http { status, body: text }),
-            };
-        if (200..300).contains(&status) {
+        // Before anything in the body is read: over HTTPS nothing else says the
+        // community wrote it (see `reply`).
+        let reply = self
+            .verify_https_reply(&request_id, status, &text)
+            .await?
+            .into_verified()?;
+        let response_doc = match reply.trust_task() {
+            Ok(d) => d,
+            Err(e) if reply.is_success() => return Err(e),
+            Err(_) => return Err(reply.into_refusal()),
+        };
+        if reply.is_success() {
             if let Some(parked) =
                 parked_from_next_step(&response_doc.type_uri.to_string(), &response_doc.payload)
             {
@@ -1209,9 +1287,9 @@ impl VtcClient {
             return Ok(response_doc.payload);
         }
         Err(document_error(
-            status,
+            reply.status(),
             &response_doc.payload,
-            text,
+            reply.text().to_string(),
             declared,
         ))
     }
@@ -2723,6 +2801,7 @@ mod tests {
             base_url: "https://vtc.example.com/v1".into(),
             vtc_did: "did:web:vtc.example.com".into(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -2777,6 +2856,7 @@ mod tests {
             base_url: "https://vtc.example.com/v1".into(),
             vtc_did: "did:web:vtc.example.com".into(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -2855,6 +2935,7 @@ mod tests {
             base_url: "https://vtc.example.com/v1".into(),
             vtc_did: "did:web:vtc.example.com".into(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]

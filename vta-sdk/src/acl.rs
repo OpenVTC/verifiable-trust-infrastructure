@@ -300,6 +300,7 @@ pub const ADDITIVE_CAPABILITIES: &[&str] = &[
     "context-secrets-release",
     "context-messaging-release",
     "service-owner",
+    "context-did-create",
     "payment-instrument-read",
     "payment-instrument-manage",
     "payment-policy-manage",

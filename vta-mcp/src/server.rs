@@ -808,6 +808,33 @@ impl CallGuard {
     }
 }
 
+/// What the operator is asked before a grant of `service-owner` goes out
+/// (VTI-CTX-045 item 3), the same as `pnm acl create`/`update` show.
+const SERVICE_GRANT_PROMPT: &str = "Grant service-owner? This entry will administer its service \
+     root and every context beneath it, including contexts created later, without further \
+     approval (VTI-CTX-040). It can create contexts there and write its sub-services' entries, \
+     never key-export or the administrator role (VTI-CTX-041). With a release capability it can \
+     take the messaging keys of the DIDs of every context in reach: whoever holds them can read \
+     what is sent to those DIDs and send as them (VTI-CTX-044, VTI-KEY-152).";
+
+/// Whether `vta_call` is about to send an `acl/grant` or `acl/update` that
+/// names `service-owner` anywhere in its payload. Read loosely on purpose: a
+/// false positive asks once more, a false negative would grant unasked.
+fn grants_service_owner(operation: &str, payload: &serde_json::Value) -> bool {
+    fn names(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => s == "service-owner",
+            serde_json::Value::Array(a) => a.iter().any(names),
+            serde_json::Value::Object(o) => o.values().any(names),
+            _ => false,
+        }
+    }
+    matches!(
+        vti_mcp_common::guard::slug_of(operation),
+        Some("acl/grant" | "acl/update")
+    ) && names(payload)
+}
+
 #[tool_router]
 impl VtaMcp {
     /// A connected bridge.
@@ -1495,6 +1522,33 @@ impl VtaMcp {
             Ok(call) => call,
             Err(refused) => return *refused,
         };
+        // VTI-CTX-045 item 3: a grant of `service-owner` (with or without a
+        // release capability beside it) is confirmed by the human every time,
+        // showing what it reaches — whatever `--confirm` says, since the
+        // local policy may have allowed `acl/*` outright. A host that cannot
+        // ask is refused, never waved through.
+        if grants_service_owner(&p.operation, &payload) {
+            match self.confirm(&peer, SERVICE_GRANT_PROMPT).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return call.refuse(
+                        "declined",
+                        ToolError::refused_locally(
+                            "declined",
+                            "granting service-owner was declined by the operator; nothing was \
+                             sent.",
+                            "vta_status",
+                        ),
+                    );
+                }
+                Err(reason) => {
+                    return call.refuse(
+                        "denied",
+                        ToolError::refused_locally("denied", reason, "vta_status"),
+                    );
+                }
+            }
+        }
         // Not served → say so now, rather than send it and wait out the reply
         // timeout. Unknown (discovery refused or unreachable) → the VTA answers.
         if let Some(served) = self.served().await
@@ -2272,6 +2326,29 @@ impl ServerHandler for VtaMcp {
 
 #[cfg(test)]
 mod tests {
+    /// VTI-CTX-045 item 3: which `vta_call`s must be confirmed by the human.
+    #[test]
+    fn a_service_owner_grant_is_recognised_wherever_the_payload_names_it() {
+        use serde_json::json;
+        const GRANT: &str = "https://trusttasks.org/spec/acl/grant/0.3";
+        const UPDATE: &str = "https://trusttasks.org/spec/acl/update/0.3";
+        let named = json!({ "entry": { "capabilities": { "listed": [
+            { "name": "service-owner", "additive": true }
+        ] } } });
+        assert!(super::grants_service_owner(GRANT, &named));
+        assert!(super::grants_service_owner(
+            UPDATE,
+            &json!({ "capabilities": ["service-owner"] })
+        ));
+        assert!(!super::grants_service_owner(
+            GRANT,
+            &json!({ "capabilities": ["sign"] })
+        ));
+        assert!(!super::grants_service_owner(
+            "https://trusttasks.org/spec/acl/list/0.3",
+            &named
+        ));
+    }
     use super::*;
     use vti_mcp_common::guard::ConfirmLevel;
 

@@ -46,6 +46,8 @@
 pub mod creation;
 pub mod limits;
 pub mod mirror;
+#[cfg(test)]
+mod test_signer;
 
 /// Room files: `rooms/blobs/*`, `rooms/records/put` 0.2 and `rooms/info`.
 mod files;
@@ -1315,6 +1317,10 @@ mod tests {
     async fn a_mirror_serves_what_its_primary_wrote() {
         let (_pd, primary_state) = state();
         let (_md, mirror_state) = state();
+        // The mirror believes only answers signed by the primary it was told of.
+        let primary = test_signer::DidKeySigner::from_seed(0x51);
+        let primary_did = primary.did().to_string();
+        primary_state.set_answer_signer(primary.shared());
         let f = RoomFixture::new(Visibility::Open).await;
 
         // The primary: an ordinary room with two records in it.
@@ -1359,7 +1365,7 @@ mod tests {
             &crate::mirror::MirroredRoom {
                 room_id: f.room.room_id.clone(),
                 primary_url,
-                primary_did: Some("did:key:zHost".into()),
+                primary_did: Some(primary_did.clone()),
                 membership: f.membership.clone(),
                 authority: f.owner_chain.clone(),
                 signer_did: f.owner.did.clone(),
@@ -1399,7 +1405,7 @@ mod tests {
                 // Deliberately unreachable: an unreachable primary must leave
                 // the mirror serving what it has rather than losing it.
                 primary_url: "http://127.0.0.1:1".to_string(),
-                primary_did: None,
+                primary_did: Some(primary_did),
                 membership: f.membership.clone(),
                 authority: f.owner_chain.clone(),
                 signer_did: f.owner.did.clone(),
@@ -1423,6 +1429,71 @@ mod tests {
             status,
             StatusCode::OK,
             "still serving the copy it has: {body}"
+        );
+    }
+
+    /// A mirror believes only what its primary signed: a primary that answers unsigned, or
+    /// a mirror told of no primary DID, copies nothing and says why.
+    #[tokio::test]
+    async fn a_mirror_copies_nothing_from_a_primary_it_cannot_verify() {
+        let (_pd, primary_state) = state();
+        let (_md, mirror_state) = state();
+        let f = RoomFixture::new(Visibility::Open).await;
+        let primary_app = router(primary_state.clone());
+        register(&primary_app, &f).await;
+        let (status, out) = call(
+            &primary_app,
+            vti_rooms::wire::ROOMS_RECORDS_PUT_V3_TYPE,
+            serde_json::json!({
+                "roomId": f.room.room_id,
+                "key": "decision/one",
+                "presentation": f.as_owner(),
+                "cleartext": { "body": "first" },
+            }),
+            &f.owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        // The primary has no answer signer: every answer it gives is unsigned.
+        let primary_url = serve(primary_app).await;
+        vti_rooms::storage::create_room(
+            mirror_state.rooms(),
+            &vti_rooms::Room {
+                mirror_of: Some(primary_url.clone()),
+                record_retention: None,
+                last_prune: None,
+                signal_delay: Default::default(),
+                epoch_floor: None,
+                frozen_at: None,
+                next_version: 1,
+                ..f.room.clone()
+            },
+        )
+        .await
+        .unwrap();
+        let config = |primary_did: Option<String>| crate::mirror::MirroredRoom {
+            room_id: f.room.room_id.clone(),
+            primary_url: primary_url.clone(),
+            primary_did,
+            membership: f.membership.clone(),
+            authority: f.owner_chain.clone(),
+            signer_did: f.owner.did.clone(),
+            signer_key_multibase: f.owner.secret_multibase.clone(),
+        };
+        let did = test_signer::DidKeySigner::from_seed(0x51).did().to_string();
+        let unsigned = crate::mirror::pull_once(&mirror_state, &config(Some(did)))
+            .await
+            .expect_err("an unsigned answer is not believed");
+        assert!(
+            format!("{unsigned:#}").contains("not believed"),
+            "the refusal says the answer was not believed: {unsigned:#}"
+        );
+        let nameless = crate::mirror::pull_once(&mirror_state, &config(None))
+            .await
+            .expect_err("no primary DID, no pull");
+        assert!(
+            format!("{nameless:#}").contains("primary_did"),
+            "the refusal names the missing setting: {nameless:#}"
         );
     }
 

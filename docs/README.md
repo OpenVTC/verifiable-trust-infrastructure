@@ -334,6 +334,9 @@ area they cover:
 - **[Key custody](05-design-notes/key-custody.md)** — why choosing a
   derivation path is holding a key, and the custody rules every
   network-reachable key path follows.
+- **[One rule, every door](05-design-notes/one-rule-every-door.md)** — classify
+  a security-relevant class once, refuse the unclassified, gate keys by
+  purpose and lifecycle, and test every rule at every door.
 - **[TSP enablement](05-design-notes/tsp-enablement.md)** — the rollout
   design for TSP beside DIDComm, the one client surface, one socket per DID.
 - **[VTC administrative roles](05-design-notes/vtc-admin-roles.md)** —

@@ -15,6 +15,7 @@
 //! [communities]                       # whose elections this box registers
 //! allowed = ["did:webvh:…"]           # or `allow_any = true` for an open ballot box
 //! max_unfinished = 20                 # per community: elections not yet tallied or cancelled
+//! max_awaiting_count = 100            # per community: closed, their ticket count not yet stated
 //!
 //! trust_xff_cidrs = ["10.0.0.0/8"]     # optional: the reverse proxies whose X-Forwarded-For the
 //!                                     # rate limits read; none by default
@@ -155,10 +156,16 @@ pub struct CommunitiesConfig {
     /// Register any community's elections: an open ballot box. Never with `allowed`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_any: bool,
-    /// The most elections one community may hold here that are neither tallied nor cancelled.
+    /// The most elections one community may hold here that are neither tallied nor cancelled,
+    /// those [`Self::max_awaiting_count`] bounds left out.
     /// A registration past it is `unavailable`, and succeeds once one finishes.
     #[serde(default = "default_max_unfinished")]
     pub max_unfinished: usize,
+    /// The most elections one community may hold here that have closed and wait for its ticket
+    /// count (VTI-VOT-066). Nothing obliges it to state one by any time, so these are bounded
+    /// apart: a registration past it is `unavailable`, and succeeds once a count arrives.
+    #[serde(default = "default_max_awaiting_count")]
+    pub max_awaiting_count: usize,
 }
 
 /// A community's unfinished elections unless configured.
@@ -168,12 +175,20 @@ fn default_max_unfinished() -> usize {
     DEFAULT_MAX_UNFINISHED
 }
 
+/// A community's closed elections waiting for its ticket count unless configured.
+pub const DEFAULT_MAX_AWAITING_COUNT: usize = 100;
+
+fn default_max_awaiting_count() -> usize {
+    DEFAULT_MAX_AWAITING_COUNT
+}
+
 impl Default for CommunitiesConfig {
     fn default() -> Self {
         Self {
             allowed: Vec::new(),
             allow_any: false,
             max_unfinished: DEFAULT_MAX_UNFINISHED,
+            max_awaiting_count: DEFAULT_MAX_AWAITING_COUNT,
         }
     }
 }
@@ -293,6 +308,9 @@ impl VotingConfig {
         if c.max_unfinished == 0 {
             errors.push("communities.max_unfinished of 0 registers nothing".into());
         }
+        if c.max_awaiting_count == 0 {
+            errors.push("communities.max_awaiting_count of 0 registers nothing".into());
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -405,6 +423,23 @@ mod tests {
         let config = VotingConfig::from_toml_str("data_dir = \"d\"\n").unwrap();
         assert!(!config.communities.admits("did:webvh:QmC:c.example.org"));
         assert_eq!(config.communities.max_unfinished, DEFAULT_MAX_UNFINISHED);
+        assert_eq!(
+            config.communities.max_awaiting_count,
+            DEFAULT_MAX_AWAITING_COUNT
+        );
+    }
+
+    #[test]
+    fn the_quota_of_elections_awaiting_a_count_is_set_and_never_zero() {
+        let of = |n: usize| {
+            VotingConfig::from_toml_str(&format!(
+                "data_dir = \"d\"\n[communities]\nallow_any = true\nmax_awaiting_count = {n}\n"
+            ))
+        };
+        let config = of(7).unwrap();
+        assert_eq!(config.communities.max_awaiting_count, 7);
+        assert_eq!(config.communities.max_unfinished, DEFAULT_MAX_UNFINISHED);
+        assert!(of(0).is_err());
         let config = VotingConfig::from_toml_str(
             "data_dir = \"d\"\n[communities]\nallowed = [\"did:webvh:QmC:c.example.org\"]\n",
         )

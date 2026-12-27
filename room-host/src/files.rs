@@ -1140,7 +1140,10 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let client = VtcClient::anonymous(&url, "did:key:zHost");
+        // The client believes only an answer signed by the host it was told of.
+        let host_key = crate::test_signer::DidKeySigner::from_seed(0x51);
+        let client = VtcClient::anonymous(&url, host_key.did());
+        h.state.set_answer_signer(host_key.shared());
         let owner = f.as_owner();
         let session =
             RoomSession::new(&f.room.room_id, &owner.membership, owner.authority.clone()).unwrap();
@@ -2242,7 +2245,10 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let client = VtcClient::anonymous(&url, "did:key:zHost");
+        // The client believes only an answer signed by the host it was told of.
+        let host_key = crate::test_signer::DidKeySigner::from_seed(0x51);
+        let client = VtcClient::anonymous(&url, host_key.did());
+        h.state.set_answer_signer(host_key.shared());
         let owner = f.as_owner();
         let session =
             RoomSession::new(&f.room.room_id, &owner.membership, owner.authority.clone()).unwrap();

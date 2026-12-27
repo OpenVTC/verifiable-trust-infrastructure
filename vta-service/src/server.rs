@@ -4166,6 +4166,21 @@ async fn init_auth(
             held_ids.push(secret.id.clone());
             secrets_resolver.insert(secret).await;
         }
+        // `[crypto] pq_signed_didcomm` signs DIDComm replies with the own
+        // ML-DSA-65 authentication key and sends none without it
+        // (VTI-KEY-152): say so now rather than at the first reply.
+        if config.crypto.pq_signed_didcomm
+            && crate::self_keys::pq_authentication_key(&vta_did, webvh_ks, webs_ks)
+                .await
+                .is_none()
+        {
+            warn!(
+                security_alert = true,
+                "[crypto] pq_signed_didcomm is on but this VTA's DID lists no ML-DSA-65 \
+                 authentication key: no DIDComm reply will be sent until it does (set the own \
+                 DID's posture to hybrid, or turn the setting off)"
+            );
+        }
         // The post-quantum TSP keys (ML-DSA-65, `mlkem768x25519`) of a hybrid
         // or pq own identity: optional in the same way, and read by the
         // messaging SDK only where the document lists them.
@@ -5445,6 +5460,7 @@ impl MessagingConnect {
                 self.relationship_drop_counter.clone(),
                 app_state.did_resolver.as_ref(),
                 self.resolver_url.as_deref(),
+                crate::messaging::receipt_policy::VtaReceiptPolicy::shared(app_state),
             )
             .await?,
         );

@@ -689,15 +689,15 @@ async fn the_request_goes_to_the_vta_that_answered_on_the_codes_thread() {
     assert!(wire2.sent().is_empty());
 }
 
-/// The answer task is a draft not yet pinned in `vti-specs`: this fails once it
-/// is, as the reminder to use the generated type and URI (workspace
-/// CLAUDE.md, "Trust Task wire types come from the generated crates").
+/// The task read is a pinned one, so what an answer must look like is the
+/// published schema's to say.
 #[test]
-fn the_vta_answer_task_is_not_yet_pinned() {
-    assert!(
-        vta_sdk::specs::schema_index::schema_for(VTA_ANSWER).is_none(),
-        "hcp/grants/vta-answer is pinned now: take the URI and the payload type from the generated crate"
+fn the_vta_answer_task_is_pinned() {
+    assert_eq!(
+        VTA_ANSWER,
+        "https://trusttasks.org/spec/hcp/grants/vta-answer/0.1"
     );
+    assert!(vta_sdk::specs::schema_index::is_pinned(VTA_ANSWER));
 }
 
 /// A wait on an inbox takes the first provable answer and stops, and ends with

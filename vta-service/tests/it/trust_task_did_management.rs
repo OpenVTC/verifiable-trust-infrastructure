@@ -1220,6 +1220,222 @@ async fn vti_ctx_028_an_initiator_cannot_repoint_a_contexts_primary_did() {
     assert_eq!(context_did(&app, &ctx, &admin, "named").await, primary);
 }
 
+const SEED_SVC_OWNER: u8 = 0x40;
+const SEED_SVC_SUB: u8 = 0x41;
+const SEED_SVC_PLAIN: u8 = 0x42;
+const SEED_SVC_BARE: u8 = 0x43;
+
+#[cfg(feature = "webvh")]
+const DID_CREATE_DENIED: &str = "context.did_create_denied";
+
+/// Give `caller`'s stored entry `capabilities`, and mark it a sub-service
+/// written by `writer` when one is named — as a grant or a delegation would.
+#[cfg(feature = "webvh")]
+async fn give(
+    ctx: &TestContext,
+    seed: u8,
+    capabilities: Vec<vti_common::acl::Capability>,
+    writer: Option<u8>,
+) {
+    let did = did_for_seed(seed).0;
+    let mut entry = vti_common::acl::get_acl_entry(ctx.acl_ks(), &did)
+        .await
+        .unwrap()
+        .expect("entry");
+    entry.capabilities = capabilities;
+    if let Some(w) = writer {
+        let writer = vti_common::acl::get_acl_entry(ctx.acl_ks(), &did_for_seed(w).0)
+            .await
+            .unwrap()
+            .expect("writer");
+        entry = entry.written_by(&writer);
+        entry.sub_service = true;
+    }
+    vti_common::acl::store_acl_entry(ctx.acl_ks(), &entry)
+        .await
+        .unwrap();
+}
+
+/// Audit rows naming `action` with outcome `success`.
+#[cfg(feature = "webvh")]
+async fn succeeded(ctx: &TestContext, action: &str) -> usize {
+    ctx.inner
+        .state
+        .audit_ks
+        .prefix_iter_raw("log:")
+        .await
+        .expect("scan audit")
+        .iter()
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .filter(|row| row.contains(action) && row.contains("success"))
+        .count()
+}
+
+/// VTI-CTX-043: a service owner, or a sub-service it delegated to, holding
+/// `context-did-create` sets on a context in its reach with no primary DID an
+/// identity the VTA mints there — and nothing else.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn vti_ctx_043_a_service_sets_a_minted_did_on_a_context_with_none() {
+    use vti_common::acl::Capability;
+    let (app, ctx) = TestApp::new().await;
+    let admin = setup_context(&app, &ctx, "svc").await;
+    for id in ["a", "b", "c"] {
+        let (status, body) = app
+            .task(
+                &ctx,
+                &admin,
+                vta_sdk::trust_tasks::TASK_CONTEXTS_CREATE_1_0,
+                json!({ "id": id, "name": id, "parent": "svc" }),
+            )
+            .await;
+        assert!(status.is_success(), "create svc/{id}: {body}");
+    }
+    let owner = ctx
+        .login(SEED_SVC_OWNER, "initiator", vec!["svc".into()])
+        .await;
+    give(
+        &ctx,
+        SEED_SVC_OWNER,
+        vec![Capability::ServiceOwner, Capability::ContextDidCreate],
+        None,
+    )
+    .await;
+
+    // A descendant with no primary DID: set, and audited as setting one,
+    // naming the entry and the identity (item 4).
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &owner,
+        json!({ "contextId": "svc/a", "url": "https://example.com/svc-a/did.jsonl" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let did = body["did"].clone();
+    assert_eq!(context_did(&app, &ctx, &admin, "svc/a").await, did);
+    assert_eq!(
+        succeeded(
+            &ctx,
+            vta_service::operations::dids::primary::PRIMARY_DID_SET_ACTION
+        )
+        .await,
+        1
+    );
+
+    // Once set, changing it is administrative: refused, audited, unchanged.
+    let before = store_rows(&ctx).await;
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &owner,
+        json!({ "contextId": "svc/a", "url": "https://example.com/svc-a2/did.jsonl" }),
+    )
+    .await;
+    assert_forbidden(status, &body);
+    assert!(body.to_string().contains("administrative"), "{body}");
+    assert_eq!(denied(&ctx, DID_CREATE_DENIED).await, 1);
+    assert_eq!(store_rows(&ctx).await, before, "nothing minted");
+    assert_eq!(context_did(&app, &ctx, &admin, "svc/a").await, did);
+
+    // Item 2: a caller-named key (or document, log, template) is refused.
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &owner,
+        json!({
+            "contextId": "svc/b",
+            "url": "https://example.com/svc-b/did.jsonl",
+            "signingKeyId": "some-key",
+        }),
+    )
+    .await;
+    assert_forbidden(status, &body);
+    assert!(body.to_string().contains("VTI-CTX-043"), "{body}");
+    assert!(context_did(&app, &ctx, &admin, "svc/b").await.is_null());
+
+    // A sub-service the owner delegated the capability to sets one beneath it.
+    let sub = ctx
+        .login(SEED_SVC_SUB, "initiator", vec!["svc/c".into()])
+        .await;
+    give(
+        &ctx,
+        SEED_SVC_SUB,
+        vec![Capability::ContextDidCreate],
+        Some(SEED_SVC_OWNER),
+    )
+    .await;
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &sub,
+        json!({ "contextId": "svc/c", "url": "https://example.com/svc-c/did.jsonl" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(context_did(&app, &ctx, &admin, "svc/c").await, body["did"]);
+
+    // The owner loses the capability: its delegation loses it too.
+    give(&ctx, SEED_SVC_OWNER, vec![Capability::ServiceOwner], None).await;
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &sub,
+        json!({ "contextId": "svc/c", "url": "https://example.com/svc-c2/did.jsonl" }),
+    )
+    .await;
+    assert_forbidden(status, &body);
+}
+
+/// VTI-CTX-043 item 1: on an entry that is neither a service owner nor a
+/// sub-service the capability confers nothing; and without it a service owner
+/// is held to VTI-CTX-028 as before.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn vti_ctx_043_only_a_service_entry_holding_it_may_set_a_did() {
+    use vti_common::acl::Capability;
+    let (app, ctx) = TestApp::new().await;
+    let admin = setup_context(&app, &ctx, "plain").await;
+    setup_context(&app, &ctx, "bare").await;
+
+    let plain = ctx
+        .login(SEED_SVC_PLAIN, "initiator", vec!["plain".into()])
+        .await;
+    give(
+        &ctx,
+        SEED_SVC_PLAIN,
+        vec![Capability::ContextDidCreate],
+        None,
+    )
+    .await;
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &plain,
+        json!({ "contextId": "plain", "url": "https://example.com/plain/did.jsonl" }),
+    )
+    .await;
+    assert_forbidden(status, &body);
+    assert!(body.to_string().contains("item 1"), "{body}");
+    assert_eq!(denied(&ctx, DID_CREATE_DENIED).await, 1);
+    assert!(context_did(&app, &ctx, &admin, "plain").await.is_null());
+
+    let bare = ctx
+        .login(SEED_SVC_BARE, "initiator", vec!["bare".into()])
+        .await;
+    give(&ctx, SEED_SVC_BARE, vec![Capability::ServiceOwner], None).await;
+    let (status, body) = webvh_create(
+        &app,
+        &ctx,
+        &bare,
+        json!({ "contextId": "bare", "url": "https://example.com/bare/did.jsonl" }),
+    )
+    .await;
+    assert_forbidden(status, &body);
+    assert!(body.to_string().contains("VTI-CTX-028"), "{body}");
+    assert_eq!(denied(&ctx, PRIMARY_DENIED).await, 1);
+}
+
 /// VTI-CTX-028: the authority is an administrator of the context — a
 /// context-scoped one, not only the super-admin. Outside its scope it reaches
 /// nothing, so the create is refused before the primary-DID gate is asked.

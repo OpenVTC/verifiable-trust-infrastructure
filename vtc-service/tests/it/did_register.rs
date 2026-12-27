@@ -73,7 +73,11 @@ fn log(lines: &[String]) -> String {
 }
 
 async fn vtc_serving(did: &str, served: &str) -> TestVtc {
-    let vtc = TestVtc::builder().vtc_did(did).build().await;
+    let vtc = TestVtc::builder()
+        .vtc_did(did)
+        .with_signers(true)
+        .build()
+        .await;
     let dir = vtc.data_dir().join("did");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(format!("{HOST}.jsonl")), served).unwrap();
@@ -221,7 +225,8 @@ async fn vtc_client_authenticates_and_installs() {
     let mock = MockVtc::start_with(vtc).await;
     let base = format!("{}/v1", mock.base_url());
     let key = vtc_client::HolderKey::from_did_key(&admin, &private_key).unwrap();
-    let client = VtcClient::with_key(&base, &did, key);
+    let client =
+        VtcClient::with_key(&base, &did, key).with_reply_resolver(mock.vtc.reply_resolver().await);
     let payload: vtc_client::did_register::v0_1::Payload =
         serde_json::from_value(register(&log(&lines))).unwrap();
     let response = client.install_did_log(&payload).await.expect("install");

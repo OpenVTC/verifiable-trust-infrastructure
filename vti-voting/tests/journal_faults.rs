@@ -10,6 +10,7 @@ use vti_voting::{
     audit::{AuditFailure, Evidence, HeadRef, audit},
     election::{Election, ElectionId},
     registrar::Registrar,
+    rule_set::RuleSet,
     rules::{digest_multibase, manifest_digest},
     service::{BallotBox, Caller, Journal, MemoryJournal, Restored},
     voter::{Ticket, Voter},
@@ -130,13 +131,14 @@ impl Setup {
         let result = bb.result(Caller::Anonymous, &sel(), t(AFTER)).unwrap();
         let head = bb.board_head(Caller::Anonymous, &sel(), t(AFTER)).unwrap();
         audit(Evidence {
+            rules: RuleSet::Earlier,
             manifest: &self.manifest,
             params: &self.reg.params(&self.election()),
             entries: &entries(bb, AFTER),
             head: HeadRef::from_wire(&head["head"]).unwrap(),
             checkpoints: &[],
-            result: &result["result"],
-            tickets_issued: 10,
+            result: Some(&result["result"]),
+            tickets_issued: Some(10),
             proven: &Default::default(),
         })
         .map(|v| v.ballots_counted)

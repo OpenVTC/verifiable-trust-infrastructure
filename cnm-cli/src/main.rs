@@ -18,6 +18,8 @@ mod payments;
 mod pnm_profile;
 mod rooms;
 mod setup;
+#[cfg(test)]
+mod signed_replies;
 mod storage;
 mod vetting;
 mod vtc;
@@ -958,6 +960,11 @@ enum AclCommands {
         /// refused by the VTA. Omit for everything the role implies.
         #[arg(long, value_delimiter = ',')]
         capabilities: Option<Vec<String>>,
+        /// Grant `service-owner` without asking (scripts). The notice of what
+        /// it reaches is still printed. Without a terminal, needed for such a
+        /// grant.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Update an ACL entry
     Update {
@@ -998,6 +1005,11 @@ enum AclCommands {
         /// Optional rationale, recorded in the audit log.
         #[arg(long)]
         reason: Option<String>,
+        /// Grant `service-owner` without asking (scripts). The notice of what
+        /// it reaches is still printed. Without a terminal, needed for such a
+        /// grant.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Delete an ACL entry (`revoke`, as on `cnm access`). Irreversible: asks
     /// first on a terminal, and without one needs `--yes`.
@@ -1833,6 +1845,7 @@ async fn main() {
                 expires,
                 allowed_keys,
                 capabilities,
+                yes,
             } => match expires
                 .as_deref()
                 .map(vta_cli_common::duration::duration_to_expires_at)
@@ -1862,6 +1875,7 @@ async fn main() {
                         // Nor attestation grants (`pnm acl create
                         // --attestation-grant`).
                         Vec::new(),
+                        yes,
                     )
                     .await
                 }
@@ -1877,6 +1891,7 @@ async fn main() {
                 capabilities,
                 capabilities_all,
                 reason,
+                yes,
             } => {
                 // cnm exposes no approve-scope flags; pass `None` so the
                 // scope is left unchanged rather than silently cleared.
@@ -1900,6 +1915,7 @@ async fn main() {
                     // Attestation grants are left unchanged.
                     None,
                     reason.as_deref(),
+                    yes,
                 )
                 .await
             }

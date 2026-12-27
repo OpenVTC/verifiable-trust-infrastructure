@@ -1135,6 +1135,7 @@ impl MockVta {
                 std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 ctx.state.did_resolver.as_ref(),
                 None,
+                vta_service::messaging::receipt_policy::VtaReceiptPolicy::shared(&ctx.state),
             )
             .await
             .expect("build VTA messaging over the test mediator"),
@@ -1678,6 +1679,7 @@ impl MockVta {
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             self.ctx.state.did_resolver.as_ref(),
             None,
+            vta_service::messaging::receipt_policy::VtaReceiptPolicy::shared(&self.ctx.state),
         )
         .await
         .expect("build a listener over the test mediator")

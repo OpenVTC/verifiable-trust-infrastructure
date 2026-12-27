@@ -8,7 +8,10 @@
 //!   JCS bytes;
 //! - `receipts.log` — receipt tokens: a `u64` leaf index, a `u32` length, the token;
 //! - `published.json` — for an election published in hourly batches (VTI-VOT-054), the last batch:
-//!   its hour and the size of the board it published.
+//!   its hour and the size of the board it published;
+//! - `secrets.log` — for an open election registered under 0.5, the cast and nonce behind each
+//!   `committedCast` entry until the election is settled (VTI-VOT-061), one line each: the leaf
+//!   index, a space, [`CastSecret::to_bytes`].
 //!
 //! Every write is followed by `sync_data` before the ballot box answers, so an answer is never
 //! given for something a crash could lose. A torn final record (a crash mid-write) is
@@ -19,6 +22,13 @@
 //! `election.json` and `published.json` are replaced whole, the directory synced after: a crash
 //! leaves the old file or the new one. A `published.json` that is damaged, or missing beside a
 //! board, leaves the election unserved — what had been shown of it is then unknown.
+//!
+//! `secrets.log` is secret: it says how each vote was cast before anyone may know, and in an
+//! election that is cancelled or withheld nobody ever may. It is created readable by its owner
+//! alone, and deleted once the ballot box says so. Deleting it empties and removes the file; it
+//! does not reach a backup or a snapshot of the disk, or blocks a drive has not reused. It is
+//! never cut on open: a line that does not read is left where it is, and an election that needs it
+//! is not served.
 //!
 //! Each election's files are opened once and kept open, under a lock of their own (#2604):
 //! elections are journalled side by side, and an append is a write and a `sync_data`, not an
@@ -33,7 +43,7 @@ use std::{
 };
 
 use anyhow::Context as _;
-use vti_voting::service::{Batch, Journal, Restored, StoredElection};
+use vti_voting::service::{Batch, CastSecret, Journal, Restored, StoredElection};
 
 pub struct FileJournal {
     root: PathBuf,
@@ -48,10 +58,12 @@ struct ElectionFiles {
     dir: PathBuf,
     entries: Option<File>,
     receipts: Option<File>,
+    secrets: Option<File>,
     /// Per log, the length to cut it back to before anything more is appended: a write failed
     /// and so did cutting it off, so the log may hold what the ballot box refused.
     cut_entries: Option<u64>,
     cut_receipts: Option<u64>,
+    cut_secrets: Option<u64>,
 }
 
 impl ElectionFiles {
@@ -62,15 +74,27 @@ impl ElectionFiles {
         let (slot, cut, name) = match which {
             Log::Entries => (&mut self.entries, &mut self.cut_entries, "entries.log"),
             Log::Receipts => (&mut self.receipts, &mut self.cut_receipts, "receipts.log"),
+            Log::Secrets => (&mut self.secrets, &mut self.cut_secrets, SECRETS),
         };
         let f = match slot {
             Some(f) => f,
-            None => slot.insert(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(self.dir.join(name))?,
-            ),
+            None => {
+                let path = self.dir.join(name);
+                let mut opts = OpenOptions::new();
+                opts.create(true).append(true);
+                if matches!(which, Log::Secrets) {
+                    #[cfg(unix)]
+                    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+                }
+                let f = opts.open(&path)?;
+                if matches!(which, Log::Secrets) {
+                    // For a file put back with other permissions, and where there is no mode.
+                    vti_common::secure_file::restrict_file_to_owner(&path)?;
+                    // The board entry that needs this file must not outlive it.
+                    File::open(&self.dir)?.sync_all()?;
+                }
+                slot.insert(f)
+            }
         };
         if let Some(len) = *cut {
             f.set_len(len)?;
@@ -86,6 +110,24 @@ impl ElectionFiles {
             *slot = None;
         }
         written
+    }
+
+    /// Empty and remove `secrets.log`, durably. Emptied first, so that a removal a crash undoes
+    /// brings back an empty file.
+    fn forget_secrets(&mut self) -> std::io::Result<()> {
+        self.secrets = None;
+        self.cut_secrets = None;
+        let path = self.dir.join(SECRETS);
+        match OpenOptions::new().write(true).open(&path) {
+            Ok(f) => {
+                f.set_len(0)?;
+                f.sync_all()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        fs::remove_file(&path)?;
+        File::open(&self.dir)?.sync_all()
     }
 
     /// Replace the file `name` with `value` as JSON, durably: whatever is appended next relies
@@ -104,7 +146,10 @@ impl ElectionFiles {
 enum Log {
     Entries,
     Receipts,
+    Secrets,
 }
+
+const SECRETS: &str = "secrets.log";
 
 /// What [`FileJournal::load`] found.
 #[derive(Debug, Default)]
@@ -170,8 +215,10 @@ impl FileJournal {
             dir,
             entries: None,
             receipts: None,
+            secrets: None,
             cut_entries: None,
             cut_receipts: None,
+            cut_secrets: None,
         }));
         open.insert(name, Arc::clone(&files));
         Ok(files)
@@ -212,7 +259,7 @@ fn load_election(dir: &Path) -> anyhow::Result<Option<Restored>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // The registration is written before any entry or receipt: with either there, it
             // was lost, and registering the election anew would append to another board.
-            for log in ["entries.log", "receipts.log", "published.json"] {
+            for log in ["entries.log", "receipts.log", "published.json", SECRETS] {
                 anyhow::ensure!(
                     !dir.join(log).try_exists().context(log)?,
                     "election.json is missing beside a {log}"
@@ -227,7 +274,26 @@ fn load_election(dir: &Path) -> anyhow::Result<Option<Restored>> {
         entries: read_entries(&dir.join("entries.log")).context("entries.log")?,
         receipts: read_receipts(&dir.join("receipts.log")).context("receipts.log")?,
         batch: read_batch(&dir.join("published.json")).context("published.json")?,
+        secrets: read_secrets(&dir.join(SECRETS)).context(SECRETS)?,
     }))
+}
+
+/// Every secret that reads. A line that does not is one a crash tore, whose cast never reached the
+/// board, or a damaged one, which the ballot box misses where the board needs it.
+fn read_secrets(path: &Path) -> std::io::Result<Vec<(u64, CastSecret)>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let space = line.iter().position(|b| *b == b' ')?;
+            let leaf = std::str::from_utf8(&line[..space]).ok()?.parse().ok()?;
+            Some((leaf, CastSecret::from_bytes(&line[space + 1..])?))
+        })
+        .collect())
 }
 
 fn read_batch(path: &Path) -> anyhow::Result<Option<Batch>> {
@@ -379,6 +445,30 @@ impl Journal for FileJournal {
             .replace("published.json", &batch)
             .map_err(|e| e.to_string())
     }
+
+    fn secret(
+        &self,
+        community: &str,
+        election_id: &str,
+        leaf: u64,
+        secret: &CastSecret,
+    ) -> Result<(), String> {
+        // On a line of its own whatever a crash left before it.
+        let mut record = format!("\n{leaf} ").into_bytes();
+        record.extend(secret.to_bytes()?);
+        record.push(b'\n');
+        let files = self.files(community, election_id)?;
+        let mut files = files.lock().map_err(|e| e.to_string())?;
+        files
+            .append(Log::Secrets, &record)
+            .map_err(|e| e.to_string())
+    }
+
+    fn forget_secrets(&self, community: &str, election_id: &str) -> Result<(), String> {
+        let files = self.files(community, election_id)?;
+        let mut files = files.lock().map_err(|e| e.to_string())?;
+        files.forget_secrets().map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -463,6 +553,94 @@ mod tests {
         j.entry("c", "e", 1, b"other").unwrap();
         assert_eq!(files.lock().unwrap().cut_entries, None);
         assert_eq!(read_entries(&log(&dir)).unwrap(), [&b"one"[..], b"other"]);
+    }
+
+    fn secret(cast: &str) -> CastSecret {
+        let nonce = vti_voting::commitment::Nonce::generate().to_text();
+        let line = serde_json::json!({ "nonce": nonce, "cast": cast }).to_string();
+        CastSecret::from_bytes(line.as_bytes()).unwrap()
+    }
+
+    fn secrets(dir: &Dir) -> PathBuf {
+        dir.0.join(dir_name("c", "e")).join(SECRETS)
+    }
+
+    /// The leaves and lines a restart reads back.
+    fn read_back(dir: &Dir) -> Vec<(u64, Vec<u8>)> {
+        read_secrets(&secrets(dir))
+            .unwrap()
+            .iter()
+            .map(|(leaf, s)| (*leaf, s.to_bytes().unwrap()))
+            .collect()
+    }
+
+    /// VTI-VOT-061: a cast's secret is on disk for the ballot box's own user alone, from the
+    /// file's first byte, also where a file was put back with other permissions.
+    #[cfg(unix)]
+    #[test]
+    fn cast_secrets_are_readable_by_their_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new();
+        let j = FileJournal::open(&dir.0).unwrap();
+        j.secret("c", "e", 1, &secret("a")).unwrap();
+        let mode = || fs::metadata(secrets(&dir)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+        fs::set_permissions(secrets(&dir), fs::Permissions::from_mode(0o644)).unwrap();
+        let j = FileJournal::open(&dir.0).unwrap();
+        j.secret("c", "e", 2, &secret("b")).unwrap();
+        assert_eq!(mode(), 0o600);
+        assert_eq!(read_back(&dir).len(), 2);
+    }
+
+    /// Wherever a crash tears the last secret, those before it read, and so do those after it.
+    /// Reading changes nothing on disk.
+    #[test]
+    fn a_torn_secret_hides_no_other() {
+        let dir = Dir::new();
+        let j = FileJournal::open(&dir.0).unwrap();
+        let (a, b, c) = (secret("a"), secret("b"), secret("c"));
+        j.secret("c", "e", 1, &a).unwrap();
+        let first = fs::read(secrets(&dir)).unwrap().len();
+        j.secret("c", "e", 12, &b).unwrap();
+        let whole = fs::read(secrets(&dir)).unwrap();
+        let line = |leaf: u64, s: &CastSecret| (leaf, s.to_bytes().unwrap());
+        assert_eq!(read_back(&dir), [line(1, &a), line(12, &b)]);
+        for at in first..whole.len() - 1 {
+            fs::write(secrets(&dir), &whole[..at]).unwrap();
+            assert_eq!(read_back(&dir), [line(1, &a)], "torn at {at}");
+            assert_eq!(fs::read(secrets(&dir)).unwrap().len(), at);
+            let j = FileJournal::open(&dir.0).unwrap();
+            j.secret("c", "e", 2, &c).unwrap();
+            assert_eq!(read_back(&dir), [line(1, &a), line(2, &c)], "torn at {at}");
+        }
+    }
+
+    #[test]
+    fn forgotten_secrets_are_off_the_disk_and_forgetting_again_is_no_error() {
+        let dir = Dir::new();
+        let j = FileJournal::open(&dir.0).unwrap();
+        j.forget_secrets("c", "e").unwrap();
+        j.entry("c", "e", 0, b"one").unwrap();
+        j.secret("c", "e", 1, &secret("a")).unwrap();
+        for _ in 0..2 {
+            j.forget_secrets("c", "e").unwrap();
+            assert!(!secrets(&dir).exists());
+        }
+        assert_eq!(read_entries(&log(&dir)).unwrap(), [b"one"]);
+        // One that cannot be removed is an error, for the ballot box to try again.
+        fs::create_dir(secrets(&dir)).unwrap();
+        assert!(j.forget_secrets("c", "e").is_err());
+    }
+
+    /// Secrets beside no registration are an election's that was lost, not one never made.
+    #[test]
+    fn secrets_without_their_election_are_reported() {
+        let dir = Dir::new();
+        let j = FileJournal::open(&dir.0).unwrap();
+        j.secret("c", "e", 1, &secret("a")).unwrap();
+        let loaded = j.load().unwrap();
+        assert!(loaded.elections.is_empty());
+        assert!(loaded.unreadable[0].why.contains(SECRETS));
     }
 
     /// VTI-VOT-054: the last batch is replaced whole. A write cut short leaves the one before, and

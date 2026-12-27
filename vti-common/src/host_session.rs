@@ -368,8 +368,11 @@ async fn connect(session: &IdentitySession, shared: &Shared) -> Result<Live, Str
 
     // Frames this identity cannot unpack are deleted by the messaging SDK, the
     // one owner of that decision; left alone, one would be redelivered on
-    // every reconnect forever.
-    let mut atm_config = ATMConfig::builder().with_delete_unprocessable(true);
+    // every reconnect forever. The unpack policy accepts `anoncrypt(sign)`
+    // beside the default, as every VTI receiver does (VTI-KEY-152).
+    let mut atm_config = ATMConfig::builder()
+        .with_delete_unprocessable(true)
+        .with_unpack_policy(vta_sdk::didcomm_policy::unpack_policy());
     if let Some(store) = &session.relationships {
         atm_config = atm_config.with_relationship_store(store.clone());
     }

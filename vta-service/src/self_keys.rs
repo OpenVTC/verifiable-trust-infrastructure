@@ -440,6 +440,39 @@ pub async fn pq_tsp_keys(
     pq_tsp_keys_of(vta_did, &key_record_did, &document)
 }
 
+/// The VTA's own post-quantum `authentication` key: the first ML-DSA-65 key
+/// its document lists there, which signs `anoncrypt(sign)` DIDComm replies
+/// under `[crypto] pq_signed_didcomm` (VTI-KEY-152). `None` for a `did:key`
+/// VTA, an unreadable document or one that lists none.
+pub async fn pq_authentication_key(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> Option<SelfKey> {
+    if vta_did.starts_with("did:key:") {
+        return None;
+    }
+    let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
+    let document = own_document(&key_record_did, webvh_ks, webs_ks).await?;
+    pq_authentication_key_of(vta_did, &key_record_did, &document)
+}
+
+/// [`pq_authentication_key`] over a document already read.
+pub fn pq_authentication_key_of(
+    vta_did: &str,
+    key_record_did: &str,
+    document: &serde_json::Value,
+) -> Option<SelfKey> {
+    pq_tsp_keys_of(vta_did, key_record_did, document)
+        .into_iter()
+        .find(|key| {
+            method_ids_of_type(document, "authentication", vta_sdk::keys::KeyType::MlDsa65)
+                .iter()
+                .filter_map(|id| node_keys::fragment(id))
+                .any(|fragment| key.vm_id.ends_with(&format!("#{fragment}")))
+        })
+}
+
 /// [`pq_tsp_keys`] over a document already read.
 pub fn pq_tsp_keys_of(
     vta_did: &str,

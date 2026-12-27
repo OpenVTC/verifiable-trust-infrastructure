@@ -58,8 +58,10 @@ pub struct MirroredRoom {
     pub room_id: String,
     /// Base URL of the write-primary.
     pub primary_url: String,
-    /// The primary's DID, when known. Used to bind this mirror's presentation
-    /// to it, so a captured one is worthless elsewhere.
+    /// The primary's DID. Binds this mirror's presentation to it, so a captured
+    /// one is worthless elsewhere, and is the DID every answer from the primary
+    /// must be signed by: a pull without it is refused. (Absent in a stored
+    /// config reads as absent, so the refusal names the room.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_did: Option<String>,
     /// The membership credential the room issued this mirror.
@@ -149,10 +151,15 @@ pub async fn pull_once(state: &HostState, mirror: &MirroredRoom) -> anyhow::Resu
         );
     }
 
-    let client = VtcClient::anonymous(
-        &mirror.primary_url,
-        mirror.primary_did.as_deref().unwrap_or("did:key:zPrimary"),
-    );
+    // Every answer is believed only if the primary signed it, so the primary's DID must be
+    // known: without it there is no one to hold the proof to.
+    let Some(primary_did) = mirror.primary_did.as_deref() else {
+        anyhow::bail!(
+            "room `{}` names no primary DID (`primary_did`); a mirror checks the proof on each answer against it",
+            mirror.room_id
+        );
+    };
+    let client = VtcClient::anonymous(&mirror.primary_url, primary_did);
     let session = RoomSession::new(
         &mirror.room_id,
         mirror.membership.clone(),

@@ -15,8 +15,9 @@
 # clock is not a difference. What is left to differ is content: base images
 # (pinned by digest), apk packages (pinned by version), and the compile.
 #
-# Compares the image manifests; on a mismatch, names each layer that differs
-# and the Dockerfile step that produced it. Exit 0 = identical.
+# Compares the image manifests; on a mismatch, names each layer that differs,
+# the Dockerfile step that produced it, and the files in it that differ
+# (scripts/nitro_layer_diff.py). Exit 0 = identical.
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
@@ -50,6 +51,12 @@ done
 python3 - "$work/1" "$work/2" <<'PY'
 import json, os, sys
 
+sys.path.insert(0, os.path.join(os.getcwd(), "scripts"))
+import nitro_layer_diff
+
+def blob(d, dg):
+    return os.path.join(d, "blobs", *dg.split(":"))
+
 def manifest(d):
     idx = json.load(open(os.path.join(d, "index.json")))
     m = idx["manifests"][0]
@@ -79,5 +86,13 @@ if len(a[2]) != len(b[2]):
     print(f"  layer counts differ: {len(a[2])} vs {len(b[2])}")
 if a[2] == b[2]:
     print("  every layer is identical; the difference is in the image config")
+    sys.exit(1)
+
+# Name the files that differ in each differing layer: a layer digest alone says
+# which Dockerfile step, not what in it is non-deterministic.
+for n, (la, lb) in enumerate(zip(a[2], b[2])):
+    if la != lb:
+        print(f"layer {n} file differences:")
+        nitro_layer_diff.compare_layers(blob(sys.argv[1], la), blob(sys.argv[2], lb))
 sys.exit(1)
 PY

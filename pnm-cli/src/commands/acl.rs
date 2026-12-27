@@ -31,6 +31,7 @@ pub(crate) async fn run(
             capabilities,
             purposes,
             attestation_grants,
+            yes,
         } => match vta_cli_common::duration::claim_window(
             expires.as_deref(),
             claim_by.as_deref(),
@@ -58,6 +59,7 @@ pub(crate) async fn run(
                     claim_by,
                     purposes,
                     attestation_grants,
+                    yes,
                 )
                 .await
             }
@@ -83,6 +85,7 @@ pub(crate) async fn run(
             clear_attestation_grants,
             remove_attestation_grants,
             reason,
+            yes,
         } => {
             let purposes = acl::purposes_from_flags(purposes, purposes_any)?;
             let approve_scope =
@@ -112,6 +115,7 @@ pub(crate) async fn run(
                 purposes,
                 attestation_grants,
                 reason.as_deref(),
+                yes,
             )
             .await
         }

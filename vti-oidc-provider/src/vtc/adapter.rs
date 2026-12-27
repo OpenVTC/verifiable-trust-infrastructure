@@ -147,6 +147,8 @@ fn classify(e: VtcError) -> SourceError {
     let text = e.to_string();
     let denied = match &e {
         VtcError::Http { status, body } => *status == 403 || body.contains("permissionDenied"),
+        // Unsigned: the status is believed, the body never read.
+        VtcError::HttpStatus { status, .. } => *status == 403,
         VtcError::Refused { document } => document.contains("permissionDenied"),
         // A session reports the refusal as text.
         VtcError::Session(text) => text.contains("permissionDenied"),

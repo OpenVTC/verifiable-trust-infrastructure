@@ -100,12 +100,48 @@ pub async fn service_root_of(
 
 /// The additive capabilities a sub-service delegation may carry without
 /// unrestricted act authority, where its writer holds each (VTI-CTX-042 item
-/// 2). `context-did-create` (VTI-CTX-043) joins them when it is built.
+/// 2).
 pub const DELEGABLE_IN_SERVICE: &[Capability] = &[
     Capability::ServiceOwner,
     Capability::ContextMessagingRelease,
     Capability::ContextSecretsRelease,
+    Capability::ContextDidCreate,
 ];
+
+/// Whether `entry` holds `cap` by its stored list and, if it is a sub-service,
+/// every writer up to the service root still does (VTI-ACL-053: a delegation
+/// holds no authority its writer does not). For a delegation that carried
+/// `cap`, a writer that has since lost it takes it from the delegation too —
+/// at use, not only when the delegation was written.
+///
+/// Says nothing of whether the chain *stands* — that is
+/// [`delegation_stands`], which a caller asks as well. Fails closed as it
+/// does: an unreadable writer is an error; one missing, held by two rows, or
+/// past [`MAX_DELEGATION_DEPTH`] does not hold it.
+pub async fn chain_holds(
+    acl: &KeyspaceHandle,
+    entry: &AclEntry,
+    cap: Capability,
+) -> Result<bool, AppError> {
+    if !entry.capabilities.contains(&cap) {
+        return Ok(false);
+    }
+    let mut current = entry.clone();
+    for _ in 0..MAX_DELEGATION_DEPTH {
+        if !current.sub_service {
+            return Ok(true);
+        }
+        let writer = match find_writer(acl, &current).await? {
+            Writer::Found(w) => *w,
+            Writer::NotRecorded | Writer::Missing | Writer::Ambiguous => return Ok(false),
+        };
+        if !writer.capabilities.contains(&cap) {
+            return Ok(false);
+        }
+        current = writer;
+    }
+    Ok(false)
+}
 
 #[cfg(test)]
 mod tests {
@@ -196,5 +232,58 @@ mod tests {
         let o = owner("did:key:zOwner", "svc");
         let s = sub("did:key:zSub", "svc/a", &o);
         assert!(!delegation_stands(&acl, &s, 0).await.unwrap());
+    }
+
+    /// VTI-CTX-043 item 1, VTI-ACL-053: a sub-service holds
+    /// `context-did-create` only while every writer up to the root still does.
+    #[tokio::test]
+    async fn vti_ctx_043_a_delegated_capability_lapses_when_a_writer_loses_it() {
+        let (_dir, acl) = temp_acl();
+        let o = owner("did:key:zOwner", "svc")
+            .with_capabilities(vec![Capability::ServiceOwner, Capability::ContextDidCreate]);
+        store_acl_entry(&acl, &o).await.unwrap();
+        let s =
+            sub("did:key:zSub", "svc/a", &o).with_capabilities(vec![Capability::ContextDidCreate]);
+        assert!(
+            chain_holds(&acl, &o, Capability::ContextDidCreate)
+                .await
+                .unwrap()
+        );
+        assert!(
+            chain_holds(&acl, &s, Capability::ContextDidCreate)
+                .await
+                .unwrap()
+        );
+
+        // Not named on the entry: not held, whatever the writer holds.
+        let bare = sub("did:key:zBare", "svc/b", &o);
+        assert!(
+            !chain_holds(&acl, &bare, Capability::ContextDidCreate)
+                .await
+                .unwrap()
+        );
+
+        // The writer loses it: the delegation does too.
+        let narrowed = o.clone().with_capabilities(vec![Capability::ServiceOwner]);
+        store_acl_entry(&acl, &narrowed).await.unwrap();
+        assert!(
+            !chain_holds(&acl, &s, Capability::ContextDidCreate)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn vti_ctx_043_a_delegation_whose_writer_is_gone_holds_nothing() {
+        let (_dir, acl) = temp_acl();
+        let o = owner("did:key:zOwner", "svc")
+            .with_capabilities(vec![Capability::ServiceOwner, Capability::ContextDidCreate]);
+        let s =
+            sub("did:key:zSub", "svc/a", &o).with_capabilities(vec![Capability::ContextDidCreate]);
+        assert!(
+            !chain_holds(&acl, &s, Capability::ContextDidCreate)
+                .await
+                .unwrap()
+        );
     }
 }
