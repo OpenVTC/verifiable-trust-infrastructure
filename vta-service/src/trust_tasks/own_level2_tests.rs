@@ -1284,20 +1284,23 @@ mod hybrid_replies {
     #[tokio::test]
     async fn a_document_moving_between_load_and_store_reloads_and_retires_no_new_key() {
         use crate::operations::own_key_switch::{
-            BETWEEN_LOAD_AND_STORE, clear_owed, mark_owed, switch_to_own_document,
+            between_load_and_store, clear_owed, mark_owed, switch_to_own_document,
         };
         let mut h = H::booted().await;
         h.state.config.write().await.crypto.pq_hybrid_didcomm = true;
         mark_owed(&h.did);
         let (state, did) = (h.state.clone(), h.did.clone());
-        *BETWEEN_LOAD_AND_STORE.lock().unwrap() = Some(Box::pin(async move {
-            // A posture change is refused while a switch is owed; the race
-            // is with one not owed (an own rotation's switch).
-            clear_owed(&did);
-            Admin::new()
-                .set_posture(&state, json!({ "did": did, "posture": "hybrid" }))
-                .await;
-        }));
+        between_load_and_store().insert(
+            h.did.clone(),
+            Box::pin(async move {
+                // A posture change is refused while a switch is owed; the race
+                // is with one not owed (an own rotation's switch).
+                clear_owed(&did);
+                Admin::new()
+                    .set_posture(&state, json!({ "did": did, "posture": "hybrid" }))
+                    .await;
+            }),
+        );
         let switched = switch_to_own_document(
             &h.did,
             &crate::server::own_key_stores(&h.state),
@@ -1307,7 +1310,7 @@ mod hybrid_replies {
         .await
         .expect("loaded again and switched");
         assert!(
-            BETWEEN_LOAD_AND_STORE.lock().unwrap().is_none(),
+            !between_load_and_store().contains_key(&h.did),
             "the raise ran"
         );
         h.doc = H::document_of(&h.state, &h.did).await;
@@ -1358,7 +1361,7 @@ mod hybrid_replies {
     /// and its store: it loads again and switches, and the session is ended.
     #[tokio::test]
     async fn an_own_rotation_switch_racing_a_raise_ends_the_replaced_keys_session() {
-        use crate::operations::own_key_switch::{BETWEEN_LOAD_AND_STORE, switch_after_replace};
+        use crate::operations::own_key_switch::{between_load_and_store, switch_after_replace};
         let h = H::booted().await;
         h.state.config.write().await.crypto.pq_hybrid_didcomm = true;
         // Owed, so the switch runs though the ids are unchanged. A posture
@@ -1366,12 +1369,15 @@ mod hybrid_replies {
         // the race is with a switch that is not owed.
         crate::operations::own_key_switch::mark_owed(&h.did);
         let (state, did) = (h.state.clone(), h.did.clone());
-        *BETWEEN_LOAD_AND_STORE.lock().unwrap() = Some(Box::pin(async move {
-            crate::operations::own_key_switch::clear_owed(&did);
-            Admin::new()
-                .set_posture(&state, json!({ "did": did, "posture": "hybrid" }))
-                .await;
-        }));
+        between_load_and_store().insert(
+            h.did.clone(),
+            Box::pin(async move {
+                crate::operations::own_key_switch::clear_owed(&did);
+                Admin::new()
+                    .set_posture(&state, json!({ "did": did, "posture": "hybrid" }))
+                    .await;
+            }),
+        );
         let holders = Counting(&h.state, std::sync::atomic::AtomicUsize::new(0));
         let out = switch_after_replace(
             &h.did,
@@ -1400,14 +1406,17 @@ mod hybrid_replies {
     /// session a replaced key authenticated never outlives it.
     #[tokio::test]
     async fn a_failed_switch_after_a_replace_ends_the_replaced_keys_session() {
-        use crate::operations::own_key_switch::{BETWEEN_LOAD_AND_STORE, switch_after_replace};
+        use crate::operations::own_key_switch::{between_load_and_store, switch_after_replace};
         let h = H::booted().await;
         let (ks, did) = (h.state.webvh_ks.clone(), h.did.clone());
-        *BETWEEN_LOAD_AND_STORE.lock().unwrap() = Some(Box::pin(async move {
-            crate::webvh_store::store_did_log(&ks, &did, "not a log")
-                .await
-                .unwrap();
-        }));
+        between_load_and_store().insert(
+            h.did.clone(),
+            Box::pin(async move {
+                crate::webvh_store::store_did_log(&ks, &did, "not a log")
+                    .await
+                    .unwrap();
+            }),
+        );
         crate::operations::own_key_switch::mark_owed(&h.did);
         let holders = Counting(&h.state, std::sync::atomic::AtomicUsize::new(0));
         let out = switch_after_replace(
