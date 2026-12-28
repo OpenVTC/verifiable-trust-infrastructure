@@ -50,7 +50,7 @@ const MAX_RETRY_WAIT_MS: u64 = 100;
 
 /// Wait a random moment before attempt `n + 1`, so writers that collided do
 /// not all come back at once.
-async fn wait_before_retry(n: u32) {
+pub(super) async fn wait_before_retry(n: u32) {
     use rand::RngExt as _;
     let most = RETRY_WAIT_MS
         .saturating_mul(1 << n.min(16))
@@ -343,7 +343,7 @@ pub(crate) async fn marker_evidence(
 }
 
 /// The log DID `did` names, or `did` itself where this VTA holds no log.
-async fn log_did(webvh_ks: &KeyspaceHandle, did: &str) -> Result<String, AppError> {
+pub(crate) async fn log_did(webvh_ks: &KeyspaceHandle, did: &str) -> Result<String, AppError> {
     Ok(crate::webvh_store::log_did_for(webvh_ks, did)
         .await?
         .unwrap_or_else(|| did.to_string()))
@@ -682,6 +682,19 @@ pub async fn set_owner(
         return Err(AppError::Conflict(format!(
             "{did} was deactivated here, which ends it for good once that is published: there \
              is nothing to hand over"
+        )));
+    }
+    // Its holders have been told of a change that only this VTA can finish. A
+    // revocation is published already, and may never be answered.
+    if owner.other().is_some()
+        && let Some(open) = super::held_change::changes(stores.webvh_ks, &log_did)
+            .await?
+            .into_iter()
+            .find(|c| c.state.is_open() && !c.is_revocation())
+    {
+        return Err(AppError::Conflict(format!(
+            "the key change {} of {did} is still open: hand the DID over once that has ended",
+            open.change_id
         )));
     }
     if before.owner != owner || before.imported_at.is_some() {

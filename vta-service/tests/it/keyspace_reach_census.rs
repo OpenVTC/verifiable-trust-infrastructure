@@ -37,6 +37,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/auth/backend.rs",
             "vta-service/src/bootstrap_cli.rs",
             "vta-service/src/messaging/auth.rs",
+            // A notice is sent only while its holder still owes the answer (VTI-KEY-228).
+            "vta-service/src/messaging/push.rs",
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/attestation.rs",
             "vta-service/src/operations/calendar.rs",
@@ -72,6 +74,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/external.rs",
             "vta-service/src/trust_tasks/hcp.rs",
             "vta-service/src/trust_tasks/health.rs",
+            // Notices of a held-key change and the holder's answers (VTI-KEY-228).
+            "vta-service/src/trust_tasks/held_changes.rs",
             "vta-service/src/trust_tasks/helpers.rs",
             "vta-service/src/trust_tasks/keys.rs",
             "vta-service/src/trust_tasks/memory.rs",
@@ -521,6 +525,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/hcp.rs",
             "vta-service/src/trust_tasks/hcp.rs",
             "vta-service/src/trust_tasks/hcp_fetch.rs",
+            // Notices of a held-key change and the holder's answers (VTI-KEY-228).
+            "vta-service/src/trust_tasks/held_changes.rs",
         ],
     ),
     (
@@ -565,6 +571,8 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/bootstrap_cli.rs",
             "vta-service/src/hosting_account.rs",
+            // A notice is sent only while its holder still owes the answer (VTI-KEY-228).
+            "vta-service/src/messaging/push.rs",
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/collection.rs",
             "vta-service/src/operations/did_attest.rs",
@@ -589,6 +597,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/self_keys.rs",
             "vta-service/src/server.rs",
             "vta-service/src/trust_tasks/contexts.rs",
+            // Notices of a held-key change and the holder's answers (VTI-KEY-228).
+            "vta-service/src/trust_tasks/held_changes.rs",
             "vta-service/src/trust_tasks/passkey_vms.rs",
             "vta-service/src/trust_tasks/provision_integration.rs",
             "vta-service/src/trust_tasks/services.rs",

@@ -143,6 +143,8 @@ mod external;
 #[cfg(feature = "hcp")]
 pub(crate) mod hcp;
 mod health;
+#[cfg(feature = "webvh")]
+pub(crate) mod held_changes;
 mod helpers;
 mod idempotency;
 mod key_names;
@@ -3504,6 +3506,11 @@ dispatch_table! {
     // `context-secrets-release` (VTI-CTX-030 – 038).
     vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0 => context_secrets_v2::handle_secrets
         [ None Secret false ],
+    // A holder of record's answer to a key-change notice, which lets the
+    // change take its next step (VTI-KEY-228, VTI-KEY-229).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_ADOPTED_0_2 => held_changes::handle_adopted
+        [ Mutating None false ],
     // 1.1 lets `did` be `null` (clear it).
     vta_sdk::trust_tasks::TASK_CONTEXTS_UPDATE_DID_1_2 => contexts::handle_update_did
         [ Mutating None false ],
