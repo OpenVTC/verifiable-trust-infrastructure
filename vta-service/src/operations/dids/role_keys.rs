@@ -1323,6 +1323,38 @@ pub async fn plan_has_bound_keys(
     Ok(false)
 }
 
+/// The keys bound by the plan `preview_id` that were only ever staged for a
+/// holder ([`stage_for_holder`]): published by no version, or destroyed since.
+/// `None` where one of its keys is anything else, or cannot be read: the plan
+/// was applied. The keys are not the plan's to destroy; the pass over the
+/// delivered rotations does (`did_webvh::key_roles_held`).
+pub async fn only_staged_by(
+    keys_ks: &KeyspaceHandle,
+    preview_id: &str,
+) -> Result<Option<Vec<String>>, AppError> {
+    let mut staged = Vec::new();
+    for (_, raw) in keys_ks.prefix_iter_raw(BINDING_PREFIX).await? {
+        let Ok(b) = serde_json::from_slice::<RoleBinding>(&raw) else {
+            return Ok(None);
+        };
+        if b.preview_id != preview_id {
+            continue;
+        }
+        let unpublished = match schedule(keys_ks, &b.key_id).await? {
+            Some(s) => s.is_unpublished(),
+            None => keys_ks
+                .get::<KeyRecord>(crate::keys::store_key(&b.key_id))
+                .await?
+                .is_some_and(|r| r.status == KeyStatus::Revoked),
+        };
+        if !unpublished {
+            return Ok(None);
+        }
+        staged.push(b.key_id);
+    }
+    Ok(Some(staged))
+}
+
 /// What [`activate_and_complete`] could not do.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

@@ -49,16 +49,19 @@ use vta_key_roles::rotate::{KeySchedule, ScheduleSide, horizon_secs, role_keys, 
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 
+use super::concurrency::DID_UPDATE_LOCKS;
 use super::holder_guard::{Evidence, same_identity};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, mint_successor, read_head,
 };
+use super::key_roles::APPLY_LEASE_SECS;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::keys::{KeyRecord, KeyStatus};
 use crate::operations::dids::held_change::{
     self, AddedKey, ConfirmedBy, HeldChange, NewChange, Phase, RemovedKey, RotationTerms, State,
+    StepRefusal,
 };
 use crate::operations::dids::holder_record;
 use crate::operations::dids::plans::PlanStore;
@@ -602,7 +605,20 @@ pub enum Step {
 /// again; it holds up no other.
 pub async fn run(deps: &AppendDeps<'_>) -> Result<Vec<(String, Step)>, AppError> {
     let mut out = Vec::new();
+    let plans = PlanStore::new(deps.plans_ks);
     for (log_did, changes) in held_change::all(deps.webvh_ks).await? {
+        // The approval each was started with is spent, also where its apply
+        // died before it could say so.
+        for terms in changes.iter().filter_map(|c| c.terms.as_ref()) {
+            let now = crate::clock::now_secs();
+            if let Err(e) = plans
+                .drop_spent(&terms.rotation_id, now, APPLY_LEASE_SECS)
+                .await
+            {
+                tracing::warn!(did = %log_did, preview_id = %terms.rotation_id, error = %e,
+                    "the spent plan of a delivered rotation could not be dropped");
+            }
+        }
         let revoked = match forget_revoked(deps, &log_did, &changes).await {
             Ok(revoked) => revoked,
             Err(e) => {
@@ -920,14 +936,10 @@ async fn publish(
     let Some(auth) = auth.filter(|a| {
         a.role == crate::acl::Role::Admin && a.has_context_access(&head.record.context_id)
     }) else {
-        let exit = if change.let_out {
-            // It can no longer be aborted; revoking its new key ends it.
-            "give them that access again, or revoke the new key"
-        } else {
-            "end it (vta/dids/changes/abort) and rotate the role again"
-        };
+        // No entry of it is signed: a plan that holds one is in flight, above.
         return Ok(Step::Withheld(format!(
-            "{}, who started it, no longer administers the context `{}`: {exit}",
+            "{}, who started it, no longer administers the context `{}`: give them that access \
+             again, or end it (vta/dids/changes/abort) and rotate the role again",
             change.started_by, head.record.context_id
         )));
     };
@@ -1167,9 +1179,78 @@ async fn removal(
 
 // ── Keys nobody will publish ────────────────────────────────────────────────
 
+/// Whether an entry that publishes keys of `change` was ever signed. Asked
+/// under the identity's update lock, where entries are signed.
+async fn is_signed(
+    deps: &AppendDeps<'_>,
+    log_did: &str,
+    change: &HeldChange,
+) -> Result<bool, AppError> {
+    if change.published_in.is_some() || published_row(deps, log_did, change).await?.is_some() {
+        return Ok(true);
+    }
+    PlanStore::new(deps.plans_ks)
+        .any_signed(|p| {
+            p.pending_keys.iter().any(|k| {
+                change
+                    .add
+                    .iter()
+                    .any(|a| a.public_key == k.public_key_multibase)
+            })
+        })
+        .await
+}
+
+/// Whether `change` can still be ended, as far as can be told now
+/// ([`abort`] decides).
+pub(crate) async fn may_abort(
+    deps: &AppendDeps<'_>,
+    log_did: &str,
+    change: &HeldChange,
+) -> Result<bool, AppError> {
+    Ok(!change.let_out || (change.may_be_unsigned() && !is_signed(deps, log_did, change).await?))
+}
+
+/// End `change` and destroy its new keys, unless an entry of it was signed.
+/// Decided and done under the identity's update lock, where every entry is
+/// signed: one that waits for the lock finds its keys out of force.
+pub(crate) async fn abort(
+    deps: &AppendDeps<'_>,
+    log_did: &str,
+    change: &HeldChange,
+    reason: Option<&str>,
+) -> Result<HeldChange, StepRefusal> {
+    let _guard = DID_UPDATE_LOCKS.acquire(log_did).await;
+    let unsigned = !is_signed(deps, log_did, change).await?;
+    let id = change.change_id.as_str();
+    let ended = held_change::abort(deps.webvh_ks, log_did, id, reason, unsigned).await?;
+    // Every time it is asked: an earlier request may have died after the
+    // change was ended.
+    destroy_successors(deps, log_did, &ended).await?;
+    Ok(ended)
+}
+
+/// Destroy at once what the plan `rotation_id` staged, where it started no
+/// change. What is left, by a failure or a crash, [`destroy_orphans`] does.
+pub(crate) async fn destroy_staged(
+    deps: &AppendDeps<'_>,
+    log_did: &str,
+    rotation_id: &str,
+) -> Result<(), AppError> {
+    if started_by(deps, log_did, rotation_id).await?.is_some() {
+        return Ok(());
+    }
+    for row in role_keys::unpublished_successors(deps.keys_ks).await? {
+        if row.rotation_id == rotation_id {
+            role_keys::destroy_unpublished(deps.keys_ks, &row).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Destroy the unpublished successors of a change ended before anything of it
 /// was published.
-pub(crate) async fn destroy_successors(
+async fn destroy_successors(
     deps: &AppendDeps<'_>,
     log_did: &str,
     change: &HeldChange,
@@ -1185,8 +1266,12 @@ pub(crate) async fn destroy_successors(
 }
 
 /// Destroy every unpublished successor nothing will publish: its change has
-/// ended, or was never opened, and no plan holds its key. A plan set aside
-/// still counts: its entry may prove to be published after all.
+/// ended, or was never opened, and no plan holds its key. A quarantined plan
+/// still counts: its entry may prove to be published after all. One set aside
+/// unsigned does not.
+///
+/// The plans are read before the changes: a delivery has its plan until its
+/// change is open, so one of the two is seen.
 async fn destroy_orphans(deps: &AppendDeps<'_>) -> Result<(), AppError> {
     let rows = role_keys::unpublished_successors(deps.keys_ks).await?;
     if rows.is_empty() {
@@ -1196,6 +1281,23 @@ async fn destroy_orphans(deps: &AppendDeps<'_>) -> Result<(), AppError> {
     let aside = plans.quarantined().await?;
     for row in rows {
         debug_assert_eq!(row.side, ScheduleSide::Successor);
+        let subject = PlanSubject::Identity {
+            did: row.did.clone(),
+        };
+        let holds = |p: &Plan| {
+            p.pending_keys.iter().any(|k| {
+                k.fragment()
+                    .is_ok_and(|f| row.key_id.ends_with(&format!("#{f}")))
+            })
+        };
+        let live = plans.for_subject(&subject).await?;
+        let held = live
+            .iter()
+            .any(|p| holds(p) && !matches!(p.state, PlanState::Aborted { .. }))
+            || aside.iter().any(holds);
+        if held {
+            continue;
+        }
         let open = held_change::changes(deps.webvh_ks, &row.did)
             .await?
             .iter()
@@ -1206,19 +1308,6 @@ async fn destroy_orphans(deps: &AppendDeps<'_>) -> Result<(), AppError> {
                         .is_some_and(|t| t.rotation_id == row.rotation_id)
             });
         if open {
-            continue;
-        }
-        let subject = PlanSubject::Identity {
-            did: row.did.clone(),
-        };
-        let holds = |p: &Plan| {
-            p.pending_keys.iter().any(|k| {
-                k.fragment()
-                    .is_ok_and(|f| row.key_id.ends_with(&format!("#{f}")))
-            })
-        };
-        let held = plans.for_subject(&subject).await?.iter().any(holds) || aside.iter().any(holds);
-        if held {
             continue;
         }
         match role_keys::destroy_unpublished(deps.keys_ks, &row).await {

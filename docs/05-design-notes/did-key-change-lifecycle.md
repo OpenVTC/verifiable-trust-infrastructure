@@ -409,8 +409,8 @@ An operator lists and corrects the record offline, with the VTA stopped:
 - `vta holders confirm <did> --change <id> --holder <did> --gate <gate>
   --reason <text>`: an operator's word that a holder did what a key change waits
   for. Recorded and audited as that, never as a proof. For a revocation
-  (`--gate revoked`) it is the only way, because no online task takes that word;
-  a revocation cannot be ended instead, being published already.
+  (`--gate revoked`) no online task takes that word; a revocation cannot be
+  ended instead, being published already.
 - `vta holders set-owner <did> --vta <did> | --service <did> | --this-vta
   --reason <text>`: record a hand-over. While another party owns the DID this
   VTA refuses to write its log (`vta/dids:notOwner`). Refused while a change is
@@ -480,11 +480,15 @@ is in a backup. An ended change is kept 31 days.
   as one that left. A planned change is refused, or waits. A revocation is opened
   all the same: the holders the VTA knows are told, the entry is named in the
   answer, the audit trail and `changes/list`, and the revocation stays open,
-  whatever is confirmed, until the entry is repaired or removed.
+  whatever is confirmed, until the entry is repaired or removed, or 90 days have
+  passed.
 - **A repeat** of the last answer is told what was recorded. An earlier answer
   is `phaseOutOfOrder`, and one for a change that ended is `unknownChange`: the
   holder fetches its keys and follows their states.
-- **A revocation** first ends every open change that adds a key it revoked, and
+- **A revocation** is not opened by the running service yet: `keys/revoke`
+  tells no holder so far. What follows is how one behaves once it is. It closes
+  with the holder's answer, with `vta holders confirm` offline, when the holder's
+  entry is removed, or after 90 days. It first ends every open change that adds a key it revoked, and
   takes the key out of every other, even when it can tell nobody. No step
   publishes a revoked key. It is closed only by a bundle at or after the
   `bundleVersion` it raised that no longer has the key, whatever became of the
@@ -509,6 +513,13 @@ one entry, as before.
   any version when somebody the VTA cannot ask has the keys: give them
   `context-secrets-release`, or clear a record that is wrong
   (`vta holders clear`).
+- **A key made for a holder is nobody's until a change delivers it.** The
+  approved plan is claimed before the key is made, and is the claim on the DID.
+  A holder is given the key, and an entry is signed with it, only while an open
+  change adds it. The pass destroys a key that neither a plan nor an open change
+  has. So a VTA that stops before the change is recorded gives the key to
+  nobody: the request sent again goes on, or the plan lapses and the key goes.
+  The request sent again after the change ended is `previewStale`.
 - **Publish** once every holder has answered `loaded`. The holders, the
   initiator's access and the approved key changes are read again first. A holder
   that appeared meanwhile is asked too; if the approved changes no longer fit
@@ -522,6 +533,10 @@ one entry, as before.
   revoked, or that the published document lists as revoked, is not published or
   switched to: the change ends as `superseded`. An old key that is revoked is no
   longer named as one to keep.
+- **Ending it** (`changes/abort`) is possible until an entry of it is signed, by
+  any administrator who could have started it. This is decided under the
+  identity's update lock, where entries are signed, so also where publishing was
+  decided on and the administrator who started it has gone.
 - **If every holder leaves**, the change stops before its next step until an
   administrator says what became of them, or ends it.
 - **What moves it on** is the reconciler's pass, from what is stored alone, so a

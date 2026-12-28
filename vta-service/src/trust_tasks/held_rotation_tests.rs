@@ -498,14 +498,6 @@ async fn a_pass_goes_on_from_wherever_the_last_one_died() {
         .unwrap();
     let c = s.change(&cid).await;
     assert_eq!(c["state"], "publishing");
-    let b = s
-        .ask(
-            &s.admin,
-            ABORT,
-            json!({ "did": s.held.did, "changeId": cid }),
-        )
-        .await;
-    assert_eq!(code(&b), "vta/dids/changes/abort:alreadyPublished", "{b}");
     step!(s, Step::Published { .. });
     let version = s.head().await.version_id;
 
@@ -522,6 +514,10 @@ async fn a_pass_goes_on_from_wherever_the_last_one_died() {
     ks.insert_raw(key, serde_json::to_vec(&row).unwrap())
         .await
         .unwrap();
+    // Its entry is out, whatever its own row says.
+    let end = json!({ "did": s.held.did, "changeId": cid });
+    let b = s.ask(&s.admin, ABORT, end).await;
+    assert_eq!(code(&b), "vta/dids/changes/abort:alreadyPublished", "{b}");
     step!(s, Step::Published { .. });
     assert_eq!(s.head().await.version_id, version);
     assert_eq!(s.change(&cid).await["publishedInVersionId"], json!(version));
@@ -655,4 +651,466 @@ async fn the_old_key_stays_when_the_last_holder_leaves_before_switching() {
     s.pass().await;
     assert!(!s.lists(&old).await, "retired on that word");
     assert_eq!(s.change(&cid).await["state"], "completed");
+}
+
+// ── Stopped halfway, two at once, and nobody left to finish ─────────────────
+
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+impl Service {
+    async fn plan_rows(&self) -> Rows {
+        let rows = self.state().dids_plans_ks.prefix_iter_raw("").await;
+        rows.unwrap()
+            .into_iter()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect()
+    }
+
+    /// The plans as they were: an apply that died before it spent its plan.
+    async fn restore_plans(&self, rows: &Rows) {
+        let ks = &self.state().dids_plans_ks;
+        for (k, v) in rows {
+            ks.insert_raw(k.clone(), v.clone()).await.unwrap();
+        }
+    }
+
+    /// `by` previews a rotation of `role` and approves it: the request that
+    /// applies it.
+    async fn approved(&self, by: &Caller, role: &str) -> Value {
+        let mut apply = json!({ "did": self.held.did, "role": role, "reason": "yearly" });
+        let b = self.ask(by, ROTATE_1_6, apply.clone()).await;
+        apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+        let hold = self.ask(by, ROTATE_1_6, apply.clone()).await;
+        self.held.h.approve(by, &hold).await;
+        apply
+    }
+
+    /// A started rotation whose apply died before it spent its plan.
+    async fn rotate_unspent(&self, role: &str) -> (Value, Value) {
+        let apply = self.approved(&self.admin, role).await;
+        let rows = self.plan_rows().await;
+        let b = self.ask(&self.admin, ROTATE_1_6, apply.clone()).await;
+        assert_eq!(b["payload"]["outcome"], "waitingForHolder", "{b}");
+        self.restore_plans(&rows).await;
+        (b["payload"]["change"].clone(), apply)
+    }
+
+    /// The change was never opened.
+    async fn forget_changes(&self) {
+        let row = format!("{}{}", held_change::CHANGES_PREFIX, self.held.did);
+        self.state().webvh_ks.remove(row).await.unwrap();
+    }
+
+    /// The sweep of plans, `secs` from now.
+    async fn sweep_in(&self, secs: i64) -> crate::operations::dids::plans::SweepReport {
+        crate::operations::dids::plans::sweep(
+            &self.state().dids_plans_ks,
+            &self.state().keys_ks,
+            &self.state().audit_sink,
+            crate::clock::now_secs() + secs,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The holder's entry goes, and the record of what it holds with it.
+    async fn holder_leaves(&self) {
+        vti_common::acl::delete_acl_entry(&self.state().acl_ks, &self.held.auth.did)
+            .await
+            .unwrap();
+        let config = self.state().config.read().await.clone();
+        let resolver = self.state().did_resolver.as_ref().unwrap();
+        let deps = AppendDeps::from_app_state(self.state(), &config, resolver);
+        let by = crate::operations::dids::holder_record::Correction {
+            actor: "operator",
+            channel: "offline",
+            reason: "gone",
+        };
+        let cleared = crate::operations::dids::holder_record::clear(
+            deps.guard_stores(),
+            &self.held.did,
+            None,
+            by,
+        );
+        // `NotFound`: nothing says any more that somebody holds them.
+        match cleared.await {
+            Ok(_) | Err(crate::error::AppError::NotFound(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    async fn is_destroyed(&self, key_id: &str) -> bool {
+        key(&self.held.h, key_id).await.status == vta_sdk::keys::KeyStatus::Revoked
+            && self.schedule(key_id).await.is_none()
+    }
+
+    /// The keys made for a holder and published by nothing yet.
+    async fn staged(&self) -> Vec<String> {
+        crate::operations::dids::role_keys::unpublished_successors(&self.state().keys_ks)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key_id)
+            .collect()
+    }
+}
+
+fn another_admin() -> Caller {
+    let sk = SigningKey::from_bytes(&[0x7a; 32]);
+    let did = did_key(&sk).0;
+    Caller {
+        auth: auth_as(&did, Role::Admin, &[]),
+        sk,
+    }
+}
+
+/// Stopped after the key was made and before its change was opened: the key is
+/// given to nobody, and goes once its plan has lapsed.
+#[tokio::test]
+async fn a_key_whose_change_was_never_opened_is_given_to_nobody_and_destroyed() {
+    let s = Service::new().await;
+    let (change, _) = s.rotate_unspent("messaging").await;
+    let new = id(&change, "successors");
+    s.forget_changes().await;
+
+    assert!(!s.held.fetch().await.keys.contains_key(&new), "given out");
+    s.pass().await;
+    assert!(!s.is_destroyed(&new).await, "its request may still resume");
+    let swept = s.sweep_in(400 * DAY).await;
+    assert!(swept.kept.is_empty(), "{swept:?}");
+    assert!(s.plan_rows().await.is_empty());
+    s.pass().await;
+    assert!(s.is_destroyed(&new).await);
+    assert!(!s.held.fetch().await.keys.contains_key(&new));
+    s.rotate("messaging").await;
+}
+
+/// The same, where the request is sent again: it goes on.
+#[tokio::test]
+async fn a_delivery_that_died_before_its_change_was_opened_resumes() {
+    let s = Service::new().await;
+    let (change, apply) = s.rotate_unspent("messaging").await;
+    s.forget_changes().await;
+    let b = s.ask(&s.admin, ROTATE_1_6, apply).await;
+    let c = &b["payload"]["change"];
+    assert_eq!(id(c, "successors"), id(&change, "successors"), "{b}");
+    let cid = c["changeId"].as_str().unwrap();
+    s.holder_answers(cid, "loaded").await;
+    step!(s, Step::Published { .. });
+}
+
+/// While the request that made a key is still running, no pass and no sweep
+/// destroys it, however late: its plan is claimed.
+#[tokio::test]
+async fn a_pass_leaves_the_key_of_a_running_request_alone() {
+    let s = Service::new().await;
+    let (change, _) = s.rotate_unspent("messaging").await;
+    let new = id(&change, "successors");
+    s.forget_changes().await;
+    let rows: Rows = s
+        .plan_rows()
+        .await
+        .into_iter()
+        .filter(|(k, _)| k.starts_with(b"plan:"))
+        .map(|(k, v)| {
+            let mut plan: Value = serde_json::from_slice(&v).unwrap();
+            if plan["previewId"] == change["rotationId"] {
+                plan["state"] = json!({ "state": "applying", "since": crate::clock::now_secs() });
+            }
+            (k, serde_json::to_vec(&plan).unwrap())
+        })
+        .collect();
+    s.restore_plans(&rows).await;
+    for _ in 0..2 {
+        s.pass().await;
+        s.sweep_in(400 * DAY).await;
+    }
+    assert!(!s.is_destroyed(&new).await);
+    assert!(
+        !s.held.fetch().await.keys.contains_key(&new),
+        "nor given out"
+    );
+}
+
+/// Passes that run all the while a rotation starts take nothing from it.
+#[tokio::test]
+async fn passes_beside_a_starting_rotation_take_nothing_from_it() {
+    let s = Service::new().await;
+    let apply = s.approved(&s.admin, "messaging").await;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let start = async {
+        let b = s.ask(&s.admin, ROTATE_1_6, apply).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        b
+    };
+    let passes = async {
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            s.pass().await;
+            s.sweep_in(0).await;
+            tokio::task::yield_now().await;
+        }
+    };
+    let (b, ()) = tokio::join!(start, passes);
+    let new = id(&b["payload"]["change"], "successors");
+    s.pass().await;
+    assert_eq!(s.staged().await, [new.clone()]);
+    assert!(s.held.fetch().await.keys.contains_key(&new));
+}
+
+/// Stopped after the change was opened and before its plan was spent: the
+/// change goes on, and its plan does not stay behind.
+#[tokio::test]
+async fn an_unspent_plan_of_an_open_change_holds_nothing_up() {
+    let s = Service::new().await;
+    let (change, _) = s.rotate_unspent("messaging").await;
+    let cid = change["changeId"].as_str().unwrap().to_string();
+    s.holder_answers(&cid, "loaded").await;
+    step!(s, Step::Published { .. });
+    assert!(s.lists(&id(&change, "successors")).await);
+    let swept = s.sweep_in(400 * DAY).await;
+    assert!(swept.kept.is_empty(), "{swept:?}");
+    assert!(s.plan_rows().await.is_empty());
+}
+
+/// Two administrators at once: one change, and the other's key is destroyed.
+#[tokio::test]
+async fn of_two_rotations_started_at_once_one_leaves_nothing() {
+    let s = Service::new().await;
+    let other = another_admin();
+    admin_entry(&s.held.h, &other).await;
+    let a = s.approved(&s.admin, "messaging").await;
+    let b = s.approved(&other, "messaging").await;
+    let (a, b) = tokio::join!(s.ask(&s.admin, ROTATE_1_6, a), s.ask(&other, ROTATE_1_6, b));
+    let started: Vec<_> = [&a, &b]
+        .into_iter()
+        .filter(|x| x["payload"]["outcome"] == "waitingForHolder")
+        .collect();
+    assert_eq!(started.len(), 1, "{a}\n{b}");
+    let new = id(&started[0]["payload"]["change"], "successors");
+    assert_eq!(s.staged().await, [new.clone()]);
+    assert!(s.held.fetch().await.keys.contains_key(&new));
+}
+
+/// The same, stopped where the second was refused: its key is there, its
+/// change is not. The first is not disturbed.
+#[tokio::test]
+async fn the_key_of_a_refused_second_rotation_is_given_to_nobody() {
+    let s = Service::new().await;
+    let other = another_admin();
+    admin_entry(&s.held.h, &other).await;
+    let first = s.approved(&s.admin, "messaging").await;
+    let second = s.approved(&other, "messaging").await;
+    let b = s.ask(&s.admin, ROTATE_1_6, first).await;
+    let new = id(&b["payload"]["change"], "successors");
+
+    let config = s.state().config.read().await.clone();
+    let resolver = s.state().did_resolver.as_ref().unwrap();
+    let deps = AppendDeps::from_app_state(s.state(), &config, resolver);
+    let plans = crate::operations::dids::plans::PlanStore::new(&s.state().dids_plans_ks);
+    let preview = second["previewId"].as_str().unwrap();
+    let plan = plans.get(preview).await.unwrap().unwrap();
+    let role = serde_json::from_value(json!("messaging")).unwrap();
+    let head = s.head().await;
+    let holders = vec![s.held.entry().await];
+    let no = key_roles_held::deliver(&deps, &plan, &head, &s.held.did, role, holders, None).await;
+    assert!(no.is_err(), "a second change of the role: {no:?}");
+    let staged = s.staged().await;
+    let lost = staged.into_iter().find(|k| *k != new).unwrap();
+    let given = s.held.fetch().await;
+    assert!(given.keys.contains_key(&new) && !given.keys.contains_key(&lost));
+    s.sweep_in(400 * DAY).await;
+    s.pass().await;
+    assert!(s.is_destroyed(&lost).await);
+    assert_eq!(s.staged().await, [new]);
+}
+
+/// A destroyed key is never published: the request of an ended change, sent
+/// again while its plan was still there, starts nothing, whoever holds the
+/// keys by then.
+#[tokio::test]
+async fn the_request_of_an_ended_change_publishes_nothing_when_sent_again() {
+    for leaves in [false, true] {
+        let s = Service::new().await;
+        let (change, apply) = s.rotate_unspent("messaging").await;
+        let new = id(&change, "successors");
+        let end = json!({ "did": s.held.did, "changeId": change["changeId"] });
+        let b = s.ask(&s.admin, ABORT, end).await;
+        assert_eq!(b["payload"]["change"]["state"], "aborted", "{b}");
+        if leaves {
+            s.holder_leaves().await;
+        }
+        let before = s.document().await;
+        for _ in 0..2 {
+            let b = s.ask(&s.admin, ROTATE_1_6, apply.clone()).await;
+            assert_eq!(code(&b), "vta/dids:previewStale", "leaves={leaves} {b}");
+        }
+        assert_eq!(s.document().await, before, "leaves={leaves}");
+        assert!(s.is_destroyed(&new).await);
+        assert!(s.plan_rows().await.is_empty());
+    }
+}
+
+/// The same with the change still open: it is answered with that change, which
+/// alone publishes the key.
+#[tokio::test]
+async fn the_request_of_an_open_change_never_publishes_past_it() {
+    let s = Service::new().await;
+    let (change, apply) = s.rotate_unspent("messaging").await;
+    s.holder_leaves().await;
+    let before = s.document().await;
+    let b = s.ask(&s.admin, ROTATE_1_6, apply.clone()).await;
+    let again = &b["payload"]["change"]["changeId"];
+    assert_eq!(*again, change["changeId"], "{b}");
+    assert_eq!(s.document().await, before);
+    // Its approval was the first administrator's.
+    let other = another_admin();
+    admin_entry(&s.held.h, &other).await;
+    let b = s.ask(&other, ROTATE_1_6, apply).await;
+    assert_eq!(code(&b), "vta/dids:previewStale", "{b}");
+}
+
+/// The last check, where the entry is signed: a plan with a key that is out of
+/// force, or that only a change may publish, is refused however it got there.
+#[tokio::test]
+async fn an_entry_with_a_key_it_may_not_publish_is_never_signed() {
+    for destroyed in [true, false] {
+        let s = Service::new().await;
+        let (change, apply) = s.rotate_unspent("messaging").await;
+        let new = id(&change, "successors");
+        if destroyed {
+            let end = json!({ "did": s.held.did, "changeId": change["changeId"] });
+            s.ask(&s.admin, ABORT, end).await;
+        }
+        s.holder_leaves().await;
+        // Nothing is left that ties the request to its change.
+        s.forget_changes().await;
+        let before = s.document().await;
+        let b = s.ask(&s.admin, ROTATE_1_6, apply).await;
+        assert_eq!(
+            code(&b),
+            "vta/dids:previewStale",
+            "destroyed={destroyed} {b}"
+        );
+        assert_eq!(s.document().await, before);
+        s.pass().await;
+        assert!(s.is_destroyed(&new).await, "destroyed={destroyed}");
+    }
+}
+
+/// Decided on for publishing, not signed, and its administrator is gone:
+/// another one ends it, and nobody with less authority does.
+#[tokio::test]
+async fn a_change_nobody_can_publish_any_more_is_ended_by_another_administrator() {
+    let s = Service::new().await;
+    let (change, _) = s.rotate("messaging").await;
+    let cid = change["changeId"].as_str().unwrap().to_string();
+    let new = id(&change, "successors");
+    s.holder_answers(&cid, "loaded").await;
+    held_change::begin_publish(&s.state().webvh_ks, &s.held.did, &cid)
+        .await
+        .unwrap();
+    vti_common::acl::delete_acl_entry(&s.state().acl_ks, &s.admin.auth.did)
+        .await
+        .unwrap();
+    let done = s.pass().await;
+    assert!(
+        matches!(&done[..], [Step::Withheld(why)] if why.contains("changes/abort")),
+        "{done:?}"
+    );
+
+    let end = json!({ "did": s.held.did, "changeId": cid, "reason": "nobody to finish it" });
+    let mut lesser = another_admin();
+    for (role, contexts) in [
+        (Role::Initiator, &[CONTEXT][..]),
+        (Role::Admin, &["another-context"][..]),
+    ] {
+        lesser.auth = auth_as(&lesser.auth.did, role, contexts);
+        let b = s.ask(&lesser, ABORT, end.clone()).await;
+        assert!(b["payload"]["change"].is_null(), "{b}");
+        let open = held_change::changes(&s.state().webvh_ks, &s.held.did)
+            .await
+            .unwrap();
+        assert!(open.iter().any(|c| c.change_id == cid && c.state.is_open()));
+    }
+
+    let other = another_admin();
+    admin_entry(&s.held.h, &other).await;
+    let before = s.document().await;
+    let b = s.ask(&other, ABORT, end).await;
+    assert_eq!(b["payload"]["change"]["state"], "aborted", "{b}");
+    assert!(s.is_destroyed(&new).await);
+    s.pass().await;
+    assert_eq!(s.document().await, before);
+}
+
+/// An entry that was signed may be out, whatever the host said: while its plan
+/// is all that knows of it, the change is not ended. Asked past the handler's
+/// own look, under the identity's update lock, the answer is the same.
+#[tokio::test]
+async fn a_change_whose_entry_only_its_plan_knows_of_is_not_ended() {
+    let s = Service::new().await;
+    let (change, _) = s.rotate("messaging").await;
+    let cid = change["changeId"].as_str().unwrap().to_string();
+    let new = id(&change, "successors");
+    s.holder_answers(&cid, "loaded").await;
+    held_change::begin_publish(&s.state().webvh_ks, &s.held.did, &cid)
+        .await
+        .unwrap();
+    let changes = format!("{}{}", held_change::CHANGES_PREFIX, s.held.did);
+    let schedule = format!(
+        "{}{new}",
+        crate::operations::dids::role_keys::SCHEDULE_PREFIX
+    );
+    let (webvh, keys) = (&s.state().webvh_ks, &s.state().keys_ks);
+    let old_changes = webvh.get_raw(changes.clone()).await.unwrap().unwrap();
+    let old_schedule = keys.get_raw(schedule.clone()).await.unwrap().unwrap();
+
+    // The plan as it is once its entry is signed and before it is spent.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let publish = async {
+        s.pass().await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let watch = async {
+        let mut signed = Rows::new();
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            for (k, v) in s.plan_rows().await {
+                let plan = serde_json::from_slice::<vta_key_roles::plan::Plan>(&v);
+                if plan.is_ok_and(|p| p.holds_signed_entry()) {
+                    signed = vec![(k, v)];
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        signed
+    };
+    let ((), signed) = tokio::join!(publish, watch);
+    assert_eq!(signed.len(), 1, "the signed plan was not seen");
+    webvh
+        .insert_raw(changes, old_changes.to_vec())
+        .await
+        .unwrap();
+    keys.insert_raw(schedule, old_schedule.to_vec())
+        .await
+        .unwrap();
+    let end = json!({ "did": s.held.did, "changeId": cid });
+    let config = s.state().config.read().await.clone();
+    let resolver = s.state().did_resolver.as_ref().unwrap();
+    let deps = AppendDeps::from_app_state(s.state(), &config, resolver);
+    for prefix in ["plan:", "quarantine:"] {
+        let (k, v) = &signed[0];
+        let id = std::str::from_utf8(k).unwrap().split_once(':').unwrap().1;
+        s.state().dids_plans_ks.remove(k.clone()).await.unwrap();
+        s.restore_plans(&vec![(format!("{prefix}{id}").into_bytes(), v.clone())])
+            .await;
+        let b = s.ask(&s.admin, ABORT, end.clone()).await;
+        assert_eq!(code(&b), "vta/dids/changes/abort:alreadyPublished", "{b}");
+        let c = held_change::changes(webvh, &s.held.did).await.unwrap();
+        let c = c.iter().find(|c| c.change_id == cid).unwrap();
+        let no = key_roles_held::abort(&deps, &s.held.did, c, None).await;
+        assert!(
+            matches!(no, Err(held_change::StepRefusal::AlreadyPublished(_))),
+            "{prefix} {no:?}"
+        );
+    }
 }

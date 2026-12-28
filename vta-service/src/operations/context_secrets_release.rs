@@ -1522,6 +1522,30 @@ async fn scan_keys(
                 && role_binding
                     .as_ref()
                     .is_some_and(|b| doc.log_did.as_deref() == Some(b.did.as_str())));
+        // A successor no version published is a holder's only while a change
+        // delivers it: one whose change was never opened, or has ended, is
+        // waiting to be destroyed (CONVENTIONS §22.8).
+        if staged && published.is_none() {
+            let unreadable = |e: AppError| ("schedule-unreadable", e.to_string());
+            let unpublished =
+                crate::operations::dids::role_keys::schedule(deps.keys_ks, &record.key_id)
+                    .await
+                    .map_err(unreadable)?
+                    .is_some_and(|s| s.is_unpublished());
+            if unpublished {
+                let log_did = doc.log_did.as_deref().unwrap_or(did);
+                let delivering = crate::operations::dids::held_change::is_delivering(
+                    deps.webvh_ks,
+                    log_did,
+                    &record.key_id,
+                )
+                .await
+                .map_err(unreadable)?;
+                if !delivering {
+                    continue;
+                }
+            }
+        }
         fingerprint.push(format!(
             "{kid}|{}|{}",
             if staged { "staged" } else { "active" },

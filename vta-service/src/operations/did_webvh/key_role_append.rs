@@ -506,7 +506,8 @@ pub enum AppendError {
     /// landed. The plan stays claimed: the same request resumes it after the
     /// apply lease.
     PublishUnconfirmed(AppError),
-    /// A signed raise did not match its preview (VTI-KEY-180): nothing was
+    /// A key of the plan was put out of force since the preview, or a signed
+    /// raise did not match its preview (VTI-KEY-180): nothing was
     /// held or published, and the plan was set aside rather than released —
     /// the level-1 key's one admission is spent, so applying it again could
     /// only be refused. The message names the recovery.
@@ -960,6 +961,38 @@ pub async fn refuse_in_flight_for(
     }
 }
 
+/// The first key `plan` would publish as `did`'s whose record exists and is
+/// not in force, or is another key's.
+async fn out_of_force(
+    deps: &AppendDeps<'_>,
+    plan: &Plan,
+    did: &str,
+) -> Result<Option<String>, AppError> {
+    for key in &plan.pending_keys {
+        let Ok(fragment) = key.fragment() else {
+            continue;
+        };
+        let id = format!("{did}#{fragment}");
+        let record: Option<crate::keys::KeyRecord> =
+            deps.keys_ks.get(crate::keys::store_key(&id)).await?;
+        if record.is_some_and(|r| {
+            r.status != crate::keys::KeyStatus::Active || r.public_key != key.public_key_multibase
+        }) {
+            return Ok(Some(id));
+        }
+        // One staged for a holder is published by its open change alone.
+        let staged = crate::operations::dids::role_keys::schedule(deps.keys_ks, &id)
+            .await?
+            .is_some_and(|row| row.is_unpublished());
+        if staged
+            && !crate::operations::dids::held_change::is_delivering(deps.webvh_ks, did, &id).await?
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 /// Apply a claimed plan's entry: sign it (unless an interrupted apply already
 /// did), publish it, commit it, and spend the plan. See the module docs for
 /// the order and what each step leaves if the process dies after it.
@@ -1092,6 +1125,14 @@ pub async fn apply_for(
             if head.version_id != base {
                 plans.release(claimed).await?;
                 return Err(AppendError::VersionMovedPast);
+            }
+            // Under the update lock, last before the signature: a key whose
+            // record is out of force is never published.
+            if let Some(key) = out_of_force(deps, &plan, did).await? {
+                plans.set_aside(claimed, crate::clock::now_secs()).await?;
+                return Err(AppendError::PreviewMismatch(format!(
+                    "{key} is no longer one this VTA may publish; preview the change again"
+                )));
             }
             // A revocation for compromise: every check that can refuse it
             // past the plans in flight, before it signs; nothing is set aside

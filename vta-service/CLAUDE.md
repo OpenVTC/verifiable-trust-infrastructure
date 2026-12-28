@@ -1157,8 +1157,11 @@ When adding a flow, add it here and a line to the root index.
   and lets auto-retire remove the old key after `switched`. Every path that
   changes a role's keys must ask `busy` (revocation excepted), and every one
   that removes a key `may_retire`; neither has an override. The first entry of a
-  change leaves only after `held_change::begin_publish`, which excludes
-  `abort`. `advance` always holds for a step-up bound to its own request
+  change leaves only after `held_change::begin_publish`; `key_roles_held::abort`
+  ends a change after that only where no plan holds a signed entry, under the
+  DID's update lock. A staged key is released, and signed into an entry, only
+  while an open change delivers it (`held_change::is_delivering`), so nothing
+  may read an unpublished schedule row as a holder's key without asking that. `advance` always holds for a step-up bound to its own request
   (`dids_step_up::payload_approval`).
 - **Invariants to preserve**: `heldElsewhere` is overridable only by an
   explicit acknowledgement — `ext["org.openvtc.holder-break"].acknowledge` on

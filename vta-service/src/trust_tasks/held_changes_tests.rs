@@ -1635,11 +1635,11 @@ async fn a_change_is_ended_or_published_never_both() {
         "not before every holder has loaded the keys"
     );
 
-    let ended = held_change::abort(ks, did, &c.change_id, Some("not wanted"))
+    let ended = held_change::abort(ks, did, &c.change_id, Some("not wanted"), false)
         .await
         .unwrap();
     assert_eq!(ended.state, State::Aborted);
-    let again = held_change::abort(ks, did, &c.change_id, None)
+    let again = held_change::abort(ks, did, &c.change_id, None, false)
         .await
         .unwrap();
     assert_eq!(again, ended, "a repeat changes nothing");
@@ -1672,7 +1672,7 @@ async fn a_change_is_ended_or_published_never_both() {
     held_change::begin_publish(ks, did, &c.change_id)
         .await
         .expect("an interrupted publication resumes");
-    let no = held_change::abort(ks, did, &c.change_id, None).await;
+    let no = held_change::abort(ks, did, &c.change_id, None, false).await;
     assert!(
         matches!(
             no,
@@ -1691,7 +1691,7 @@ async fn a_change_is_ended_or_published_never_both() {
         (c.state, c.next_step_after),
         (State::WaitingForTime, Some(99))
     );
-    let no = held_change::abort(ks, did, &c.change_id, None).await;
+    let no = held_change::abort(ks, did, &c.change_id, None, false).await;
     assert!(no.is_err(), "{no:?}");
 }
 

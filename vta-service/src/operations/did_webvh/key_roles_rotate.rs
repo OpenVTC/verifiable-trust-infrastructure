@@ -58,8 +58,8 @@
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::plan::{
-    DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject, new_preview_id, request_digest,
-    requires_bound_step_up,
+    DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject, StaleReason, new_preview_id,
+    request_digest, requires_bound_step_up,
 };
 use vta_key_roles::role_keys::{KeySlot, RoleKeyRefusal, RoleKeyRequest};
 use vta_key_roles::rotate::{
@@ -613,16 +613,16 @@ async fn rotate(
     if let Some(t) = request.key_type {
         refuse_unlisted_key_type(&request, &[t])?;
     }
+    // A plan delivered already is never applied again, whoever holds the keys
+    // by now: it gets its change.
+    if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run)
+        && let Some(change) = super::key_roles_held::started_by(deps, &log_did, preview_id).await?
+    {
+        return delivered(deps, auth, &request, preview_id, &change).await;
+    }
     let holders = holders_of(deps, auth, &request, &log_did).await?;
     // §6.4, `keys/rotate/1.6` item 6: one rotation of the role at a time.
-    // Checked below for a plan delivered already, which gets its change again.
-    let delivered = match request.preview_id {
-        Some(id) => super::key_roles_held::started_by(deps, &log_did, id).await?,
-        None => None,
-    };
-    if delivered.is_none()
-        && let Some(why) = super::key_roles_held::busy(deps, &log_did, request.role).await?
-    {
+    if let Some(why) = super::key_roles_held::busy(deps, &log_did, request.role).await? {
         return Err(in_progress(why));
     }
 
@@ -1075,17 +1075,15 @@ async fn deliver(
             let started =
                 super::key_roles_held::started_by(deps, &head.record.did, preview_id).await?;
             return match started {
-                Some(change) if change.started_by == auth.did => {
-                    waiting(deps, request, &change).await
-                }
-                _ => Err(apply_error(e, request.did)),
+                Some(change) => delivered(deps, auth, request, preview_id, &change).await,
+                None => Err(apply_error(e, request.did)),
             };
         }
     };
     let plans = PlanStore::new(deps.plans_ks);
     let plan = claimed.plan().clone();
     let reason = request.raw.get("reason").and_then(Value::as_str);
-    let delivered = super::key_roles_held::deliver(
+    let opened = super::key_roles_held::deliver(
         deps,
         &plan,
         head,
@@ -1095,16 +1093,62 @@ async fn deliver(
         reason,
     )
     .await;
-    match delivered {
+    match opened {
         Ok(change) => {
             plans.complete(claimed).await?;
             waiting(deps, request, &change).await
+        }
+        // Another change came first, and this one cannot be made as approved:
+        // its keys go at once. No holder was given them (`is_delivering`).
+        Err(e @ (AppError::Conflict(_) | AppError::Validation(_))) => {
+            plans.set_aside(claimed, crate::clock::now_secs()).await?;
+            super::key_roles_held::destroy_staged(deps, &head.record.did, preview_id).await?;
+            Err(e.into())
         }
         Err(e) => {
             plans.release(claimed).await?;
             Err(e.into())
         }
     }
+}
+
+/// Answer the request that applies `preview_id` with the `change` its plan
+/// started before; one that ended unpublished leaves the preview stale. A plan
+/// still there, because its apply died before spending it, is spent.
+async fn delivered(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    preview_id: &str,
+    change: &dids::held_change::HeldChange,
+) -> Result<KeyRoleRotate, KeyRoleRotateError> {
+    use dids::held_change::State;
+    let stale = |reason: StaleReason| Err(refused(PREVIEW_STALE, reason.message()));
+    if change.started_by != auth.did {
+        return stale(StaleReason::Unknown);
+    }
+    let plans = PlanStore::new(deps.plans_ks);
+    let same = match plans.get(preview_id).await? {
+        Some(plan) => plan.request_digest == digest(request)?,
+        None => request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6,
+    };
+    if !same {
+        return stale(StaleReason::DifferentRequest);
+    }
+    plans
+        .drop_spent(preview_id, crate::clock::now_secs(), APPLY_LEASE_SECS)
+        .await?;
+    if matches!(change.state, State::Aborted | State::Superseded) {
+        return Err(refused(
+            PREVIEW_STALE,
+            format!(
+                "the change this preview started (changeId {}) has ended, and nothing of it was \
+                 published; preview the rotation again",
+                change.change_id
+            ),
+        ));
+    }
+    waiting(deps, request, change).await
 }
 
 async fn waiting(

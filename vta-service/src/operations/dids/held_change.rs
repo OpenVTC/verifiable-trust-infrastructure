@@ -569,6 +569,14 @@ impl HeldChange {
     }
 
     /// End it: nothing more is asked or accepted, so its challenges go.
+    /// Decided on for publishing, and not known to be published: whether an
+    /// entry was signed is for its plan to say.
+    pub fn may_be_unsigned(&self) -> bool {
+        self.state == State::Publishing
+            && self.phase == Phase::Deliver
+            && self.published_in.is_none()
+    }
+
     fn end(&mut self, state: State, reason: Option<String>, now: i64) {
         self.state = state;
         self.ended_at = Some(now);
@@ -1128,6 +1136,20 @@ pub async fn sync_holders(
     .await
 }
 
+/// Whether an open change of `log_did` adds the key `key_id`: only then is an
+/// unpublished key a holder's to take.
+pub async fn is_delivering(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    key_id: &str,
+) -> Result<bool, AppError> {
+    let fragment = |id: &str| id.split_once('#').map(|(_, f)| f.to_string());
+    let wanted = fragment(key_id);
+    Ok(changes(webvh_ks, log_did).await?.iter().any(|c| {
+        c.state.is_open() && wanted.is_some() && c.add.iter().any(|k| fragment(&k.key_id) == wanted)
+    }))
+}
+
 /// Take the one decision between publishing `change_id` and ending it
 /// (CONVENTIONS §22.8): from here it counts as published, so [`abort`] refuses
 /// it, and after an abort this refuses. Made before the entry is signed.
@@ -1209,11 +1231,17 @@ impl From<AppError> for StepRefusal {
 /// End `change_id` at an administrator's request, while nothing of it can have
 /// been published. The caller destroys the new keys afterwards; until it has,
 /// they are staged and in no document.
+///
+/// `unsigned` is the caller's finding, under the identity's update lock, that
+/// no entry of the change was ever signed: only then may one that was about to
+/// be published still be ended (CONVENTIONS §22.8: it is published from the
+/// moment an entry leaves the VTA signed).
 pub async fn abort(
     webvh_ks: &KeyspaceHandle,
     log_did: &str,
     change_id: &str,
     reason: Option<&str>,
+    unsigned: bool,
 ) -> Result<HeldChange, StepRefusal> {
     edit(webvh_ks, log_did, |row| {
         let change = row
@@ -1221,13 +1249,14 @@ pub async fn abort(
             .iter_mut()
             .find(|c| c.change_id == change_id)
             .ok_or(StepRefusal::Unknown)?;
-        if change.let_out {
+        if change.let_out && !(unsigned && change.may_be_unsigned()) {
             return Err(StepRefusal::AlreadyPublished(change.state));
         }
         // Ended before anything left the VTA, by this or by a revocation.
         if !change.state.is_open() {
             return Ok(change.clone());
         }
+        change.let_out = false;
         change.end(
             State::Aborted,
             reason.map(str::to_string),

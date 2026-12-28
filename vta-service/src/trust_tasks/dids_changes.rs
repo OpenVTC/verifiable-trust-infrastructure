@@ -451,7 +451,7 @@ async fn abort(
     let raw = &doc.payload;
     let reason = raw["reason"].as_str();
     let Found { log_did, change } = find(state, deps, auth, raw).await?;
-    if change.let_out {
+    if !held::may_abort(deps, &log_did, &change).await? {
         return Err(published(change.state));
     }
     let approval = if change.state.is_open() && held::took_keys(deps, &log_did, &auth.did).await? {
@@ -473,16 +473,13 @@ async fn abort(
     };
     let plans = PlanStore::new(deps.plans_ks);
     let was_open = change.state.is_open();
-    let ended = held_change::abort(deps.webvh_ks, &log_did, &change.change_id, reason).await;
+    let ended = held::abort(deps, &log_did, &change, reason).await;
     match (&ended, approval) {
         (Ok(_), Some(approval)) => plans.complete(approval).await?,
         (Err(_), Some(approval)) => plans.release(approval).await?,
         (_, None) => {}
     }
     let ended = ended.map_err(|e| step_refused(e, &change.change_id))?;
-    // Every time it is asked: an earlier request may have died after the
-    // change was ended.
-    held::destroy_successors(deps, &log_did, &ended).await?;
     if was_open {
         audit(
             deps,
