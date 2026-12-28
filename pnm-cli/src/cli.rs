@@ -4572,9 +4572,10 @@ pub(crate) enum DidMgmtKeyChangeCommands {
         /// The role whose key is replaced.
         #[arg(value_parser = ["attestation", "operational", "messaging"])]
         role: String,
-        /// The new key's algorithm (e.g. ed25519, mldsa65, x25519,
-        /// mlkem1024). The replaced key's when left out; name it where the
-        /// role has keys of several algorithms.
+        /// The algorithm of every new key (e.g. ed25519, mldsa65, x25519,
+        /// mlkem1024). All keys of the role are replaced, and each keeps its
+        /// algorithm when this is left out. Leave it out where the role has
+        /// keys of several algorithms: naming one turns them all into it.
         #[arg(long)]
         key_type: Option<String>,
         /// Keep the old key published until you retire it, rather than have
