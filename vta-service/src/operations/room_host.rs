@@ -655,7 +655,7 @@ mod tests {
                     serde_json::from_value(owner.document.clone()).unwrap(),
                 )
                 .await;
-            let verified = vti_common::auth::verify_trust_task_proof_value(
+            let verified = vti_common::auth::verify_trust_task_issuer(
                 &received,
                 &vti_common::auth::TrustTaskVmResolver::new(cache),
             )

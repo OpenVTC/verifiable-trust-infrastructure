@@ -1408,7 +1408,7 @@ async fn prove_trustee_steps(state: &AppState, entries: &[Value]) -> ProvenReque
     let resolver = state.trust_task_vm_resolver();
     let resolver = &resolver;
     ProvenRequests::prove(entries, |request| async move {
-        vti_common::auth::verify_trust_task_proof_value(&request, resolver)
+        vti_common::auth::verify_trust_task_issuer(&request, resolver)
             .await
             .ok()
     })

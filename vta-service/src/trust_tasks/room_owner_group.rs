@@ -3916,7 +3916,7 @@ mod tests {
             request["proof"]["proofPurpose"], "authentication",
             "{request}"
         );
-        let signer = vti_common::auth::verify_trust_task_proof_value(
+        let signer = vti_common::auth::verify_trust_task_issuer(
             &request,
             &vti_common::auth::TrustTaskVmResolver::did_key_only(),
         )
@@ -4005,7 +4005,7 @@ mod tests {
             request["proof"]["proofPurpose"], "authentication",
             "{request}"
         );
-        let signer = vti_common::auth::verify_trust_task_proof_value(&request, &resolver)
+        let signer = vti_common::auth::verify_trust_task_issuer(&request, &resolver)
             .await
             .expect("a host accepts the owner's request");
         assert_eq!(signer, o.member);

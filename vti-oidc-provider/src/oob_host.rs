@@ -228,7 +228,7 @@ impl OobHost for ProviderOobHost {
     }
 
     async fn verify_authentication(&self, received: &Value) -> Result<String, AppError> {
-        vti_trust_task_server::verify::verify_received_proof(&self.inner.resolver, received).await
+        vti_trust_task_server::verify::verify_received_issuer(&self.inner.resolver, received).await
     }
 
     /// The approval verifier, which picks the relationship by the grant's

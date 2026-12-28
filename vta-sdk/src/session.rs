@@ -5589,7 +5589,7 @@ mod tests {
         let signed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(signed["proof"].as_array().map(Vec::len), Some(2));
         let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_issuer(&signed, &resolver)
             .await
             .unwrap();
         assert_eq!(signer, bundle.did);
@@ -5650,7 +5650,7 @@ mod tests {
             ]
         );
         let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_issuer(&signed, &resolver)
             .await
             .unwrap();
         assert_eq!(signer, bundle.did);

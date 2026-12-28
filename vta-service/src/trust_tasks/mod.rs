@@ -87,6 +87,7 @@ mod attestation;
 mod audit;
 #[cfg(test)]
 mod audit_coverage;
+#[allow(deprecated)] // still calls the proof verifier by its former name
 pub(crate) mod auth;
 mod backup;
 /// The ceremony-task predicate + the zero-authority claim an unenrolled
@@ -2287,7 +2288,7 @@ pub(crate) async fn verified_issuer(
 ) -> Option<String> {
     doc.proof.as_ref()?;
     let signer =
-        vti_common::auth::verify_trust_task_proof_value(received, &state.trust_task_vm_resolver())
+        vti_common::auth::verify_trust_task_issuer(received, &state.trust_task_vm_resolver())
             .await
             .ok()?;
     issuer_if_signer(doc, &signer)

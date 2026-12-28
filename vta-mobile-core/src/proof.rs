@@ -35,7 +35,7 @@ use affinidi_data_integrity::{DataIntegrityProof, prepare_sign_input};
 use multibase::Base;
 use serde::Serialize;
 use trust_tasks_rs::{Proof, TrustTask};
-use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_proof_value};
+use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_issuer};
 
 use crate::error::FfiError;
 use crate::keys::Signer;
@@ -504,7 +504,7 @@ async fn verify_signature(
 /// Verify every proof on `raw` as `signer`'s, through vta-sdk's shared
 /// verifier, over `raw` as received.
 ///
-/// `verify_trust_task_proof_value` reads a single proof or a proof set and
+/// `verify_trust_task_issuer` reads a single proof or a proof set and
 /// verifies a set all or nothing: every member must verify, under one purpose,
 /// by one signer (framework SPEC §4.7.4), each by a key the signer lists under
 /// the purpose it declares (VTI-KEY-022), and a signer whose document declares
@@ -519,7 +519,7 @@ async fn verify_raw(raw: &serde_json::Value, signer: &str) -> Result<(), String>
         .map_err(|e| format!("not a Trust Task document: {e}"))?;
     let client = crate::resolver::client().await.map_err(|e| e.to_string())?;
     let resolver = TrustTaskVmResolver::new(client.clone());
-    let proven = verify_trust_task_proof_value(raw, &resolver)
+    let proven = verify_trust_task_issuer(raw, &resolver)
         .await
         .map_err(|e| format!("proof verification failed: {e}"))?;
     if proven != signer {

@@ -645,7 +645,7 @@ impl ProofVerifier for Verifier<'_> {
         };
         let verified = tokio::time::timeout(
             PROOF_VERIFY_TIMEOUT,
-            vti_common::auth::verify_trust_task_proof_value(received, resolver),
+            vti_common::auth::verify_trust_task_issuer(received, resolver),
         )
         .await;
         let Ok(verified) = verified else {
@@ -689,6 +689,8 @@ impl ResponseSigner for AnswerSigner<'_> {
     async fn sign_response_document(&self, doc: &mut Value) -> Result<(), AppError> {
         let mut typed: TrustTask<Value> = serde_json::from_value(doc.clone())
             .map_err(|e| AppError::Internal(format!("an answer is not a document: {e}")))?;
+        // The answer is this service's whatever the request named.
+        typed.issuer = Some(self.0.key.holder_did().to_string());
         vta_sdk::trust_task_sign::sign_in_place_with(&mut typed, &self.0.key)
             .await
             .map_err(|e| AppError::Internal(format!("could not sign the answer: {e}")))?;

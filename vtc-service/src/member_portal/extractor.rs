@@ -77,9 +77,7 @@ pub(crate) async fn authenticate_member_token(
     if session.did != claims.sub {
         return Err(AppError::Unauthorized("session subject mismatch".into()));
     }
-    if let Some(pinned) = &session.token_id
-        && claims.jti != *pinned
-    {
+    if session.token_id.as_deref() != Some(claims.jti.as_str()) {
         return Err(AppError::Unauthorized("token superseded".into()));
     }
     Ok((claims, session))
@@ -106,12 +104,13 @@ impl FromRequestParts<AppState> for MemberAuth {
             warn!(session_id = %session.session_id, error = %e, "failed to record member session activity");
         }
 
+        let (amr, acr) = session.aal_at(now_epoch());
         Ok(Self {
             did: claims.sub,
             session_id: claims.session_id,
             access_expires_at: claims.exp,
-            amr: claims.amr,
-            acr: claims.acr,
+            amr,
+            acr,
             member,
         })
     }

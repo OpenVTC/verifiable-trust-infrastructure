@@ -1148,7 +1148,7 @@ async fn a_hybrid_dids_ed25519_trust_task_requests_are_accepted_and_replies_unch
         .add_did_document(&did, serde_json::from_value(doc.clone()).unwrap())
         .await;
     let resolver = vti_common::auth::TrustTaskVmResolver::new(cache);
-    let signer = vti_common::auth::verify_trust_task_proof_value(&request, &resolver)
+    let signer = vti_common::auth::verify_trust_task_issuer(&request, &resolver)
         .await
         .expect("a single Ed25519 proof from a hybrid DID is accepted");
     assert_eq!(signer, did);

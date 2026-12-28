@@ -408,7 +408,7 @@ async fn verify_floor_authority(
     let room_id = member.room_id();
     let claim = vti_rooms_dtg::floor::read_prune(authority, room_id)?;
     let resolver = state.trust_task_vm_resolver();
-    let signer = vti_common::auth::verify_trust_task_proof_value(authority, &resolver)
+    let signer = vti_common::auth::verify_trust_task_issuer(authority, &resolver)
         .await
         .map_err(|e| AppError::Forbidden(format!("the prune request's proof: {e}")))?;
     if signer.split('#').next() != Some(claim.issuer.as_str()) {

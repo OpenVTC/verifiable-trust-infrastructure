@@ -840,16 +840,18 @@ pub(super) async fn handle_whoami(
     };
     let (role, contexts) = (entry.role.clone(), entry.allowed_contexts.clone());
 
+    // The level the gates judge by: a lapsed step-up is not reported as live.
+    let (amr, acr) = session.aal_at(crate::auth::session::now_epoch());
     let mut session_info = json!({
         "id": auth.session_id,
         "subject": auth.did,
         "issuedAt": epoch_to_rfc3339(session.created_at),
         "expiresAt": epoch_to_rfc3339(auth.access_expires_at),
-        "amr": session.amr,
+        "amr": amr,
     });
     // `acr` is optional in the spec — include it only when the session has one.
-    if !session.acr.is_empty() {
-        session_info["acr"] = Value::String(session.acr.clone());
+    if !acr.is_empty() {
+        session_info["acr"] = Value::String(acr);
     }
 
     // Mirror the access token's scope representation (`ctx:<id>`), built by the
