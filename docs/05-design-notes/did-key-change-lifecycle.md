@@ -695,11 +695,12 @@ true:
 - it is the VTA's configured mediator DID (its transport DID).
 
 **What the guard does.** It runs at preview and again at apply, on every
-operation that is break-before-make today: `upgrade`, `posture/set` lowering,
+operation that is break-before-make today: `upgrade`, `posture/set` lowering
+and raising (which publishes keys the holder has never had, VTI-KEY-228),
 `webvh/dids/rotate-keys`, `keys/retire`, `keys/revoke`, and
 `webvh/dids/update` dropping a key.
 
-- **Held DID, planned change** (`upgrade`, lowering `posture/set`,
+- **Held DID, planned change** (`upgrade`, `posture/set` in either direction,
   `rotate-keys`, `keys/retire`, an `update` that drops a key): refused with
   `vta/dids:heldElsewhere`, naming the holder evidence and the safe sequence,
   unless the request carries the explicit override. Every use of the override
@@ -741,6 +742,11 @@ overlap.
   successor, then re-send with the override."
 - **`posture/set` lowering:** "retires the PQ keys the holder decrypts with";
   same re-delivery sequence.
+- **`posture/set` raising:** names the new keys the holder does not have, and
+  says to leave the posture until they can be delivered first, or, to go ahead,
+  to confirm that the holder's software uses them, stop it, apply, re-deliver
+  and start it again. Lowering the posture is the way back, and retires the new
+  keys for good.
 - **`webvh/dids/update`:** names the dropped key ids.
 - **`keys/revoke`, last key:** "this leaves the holder no key in <role>. Stop
   the VTA and revoke offline, then re-deliver its keys."
