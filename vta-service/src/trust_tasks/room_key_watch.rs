@@ -194,10 +194,6 @@ pub(super) async fn handle_watch(
     {
         return r;
     }
-    // Item 1: a delegate watches for itself.
-    if let Err(r) = super::room_act::require_not_delegate(state, auth, &doc).await {
-        return r;
-    }
     let v2 = doc.type_uri.to_string().split('#').next()
         == Some(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_2);
     let req = match read_request(&doc, v2) {
@@ -207,6 +203,14 @@ pub(super) async fn handle_watch(
     let member = req.member.clone();
     let host = req.host.clone();
     let cancel = req.cancel;
+
+    // Item 1: a delegate watches for itself — so it is refused unless the `member` it names
+    // is its own authenticated DID, in which case watching as the member is watching as
+    // itself. Before item 2 looks the member up, so a delegate naming anybody else learns
+    // nothing about who this VTA holds.
+    if let Err(r) = super::room_act::require_not_delegate_as(state, auth, &doc, &member).await {
+        return r;
+    }
 
     // Item 2: each room at most once.
     let mut seen = std::collections::HashSet::new();
@@ -839,11 +843,13 @@ pub(crate) async fn sweep(state: &AppState) -> Result<usize, AppError> {
 }
 
 /// The standing `caller` holds now, read from its ACL entry as a session would carry it —
-/// `None` when it has no entry or is a delegate, which acts as no member.
+/// `None` when it has no entry, or is a delegate acting as a `member` other than itself —
+/// the rule [`handle_watch`] armed the watch under (`room_act::require_not_delegate_as`).
 #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(super) async fn standing_of(
     state: &AppState,
     caller: &str,
+    member: &str,
 ) -> Result<Option<AuthClaims>, AppError> {
     let (role, allowed_contexts) = match crate::acl::check_acl_full(&state.acl_ks, caller).await {
         Ok(found) => found,
@@ -860,7 +866,9 @@ pub(super) async fn standing_of(
         amr: Vec::new(),
         acr: String::new(),
     };
-    if super::room_act::is_delegate(state, &auth).await? {
+    if !super::room_act::acts_as_itself(&auth, member)
+        && super::room_act::is_delegate(state, &auth).await?
+    {
         return Ok(None);
     }
     Ok(Some(auth))
@@ -871,7 +879,7 @@ pub(super) async fn standing_of(
 /// a withdrawal.
 #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 async fn still_stands(state: &AppState, w: &WatchRecord) -> Result<bool, AppError> {
-    let Some(auth) = standing_of(state, &w.caller).await? else {
+    let Some(auth) = standing_of(state, &w.caller, &w.member).await? else {
         return Ok(false);
     };
     let key = crate::operations::persona::persona_key_for(

@@ -21,9 +21,14 @@
 //! 2. **Not a delegate** ([`is_delegate`]). Both specifications refuse, with the standard
 //!    `permissionDenied`, a caller to which the member delegated narrower standing: an
 //!    agent presents under its own identifier (`rooms/keys/present`) and signs its own
-//!    bodies. This VTA's marker for such a party is the consumer kind its ACL entry
-//!    records — an AI agent or a mediator is a service acting *for* the principal, never
-//!    the principal's own client.
+//!    bodies. This VTA tells such a party by what its grantor set: only an `admin` entry
+//!    is the principal's own client; any narrower role is a delegate, and so is an entry
+//!    that registered itself as an AI agent or a mediator. The self-declared consumer kind
+//!    can make an entry a delegate, never undo it. The gate is decided for the member the
+//!    request acts as ([`require_not_delegate_as`]): a delegate is admitted only when that
+//!    member is its own authenticated DID ([`acts_as_itself`]) — a persona this VTA holds
+//!    for the caller itself, which is nobody's delegate. Acting as any other member stays
+//!    refused, whatever the role or kind. `act` asks a delegate to name itself as `issuer`.
 //! 3. **Persona**: the member acted as is a persona the caller may act as
 //!    ([`crate::operations::persona`]) — a DID this VTA holds in a context the caller acts
 //!    in — holding the room's credentials.
@@ -55,7 +60,7 @@
 use chrono::Utc;
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
-use vti_common::acl::{Capability, ConsumerKind, ServiceKind};
+use vti_common::acl::{Capability, ConsumerKind, Role, ServiceKind};
 use vti_common::error::AppError;
 
 use crate::audit;
@@ -81,19 +86,41 @@ const MAX_SKEW: chrono::Duration = chrono::Duration::minutes(2);
 /// Whether the caller is a party the member delegated to, rather than the member's own
 /// client.
 ///
-/// A delegate is recorded by its ACL entry's consumer kind: a registered AI agent or a
-/// mediator is a service acting for the principal. A row with no kind defaults to
-/// `Service { Daemon }`, which every pre-existing client row (a `pnm` session among them)
-/// carries — so that one is not read as a delegate. A store error refuses: being unable to
-/// tell is not evidence of being the member.
+/// Decided from what the **grantor** set on the caller's stored ACL entry, never from what
+/// the caller says about itself. The member's own client is an `admin` entry: the role
+/// that administers the member's contexts, so one that already stands for the member
+/// there. Every other role (`initiator`, `application`, `reader`, `monitor`) is standing
+/// the member delegated narrower than its own, which is what both specifications mean by
+/// a delegate.
+///
+/// The consumer kind the caller declared at `device/register` can only add to that: an
+/// entry registered as an AI agent or a mediator is a delegate whatever its role. It is
+/// never read the other way — the kind is written by the subject itself (a row that never
+/// registered carries the default `Service { Daemon }`), so declaring itself a daemon must
+/// not turn an agent into the member.
+///
+/// The stored entry's role is preferred to the token's, so a role narrowed since sign-in
+/// counts at once; with no stored entry (a caller whose claims were made on the host) the
+/// authenticated role decides. A store error refuses: being unable to tell is not evidence
+/// of being the member.
 pub(super) async fn is_delegate(state: &AppState, auth: &AuthClaims) -> Result<bool, AppError> {
     let entry = vti_common::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
-    Ok(matches!(
-        entry.map(|e| e.kind),
-        Some(ConsumerKind::Service {
+    Ok(match entry {
+        Some(e) => delegate_by(&e.role, &e.kind),
+        None => delegate_by(&auth.role, &ConsumerKind::default()),
+    })
+}
+
+/// [`is_delegate`]'s rule: anything but `admin` is narrower standing, and a self-declared
+/// AI agent or mediator is a delegate whatever its role.
+fn delegate_by(role: &Role, kind: &ConsumerKind) -> bool {
+    let declared_delegate = matches!(
+        kind,
+        ConsumerKind::Service {
             service_kind: ServiceKind::AiAgent | ServiceKind::Mediator
-        })
-    ))
+        }
+    );
+    *role != Role::Admin || declared_delegate
 }
 
 /// `permissionDenied` for a delegate, in the words both specifications use.
@@ -108,19 +135,78 @@ fn refuse_delegate(doc: &TrustTask<Value>) -> TrustTaskOutcome {
     )
 }
 
-/// The delegate gate as an outcome.
+/// Whether the member a request acts as is the caller itself: the DID the transport
+/// authenticated, compared exactly as every other "is this the caller" check here compares
+/// it.
+///
+/// Such a caller is not standing in for anybody. The specifications refuse "a caller to
+/// which the principal has delegated narrower standing" (`rooms/keys/profile/write/0.1`,
+/// `rooms/keys/act/0.12` Recipient item 3, `rooms/keys/seal/0.3` Recipient item 2,
+/// `rooms/keys/watch/0.2` Recipient item 1); a party writing as its own DID, with its own
+/// key holder, is the case those texts leave open — "it writes a profile, if at all, as its
+/// own author with its own key holder, never as the principal". Nobody delegated anything
+/// to it, so no grantor-set role or self-declared kind can make it a delegate of itself.
+///
+/// An empty member never matches: a request whose member cannot be resolved is decided by
+/// the delegate rule, which refuses a delegate.
+pub(super) fn acts_as_itself(auth: &AuthClaims, member: &str) -> bool {
+    !member.is_empty() && member == auth.did
+}
+
+/// The delegate gate as an outcome, for a request that acts as no particular member or as
+/// one not yet resolved: a delegate is refused.
 pub(super) async fn require_not_delegate(
     state: &AppState,
     auth: &AuthClaims,
     doc: &TrustTask<Value>,
 ) -> Result<(), TrustTaskOutcome> {
+    if caller_is_delegate(state, auth).await {
+        Err(refuse_delegate(doc))
+    } else {
+        Ok(())
+    }
+}
+
+/// The delegate gate for a request acting as `member`, the member it has already resolved
+/// (named, or the one persona the caller may act as). A delegate passes only when `member`
+/// is the caller's own authenticated DID ([`acts_as_itself`]); acting as anybody else —
+/// the principal, another persona, a member it could not resolve — is refused exactly as
+/// before, whatever its role or declared kind.
+pub(super) async fn require_not_delegate_as(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    member: &str,
+) -> Result<(), TrustTaskOutcome> {
+    if acts_as_itself(auth, member) {
+        return Ok(());
+    }
+    require_not_delegate(state, auth, doc).await
+}
+
+/// [`is_delegate`], failing closed: a store error counts as a delegate.
+pub(super) async fn caller_is_delegate(state: &AppState, auth: &AuthClaims) -> bool {
     match is_delegate(state, auth).await {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(refuse_delegate(doc)),
+        Ok(d) => d,
         Err(e) => {
             tracing::error!(error = %e, did = %auth.did, "could not read the caller's ACL entry; refusing");
-            Err(refuse_delegate(doc))
+            true
         }
+    }
+}
+
+/// [`require_not_delegate_as`], for a caller whose delegate standing is already known.
+#[allow(clippy::result_large_err)]
+fn admit_as(
+    delegate: bool,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    member: &str,
+) -> Result<(), TrustTaskOutcome> {
+    if delegate && !acts_as_itself(auth, member) {
+        Err(refuse_delegate(doc))
+    } else {
+        Ok(())
     }
 }
 
@@ -282,14 +368,27 @@ async fn handle_act(
     {
         return r;
     }
-    if let Err(r) = require_not_delegate(state, auth, &doc).await {
-        return r;
-    }
+    // Item 3, decided once the member is resolved (item 2): a delegate is refused unless the
+    // member it acts as is itself ([`admit_as`]).
+    let delegate = caller_is_delegate(state, auth).await;
 
     let req: spec::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    // A delegate names itself as `issuer` or is refused here, before the table, the room or
+    // any persona is looked at — as every delegate was before it could act as itself. Item
+    // 2 then resolves exactly that member or refuses, and [`admit_as`] checks the resolved
+    // member again before anything is signed.
+    if delegate
+        && !req
+            .document
+            .issuer
+            .as_ref()
+            .is_some_and(|i| acts_as_itself(auth, i.as_str()))
+    {
+        return refuse_delegate(&doc);
+    }
     // The document as the client sent it. Every member but `issuer`, `payload.presentation`
     // and `proof` goes back byte for byte (item 6) — re-serialising the typed form would
     // rewrite the timestamps the client chose.
@@ -367,6 +466,7 @@ async fn handle_act(
                 state,
                 auth,
                 &doc,
+                delegate,
                 type_uri,
                 issuer,
                 room_id.as_deref(),
@@ -417,6 +517,10 @@ async fn handle_act(
                     );
                 }
             };
+            // Item 3: the member resolved, before anything is minted or signed.
+            if let Err(r) = admit_as(delegate, auth, &doc, &principal.did) {
+                return r;
+            }
 
             // Item 4: exactly the table's action, and only if the member holds it.
             if let Some(action) = action {
@@ -459,6 +563,10 @@ async fn handle_act(
                      from it; name the member in the document's `issuer`",
                 );
             };
+            // Item 3, for the member item 2a names.
+            if let Err(r) = admit_as(delegate, auth, &doc, &named) {
+                return r;
+            }
             if crate::operations::persona::persona_key_for(
                 crate::operations::persona::PersonaStores::from_state(state),
                 auth,
@@ -541,10 +649,12 @@ async fn handle_act(
 
 /// Complete one of the offer types as its `issuer` — `rooms/keys/act/0.3` (and 0.4)
 /// recipient items 2b and 10. `Err` is the refusal to answer with.
+#[allow(clippy::too_many_arguments)]
 async fn complete_offer(
     state: &AppState,
     auth: &AuthClaims,
     doc: &TrustTask<Value>,
+    delegate: bool,
     type_uri: &str,
     issuer: Option<String>,
     room_id: Option<&str>,
@@ -562,6 +672,8 @@ async fn complete_offer(
              name it in the document's `issuer`",
         ));
     };
+    // Item 3, for the member item 2b names.
+    admit_as(delegate, auth, doc, &named)?;
     // A key `issuer`'s DID document lists for `authentication`, which the caller may act as.
     // No room credential is asked for: whether `issuer` is the party the offer names is the
     // community's check, against the proof.
@@ -699,9 +811,6 @@ async fn handle_seal(
         Err(resp) => return resp,
     };
     let sign = req.sign_as_principal.unwrap_or(false);
-    if sign && let Err(r) = require_not_delegate(state, auth, &doc).await {
-        return r;
-    }
 
     let plaintext = match base64::Engine::decode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
@@ -725,6 +834,13 @@ async fn handle_seal(
             }
         };
         let author = body["author"].as_str().unwrap_or_default().to_string();
+        // Recipient item 2: a delegate is refused `signAsPrincipal` unless the author it
+        // asks to be signed as is itself — "an agent signs its own body as its own author"
+        // (Producer item 2). Before the persona is looked up, so a delegate naming anybody
+        // else learns nothing about who this VTA holds.
+        if let Err(r) = require_not_delegate_as(state, auth, &doc, &author).await {
+            return r;
+        }
         // Item 3: a member of this room the caller may act as — the persona rule, and the
         // room's own group state for that persona. Held for someone else and held for
         // nobody answer alike.
@@ -2537,6 +2653,241 @@ mod tests {
         )
         .await;
         assert_eq!(code(&out), "permissionDenied", "{out}");
+    }
+
+    /// Item 3 rests on what the grantor set, not on what the caller declared: an
+    /// `application` entry is a delegate whether it never registered (the default
+    /// `Service { Daemon }` kind) or registered itself as a daemon or a companion. An
+    /// `admin` entry that registered itself as an AI agent is a delegate too.
+    #[tokio::test]
+    async fn a_delegate_cannot_declare_itself_the_member() {
+        let f = fixture(&["read", "write"]).await;
+        found_group(&f, &f.alice.did).await;
+        for (role, kind) in [
+            (Role::Application, None),
+            (
+                Role::Application,
+                Some(json!({ "kind": "service", "serviceKind": "daemon" })),
+            ),
+            (
+                Role::Application,
+                Some(json!({ "kind": "companion", "form-factor": "mobile" })),
+            ),
+            (Role::Initiator, None),
+            (
+                Role::Admin,
+                Some(json!({ "kind": "service", "serviceKind": "ai-agent" })),
+            ),
+        ] {
+            let agent = Party::new();
+            let mut row = json!({
+                "did": agent.did, "role": role.to_string(), "label": null,
+                "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+            });
+            if let Some(k) = &kind {
+                row["kind"] = k.clone();
+            }
+            let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+            vti_common::acl::store_acl_entry(&f.state.acl_ks, &entry)
+                .await
+                .unwrap();
+            let auth = AuthClaims {
+                did: agent.did.clone(),
+                role: role.clone(),
+                allowed_contexts: vec!["alice".into()],
+                ..crate::test_support::super_admin_claims()
+            };
+            let out = act(
+                &f.state,
+                &auth,
+                unsigned(
+                    vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+                    "did:key:zHost",
+                    json!({ "roomId": f.room.did, "key": KEY }),
+                ),
+            )
+            .await;
+            assert_eq!(code(&out), "permissionDenied", "{role} {kind:?}: {out}");
+
+            let body =
+                json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+            let out = seal(
+                &f.state,
+                &auth,
+                json!({
+                    "roomId": f.room.did, "key": KEY, "version": 1,
+                    "plaintext": b64(&body), "signAsPrincipal": true,
+                }),
+            )
+            .await;
+            assert_eq!(code(&out), "permissionDenied", "{role} {kind:?}: {out}");
+        }
+    }
+
+    /// An ACL entry for `did`, of `role` and (when given) declared `kind`, acting in
+    /// alice's context, and the claims it signs in with.
+    async fn entry_for(f: &Fx, did: &str, role: Role, kind: Option<Value>) -> AuthClaims {
+        let mut row = json!({
+            "did": did, "role": role.to_string(), "label": null,
+            "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+        });
+        if let Some(k) = kind {
+            row["kind"] = k;
+        }
+        let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+        vti_common::acl::store_acl_entry(&f.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        AuthClaims {
+            did: did.to_string(),
+            role,
+            allowed_contexts: vec!["alice".into()],
+            ..crate::test_support::super_admin_claims()
+        }
+    }
+
+    /// A caller whose own DID is the member is nobody's delegate: an `initiator` entry
+    /// acting as itself — a persona this VTA holds for it — completes `act` naming itself as
+    /// `issuer`, and has `seal` sign a body whose `author` is itself. Unnamed, `act` is
+    /// still refused: a delegate names the member it acts as.
+    #[tokio::test]
+    async fn a_delegate_acting_as_itself_is_admitted() {
+        let f = fixture(&["read", "write"]).await;
+        found_group(&f, &f.alice.did).await;
+        let auth = entry_for(&f, &f.alice.did, Role::Initiator, None).await;
+
+        let mut named = unsigned(
+            vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+            "did:key:zHost",
+            json!({ "roomId": f.room.did, "key": KEY }),
+        );
+        named["issuer"] = json!(f.alice.did);
+        let out = act(&f.state, &auth, named).await;
+        assert_eq!(out["payload"]["principal"], f.alice.did, "{out}");
+        assert_eq!(out["payload"]["document"]["issuer"], f.alice.did, "{out}");
+
+        let unnamed = unsigned(
+            vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+            "did:key:zHost",
+            json!({ "roomId": f.room.did, "key": KEY }),
+        );
+        let out = act(&f.state, &auth, unnamed).await;
+        assert_eq!(code(&out), "permissionDenied", "{out}");
+
+        let body = json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+        let out = seal(
+            &f.state,
+            &auth,
+            json!({
+                "roomId": f.room.did, "key": KEY, "version": 1,
+                "plaintext": b64(&body), "signAsPrincipal": true,
+            }),
+        )
+        .await;
+        assert!(out["payload"]["sealed"]["ciphertext"].is_string(), "{out}");
+    }
+
+    /// Naming another member never helps a delegate, whatever its role or declared kind:
+    /// an `initiator`, and an `admin` that declared itself an AI agent or a mediator, each
+    /// naming alice — the principal — as `issuer` or `author`, are refused
+    /// `permissionDenied`.
+    #[tokio::test]
+    async fn a_delegate_naming_another_member_is_refused() {
+        let f = fixture(&["read", "write"]).await;
+        found_group(&f, &f.alice.did).await;
+        for (role, kind) in [
+            (Role::Initiator, None),
+            (Role::Application, None),
+            (
+                Role::Admin,
+                Some(json!({ "kind": "service", "serviceKind": "ai-agent" })),
+            ),
+            (
+                Role::Admin,
+                Some(json!({ "kind": "service", "serviceKind": "mediator" })),
+            ),
+        ] {
+            let agent = Party::new();
+            let auth = entry_for(&f, &agent.did, role.clone(), kind.clone()).await;
+            let mut named = unsigned(
+                vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+                "did:key:zHost",
+                json!({ "roomId": f.room.did, "key": KEY }),
+            );
+            named["issuer"] = json!(f.alice.did);
+            let out = act(&f.state, &auth, named).await;
+            assert_eq!(code(&out), "permissionDenied", "{role} {kind:?}: {out}");
+
+            let body =
+                json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+            let out = seal(
+                &f.state,
+                &auth,
+                json!({
+                    "roomId": f.room.did, "key": KEY, "version": 1,
+                    "plaintext": b64(&body), "signAsPrincipal": true,
+                }),
+            )
+            .await;
+            assert_eq!(code(&out), "permissionDenied", "{role} {kind:?}: {out}");
+        }
+    }
+
+    #[test]
+    fn acting_as_itself_is_an_exact_match_on_the_authenticated_did() {
+        let auth = AuthClaims {
+            did: "did:key:z6MkCaller".into(),
+            ..crate::test_support::super_admin_claims()
+        };
+        assert!(acts_as_itself(&auth, "did:key:z6MkCaller"));
+        assert!(!acts_as_itself(&auth, "did:key:z6MkOther"));
+        assert!(!acts_as_itself(&auth, "did:key:z6MkCaller#z6MkCaller"));
+        assert!(!acts_as_itself(&auth, ""));
+        let anonymous = AuthClaims {
+            did: String::new(),
+            ..auth
+        };
+        assert!(
+            !acts_as_itself(&anonymous, ""),
+            "an empty member never matches"
+        );
+    }
+
+    /// The stored role wins over the token's: an entry narrowed from `admin` to
+    /// `application` after sign-in is a delegate on its next request.
+    #[tokio::test]
+    async fn a_role_narrowed_since_sign_in_is_a_delegate() {
+        let f = fixture(&["read", "write"]).await;
+        let client = Party::new();
+        let entry: vti_common::acl::AclEntry = serde_json::from_value(json!({
+            "did": client.did, "role": "application", "label": null,
+            "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+        }))
+        .unwrap();
+        vti_common::acl::store_acl_entry(&f.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let stale_admin_token = AuthClaims {
+            did: client.did.clone(),
+            ..alice_client()
+        };
+        assert!(is_delegate(&f.state, &stale_admin_token).await.unwrap());
+        // The member's own client: an `admin` entry, registered or not.
+        let own = Party::new();
+        let entry: vti_common::acl::AclEntry = serde_json::from_value(json!({
+            "did": own.did, "role": "admin", "label": null,
+            "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+            "kind": { "kind": "companion", "form-factor": "browser" },
+        }))
+        .unwrap();
+        vti_common::acl::store_acl_entry(&f.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let own_auth = AuthClaims {
+            did: own.did.clone(),
+            ..alice_client()
+        };
+        assert!(!is_delegate(&f.state, &own_auth).await.unwrap());
     }
 
     /// Item 8: a document already carrying a presentation, or not fresh, is malformed.

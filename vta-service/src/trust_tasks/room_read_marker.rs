@@ -215,7 +215,8 @@ pub(crate) async fn moved_recipients(
         {
             continue;
         }
-        let Some(auth) = super::room_key_watch::standing_of(state, &w.caller).await? else {
+        let Some(auth) = super::room_key_watch::standing_of(state, &w.caller, &w.member).await?
+        else {
             continue;
         };
         if room_member::acting_as(state, &auth, room_id, Some(member))

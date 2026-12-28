@@ -259,8 +259,8 @@ pnm rooms keys label <room-did> --member <persona-did> \
   safe to retry as it is.
 - **Who may.** The `roomOpen` capability, and acting as the member. A room you do
   not hold as that member and a member you do not act as are the same
-  `rooms/keys/label:notHeld`. A delegate (an AI agent or mediator entry — the kind
-  `rooms/keys/present` equips) is `permissionDenied`, and lists no rooms at 0.2.
+  `rooms/keys/label:notHeld`. A delegate (any non-`admin` entry, or one registered
+  as an AI agent or mediator — the kind `rooms/keys/present` equips; §7) is `permissionDenied`, and lists no rooms at 0.2.
 - **Private.** The VTA sends a label to no room, host, owner or community and puts
   it in nothing it completes, signs or seals (`act`, `seal`, `present`). Its text
   is never logged or audited — the audit row (`rooms.keys.label`) names the room,
@@ -974,9 +974,21 @@ your persona through `rooms/keys/act/0.8` (§9): the host records the persona.
 An **agent** you equip is a different party, rightly recorded as itself: it
 asks for a presentation with `rooms/keys/present/0.2`, signs its own requests
 and its own record bodies, and is refused `act` and `seal`'s `signAsPrincipal`
-with `permissionDenied`. Your VTA tells the two apart by the consumer kind on
-the caller's ACL entry: one registered as an AI agent (or a mediator) is a
-delegate.
+with `permissionDenied`. Your VTA tells the two apart by what you set when you
+granted the caller access: only an `admin` entry is your own client. An entry with
+any narrower role (`initiator`, `application`, `reader`) is a delegate, and so is
+one that registered itself as an AI agent or a mediator. What a caller declares at
+`device/register` can make it a delegate but never makes it you.
+
+**Acting as itself is not delegation.** The gate is decided for the member a request
+acts as, once that member is resolved. When that member is the caller's own
+authenticated DID, the VTA admits it whatever the caller's role or declared kind. A VTC
+is the common case: it signs in as the community's DID, a persona its VTA holds, and
+writes the room's profile as that DID. The specifications refuse "a caller to which
+the principal has delegated narrower standing", and nobody delegated anything to a
+caller that is writing as itself. Acting as any *other* member, including the principal
+whose context the caller acts in, stays refused to a delegate. `act` asks a delegate to
+name itself as the document's `issuer`.
 
 The case rooms were designed for: a member holds `read`/`write`, and their agent
 runs on a chain one link longer whose leaf confers only `read`, expires in
@@ -2307,6 +2319,12 @@ What it does, and what it does not:
   derive below it (`beyondChain` with an earliest epoch at or above it), and never
   takes such a rung back — not from a mirror that was not pruned, not from its
   principal. It keeps the floor in its own row, for as long as it holds the room.
+  A floor *relayed* by `rooms/keys/chain/0.2` is a bare number from the caller, so
+  the VTA takes it only from the member's own client (never a delegate) and
+  applies it only up to one below the room epoch its group is at — a prune never
+  makes the epoch a member reads at unreadable. Anything higher, which arises only
+  when the VTA lags the room, comes from the host itself through catch-up and
+  backfill.
   It is not a recall: anything already read, decrypted or exported stays, and a
   key holder that does not conform keeps what it held. A browser member
   (`vti-rooms-wasm`) applies it with `applyEpochFloor` and keeps it in its
@@ -2530,19 +2548,19 @@ and `vtc-service` — the same tasks and versions on both:
 | `rooms/keys/commit/0.1` | the MLS group itself |
 | `rooms/keys/open/0.2` | `roomOpen` capability |
 | `rooms/keys/file-key/0.2` | `roomOpen` capability |
-| `rooms/keys/seal/0.2`, `0.3` | `roomOpen` capability; `signAsPrincipal` refused to a delegate. 0.3 accepts `kind`, `inReplyTo`, `writtenAt`, `editedAt` and a file's `width`, `height` and `preview`, which 0.2 refuses `bodyInvalid` |
-| `rooms/keys/act/0.8`, `0.9`, `0.10`, `0.11`, `0.12` | `roomPresent` capability; refused to a delegate. 0.10 adds `vtc/rooms/memberships/list/0.2` to the community types; 0.11 adds `rooms/records/put/0.5`, `rooms/records/list/0.6` and `rooms/records/get/0.3`; 0.12 adds `rooms/watch/0.1` (`read`), its `address`, `sinceVersion` and `leaseSeconds` passed through unread |
-| `rooms/keys/watch/0.1` | `roomPresent` capability + acting as `member` (`memberNotPrincipal` otherwise); refused to a delegate. Up to 64 rooms at one host, one outcome each; each armed with its own `rooms/watch/0.1`, presentation and `did:peer` address; bounds 64 per member, 64 per client, 256 in all |
+| `rooms/keys/seal/0.2`, `0.3` | `roomOpen` capability; `signAsPrincipal` refused to a delegate unless the body's `author` is the delegate's own DID. 0.3 accepts `kind`, `inReplyTo`, `writtenAt`, `editedAt` and a file's `width`, `height` and `preview`, which 0.2 refuses `bodyInvalid` |
+| `rooms/keys/act/0.8`, `0.9`, `0.10`, `0.11`, `0.12` | `roomPresent` capability; refused to a delegate unless it names its own DID as `issuer`. 0.10 adds `vtc/rooms/memberships/list/0.2` to the community types; 0.11 adds `rooms/records/put/0.5`, `rooms/records/list/0.6` and `rooms/records/get/0.3`; 0.12 adds `rooms/watch/0.1` (`read`), its `address`, `sinceVersion` and `leaseSeconds` passed through unread |
+| `rooms/keys/watch/0.1` | `roomPresent` capability + acting as `member` (`memberNotPrincipal` otherwise); refused to a delegate unless `member` is its own DID. Up to 64 rooms at one host, one outcome each; each armed with its own `rooms/watch/0.1`, presentation and `did:peer` address; bounds 64 per member, 64 per client, 256 in all |
 | `rooms/keys/watch/0.2` | as 0.1, and `live: true`: each room armed with `rooms/watch/0.2` live, every signal passed on, the address kept across renewals; a switch one-shot ↔ live arms a new address first and cancels the old after; the host's `liveNotPermitted` is `hostRefused`, never a fallback to one-shot |
 | `rooms/keys/list/0.2` | `roomOpen` capability; a delegate is listed nothing, and `personal` only with `includePersonal` |
 | `rooms/keys/list/0.3` | as 0.2; `includePersonal` also adds each entry's `readMarker` |
 | `rooms/keys/label/0.1` | `roomOpen` capability + acting as `member`; refused to a delegate |
 | `rooms/keys/read-marker/set/0.1` | `roomOpen` capability + acting as `member`; refused to a delegate. Forward only unless `rewind`; never audited or logged. A move sends `rooms/keys/read-marker/moved/0.1` to the member's other watching clients (coalesced, 3 s) |
 | `rooms/keys/profile/read/0.1` | `roomOpen` capability; reads at the host as the persona, presenting its `read` |
-| `rooms/keys/profile/write/0.1` | `roomOpen` capability; refused to a delegate. The persona's `write` and `curate` or `admin` (`noAuthority` before the host); clearing takes `curate` |
+| `rooms/keys/profile/write/0.1` | `roomOpen` capability; refused to a delegate unless the member it writes as (named, or the one it may act as) is its own DID. The persona's `write` and `curate` or `admin` (`noAuthority` before the host); clearing takes `curate` |
 | `rooms/keys/browse/0.3`, `0.4`, `0.5`, `0.6` | `roomOpen` capability; passes the host's `lastPrune` through. 0.4 lists with `rooms/records/list/0.6` (else 0.5) and passes its `RecordMetadataV3` rows through as served: `createdAt`, `bodyStoredAt`, `createdBy` (`open`, `attributed`), `kind` (`open`). 0.5 lists with list/0.7, passing `order` through, stops at `maxPages`, and answers `nextCursor` exactly when `complete` is false; `newestFirst` at a host without list/0.7 is `hostRefused`. 0.6 lists with list/0.8 (else 0.7), passing `beforeVersion` through; `beforeVersion` at a host without list/0.8 is `hostRefused`, and a listing bounded by it is never compared |
 | `rooms/keys/read/0.1`, `0.2` | `roomOpen` capability. 0.2 fetches with `rooms/records/get/0.3` (else 0.2) and passes `createdAt`, `createdBy` and `bodyStoredAt` through; `keys` reads up to 32 records, each answered on its own in `results` (`notAttempted` past 512 KiB of answers or 15 s), repairing once per batch |
-| `rooms/keys/chain/0.2` | `roomOpen` capability; applies a relayed `epochFloor` (alone or with rungs) and reports the floor held |
+| `rooms/keys/chain/0.2` | `roomOpen` capability, the member's own client only (a delegate is `permissionDenied` unless the member is its own DID); applies a relayed `epochFloor` (alone or with rungs) up to one below the held room epoch, and reports the floor held |
 | `rooms/keys/backfill/0.2` | `roomOpen` capability; fetches with `rooms/epoch/chain/0.2`, applies and reports the floor |
 | `rooms/keys/present/0.2` | `roomPresent` capability + acting in the persona's context |
 | `rooms/changed/0.1` | none — a host's one-way signal to a watch's address, from a sender with no ACL entry. At a `rooms/keys/watch` address, passed on once as `rooms/keys/changed/0.1` when the transport proved the watch's host and it names the watch's room; anything else, and anything at the VTA's own DID, dropped and answered with nothing |
