@@ -1221,13 +1221,117 @@ mod holder_records {
         holder_record::set_owner(stores(h), None, did, owner, by_operator("moved")).await
     }
 
+    async fn retire_orphan(h: &H, sa: &Caller, slot: &str) -> serde_json::Value {
+        let doc = doc_with(
+            &sa.auth.did,
+            vta_sdk::trust_tasks::TASK_WEBVH_SERVERS_RETIRE_ORPHAN_0_1,
+            json!({ "serverId": "stub-host", "slotId": slot }),
+        );
+        body(
+            &crate::trust_tasks::webvh::handle_servers_retire_orphan(&h.state, &sa.auth, doc).await,
+        )
+    }
+
+    async fn reconcile(h: &H, sa: &Caller) -> serde_json::Value {
+        let doc = doc_with(
+            &sa.auth.did,
+            vta_sdk::trust_tasks::TASK_WEBVH_SERVERS_RECONCILE_0_1,
+            json!({ "serverId": "stub-host" }),
+        );
+        body(&crate::trust_tasks::webvh::handle_servers_reconcile(&h.state, &sa.auth, doc).await)
+    }
+
+    const NOT_ORPHANED: &str = "vta/webvh/servers/retire-orphan:notOrphaned";
+
+    /// VTI-KEY-226: a DID created and handed over after the backup this VTA was
+    /// restored from: neither its log nor the hand-over is here, and its slot
+    /// is still listed. The operator records the owner again, and the slot is
+    /// that owner's.
+    #[tokio::test]
+    async fn vti_key_226_a_did_not_held_here_can_be_another_partys() {
+        use vta_sdk::protocols::did_management::servers::OTHER_OWNER_EXT;
+        let mut h = H::new().await;
+        let host = super::super::retire::hosted(&mut h).await;
+        let sa = Caller::super_admin();
+        let theirs = "did:webvh:QmAfter:webvh-host.test:after";
+        host.list_slot("after", Some(theirs));
+        let r = hand_over(&h, theirs).await.unwrap();
+        assert_eq!((r.did.as_str(), r.row.owner.other()), (theirs, Some(OTHER)));
+        assert!(h.audit_text().await.contains(theirs));
+
+        let b = reconcile(&h, &sa).await;
+        let marked = &b["payload"]["ext"][OTHER_OWNER_EXT][0];
+        assert_eq!(marked["did"], theirs, "{b}");
+        let b = retire_orphan(&h, &sa, "after").await;
+        assert_eq!(b["payload"]["details"]["reason"], NOT_ORPHANED, "{b}");
+        assert!(message(&b).contains(OTHER), "{b}");
+        assert_eq!(host.deletes(), 0);
+
+        // A wrong correction can itself be corrected.
+        holder_record::set_owner(
+            stores(&h),
+            None,
+            theirs,
+            Owner::ThisVta,
+            by_operator("typo"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            holder_record::list(stores(&h)).await.unwrap().is_empty(),
+            "nothing is left on record"
+        );
+    }
+
+    /// A DID this VTA holds is no orphan where a record names no server, as a
+    /// restore of another identity leaves it, or another one. The report says
+    /// so and `retire-orphan` refuses; attached again, it is in both.
+    #[tokio::test]
+    async fn a_did_held_here_is_no_orphan_whatever_server_it_names() {
+        use vta_sdk::protocols::did_management::servers::HELD_HERE_EXT;
+        use vta_webvh::webvh_store;
+        let mut h = H::new().await;
+        let host = super::super::retire::hosted(&mut h).await;
+        let sa = Caller::super_admin();
+        let did = super::super::retire::create_hosted(&h, &sa).await;
+        let webvh = &h.state.webvh_ks;
+        let attached = webvh_store::get_did(webvh, &did).await.unwrap().unwrap();
+        let slot = attached.mnemonic.clone();
+        host.list_slot(&slot, Some(&did));
+        assert_eq!(reconcile(&h, &sa).await["payload"]["inBoth"], 1);
+        for (server, named) in [("serverless", None), ("older-host", Some("older-host"))] {
+            let mut record = attached.clone();
+            record.server_id = server.into();
+            record.mnemonic = String::new();
+            webvh_store::store_did(webvh, &record).await.unwrap();
+
+            let b = reconcile(&h, &sa).await;
+            assert_eq!(b["payload"]["hostOnly"][0]["slotId"], slot, "{b}");
+            let marked = &b["payload"]["ext"][HELD_HERE_EXT][0];
+            assert_eq!(marked["slotId"], slot, "{b}");
+            assert_eq!(marked["did"], did, "{b}");
+            assert_eq!(marked["serverId"].as_str(), named, "{b}");
+
+            let b = retire_orphan(&h, &sa, &slot).await;
+            assert_eq!(b["payload"]["details"]["reason"], NOT_ORPHANED, "{b}");
+            assert!(message(&b).contains("this VTA holds"), "{b}");
+            assert_eq!(host.deletes(), 0);
+        }
+        // Handed over as well, it is its owner's before it is ours.
+        hand_over(&h, &did).await.unwrap();
+        let b = retire_orphan(&h, &sa, &slot).await;
+        assert_eq!(b["payload"]["details"]["reason"], NOT_ORPHANED, "{b}");
+        assert!(message(&b).contains(OTHER), "{b}");
+        let b = reconcile(&h, &sa).await;
+        assert_eq!(b["payload"]["ext"].as_object().unwrap().len(), 1, "{b}");
+    }
+
     /// VTI-KEY-226: a DID handed over is not an orphan on its host once this
     /// VTA forgets its log. `servers/retire-orphan` never removes it, whether
     /// or not the host names the DID, and the reconcile report says whose it is.
     #[tokio::test]
     async fn vti_key_226_a_slot_of_a_did_owned_elsewhere_is_not_an_orphan() {
         use crate::operations::did_webvh as ops;
-        use crate::trust_tasks::webvh::{handle_servers_reconcile, handle_servers_retire_orphan};
         use vta_sdk::protocols::did_management::servers::OTHER_OWNER_EXT;
         let mut h = H::new().await;
         let host = super::super::retire::hosted(&mut h).await;
@@ -1247,12 +1351,8 @@ mod holder_records {
             .unwrap();
 
         let retire = |slot: String| {
-            let doc = doc_with(
-                &sa.auth.did,
-                vta_sdk::trust_tasks::TASK_WEBVH_SERVERS_RETIRE_ORPHAN_0_1,
-                json!({ "serverId": "stub-host", "slotId": slot }),
-            );
-            async { body(&handle_servers_retire_orphan(&h.state, &sa.auth, doc).await) }
+            let (h, sa) = (&h, &sa);
+            async move { retire_orphan(h, sa, &slot).await }
         };
         for named in [None, Some(did.as_str())] {
             host.list_slot(&slot, named);
@@ -1265,12 +1365,7 @@ mod holder_records {
             assert!(message(&b).contains(OTHER), "{b}");
             assert_eq!(host.deletes(), 0);
 
-            let doc = doc_with(
-                &sa.auth.did,
-                vta_sdk::trust_tasks::TASK_WEBVH_SERVERS_RECONCILE_0_1,
-                json!({ "serverId": "stub-host" }),
-            );
-            let b = body(&handle_servers_reconcile(&h.state, &sa.auth, doc).await);
+            let b = reconcile(&h, &sa).await;
             let marked = &b["payload"]["ext"][OTHER_OWNER_EXT][0];
             assert_eq!(marked["slotId"], slot, "{b}");
             assert_eq!(marked["did"], did, "{b}");

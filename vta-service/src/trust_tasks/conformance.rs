@@ -137,10 +137,10 @@ use vta_sdk::protocols::device_management::{
     WakeHandle,
 };
 use vta_sdk::protocols::did_management::servers::{
-    AgentOnlyDid, HostOnlyDid, ListWebvhServerDomainsBody, ListWebvhServerDomainsResultBody,
-    OTHER_OWNER_EXT, OtherOwnerSlot, ReconcileWebvhServerDidsBody,
-    ReconcileWebvhServerDidsResultBody, RetireOrphanSlotBody, RetireOrphanSlotResultBody,
-    WebvhServerDomainEntry,
+    AgentOnlyDid, HELD_HERE_EXT, HeldHereSlot, HostOnlyDid, ListWebvhServerDomainsBody,
+    ListWebvhServerDomainsResultBody, OTHER_OWNER_EXT, OtherOwnerSlot,
+    ReconcileWebvhServerDidsBody, ReconcileWebvhServerDidsResultBody, RetireOrphanSlotBody,
+    RetireOrphanSlotResultBody, WebvhServerDomainEntry,
 };
 use vta_sdk::protocols::key_management::create::{
     CreateKeyBody, CreateKeyResponseBody, CreateKeyResultBody,
@@ -1558,6 +1558,11 @@ fn table() -> Vec<(&'static str, Conformance)> {
                             "did:webvh:QmZ4rT9xK2mN8vB5cD1sA7wE3fH6jL0pQ:did.example.com:attract-case",
                             "the VTA did:web:vta.example",
                             true,
+                        )],
+                        HELD_HERE_EXT: [HeldHereSlot::new(
+                            "quiet-harbour",
+                            "did:webvh:QmZ4rT9xK2mN8vB5cD1sA7wE3fH6jL0pQ:did.example.com:quiet-harbour",
+                            None,
                         )],
                     })),
                 })

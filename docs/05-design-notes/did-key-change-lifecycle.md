@@ -433,6 +433,11 @@ it holds either (`vta/webvh/dids/register-with-server`, what an operator runs
 after a restore), publish a deactivation, or retire a key on schedule.
 A did:webs identity has no holder record yet.
 
+A DID this VTA holds is no orphan either, whatever server its record names: a
+restore of another identity's backup detaches every record from its server.
+`servers/reconcile` names such slots in `ext["org.openvtc.held-here"]`, and
+`servers/retire-orphan` refuses them (`notOrphaned`).
+
 ### The phases
 
 The order is **deliver → acknowledge → publish beside the old → switch →
