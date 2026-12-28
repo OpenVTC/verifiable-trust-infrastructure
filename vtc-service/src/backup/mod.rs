@@ -460,7 +460,8 @@ async fn import(
     // `community` are never cleared (L-E): a floor only goes up, and a backup
     // taken before a raise would otherwise bring the lower level back — or, if
     // the import dies after the clear, none at all. Each restored floor row is
-    // merged with the one kept, the higher winning.
+    // merged with the one kept, the higher winning. Nor are the suspensions in
+    // the access list: the action list that holds them is not replaced either.
     for name in keyspaces::BACKED_UP {
         let ks = backed_up_handle(state, name).ok_or_else(|| {
             AppError::Internal(format!("backup: no AppState handle for keyspace '{name}'"))
@@ -485,6 +486,15 @@ async fn import(
                 && key.starts_with(crate::credentials::issuer::FLOOR_PREFIX.as_bytes())
             {
                 crate::credentials::issuer::merge_restored_floor(ks, &key, &val).await?;
+                continue;
+            }
+            // A suspension belongs to the action list of the node that raised
+            // it, which no backup carries. This node's were kept, so nobody
+            // under one acts at any moment of the restore, however it ends;
+            // the backup's have no action here to end them.
+            if dump.name == keyspaces::ACL
+                && key.starts_with(crate::acl::storage::SUSPENSION_PREFIX.as_bytes())
+            {
                 continue;
             }
             // An ACL row is written as migrated, never as it arrived.
@@ -917,10 +927,13 @@ fn backed_up_handle<'a>(state: &'a AppState, name: &str) -> Option<&'a KeyspaceH
     })
 }
 
-/// Clear keyspace `name` before a replay, keeping the key assurance floors.
+/// Clear keyspace `name` before a replay, keeping the key assurance floors and
+/// the suspensions this node's own action list holds.
 async fn clear_backed_up(name: &str, ks: &KeyspaceHandle) -> Result<(), AppError> {
     let keep: &[u8] = if name == keyspaces::COMMUNITY {
         crate::credentials::issuer::FLOOR_PREFIX.as_bytes()
+    } else if name == keyspaces::ACL {
+        crate::acl::storage::SUSPENSION_PREFIX.as_bytes()
     } else {
         &[]
     };
