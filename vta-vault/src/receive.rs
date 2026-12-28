@@ -341,6 +341,20 @@ pub async fn receive_di_vc(
     source: Provenance,
     now: DateTime<Utc>,
 ) -> Result<StoredCredential, AppError> {
+    let cred = verify_di_vc(id, vc_json, resolver, source, now).await?;
+    storage::put(vault, &cred).await?;
+    Ok(cred)
+}
+
+/// The checks of [`receive_di_vc`] on a W3C Data-Integrity VC, without storing it: the envelope it
+/// returns has no custody context. Store it with [`storage::put_received`].
+pub async fn verify_di_vc(
+    id: &str,
+    vc_json: &[u8],
+    resolver: &(dyn PurposeVmResolver + '_),
+    source: Provenance,
+    now: DateTime<Utc>,
+) -> Result<StoredCredential, AppError> {
     if id.trim().is_empty() {
         return Err(AppError::Validation(
             "credential id must be non-empty".to_string(),
@@ -409,7 +423,6 @@ pub async fn receive_di_vc(
         grace_until: None,
     };
 
-    storage::put(vault, &cred).await?;
     Ok(cred)
 }
 
@@ -450,6 +463,21 @@ pub async fn receive_di_vc(
 /// rather than silently mis-verified.
 pub async fn receive_mdoc(
     vault: &KeyspaceHandle,
+    id: &str,
+    body: &[u8],
+    issuer_pub: &[u8],
+    device_key_id: &str,
+    source: Provenance,
+    now: DateTime<Utc>,
+) -> Result<StoredCredential, AppError> {
+    let cred = verify_mdoc(id, body, issuer_pub, device_key_id, source, now).await?;
+    storage::put(vault, &cred).await?;
+    Ok(cred)
+}
+
+/// The checks of [`receive_mdoc`] on an ISO mdoc, without storing it: the envelope it
+/// returns has no custody context. Store it with [`storage::put_received`].
+pub async fn verify_mdoc(
     id: &str,
     body: &[u8],
     issuer_pub: &[u8],
@@ -536,7 +564,6 @@ pub async fn receive_mdoc(
         grace_until: None,
     };
 
-    storage::put(vault, &cred).await?;
     Ok(cred)
 }
 
