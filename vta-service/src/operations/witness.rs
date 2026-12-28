@@ -1263,7 +1263,15 @@ pub async fn accept(
         }
         None => {}
     }
-    crate::vault::storage::put(state.vault_ks, &entry).await?;
+    // An id another context holds is refused, also with the same VWC. This is a security limit:
+    // store only through `put_received`.
+    crate::vault::storage::put_received(
+        state.vault_ks,
+        entry,
+        record.context_id.as_deref(),
+        |_| false,
+    )
+    .await?;
 
     // 6. `accepted`, keeping only the stub.
     let stub = AcceptedStub {
