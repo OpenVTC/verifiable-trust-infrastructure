@@ -616,6 +616,12 @@ pub const VAULT_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"pending-present:",
             segments: &[Segment::hidden_rest()],
         },
+        // The thread a deferred presentation answers on, by the same id.
+        Family {
+            name: "pend_thread",
+            head: b"pending-present-thread:",
+            segments: &[Segment::hidden_rest()],
+        },
         // The list-cursor signing key (`vti_common::pagination::CursorKey`).
         Family {
             name: "pag_key",

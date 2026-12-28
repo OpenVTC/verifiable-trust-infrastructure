@@ -108,6 +108,36 @@ pub async fn present_sd_jwt_vc(
     status_resolver: Option<&dyn super::status::StatusListResolver>,
     now: SystemTime,
 ) -> Result<String, AppError> {
+    present_sd_jwt_vc_as_read(
+        vault,
+        credential_id,
+        consent_record_id,
+        holder_signer,
+        nonce,
+        aud,
+        iat_unix,
+        status_resolver,
+        now,
+        None,
+    )
+    .await
+}
+
+/// [`present_sd_jwt_vc`] of the credential as the caller read it: with `body`, refused when the
+/// credential stored under the id is another by now. Nothing is presented then.
+#[allow(clippy::too_many_arguments)]
+pub async fn present_sd_jwt_vc_as_read(
+    vault: &KeyspaceHandle,
+    credential_id: &str,
+    consent_record_id: &str,
+    holder_signer: &dyn JwtSigner,
+    nonce: &str,
+    aud: &str,
+    iat_unix: u64,
+    status_resolver: Option<&dyn super::status::StatusListResolver>,
+    now: SystemTime,
+    body: Option<&[u8]>,
+) -> Result<String, AppError> {
     // Consent + subject-binding + authorization + status + temporal gate. Shared
     // with the Data-Integrity path ([`present_di_vc`]) — the single source of
     // truth for the security-critical disclosure gate.
@@ -120,6 +150,7 @@ pub async fn present_sd_jwt_vc(
         now,
     )
     .await?;
+    require_as_read(&cred, body)?;
 
     if cred.format != CredentialFormat::SdJwtVc {
         return Err(AppError::Validation(format!(
@@ -313,6 +344,34 @@ pub async fn present_di_vc(
     status_resolver: Option<&dyn super::status::StatusListResolver>,
     now: SystemTime,
 ) -> Result<String, AppError> {
+    present_di_vc_as_read(
+        vault,
+        credential_id,
+        consent_record_id,
+        holder_secret,
+        nonce,
+        aud,
+        status_resolver,
+        now,
+        None,
+    )
+    .await
+}
+
+/// [`present_di_vc`] of the credential as the caller read it: with `body`, refused when the
+/// credential stored under the id is another by now. Nothing is presented then.
+#[allow(clippy::too_many_arguments)]
+pub async fn present_di_vc_as_read(
+    vault: &KeyspaceHandle,
+    credential_id: &str,
+    consent_record_id: &str,
+    holder_secret: &dyn affinidi_data_integrity::signer::Signer,
+    nonce: &str,
+    aud: &str,
+    status_resolver: Option<&dyn super::status::StatusListResolver>,
+    now: SystemTime,
+    body: Option<&[u8]>,
+) -> Result<String, AppError> {
     let (cred, record) = gate_present(
         vault,
         credential_id,
@@ -322,6 +381,7 @@ pub async fn present_di_vc(
         now,
     )
     .await?;
+    require_as_read(&cred, body)?;
 
     if cred.format != CredentialFormat::EddsaJcs2022 {
         return Err(AppError::Validation(format!(
@@ -392,6 +452,21 @@ pub async fn present_di_vc(
     );
 
     serde_json::to_string(&vp).map_err(|e| AppError::Internal(format!("serialize VP: {e}")))
+}
+
+/// Refuse a credential that is no longer the one the caller read and decided
+/// on. `cred` must be the very record the presentation is built from.
+fn require_as_read(
+    cred: &super::model::StoredCredential,
+    body: Option<&[u8]>,
+) -> Result<(), AppError> {
+    if body.is_some_and(|body| body != cred.body) {
+        return Err(AppError::Conflict(format!(
+            "credential `{}` was replaced while it was being presented; nothing was presented",
+            cred.id
+        )));
+    }
+    Ok(())
 }
 
 /// True iff `now` lies within `[valid_from, valid_until]`.
@@ -951,6 +1026,39 @@ mod tests {
         )
         .await
         .expect("present");
+
+        // As the caller read it, and not where another is stored by then.
+        let stored = storage::get(&vault, "cred-1").await.unwrap().unwrap();
+        let as_read = present_sd_jwt_vc_as_read(
+            &vault,
+            "cred-1",
+            &rec.identifier,
+            &kb_signer,
+            nonce,
+            verifier,
+            crate::time_fmt::unix_seconds(now) as u64,
+            None,
+            now,
+            Some(&stored.body),
+        )
+        .await
+        .expect("present as read");
+        assert!(!as_read.is_empty());
+        let err = present_sd_jwt_vc_as_read(
+            &vault,
+            "cred-1",
+            &rec.identifier,
+            &kb_signer,
+            nonce,
+            verifier,
+            crate::time_fmt::unix_seconds(now) as u64,
+            None,
+            now,
+            Some(b"another credential"),
+        )
+        .await
+        .expect_err("replaced");
+        assert!(matches!(err, AppError::Conflict(_)), "{err}");
 
         // Verifiable end to end (issuer JWS + kb-jwt bound to aud/nonce).
         let resolved = verify_presentation(&pres, issuer_vk, holder_vk, verifier, nonce);
