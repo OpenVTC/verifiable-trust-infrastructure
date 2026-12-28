@@ -31,6 +31,7 @@ pub fn manifest_digest(manifest: &Value) -> Result<String, String> {
 ///
 /// # Errors
 /// Why not: nothing is shown, signed or cast on such an answer (VTI-VOT-011, VTI-VOT-090).
+#[allow(deprecated)] // show 0.7 is what this client sends
 pub fn holds_together(shown: &Value, election_id: &str, community: &str) -> Result<(), String> {
     let manifest = &shown["manifest"];
     if manifest["electionId"] != election_id || manifest["community"] != community {

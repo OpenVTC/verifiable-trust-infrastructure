@@ -114,6 +114,7 @@ impl VtcClient {
     ///
     /// # Errors
     /// As [`Self::elections_show`].
+    #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
     pub async fn elections_show_json(
         &self,
         election_id: &str,

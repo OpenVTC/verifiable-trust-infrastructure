@@ -1239,6 +1239,7 @@ mod tests {
         "vta/contexts/list",
         "vta/contexts/preview-delete",
         "vta/contexts/secrets",
+        "vta/contexts/secrets/adopted",
         "vta/contexts/update",
         "vta/contexts/update-did",
         "vta/credentials/issue",

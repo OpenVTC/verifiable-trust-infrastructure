@@ -65,7 +65,7 @@ async fn signed(uri: &str, (issuer, key): &(String, HolderKey), to: &str, payloa
 /// The signer a trustee document proves, required to be its issuer.
 async fn proven(document: &Value) -> String {
     let resolver = vti_common::auth::TrustTaskVmResolver::did_key_only();
-    let signer = vti_common::auth::verify_trust_task_proof_value(document, &resolver)
+    let signer = vti_common::auth::verify_trust_task_issuer(document, &resolver)
         .await
         .expect("signed");
     assert_eq!(document["issuer"], signer.as_str());
@@ -75,7 +75,7 @@ async fn proven(document: &Value) -> String {
 async fn prove(entries: &[Value]) -> ProvenRequests {
     let resolver = &vti_common::auth::TrustTaskVmResolver::did_key_only();
     ProvenRequests::prove(entries, |r| async move {
-        vti_common::auth::verify_trust_task_proof_value(&r, resolver)
+        vti_common::auth::verify_trust_task_issuer(&r, resolver)
             .await
             .ok()
     })

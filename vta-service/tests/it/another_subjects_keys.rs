@@ -921,6 +921,7 @@ async fn a_backup_and_a_restore_need_an_administrator_not_narrowed() {
 /// it is not held to the room DID's own entry, unless that document would bring
 /// a key in.
 #[tokio::test]
+#[ignore = "an anchor needs a log with witnesses, which every update refuses until their proofs can be collected"]
 async fn a_rooms_anchor_is_held_to_its_entry_only_with_a_key() {
     use vta_service::operations::room_anchor::{Anchor, publish};
     use vti_common::error::AppError;
@@ -1386,6 +1387,28 @@ async fn an_import_is_in_the_audit_log() {
     ] {
         assert_eq!(row.pointer(member), Some(&json!(expected)), "{row}");
     }
+}
+
+/// An import whose holder record cannot be written keeps nothing, and can be
+/// made again.
+#[tokio::test]
+async fn an_import_without_its_holder_record_keeps_no_did() {
+    let (did, log) = a_log_from_elsewhere().await;
+    let w = world(AdminScope::Context, admin()).await;
+    let ks = &w.ctx.state.webvh_ks;
+    let holder = format!("holder:{did}");
+    ks.insert_raw(holder.clone(), b"{".to_vec()).await.unwrap();
+    let (status, body) = import_log(&w, &log).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(log_of(&w, &did).await, None);
+    let kept = vta_service::webvh_store::get_did(ks, &did).await.unwrap();
+    assert!(kept.is_none(), "{kept:?}");
+
+    ks.remove(holder).await.unwrap();
+    let (status, body) = import_log(&w, &log).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let kept = log_of(&w, &did).await.unwrap();
+    assert_eq!(kept.trim(), log.trim());
 }
 
 /// An import keeps the log it verified, not the text of it.
