@@ -258,11 +258,24 @@ async fn binder_records(ks: &KeyspaceHandle) -> Result<Vec<(Vec<u8>, BinderRecor
 
 /// `old` rolled its entry to `new`: the binder records naming `old` name `new`.
 pub async fn repoint_binders(ks: &KeyspaceHandle, old: &str, new: &str) -> Result<(), AppError> {
-    for (_, mut r) in binder_records(ks).await? {
-        if r.binder == old {
+    for (mut raw, mut r) in binder_records(ks).await? {
+        let key = binder_key(&r.group_id, &r.binding_id);
+        // Only while it is still as read, so a record that went meanwhile does
+        // not come back.
+        while r.binder == old {
             r.binder = new.to_string();
-            ks.insert(binder_key(&r.group_id, &r.binding_id), &r)
-                .await?;
+            let mut batch = Batch::new();
+            batch
+                .require_unchanged(key.clone(), raw)
+                .insert(key.clone(), &r)?;
+            if ks.apply_batch(batch).await?.is_applied() {
+                break;
+            }
+            let Some(now) = ks.get_raw(key.clone()).await? else {
+                break;
+            };
+            r = serde_json::from_slice(&now)?;
+            raw = now;
         }
     }
     Ok(())
