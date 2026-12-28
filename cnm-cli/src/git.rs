@@ -1100,27 +1100,39 @@ async fn send_with_step_up(
                 {
                     eprintln!("{note}");
                 }
-                let reason = terminal_safe(req["reason"].as_str().unwrap_or_default());
-                let bound = terminal_safe(req["boundTo"].as_str().unwrap_or_default());
-                eprintln!(
-                    "{BOLD}This needs a passkey gesture bound to this one request.{RESET}\n  \
-                     {reason}\n  bound to: {bound}\nOpen this in a browser and confirm with \
-                     your passkey — a console passkey, or the step-up passkey a community \
-                     administrator invited you to enrol (no sign-in needed):\n  {}\nPaste the \
-                     answer code the page shows and press Enter; if the page says the gesture \
-                     is recorded, just press Enter (within five minutes).",
-                    step_up_url(base, &req)
-                );
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line)?;
-                let answer = line.trim();
-                if !answer.is_empty() {
-                    answer_step_up(client, &req, answer, key).await?;
-                }
+                ask_step_up(client, base, &req, key).await?;
             }
         }
     }
     Err("the step-up was not completed; nothing was changed".into())
+}
+
+/// Show where the passkey gesture `req` asks for is made, wait for the operator, and send the
+/// answer code when the page gave one. Then the refused operation can be sent again.
+pub(crate) async fn ask_step_up(
+    client: &VtcClient,
+    base: &str,
+    req: &Value,
+    key: &HolderKey,
+) -> CliResult {
+    let reason = terminal_safe(req["reason"].as_str().unwrap_or_default());
+    let bound = terminal_safe(req["boundTo"].as_str().unwrap_or_default());
+    eprintln!(
+        "{BOLD}This needs a passkey gesture bound to this one request.{RESET}\n  \
+         {reason}\n  bound to: {bound}\nOpen this in a browser and confirm with \
+         your passkey — a console passkey, or the step-up passkey a community \
+         administrator invited you to enrol (no sign-in needed):\n  {}\nPaste the \
+         answer code the page shows and press Enter; if the page says the gesture \
+         is recorded, just press Enter (within five minutes).",
+        step_up_url(base, req)
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let answer = line.trim();
+    if !answer.is_empty() {
+        answer_step_up(client, req, answer, key).await?;
+    }
+    Ok(())
 }
 
 /// What to say before the gesture, when the step-up stands in for a second

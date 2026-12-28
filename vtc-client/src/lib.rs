@@ -2270,26 +2270,66 @@ impl VtcClient {
         }
     }
 
-    /// Restore the community's state from a backup envelope. Unrestricted
+    /// Upload a backup envelope and preview or restore it, in one call:
+    /// [`upload_backup`](Self::upload_backup), then
+    /// [`finalize_backup_import`](Self::finalize_backup_import). Unrestricted
     /// administrator. **Over a DIDComm or TSP session only**, as
     /// [`export_backup`](Self::export_backup).
     ///
-    /// The envelope is uploaded with the `backup/*` chunked transfer
-    /// (`initiate-import`, `put-chunk` per chunk) and applied by
-    /// `finalize-import`, which carries the password. With `confirm` false
-    /// this is a preview: the VTC decrypts and counts the rows and changes
-    /// nothing. With `confirm` true it **replaces** the community's state, and
-    /// the reply's `status` is `committed`.
+    /// The VTC restores (`confirm` true) only after a step-up bound to the
+    /// uploaded bundle, which this call cannot answer: each call uploads
+    /// another. Use the two steps to restore.
     pub async fn import_backup(
         &self,
         backup: &serde_json::Value,
         password: &str,
         confirm: bool,
     ) -> Result<serde_json::Value, VtcError> {
-        use vti_specs::backup::{
-            finalize_import::v0_1 as finalize, initiate_import::v0_1 as initiate,
-            put_chunk::v0_1 as put_chunk,
-        };
+        let bundle_id = self.upload_backup(backup).await?;
+        self.finalize_backup_import(&bundle_id, password, confirm)
+            .await
+    }
+
+    /// Preview or restore an uploaded backup (`backup/finalize-import/0.1`).
+    ///
+    /// With `confirm` false this is a preview: the VTC decrypts and counts
+    /// the rows and changes nothing. With `confirm` true it **replaces** the
+    /// community's state, and the reply's `status` is `committed`.
+    ///
+    /// # Errors
+    /// A restore needs a passkey gesture bound to this bundle: the
+    /// [`VtcError::Refused`] that asks for it carries it
+    /// ([`git_ns::step_up_request`]). Once it is made, call this again with
+    /// the same `bundle_id`. [`VtcError::Parked`] when other administrators
+    /// have to approve: the restore runs when they have.
+    pub async fn finalize_backup_import(
+        &self,
+        bundle_id: &str,
+        password: &str,
+        confirm: bool,
+    ) -> Result<serde_json::Value, VtcError> {
+        use vti_specs::backup::finalize_import::v0_1 as finalize;
+        let type_uri = <finalize::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+        let payload = serde_json::json!({
+            "bundleId": bundle_id, "password": password, "confirm": confirm,
+        });
+        // The whole refusal is wanted, for the step-up in it.
+        #[cfg(feature = "didcomm")]
+        if self.documents.is_some() {
+            return self
+                .session_task(type_uri, payload, finalize::ERROR_CODES)
+                .await;
+        }
+        self.backup_document(type_uri, payload, finalize::ERROR_CODES)
+            .await
+    }
+
+    /// Upload a backup envelope with the `backup/*` chunked transfer
+    /// (`initiate-import`, `put-chunk` per chunk) and return its bundle id,
+    /// for [`finalize_backup_import`](Self::finalize_backup_import). The VTC
+    /// drops a bundle five minutes after its last use.
+    pub async fn upload_backup(&self, backup: &serde_json::Value) -> Result<String, VtcError> {
+        use vti_specs::backup::{initiate_import::v0_1 as initiate, put_chunk::v0_1 as put_chunk};
         let bytes = serde_json::to_vec(backup).map_err(|e| VtcError::Http {
             status: 0,
             body: format!("serialise the backup: {e}"),
@@ -2333,12 +2373,7 @@ impl VtcClient {
             )
             .await?;
         }
-        self.backup_document(
-            <finalize::Payload as trust_tasks_rs::Payload>::TYPE_URI,
-            serde_json::json!({ "bundleId": bundle_id, "password": password, "confirm": confirm }),
-            finalize::ERROR_CODES,
-        )
-        .await
+        Ok(bundle_id)
     }
 
     /// One `backup/*` document over this client's session, or a refusal when
