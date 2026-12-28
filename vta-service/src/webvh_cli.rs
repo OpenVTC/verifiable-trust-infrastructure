@@ -937,6 +937,9 @@ pub async fn run_register_did(
     eprintln!("  DID:         {}", result.did);
     eprintln!("  Server:      {}", result.server_id);
     eprintln!("  Log entries: {}", result.log_entry_count);
+    for warning in &result.warnings {
+        eprintln!("  Warning: {warning}");
+    }
     eprintln!();
     eprintln!(
         "Future `pnm services …` mutations will auto-publish to `{}`.",

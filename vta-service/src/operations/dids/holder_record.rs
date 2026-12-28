@@ -630,6 +630,10 @@ pub async fn clear(
 /// has checked that no change to it is being applied. Refused for this VTA's
 /// own identity (`vta_did`), and for an `owner` that is this VTA under its DID:
 /// recorded as another party, it would lock the DID against its own owner.
+///
+/// `did` need not be held here to be another party's: after a restore from an
+/// older backup this VTA may know neither the DID nor that it was handed over,
+/// while its slot is still listed under this VTA at the host.
 pub async fn set_owner(
     stores: GuardStores<'_>,
     vta_did: Option<&str>,
@@ -665,9 +669,12 @@ pub async fn set_owner(
             .await?
             .is_none()
     {
-        return Err(AppError::NotFound(format!(
-            "{did} is not a did:webvh identity held here"
-        )));
+        if owner.other().is_none() {
+            return Err(AppError::NotFound(format!(
+                "{did} is not a did:webvh identity held here"
+            )));
+        }
+        check_not_held(stores.webvh_ks, &log_did).await?;
     }
     // A deactivation is kept here before it is published, so the published log
     // may not show it yet: whoever took the DID over would lose it.
@@ -705,6 +712,33 @@ pub async fn set_owner(
         .await?;
     }
     read(stores, did).await
+}
+
+/// Refuse to hand over `log_did`, of which this VTA holds no log, under a name
+/// that no check would find again: one that is not a did:webvh DID, or that is
+/// another address of a log held here.
+async fn check_not_held(webvh_ks: &KeyspaceHandle, log_did: &str) -> Result<(), AppError> {
+    let well_formed = log_did.starts_with("did:webvh:")
+        && !log_did.contains(|c: char| matches!(c, '#' | '?' | '/') || c.is_whitespace())
+        && didwebvh_rs::url::WebVHURL::parse_did_url(log_did).is_ok();
+    if !well_formed {
+        return Err(AppError::Validation(format!(
+            "this VTA holds no log of `{log_did}`: name it by its did:webvh DID, as the host \
+             lists it"
+        )));
+    }
+    let scid = vta_sdk::did_scid::scid_of(log_did);
+    let held = crate::webvh_store::list_dids(webvh_ks).await?;
+    match held
+        .iter()
+        .find(|r| vta_sdk::did_scid::scid_of(&r.did) == scid)
+    {
+        Some(r) => Err(AppError::Validation(format!(
+            "`{log_did}` is held here as {}: name it so",
+            r.did
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Whether the log held here of `log_did` ends in its deactivation, published

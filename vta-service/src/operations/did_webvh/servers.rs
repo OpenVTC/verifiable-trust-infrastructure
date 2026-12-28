@@ -15,10 +15,10 @@ use crate::operations::dids::holder_record::{self, Owner};
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 use vta_sdk::protocols::did_management::servers::{
-    HostOnlyDid, ListWebvhServersResultBody, OTHER_OWNER_EXT, OtherOwnerSlot,
-    RegisterWebvhServerResultBody, RemoveWebvhServerResultBody,
+    HELD_HERE_EXT, HeldHereSlot, HostOnlyDid, ListWebvhServersResultBody, OTHER_OWNER_EXT,
+    OtherOwnerSlot, RegisterWebvhServerResultBody, RemoveWebvhServerResultBody,
 };
-use vta_sdk::webvh::WebvhServerRecord;
+use vta_sdk::webvh::{WebvhDidRecord, WebvhServerRecord};
 
 /// Register a webvh host, or update the label of one already
 /// registered — `spec/vta/webvh/servers/register/1.0`.
@@ -217,8 +217,21 @@ pub async fn reconcile_webvh_server_dids(
         .iter()
         .filter_map(|slot| other_owners_slot(&hosted, slot, &handed_over))
         .collect();
+    let ours: Vec<HeldHereSlot> = report
+        .host_only
+        .iter()
+        .filter(|slot| !theirs.iter().any(|t| t.slot_id == slot.slot_id))
+        .filter_map(|slot| held_here(slot, &all_local))
+        .collect();
+    let mut ext = serde_json::Map::new();
     if !theirs.is_empty() {
-        report.ext = Some(serde_json::json!({ OTHER_OWNER_EXT: theirs }));
+        ext.insert(OTHER_OWNER_EXT.into(), serde_json::json!(theirs));
+    }
+    if !ours.is_empty() {
+        ext.insert(HELD_HERE_EXT.into(), serde_json::json!(ours));
+    }
+    if !ext.is_empty() {
+        report.ext = Some(ext.into());
     }
 
     info!(
@@ -326,13 +339,6 @@ fn other_owners_slot(
     slot: &HostOnlyDid,
     handed_over: &[(String, Owner)],
 ) -> Option<OtherOwnerSlot> {
-    let same_log = |a: &str, b: &str| {
-        super::holder_guard::same_identity(a, b)
-            || matches!(
-                (vta_sdk::did_scid::scid_of(a), vta_sdk::did_scid::scid_of(b)),
-                (Some(a), Some(b)) if a == b
-            )
-    };
     let named_by_host = slot.did.is_some();
     let (did, owner) = handed_over.iter().find(|(theirs, _)| match &slot.did {
         Some(did) => same_log(did, theirs),
@@ -349,6 +355,30 @@ fn other_owners_slot(
         did,
         owner.to_string(),
         named_by_host,
+    ))
+}
+
+/// Whether two DIDs are names of one log, at whatever address.
+fn same_log(a: &str, b: &str) -> bool {
+    super::holder_guard::same_identity(a, b)
+        || matches!(
+            (vta_sdk::did_scid::scid_of(a), vta_sdk::did_scid::scid_of(b)),
+            (Some(a), Some(b)) if a == b
+        )
+}
+
+/// The record this VTA has of the DID that `slot` serves, whatever server and
+/// slot the record names. The comparison is by slot, among the records that
+/// name this server, so a DID that was detached (a restore), moved or recorded
+/// under another slot reads as host-only while this VTA still holds its keys.
+fn held_here(slot: &HostOnlyDid, all_local: &[WebvhDidRecord]) -> Option<HeldHereSlot> {
+    let did = slot.did.as_deref()?;
+    let record = all_local.iter().find(|r| same_log(&r.did, did))?;
+    let detached = record.server_id.is_empty() || record.server_id == "serverless";
+    Some(HeldHereSlot::new(
+        &slot.slot_id,
+        &record.did,
+        (!detached).then(|| record.server_id.clone()),
     ))
 }
 
@@ -615,6 +645,9 @@ pub enum RetireOrphanRefusal {
     /// (VTI-KEY-226): that this VTA has no record of it says nothing about
     /// whether it is still in use.
     OtherOwner(OtherOwnerSlot),
+    /// The slot serves a DID this VTA holds, though not as one of this
+    /// server's.
+    HeldHere(HeldHereSlot),
     /// Orphanhood could not be confirmed, so the VTA will not act on the
     /// caller's word for it.
     ListingUnavailable { server_id: String, detail: String },
@@ -624,7 +657,7 @@ impl RetireOrphanRefusal {
     /// The specification's extended code, for `details.reason`.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::NotOrphaned { .. } | Self::OtherOwner(_) => {
+            Self::NotOrphaned { .. } | Self::OtherOwner(_) | Self::HeldHere(_) => {
                 "vta/webvh/servers/retire-orphan:notOrphaned"
             }
             Self::DidMismatch { .. } => "vta/webvh/servers/retire-orphan:didMismatch",
@@ -669,6 +702,20 @@ impl RetireOrphanRefusal {
                  remove the slot there if it is empty.",
                 s.slot_id, s.did, s.owner
             ),
+            Self::HeldHere(s) => match &s.server_id {
+                Some(server) => format!(
+                    "slot `{}` serves {}, which this VTA holds and records on server \
+                     `{server}`: it is not an orphan. If this copy is left over, remove it at \
+                     the server that lists it.",
+                    s.slot_id, s.did
+                ),
+                None => format!(
+                    "slot `{}` serves {}, which this VTA holds and records on no server, as \
+                     after a restore: it is not an orphan. To publish a did:webvh there from \
+                     here again, use `pnm did-mgmt dids register --did {} --server <id>`.",
+                    s.slot_id, s.did, s.did
+                ),
+            },
             Self::DidMismatch {
                 slot_id, actual, ..
             } => format!(
@@ -808,6 +855,9 @@ pub async fn retire_orphan_slot(
         let handed_over = holder_record::other_owners(deps.webvh_ks).await?;
         if let Some(theirs) = other_owners_slot(&hosted, slot, &handed_over) {
             return Ok(Err(RetireOrphanRefusal::OtherOwner(theirs)));
+        }
+        if let Some(ours) = held_here(slot, &all_local) {
+            return Ok(Err(RetireOrphanRefusal::HeldHere(ours)));
         }
     }
     client
@@ -995,24 +1045,45 @@ mod retire_orphan_tests {
         assert!(decide(&[hosted("slot", Some(did))], &[local("slot")], "slot", None).is_err());
     }
 
-    /// A record naming a *different* server does not make this slot ours. The
-    /// reconcile filter already scopes by server; this pins that the refusal
-    /// path uses the same scoping rather than a global search.
+    /// A record on another server shields its DID, wherever that is served, and
+    /// not whatever else happens to sit at a slot of the same name.
     #[test]
-    fn a_record_on_another_server_does_not_shield_the_slot() {
-        let did = "did:webvh:QmScid:webvh.example:shared-name";
-        let mut elsewhere = local("shared-name");
-        elsewhere.server_id = "some-other-host".into();
-        assert!(
-            decide(
-                &[hosted("shared-name", Some(did))],
-                &[elsewhere],
-                "shared-name",
-                None
-            )
-            .is_ok(),
-            "a slot recorded against another server is still an orphan on this one"
-        );
+    fn a_record_on_another_server_shields_its_did_not_its_slot_name() {
+        let slot = |did: Option<&str>| HostOnlyDid {
+            slot_id: "shared-name".into(),
+            did: did.map(str::to_string),
+            domain: None,
+            disabled: false,
+        };
+        let mut record = local("shared-name");
+        for (server, named) in [
+            ("some-other-host", Some("some-other-host".to_string())),
+            ("serverless", None),
+            ("", None),
+        ] {
+            record.server_id = server.into();
+            let all = [record.clone()];
+            for did in [
+                "did:webvh:QmScid:webvh.example:shared-name",
+                "did:webvh:QmScid:moved.example:elsewhere",
+                "did:scid:vh:1:QmScid",
+            ] {
+                let held = held_here(&slot(Some(did)), &all).expect(did);
+                assert_eq!(
+                    (held.did, held.server_id),
+                    (record.did.clone(), named.clone())
+                );
+            }
+            let other = "did:webvh:QmOther:webvh.example:shared-name";
+            assert_eq!(held_here(&slot(Some(other)), &all), None);
+            assert_eq!(held_here(&slot(None), &all), None);
+            let listing = [hosted("shared-name", Some(other))];
+            assert!(decide(&listing, &all, "shared-name", None).is_ok());
+        }
+        // A did:webs record too.
+        record.did = "did:webs:webs.example:EAid".into();
+        let all = [record.clone()];
+        assert!(held_here(&slot(Some(&record.did)), &all).is_some());
     }
 
     /// Each refusal carries the code its specification defines; a caller keys
@@ -1025,6 +1096,10 @@ mod retire_orphan_tests {
                     slot_id: "s".into(),
                     did: None,
                 },
+                "vta/webvh/servers/retire-orphan:notOrphaned",
+            ),
+            (
+                RetireOrphanRefusal::HeldHere(HeldHereSlot::new("s", "did:webvh:a", None)),
                 "vta/webvh/servers/retire-orphan:notOrphaned",
             ),
             (

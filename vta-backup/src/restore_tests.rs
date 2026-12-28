@@ -445,6 +445,16 @@ async fn vti_ctx_035_holder_rows_survive_a_round_trip() {
             .await
             .unwrap()
     );
+    // As it is stored: the release itself stamps when it first happened.
+    let recorded = vti_common::acl::list_secrets_holders(&acl).await.unwrap();
+    let [row] = recorded.as_slice() else {
+        panic!("one holder of record: {recorded:?}");
+    };
+    assert_eq!(
+        (&row.entry, &row.subject, &row.did),
+        (&holder.entry, &holder.subject, &holder.did)
+    );
+    assert!(row.first_released_at.is_some());
     let config = test_app_config(source.data_dir.clone());
     let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
 
@@ -455,7 +465,7 @@ async fn vti_ctx_035_holder_rows_survive_a_round_trip() {
         vti_common::acl::list_secrets_holders(&restored)
             .await
             .unwrap(),
-        vec![holder]
+        recorded
     );
 }
 

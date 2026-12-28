@@ -21,6 +21,7 @@ const SEED: [u8; 64] = [0x42; 64];
 const OWN: &str = "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD";
 const REGISTRY: &str = "did:webvh:QmRegistry:registry.example";
 const FREE: &str = "did:webvh:QmFree:free.example";
+const UNHELD: &str = "did:webvh:QmNobody:nobody.example";
 const CREDENTIAL: &str = "did:key:z6MkRegistryCredential";
 const OTHER: &str = "did:webvh:QmOther:other-vta.example";
 const PASSWORD: &str = "correct horse battery staple";
@@ -187,7 +188,18 @@ async fn an_operator_lists_and_corrects_the_holder_record() {
         ]
     };
     refused(&config, &set(REGISTRY, "the other site"));
-    refused(&config, &set("did:webvh:QmNobody:nobody.example", OTHER));
+    refused(&config, &set("did:web:nobody.example", OTHER));
+    let back = |did: &'static str| {
+        [
+            "holders",
+            "set-owner",
+            did,
+            "--this-vta",
+            "--reason",
+            "back",
+        ]
+    };
+    refused(&config, &back(UNHELD));
     let out = refused(&config, &set(OWN, OTHER));
     assert!(out.contains("own identity"), "{out}");
     let out = refused(&config, &set(REGISTRY, OWN));
@@ -213,17 +225,8 @@ async fn an_operator_lists_and_corrects_the_holder_record() {
         out.contains(REGISTRY) && out.contains(OTHER) && !out.contains(CREDENTIAL),
         "cleared, and still listed for its owner: {out}"
     );
-    ok(
-        &config,
-        &[
-            "holders",
-            "set-owner",
-            REGISTRY,
-            "--this-vta",
-            "--reason",
-            "back",
-        ],
-    );
+    let out = ok(&config, &back(REGISTRY));
+    assert!(!out.contains("Warning"), "its log is here: {out}");
     let out = ok(&config, &["holders", "list"]);
     assert!(!out.contains(REGISTRY), "{out}");
 
@@ -240,6 +243,19 @@ async fn an_operator_lists_and_corrects_the_holder_record() {
     );
     assert!(rows.iter().all(|r| r.1 == REGISTRY), "{rows:?}");
     assert!(rows[0].2.contains("moved") && rows[1].2.contains("host retired"));
+
+    // One not held here, as after a restore from an older backup. Taking it
+    // back warns: nothing here says whether anybody uses it.
+    let out = ok(&config, &set(UNHELD, OTHER));
+    assert!(!out.contains("Warning"), "{out}");
+    let out = ok(&config, &["holders", "list"]);
+    assert!(out.contains(UNHELD) && out.contains(OTHER), "{out}");
+    let out = ok(&config, &back(UNHELD));
+    assert!(
+        out.contains("Warning") && out.contains("holds no log"),
+        "{out}"
+    );
+    assert_eq!(corrections(dir.path()).await.len(), rows.len() + 2);
 }
 
 /// A seed store on the config file's seed, as both VTAs here are.

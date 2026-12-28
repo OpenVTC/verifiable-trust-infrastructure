@@ -89,7 +89,8 @@ pub struct ReconcileWebvhServerDidsBody {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ReconcileWebvhServerDidsResultBody {
     pub server_id: String,
-    /// Served by the host, unknown to this VTA — **orphans**. The usual cause
+    /// Served by the host, with no record here that names this server and
+    /// slot: **orphans**, unless [`Self::ext`] says otherwise. The usual cause
     /// is a delete whose remote leg failed: `delete_did_webvh` calls the host
     /// first and, when that call fails, drops the local record anyway
     /// ("continuing local cleanup but DID is now orphaned on the daemon"). The
@@ -104,7 +105,8 @@ pub struct ReconcileWebvhServerDidsResultBody {
     /// 14, all matched" rather than an empty screen that could equally mean the
     /// listing failed.
     pub in_both: u32,
-    /// Extension members (SPEC.md §4.5.1), [`OTHER_OWNER_EXT`] among them.
+    /// Extension members (SPEC.md §4.5.1), [`OTHER_OWNER_EXT`] and
+    /// [`HELD_HERE_EXT`] among them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<serde_json::Value>,
 }
@@ -147,16 +149,63 @@ impl OtherOwnerSlot {
     }
 }
 
+/// The `ext` member of a reconcile report naming the `hostOnly` slots whose DID
+/// this VTA does hold, under a record that names another server or none: a
+/// restore of another identity's backup detaches every DID from its server. An
+/// array of [`HeldHereSlot`]; `servers/retire-orphan` refuses each of them.
+pub const HELD_HERE_EXT: &str = "org.openvtc.held-here";
+
+/// One entry of [`HELD_HERE_EXT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct HeldHereSlot {
+    /// The slot, as its `hostOnly` entry names it.
+    pub slot_id: String,
+    /// The DID, as this VTA records it.
+    pub did: String,
+    /// The server this VTA records it on. Absent: on none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+}
+
+impl HeldHereSlot {
+    pub fn new(
+        slot_id: impl Into<String>,
+        did: impl Into<String>,
+        server_id: Option<String>,
+    ) -> Self {
+        Self {
+            slot_id: slot_id.into(),
+            did: did.into(),
+            server_id,
+        }
+    }
+}
+
+/// The members of `ext[name]`, none where it is absent or does not read.
+fn ext_items<T: serde::de::DeserializeOwned>(
+    ext: Option<&serde_json::Value>,
+    name: &str,
+) -> Vec<T> {
+    ext.and_then(|e| e.get(name))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
+}
+
 impl ReconcileWebvhServerDidsResultBody {
+    /// The `hostOnly` slots whose DID this VTA holds ([`HELD_HERE_EXT`]). As
+    /// for [`Self::other_owner_slots`], the VTA refuses to retire them whether
+    /// or not this build can read them.
+    pub fn held_here_slots(&self) -> Vec<HeldHereSlot> {
+        ext_items(self.ext.as_ref(), HELD_HERE_EXT)
+    }
+
     /// The `hostOnly` slots that belong to another party ([`OTHER_OWNER_EXT`]).
     /// An `ext` this build cannot read names none; the VTA refuses to retire
     /// them all the same.
     pub fn other_owner_slots(&self) -> Vec<OtherOwnerSlot> {
-        self.ext
-            .as_ref()
-            .and_then(|e| e.get(OTHER_OWNER_EXT))
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default()
+        ext_items(self.ext.as_ref(), OTHER_OWNER_EXT)
     }
 }
 
@@ -265,6 +314,21 @@ pub struct RegisterDidWithServerResultBody {
     pub server_id: String,
     #[serde(alias = "log_entry_count")]
     pub log_entry_count: u32,
+    /// Extension members (SPEC.md §4.5.1), [`WARNINGS_EXT`] among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext: Option<serde_json::Value>,
+}
+
+/// The `ext` member of a register-with-server response with what the operator
+/// should know of a registration that was made all the same: an array of
+/// sentences.
+pub const WARNINGS_EXT: &str = "org.openvtc.warnings";
+
+impl RegisterDidWithServerResultBody {
+    /// What the VTA warns of ([`WARNINGS_EXT`]).
+    pub fn warnings(&self) -> Vec<String> {
+        ext_items(self.ext.as_ref(), WARNINGS_EXT)
+    }
 }
 
 /// Retire an **orphaned** slot on a hosting server — one the host serves for

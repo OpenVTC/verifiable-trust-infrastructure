@@ -198,6 +198,10 @@ pub async fn run_set_owner(
             .into());
         }
     }
+    let taken_back = owner.other().is_none();
+    let held = crate::webvh_store::get_did(&stores.webvh, &log_did)
+        .await?
+        .is_some();
     let result = holder_record::set_owner(
         stores.guard(&config),
         config.vta_did.as_deref(),
@@ -212,5 +216,13 @@ pub async fn run_set_owner(
     .await;
     cs.persist().await?;
     println!("{}", describe(&result?));
+    if taken_back && !held {
+        println!(
+            "Warning: this VTA holds no log of {log_did}, so it cannot sign for it, and cannot \
+             tell whether another party still uses it. A slot that serves it now counts as an \
+             orphan, which `vta/webvh/servers/retire-orphan` removes for good. If somebody \
+             does use it, record the owner again."
+        );
+    }
     Ok(())
 }

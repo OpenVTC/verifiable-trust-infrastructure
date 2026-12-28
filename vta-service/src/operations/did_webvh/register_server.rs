@@ -70,6 +70,8 @@ pub struct RegisterDidWithServerResult {
     pub log_entry_count: u32,
     /// The account the host opened, when this registered by `admission`.
     pub account: Option<crate::webvh_host::HostingAccount>,
+    /// What the operator should know of it, in sentences.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -182,6 +184,7 @@ pub async fn register_did_with_server(
 
     // `force` takes a slot that holds another log. For a log signed elsewhere
     // the party that signs it may still publish there.
+    let mut warnings = Vec::new();
     if params.force
         && crate::operations::dids::holder_record::row(deps.webvh_ks, &record.did)
             .await?
@@ -191,9 +194,14 @@ pub async fn register_did_with_server(
         tracing::warn!(
             did = %record.did,
             server_id = %params.server_id,
-            "registering an imported log with `force`: if another party still publishes this \
-             DID, its newer log may be replaced. Record who owns it with `vta holders set-owner`"
+            "registering an imported log with `force`"
         );
+        warnings.push(format!(
+            "the log of {} was imported and is now registered with `force`: if another party \
+             still publishes this DID, its newer log may have been replaced. Record who owns \
+             it, offline, with `vta holders set-owner`",
+            record.did
+        ));
     }
 
     // 2. Look up the target server.
@@ -366,6 +374,7 @@ pub async fn register_did_with_server(
         server_id: record.server_id,
         log_entry_count,
         account,
+        warnings,
     })
 }
 
