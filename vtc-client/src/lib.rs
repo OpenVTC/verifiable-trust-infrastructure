@@ -1116,7 +1116,7 @@ impl VtcClient {
     /// `connect_*` variant cannot forget the REST half.
     #[cfg(feature = "didcomm")]
     ///
-    /// `signer` is the session identity's own key, kept for what only the
+    /// `signer` is the identity's HTTPS signing key, kept for what only the
     /// HTTPS door serves — wallet sign-in ([`signin`]) — and never for the
     /// admin verbs, which go over the session while there is one.
     fn over_session(

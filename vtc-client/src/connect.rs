@@ -132,18 +132,23 @@ impl SessionIdentity {
     }
 }
 
-/// Choose the key a bundle signs documents with, from `document`, the current
-/// DID document of the bundle's DID.
+/// Choose the key a bundle signs documents posted over HTTPS with, from
+/// `document`, the current DID document of the bundle's DID.
 ///
-/// The SDK owns the rule, so this client and the session transports sign with
-/// the same key ([`DidSecretsBundle::trust_task_signing_key_for`]): the first
-/// key `document` lists under `authentication` (a signed request is an
-/// authentication, VTI-KEY-022) or, when the document separates its keys by
-/// role (key level 2 or 3), the first bound to `operational` (VTI-KEY-087). The
-/// key's fragment is never consulted: a persona whose keys are named by role,
-/// or by their multibase, is chosen the same as one whose signing key is
-/// `#key-0`, and a key the document lists under no relationship (an ID-token
-/// key) is never taken.
+/// The SDK owns the rule ([`DidSecretsBundle::trust_task_signing_key_for`]).
+/// The TSP and DIDComm session transports do **not** apply it: they sign with
+/// the bundle's first Ed25519 key
+/// ([`DidSecretsBundle::trust_task_signing_key`]) without reading the
+/// document, so the two agree only for a bundle that leads with the key chosen
+/// here.
+///
+/// The rule is the first key `document` lists under `authentication` (a signed
+/// request is an authentication, VTI-KEY-022) or, when the document separates
+/// its keys by role (key level 2 or 3), the first bound to `operational`
+/// (VTI-KEY-087). The key's fragment is never consulted: a persona whose keys
+/// are named by role, or by their multibase, is chosen the same as one whose
+/// signing key is `#key-0`, and a key the document lists under no relationship
+/// (an ID-token key) is never taken.
 ///
 /// Refused, never guessed: a document that is not the bundle's DID's, a bundle
 /// that does not hold that key as an Ed25519 key, and a `keyRoles` or
@@ -649,7 +654,7 @@ mod tests {
     }
 
     /// Two held keys listed under `authentication`: the document's own order
-    /// decides, as it does for the session transports.
+    /// decides.
     #[test]
     fn two_listed_keys_are_chosen_by_the_documents_order() {
         let document = serde_json::json!({ "id": DID, "authentication": ["#b", "#a"] });

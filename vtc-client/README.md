@@ -44,9 +44,9 @@ and TSP session transports were always verified.
 
 ## Which key signs
 
-A `did:key` identity signs with itself. A secrets bundle signs with the key its
-own DID document names (`DidSecretsBundle::trust_task_signing_key_for`, the rule
-the session transports use): the first key listed under `authentication` or, at
+A `did:key` identity signs with itself. Over HTTPS, a secrets bundle signs with
+the key its own DID document names
+(`DidSecretsBundle::trust_task_signing_key_for`): the first key listed under `authentication` or, at
 key level 2 or 3, the first bound to `operational` (VTI-KEY-087). The document's
 order decides, never a key's name (`#key-0`) or its place in the bundle.
 `SessionIdentity::holder_key` resolves the DID to read that; `holder_key_in`
@@ -54,6 +54,11 @@ takes the document from the caller. A bundle that does not hold that key is
 `VtcError::Signing`, even if it holds another the document lists: the client
 refuses rather than guess. The persona's DID must therefore be resolvable by the
 process.
+
+The TSP and DIDComm session transports do not follow this rule yet: they sign
+with the bundle's first Ed25519 key, without reading the document. A bundle that
+does not lead with the key above (for example one listing an ID-token key first)
+works over HTTPS and is refused over a session.
 
 Tests that fake a community sign its replies with `vtc_client::test_support`
 (feature `test-support`).
