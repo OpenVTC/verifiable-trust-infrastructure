@@ -72,17 +72,17 @@ impl SessionIdentity {
     }
 
     /// The key that signs a document posted over HTTPS: the `did:key` itself,
-    /// or, for a bundle, the one Ed25519 key it holds that the identity's own
-    /// DID document lists under `authentication` and, at key level 2 or 3,
-    /// binds to `operational` (VTI-KEY-087). The document is resolved through
-    /// the process's shared DID resolver; [`Self::holder_key_in`] takes it
-    /// from the caller.
+    /// or, for a bundle, the Ed25519 key that the identity's own DID document
+    /// lists first under `authentication` or, at key level 2 or 3, binds first
+    /// to `operational` (VTI-KEY-087). Where the document lists several, its
+    /// order decides. The document is resolved through the process's shared DID
+    /// resolver; [`Self::holder_key_in`] takes it from the caller.
     ///
     /// # Errors
     ///
     /// [`VtcError::Signing`] when the identity's DID document cannot be read,
-    /// or the bundle holds no such key, or more than one: the choice is
-    /// refused, never guessed.
+    /// or the bundle does not hold that key: another key the document lists is
+    /// never used in its place.
     pub async fn holder_key(&self) -> Result<HolderKey, VtcError> {
         let signing =
             |e: vta_sdk::trust_task_sign::TrustTaskSignError| VtcError::Signing(e.to_string());
@@ -136,18 +136,18 @@ impl SessionIdentity {
 /// DID document of the bundle's DID.
 ///
 /// The SDK owns the rule, so this client and the session transports sign with
-/// the same key ([`DidSecretsBundle::trust_task_signing_key_for`]): the key
-/// `document` lists under `authentication` (a signed request is an
-/// authentication, VTI-KEY-022) and, when the document separates its keys by
-/// role (key level 2 or 3), the one bound to `operational` (VTI-KEY-087). The
+/// the same key ([`DidSecretsBundle::trust_task_signing_key_for`]): the first
+/// key `document` lists under `authentication` (a signed request is an
+/// authentication, VTI-KEY-022) or, when the document separates its keys by
+/// role (key level 2 or 3), the first bound to `operational` (VTI-KEY-087). The
 /// key's fragment is never consulted: a persona whose keys are named by role,
 /// or by their multibase, is chosen the same as one whose signing key is
 /// `#key-0`, and a key the document lists under no relationship (an ID-token
 /// key) is never taken.
 ///
-/// Refused, never guessed: a document that is not the bundle's DID's, no
-/// Ed25519 key of the bundle that the document lists for the purpose, and a
-/// `keyRoles` or `keyAssurance` that cannot be read.
+/// Refused, never guessed: a document that is not the bundle's DID's, a bundle
+/// that does not hold that key as an Ed25519 key, and a `keyRoles` or
+/// `keyAssurance` that cannot be read.
 fn select_holder_key(
     bundle: &DidSecretsBundle,
     document: &serde_json::Value,
