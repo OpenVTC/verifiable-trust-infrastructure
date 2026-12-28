@@ -392,9 +392,12 @@ When adding a flow, add it here and a line to the root index.
     authenticate/refresh `{tokens,session}`) — those `deny_unknown_fields`, so
     don't add extras like `teeAttestation`.
 - **Claims**: `{ aud, sub, session_id, role, contexts, exp }`. Audience
-  separates VTA from VTC — cross-audience tokens are rejected.
-  Sign-in and refresh read the stored entry (`auth::backend::current_authority`:
-  live, unexpired, device not disabled or wiped).
+  separates VTA from VTC — cross-audience tokens are rejected. The token's
+  `role` / `contexts` are what the subject held at sign-in and authorize
+  nothing: sign-in, refresh and every bearer request
+  (`AuthState::current_authority`) read the stored entry through
+  `auth::backend::current_authority` (live, unexpired, device not disabled or
+  wiped). Never build `AuthClaims` from the token's claims.
   The intrinsic-sender path (`messaging::auth::auth_from_did`, DIDComm and TSP)
   reads the **same** rule for every message, and so does a watch caller's
   standing (`room_key_watch::standing_of`) (VTI-ACL-001, VTI-ACL-004). There is

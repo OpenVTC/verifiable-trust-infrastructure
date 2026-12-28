@@ -97,6 +97,7 @@ async fn did_signed_approve_response_elevates_session_to_aal2() {
     store_session(&ctx.sessions_ks, &session).await.unwrap();
 
     // 2. A bearer token for that session (the caller is the subject).
+    ctx.ensure_acl_entry(&did, "admin", vec![]).await;
     let claims = ctx
         .jwt_keys
         .new_claims(
@@ -261,6 +262,7 @@ async fn explicit_did_signed_approve_response_elevates_session_to_aal2() {
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
 
+    ctx.ensure_acl_entry(&did, "admin", vec![]).await;
     let claims = ctx
         .jwt_keys
         .new_claims(
@@ -391,6 +393,7 @@ async fn trust_task_acl_mutation_requires_step_up() {
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
+    ctx.ensure_acl_entry(&did, "admin", vec![]).await;
     let claims = ctx
         .jwt_keys
         .new_claims(
@@ -512,6 +515,7 @@ async fn v0_2_minted_request_completes_with_a_0_7_response() {
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
+    ctx.ensure_acl_entry(&did, "admin", vec![]).await;
     let claims = ctx
         .jwt_keys
         .new_claims(
@@ -707,6 +711,7 @@ async fn delegated_approve_response_elevates_the_subjects_session() {
     store_session(&ctx.sessions_ks, &approver_session)
         .await
         .unwrap();
+    ctx.ensure_acl_entry(&approver_did, "admin", vec![]).await;
     let approver_claims = ctx
         .jwt_keys
         .new_claims(
@@ -870,6 +875,7 @@ async fn unauthorized_approver_cannot_elevate() {
     store_session(&ctx.sessions_ks, &rogue_session)
         .await
         .unwrap();
+    ctx.ensure_acl_entry(&rogue_did, "admin", vec![]).await;
     let rogue_claims = ctx
         .jwt_keys
         .new_claims(

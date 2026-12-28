@@ -386,6 +386,13 @@ fn assert_refused(status: StatusCode, body: &Value, code: &str) {
     );
 }
 
+/// A bearer request from a device whose entry no longer confers access: refused
+/// as unauthenticated, and never a signed envelope.
+fn assert_withdrawn(status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(!body.to_string().contains("signedEnvelope"), "{body}");
+}
+
 // ─── identify ───────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -949,14 +956,17 @@ async fn disabling_or_wiping_one_device_leaves_the_others_signing_in() {
     let (s, b) = call(app, DISABLE, json!({ "deviceId": m.browser_a.device_id })).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
-    // A is refused — as disabled, not as unenrolled, so it does not try to
-    // register again — for both documents, and may not re-key.
+    // A's session ends with the disable: its very next request — either
+    // document, or a re-key — is refused as unauthenticated, before any
+    // handler runs (VTI-ACL-001), and signing in again is refused as a
+    // disabled device. `oobDeviceDisabled` / `deviceDisabled` remain the
+    // handlers' own answer to a sender with no session to end (DIDComm, TSP).
     let (s, b) = sign_as_device(app, &m.browser_a, &identify(app), None).await;
-    assert_refused(s, &b, "oobDeviceDisabled");
+    assert_withdrawn(s, &b);
     let g = grant(app);
     let d = passkey_decision_by(app, BROWSER_A, &m.auth_a, &g, true).await;
     let (s, b) = sign_as_device(app, &m.browser_a, &g, Some(d)).await;
-    assert_refused(s, &b, "oobDeviceDisabled");
+    assert_withdrawn(s, &b);
     let (s, b) = call_as(
         app,
         &m.browser_a,
@@ -964,11 +974,7 @@ async fn disabling_or_wiping_one_device_leaves_the_others_signing_in() {
         json!({ "ext": { "org.openvtc.uv-key": passkey_enrolment(&SoftAuthenticator::new(0x95)) } }),
     )
     .await;
-    assert!(
-        s != StatusCode::OK || b.to_string().contains("deviceDisabled"),
-        "{b}"
-    );
-    assert!(b.to_string().contains("deviceDisabled"), "{b}");
+    assert_withdrawn(s, &b);
 
     // The other two rows are untouched and sign in as before.
     assert_eq!(acl_json(app, &m.browser_b.did()).await, before_b);
@@ -985,7 +991,7 @@ async fn disabling_or_wiping_one_device_leaves_the_others_signing_in() {
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let (s, b) = sign_as_device(app, &m.phone, &identify(app), None).await;
-    assert_refused(s, &b, "oobDeviceDisabled");
+    assert_withdrawn(s, &b);
     assert_device_signs_in(&m, &m.browser_b).await;
 
     // Each device's state is its own in the listing.

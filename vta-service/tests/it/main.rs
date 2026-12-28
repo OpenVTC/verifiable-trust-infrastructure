@@ -15,6 +15,7 @@
 //! examples.
 
 mod accepted_ids_record;
+mod access_withdrawn_mid_session;
 mod another_subjects_keys;
 mod api_integration;
 mod app_state_single_construction;

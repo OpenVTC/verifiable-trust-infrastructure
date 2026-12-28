@@ -238,10 +238,12 @@ impl AuthBackend for VtaAuthBackend {
 /// The role and contexts `did` holds **now**, read from its stored ACL entry.
 ///
 /// Refuses (`Forbidden`) a DID with no entry, a lapsed entry, and an entry whose
-/// device is disabled or wiped. Sign-in and refresh use it, and so does every
-/// message on an intrinsic-sender transport (`messaging::auth::auth_from_did`),
-/// so `device/disable` and `device/wipe` cut a device off DIDComm and TSP as they
-/// do its sign-in (VTI-ACL-001, VTI-ACL-004).
+/// device is disabled or wiped. Sign-in and refresh use it, and so do every
+/// bearer request (`AuthState::current_authority`) and every message on an
+/// intrinsic-sender transport (`messaging::auth::auth_from_did`). So a revoke, a
+/// narrowing, an expiry, `device/disable` and `device/wipe` bind the next request
+/// on every transport (VTI-ACL-001, VTI-ACL-004). One read of the entry, so role,
+/// contexts and device state come from the same version of it.
 pub(crate) async fn current_authority(
     acl_ks: &vti_common::store::KeyspaceHandle,
     did: &str,
