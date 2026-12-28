@@ -610,10 +610,22 @@ async fn depart(
 ) -> Result<DepartOutcome, AppError> {
     let _guard = LAST_ADMIN_LOCK.lock().await;
 
+    // The entry moved to a new key before this took the lock: there is nothing
+    // to remove under this DID.
+    let acl = get_acl_entry(&state.acl_ks, subject_did).await?;
+    if acl.is_none()
+        && crate::acl::moves::moved_to(&state.acl_ks, subject_did)
+            .await?
+            .is_some()
+    {
+        return Err(AppError::NotFound(format!(
+            "member not found: {subject_did}"
+        )));
+    }
+
     // Attrition — checked before any write so a refusal leaves the community
     // untouched: removing a holder of `vtc.roles.assign` must not leave nobody
     // able to grant or consent to authority (VTI-APV-009).
-    let acl = get_acl_entry(&state.acl_ks, subject_did).await?;
     if let Some(acl) = acl.as_ref()
         && crate::acl::admin_consent::is_live_role_assigner(acl, crate::auth::session::now_epoch())
     {

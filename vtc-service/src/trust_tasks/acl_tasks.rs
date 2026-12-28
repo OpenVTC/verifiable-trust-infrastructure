@@ -506,11 +506,15 @@ pub(super) async fn handle_revoke(
     let plan = match ops::plan_narrow_act(state, &actor.did, &subject, act).await {
         Ok(p) => p,
         Err(ops::NarrowActError::NotPresent) => {
+            let note = match ops::moved_note(state, &actor.did, &subject).await {
+                Ok(n) => n,
+                Err(e) => return app_error_to_reject(&doc, &e),
+            };
             return task_error_to_reject(
                 &doc,
                 &TaskError::declared(
                     error_codes::SUBJECT_NOT_PRESENT.code,
-                    AppError::NotFound(format!("ACL entry not found for DID: {subject}")),
+                    AppError::NotFound(format!("ACL entry not found for DID: {subject}{note}")),
                 ),
             );
         }

@@ -34,7 +34,7 @@ use vti_common::store::{Batch, KeyspaceHandle};
 
 use super::entry::{Suspension, VtcAclEntry, decode, iter};
 
-fn acl_key(did: &str) -> String {
+pub(super) fn acl_key(did: &str) -> String {
     format!("acl:{did}")
 }
 
@@ -444,6 +444,8 @@ pub async fn move_acl_entry(
     batch.require_absent(suspension_key(&successor.did));
     // Check 4: no reduction of the entry is cooling off.
     batch.require_absent(suspension_key(old_did));
+    // The entry's last moves are still those checked against the interval.
+    super::moves::move_into_batch(ks, &mut batch, old_did, &successor.did).await?;
     batch.insert(new_key, successor)?;
     batch.remove(old_key);
     batch.remove(authority_key(old_did));
@@ -488,10 +490,17 @@ fn renamed_form(entry: &VtcAclEntry) -> Result<serde_json::Value, AppError> {
 /// authority index ([`list_authority_entries`]) — are one store batch, so a
 /// crash can never leave an entry its index rows disagree with.
 pub async fn store_acl_entry(ks: &KeyspaceHandle, entry: &VtcAclEntry) -> Result<(), AppError> {
+    let exists = ks.get_raw(acl_key(&entry.did).as_bytes()).await?.is_some();
     let mut batch = Batch::new();
+    super::moves::entry_into_batch(ks, &mut batch, &entry.did, exists).await?;
     batch.insert(acl_key(&entry.did), entry)?;
     index_rows(&mut batch, entry);
-    ks.apply_batch(batch).await?;
+    if !ks.apply_batch(batch).await?.is_applied() {
+        return Err(AppError::Conflict(format!(
+            "{}'s entry moved to a new key meanwhile; nothing was written",
+            entry.did
+        )));
+    }
     // Authority moved: open console streams re-check their callers' readable
     // topics before their next byte (`crate::admin_events`).
     crate::admin_events::notify_authority();
@@ -539,6 +548,7 @@ pub async fn delete_acl_entry(ks: &KeyspaceHandle, did: &str) -> Result<(), AppE
                     kept.extend(grants);
                     batch.insert(departed_key.clone(), &kept)?;
                 }
+                super::moves::removal_into_batch(ks, &mut batch, did).await?;
                 batch.remove(key.clone());
             }
             // Nothing to remove but a stale index row — and only while no entry
