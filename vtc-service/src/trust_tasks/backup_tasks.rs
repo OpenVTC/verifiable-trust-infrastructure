@@ -843,9 +843,11 @@ fn task_error_reject(doc: &TrustTask<Value>, err: TaskError) -> TrustTaskOutcome
         {
             refuse(doc, "decryptionFailed", error.to_string(), None)
         }
-        TaskError::Declared { error, .. }
-        | TaskError::App(error)
-        | TaskError::StepUp { error, .. } => app_error_to_reject(doc, &error),
+        // With the step-up itself, so that a client can answer it.
+        err @ TaskError::StepUp { .. } => super::helpers::task_error_to_reject(doc, &err),
+        TaskError::Declared { error, .. } | TaskError::App(error) => {
+            app_error_to_reject(doc, &error)
+        }
     }
 }
 
