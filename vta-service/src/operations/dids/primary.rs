@@ -107,3 +107,288 @@ pub async fn class_conflict(
 pub fn is_node_identity(config: &vta_config::AppConfig, current: Option<&str>) -> bool {
     current.is_some() && config.vta_did.as_deref() == current
 }
+
+/// Audit action for a create refused because its caller may not set the
+/// context's primary DID.
+pub const PRIMARY_DID_DENIED_ACTION: &str = "context.primary_did_denied";
+
+/// Audit action for a primary DID set under `context-did-create`
+/// (VTI-CTX-043 item 4): recorded as setting a primary DID, naming the entry,
+/// the context and the identity.
+pub const PRIMARY_DID_SET_ACTION: &str = "context.primary_did_set";
+
+/// Audit action for a create refused under `context-did-create`: the entry
+/// names the capability, and a condition of VTI-CTX-043 does not hold.
+pub const CONTEXT_DID_CREATE_DENIED_ACTION: &str = "context.did_create_denied";
+
+/// VTI-CTX-043: may `auth`, an entry that names `context-did-create`, make the
+/// identity this create mints `context_id`'s primary DID without being an
+/// administrator?
+///
+/// `Ok(None)`: the entry does not name the capability, so VTI-CTX-028 decides
+/// alone ([`require_primary_authority`]). `Ok(Some(entry_id))`: it may, and
+/// the entry is named in the audit row the set writes. `Err`: it names the
+/// capability and a condition does not hold — refused, audited and logged as a
+/// security alert here, since an honest client of a service checks them first.
+///
+/// `mints_every_key`: the create derives every key of the identity itself,
+/// from the context's own base, and builds the document from those keys alone
+/// — no caller-named key, document, log or template, no pre-derived keys
+/// (items 2 and 3: the node's key derivation gives `messaging` its own path,
+/// never the X25519 form of a signing key). Anything else could name a key the
+/// service chose or another context's.
+///
+/// Every condition is read now, from the entries and the context record, and
+/// anything that cannot be read refuses (VTI-CTX-040 item 3). The context's
+/// having no primary DID is checked again when the DID is set
+/// ([`set_primary_if_unset`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn context_did_create_entry(
+    acl_ks: &vti_common::store::KeyspaceHandle,
+    contexts_ks: &vti_common::store::KeyspaceHandle,
+    auth: &crate::auth::AuthClaims,
+    audit_sink: &vta_audit::SharedAuditSink,
+    context_id: &str,
+    method: &str,
+    mints_every_key: bool,
+    channel: &str,
+) -> Result<Option<String>, AppError> {
+    use vti_common::acl::{ActScope, Capability};
+    let now = u64::try_from(crate::clock::now_secs()).unwrap_or(0);
+    let entry = match vti_common::acl::get_acl_entry(acl_ks, &auth.did).await {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return Ok(None),
+        Err(_) => {
+            return Err(did_create_refused(
+                auth,
+                audit_sink,
+                context_id,
+                method,
+                channel,
+                "the access control list could not be read",
+            )
+            .await);
+        }
+    };
+    if !entry.capabilities.contains(&Capability::ContextDidCreate) {
+        return Ok(None);
+    }
+    let refuse =
+        |why: &'static str| did_create_refused(auth, audit_sink, context_id, method, channel, why);
+    let Some(entry_id) = entry.entry_id.clone() else {
+        return Err(refuse("the entry has no entry id to name in the audit trail").await);
+    };
+    if !entry.confers_authority(now) {
+        return Err(refuse("the entry is expired or suspended").await);
+    }
+    // Item 1: a service owner or a sub-service, and only while the service
+    // stands and every writer up to its root still holds the capability.
+    if !(vti_common::acl::holds_service_owner(&entry) || entry.sub_service) {
+        return Err(refuse(
+            "context-did-create is held by an entry that is neither a service owner nor a \
+             sub-service, so it confers nothing (VTI-CTX-043 item 1)",
+        )
+        .await);
+    }
+    if !matches!(
+        vti_common::acl::writer_departed(acl_ks, &entry, now).await,
+        Ok(false)
+    ) || !matches!(
+        vti_common::acl::service::delegation_stands(acl_ks, &entry, now).await,
+        Ok(true)
+    ) || !matches!(
+        vti_common::acl::service::chain_holds(acl_ks, &entry, Capability::ContextDidCreate).await,
+        Ok(true)
+    ) {
+        return Err(refuse(
+            "the service this entry belongs to no longer stands, or a writer above it no \
+             longer holds context-did-create (VTI-CTX-042, VTI-ACL-053)",
+        )
+        .await);
+    }
+    // Reach: the one context the act scope names and every descendant.
+    match entry.act_scope() {
+        ActScope::Contexts(cs)
+            if cs.len() == 1
+                && vti_common::context_path::is_ancestor_or_self(&cs[0], context_id) => {}
+        _ => {
+            return Err(refuse("the context is outside the service's reach (VTI-CTX-040)").await);
+        }
+    }
+    // Item 2: an identity the node mints here, from the context's own keys.
+    if !mints_every_key {
+        return Err(refuse(
+            "under context-did-create the VTA derives every key and builds the document \
+             itself: send no signing or key-agreement key id, document, log or template \
+             (VTI-CTX-043 items 2 and 3)",
+        )
+        .await);
+    }
+    // A context that already has a primary DID: changing it is administrative.
+    match crate::contexts::get_context(contexts_ks, context_id).await {
+        Ok(Some(ctx)) if ctx.did.is_none() => {}
+        Ok(Some(_)) => {
+            return Err(refuse(
+                "the context already has a primary DID; changing it is an act of \
+                 administrative authority (VTI-CTX-028, VTI-CTX-043)",
+            )
+            .await);
+        }
+        Ok(None) => {
+            return Err(AppError::NotFound(format!(
+                "context not found: {context_id}"
+            )));
+        }
+        Err(_) => return Err(refuse("the context record could not be read").await),
+    }
+    Ok(Some(entry_id))
+}
+
+async fn did_create_refused(
+    auth: &crate::auth::AuthClaims,
+    audit_sink: &vta_audit::SharedAuditSink,
+    context_id: &str,
+    method: &str,
+    channel: &str,
+    why: &str,
+) -> AppError {
+    tracing::error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        context_id,
+        method,
+        channel,
+        why,
+        "primary DID refused under context-did-create",
+    );
+    vta_audit::record_with_detail_best_effort(
+        audit_sink,
+        CONTEXT_DID_CREATE_DENIED_ACTION,
+        &auth.did,
+        Some(context_id),
+        "denied",
+        Some(channel),
+        Some(context_id),
+        Some(why),
+    )
+    .await;
+    AppError::Forbidden(format!(
+        "this {method} create may not set the primary DID of context `{context_id}` under \
+         context-did-create: {why}"
+    ))
+}
+
+/// Set `did` as `context_id`'s primary DID under `context-did-create`, only
+/// while the context still has none: a compare-and-set on the record as read
+/// here, so of two racing creates one sets it and the other is refused — a
+/// second would otherwise change a primary DID, which is administrative.
+/// Audited before the write (item 4); an audit sink that refuses withholds it.
+#[allow(clippy::too_many_arguments)]
+pub async fn set_primary_if_unset(
+    contexts_ks: &vti_common::store::KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    auth: &crate::auth::AuthClaims,
+    entry_id: &str,
+    context_id: &str,
+    did: &str,
+    now: std::time::SystemTime,
+    channel: &str,
+) -> Result<(), AppError> {
+    let raw = crate::contexts::get_context_raw(contexts_ks, context_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("context not found: {context_id}")))?;
+    let mut ctx: vta_support::contexts::ContextRecord = serde_json::from_slice(&raw)
+        .map_err(|e| AppError::Internal(format!("context record {context_id}: {e}")))?;
+    if ctx.did.is_some() {
+        return Err(AppError::Conflict(format!(
+            "context `{context_id}` was given a primary DID while {did} was being created; \
+             {did} was created but is not its primary DID, and changing it is administrative \
+             (VTI-CTX-043)"
+        )));
+    }
+    vta_audit::record_with_detail_or_withhold(
+        audit_sink,
+        PRIMARY_DID_SET_ACTION,
+        &auth.did,
+        Some(context_id),
+        "success",
+        Some(channel),
+        Some(context_id),
+        Some(&format!(
+            "entry={entry_id} did={did} authority=context-did-create (VTI-CTX-043)"
+        )),
+    )
+    .await?;
+    ctx.did = Some(did.to_string());
+    ctx.updated_at = now;
+    if !crate::contexts::store_context_if_unchanged(contexts_ks, &ctx, raw).await? {
+        return Err(AppError::Conflict(format!(
+            "context `{context_id}` changed while {did} was being created; {did} was created \
+             but is not its primary DID (VTI-CTX-043)"
+        )));
+    }
+    Ok(())
+}
+
+/// VTI-CTX-028: may `auth` make the DID a create mints (`method`: a
+/// `did:webvh`, `did:scid` or `did:webs`) `context_id`'s primary DID?
+///
+/// Setting or replacing a context's primary DID is an act of administrative
+/// authority. The one exception VTI-CTX-028 makes — the entry that created the
+/// context under `context-create`, naming a `did:key` of a signing key the
+/// context holds, while the context has none — never applies to a create here,
+/// because none of these methods is a `did:key`; that path is
+/// `vta/contexts/update-did` (`operations::contexts::provision_context_did`).
+/// So the answer is the administrator role, the same authority `update-did`
+/// requires, within the act scope the caller's context check already proved.
+///
+/// Without this, a create's `setPrimary` (true unless sent false, for
+/// `did:webvh`) let any `key-mint` holder — an initiator — repoint the primary
+/// DID of every context it reaches, including one it did not create and one
+/// whose primary DID was already set.
+///
+/// A refusal is audited and logged as a security alert: an honest client of a
+/// non-administrator sends `setPrimary: false`.
+pub async fn require_primary_authority(
+    auth: &crate::auth::AuthClaims,
+    audit_sink: &vta_audit::SharedAuditSink,
+    context_id: &str,
+    method: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    if auth.require_admin().is_ok() {
+        return Ok(());
+    }
+    let reason = format!(
+        "setting the primary DID of context `{context_id}` is an act of administrative \
+         authority (VTI-CTX-028); a {method} create by a non-administrator must send \
+         setPrimary false"
+    );
+    tracing::error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        role = %auth.role,
+        context_id,
+        method,
+        channel,
+        "primary DID change refused: caller is not an administrator",
+    );
+    vta_audit::record_with_detail_best_effort(
+        audit_sink,
+        PRIMARY_DID_DENIED_ACTION,
+        &auth.did,
+        Some(context_id),
+        "denied",
+        Some(channel),
+        Some(context_id),
+        Some(&reason),
+    )
+    .await;
+    Err(AppError::Forbidden(format!(
+        "{reason}. Create the DID with setPrimary false (pnm: `--no-primary`), and ask an \
+         administrator of `{context_id}` to set it as the context's DID: \
+         `pnm contexts update-did {context_id} <DID>`"
+    )))
+}

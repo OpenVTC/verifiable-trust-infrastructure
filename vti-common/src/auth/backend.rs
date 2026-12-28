@@ -80,12 +80,11 @@ pub enum AuthError {
     #[error("did method rejected")]
     DidMethodRejected,
 
-    /// Too many concurrent `ChallengeSent` sessions for this DID;
-    /// the per-DID cap (default 10) is reached. Raised only for a
-    /// store that cannot list a subject's challenges
-    /// ([`SessionStore::pending_challenges`] returns `None`); one that
-    /// can evicts the oldest instead. How it is rendered is the
-    /// backend's error type's call — vti-common's `AppError` answers 400.
+    /// Too many concurrent `ChallengeSent` sessions for this DID.
+    ///
+    /// **No longer raised.** VTI-SES-005 forbids refusing at the per-DID
+    /// cap: beyond it, `handle_challenge` issues a stateless challenge.
+    /// The variant stays so the enum's shape does not break consumers.
     #[error("too many pending challenges")]
     PendingChallengeLimitReached,
 
@@ -334,13 +333,11 @@ pub trait SessionStore: Send + Sync + 'static {
     /// The `ChallengeSent` sessions of `did`, oldest first, expired ones
     /// included; `None` if this store cannot enumerate them.
     ///
-    /// With `Some`, `/auth/challenge` holds the per-DID cap
-    /// ([`AuthBackend::max_pending_challenges_per_did`], VTI-SES-005) by
-    /// discarding expired challenges and evicting the oldest outstanding one,
-    /// so a subject is never refused a challenge. With `None` it falls back to
-    /// [`Self::count_pending_challenges`] and refuses at the cap with
-    /// [`AuthError::PendingChallengeLimitReached`] — a refusal only an enrolled
-    /// subject can provoke, and which holds until the sweep removes the rows.
+    /// With `Some`, `/auth/challenge` counts the live ones against the
+    /// per-DID cap ([`AuthBackend::max_pending_challenges_per_did`],
+    /// VTI-SES-005) and discards the expired ones. With `None` it counts with
+    /// [`Self::count_pending_challenges`]. Either way, at the cap it neither
+    /// refuses nor evicts: it issues a stateless challenge and stores nothing.
     ///
     /// Either way the handler holds an in-process lock per subject from this
     /// call until the new challenge is stored, so the cap is exact for a store

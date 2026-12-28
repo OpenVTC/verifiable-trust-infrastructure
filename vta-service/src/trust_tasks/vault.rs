@@ -36,9 +36,14 @@ use crate::error::AppError;
 use crate::server::AppState;
 
 use super::helpers::{
-    app_error_to_reject, parse_payload, reject_declared, reject_with, success_response,
+    app_error_to_reject, parse_payload, reject_declared, reject_with, reject_with_code,
+    success_response,
 };
+use super::room_group::declared;
+use affinidi_tdk::messaging::ATM;
 use trust_tasks_rs::RejectReason;
+use vti_specs::vault::proxy_login::v0_2::error_codes as proxy_login_codes;
+use vti_specs::vault::release::v0_2::error_codes as release_codes;
 
 /// Archival-lifecycle view selector on `vault/list`. Omitted → `Active`
 /// (archived and soft-deleted entries are hidden from the normal listing).
@@ -199,14 +204,65 @@ enum SealedEnvelope {
     },
 }
 
-/// Envelope variants this VTA can actually unseal, surfaced in the
-/// `envelope_unsupported` reject so a consumer knows its options. With the
-/// `tsp` feature on, `tsp-message` joins `didcomm-authcrypt`; off, only the
-/// latter is supported (byte-identical to pre-TSP behaviour).
-#[cfg(feature = "tsp")]
-const SUPPORTED_ENVELOPES: &[&str] = &["didcomm-authcrypt", "tsp-message"];
-#[cfg(not(feature = "tsp"))]
-const SUPPORTED_ENVELOPES: &[&str] = &["didcomm-authcrypt"];
+/// Envelope variants this VTA can unseal now, as `vault/upsert:envelopeUnsupported`
+/// tells the caller. DIDComm needs the unpacker `init_auth` builds, which a VTA
+/// that is not set up lacks; TSP needs a live mediator session.
+fn supported_envelopes(state: &AppState) -> Vec<&'static str> {
+    let mut supported = Vec::new();
+    if state.atm.is_some() {
+        supported.push("didcomm-authcrypt");
+    }
+    #[cfg(feature = "tsp")]
+    if state.tsp_transport().is_some() {
+        supported.push("tsp-message");
+    }
+    supported
+}
+
+/// Refuse a sealed secret in an envelope this VTA does not unseal.
+fn envelope_unsupported(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    received: &SealedEnvelope,
+) -> TrustTaskOutcome {
+    let supported = supported_envelopes(state);
+    let received = received.kind_name();
+    let accepts = if supported.is_empty() {
+        "no sealed envelope: its messaging is not set up".to_string()
+    } else {
+        supported.join(", ")
+    };
+    reject_with_code(
+        doc,
+        declared(vti_specs::vault::upsert::v0_4::error_codes::ENVELOPE_UNSUPPORTED),
+        format!("received {received}; this VTA accepts {accepts}"),
+        Some(serde_json::json!({
+            "receivedEnvelope": received,
+            "supportedEnvelopes": supported,
+        })),
+    )
+}
+
+/// What seals a released secret or a session to the caller: the packer
+/// `init_auth` builds and this VTA's own DID. A VTA whose messaging is not set
+/// up has neither, so it can emit no envelope, and is refused as that with
+/// `code`, the task's `envelopeUnsupported`.
+async fn secret_sealer<'a>(
+    state: &'a AppState,
+    doc: &TrustTask<Value>,
+    code: trust_tasks_rs::DeclaredErrorCode,
+) -> Result<(&'a ATM, String), TrustTaskOutcome> {
+    let vta_did = state.config.read().await.vta_did.clone();
+    match (state.atm.as_ref(), vta_did) {
+        (Some(atm), Some(vta_did)) => Ok((atm, vta_did)),
+        _ => Err(reject_with_code(
+            doc,
+            declared(code),
+            "this VTA cannot seal a secret to you: its messaging is not set up",
+            Some(serde_json::json!({ "supportedEnvelopes": [] })),
+        )),
+    }
+}
 
 impl SealedEnvelope {
     fn kind_name(&self) -> &'static str {
@@ -956,7 +1012,7 @@ pub(super) async fn handle_upsert(
             // success it `break`s the resolved secret out of the `'unseal`
             // block; on failure it `return`s a reject. With the feature off,
             // `TspMessage` falls through to `other =>` and is rejected as
-            // `envelope_unsupported`, exactly as before.
+            // `envelopeUnsupported`.
             #[cfg(feature = "tsp")]
             if let SealedEnvelope::TspMessage { message } = env {
                 // Unsealing looks like it should need no route — the
@@ -967,15 +1023,12 @@ pub(super) async fn handle_upsert(
                 // cannot unseal either. See `TspTransport`.
                 let transport = match state.tsp_transport() {
                     Some(t) => t,
-                    None => {
-                        return reject_with(
-                            &doc,
-                            RejectReason::InternalError {
-                                reason: "TSP not configured — VTA cannot unpack TSP envelopes"
-                                    .into(),
-                            },
-                        );
+                    // With a mediator configured the session is down for now;
+                    // without one this VTA takes no TSP.
+                    None if state.config.read().await.messaging.is_some() => {
+                        return reject_with(&doc, RejectReason::Unavailable { retry_after: None });
                     }
+                    None => return envelope_unsupported(state, &doc, env),
                 };
                 use crate::operations::vault::upsert::UnsealError;
                 match crate::operations::vault::upsert::unseal_tsp_secret(
@@ -1033,33 +1086,11 @@ pub(super) async fn handle_upsert(
             }
             let jwe = match env {
                 SealedEnvelope::DidcommAuthcrypt { jwe } => jwe,
-                other => {
-                    return reject_with(
-                        &doc,
-                        RejectReason::TaskFailed {
-                            reason: format!(
-                                "vault/upsert:envelopeUnsupported — received {kind}; this maintainer accepts only didcomm-authcrypt in M2A",
-                                kind = other.kind_name()
-                            ),
-                            details: Some(serde_json::json!({
-                                "receivedEnvelope": other.kind_name(),
-                                "supportedEnvelopes": SUPPORTED_ENVELOPES,
-                            })),
-                        },
-                    );
-                }
+                other => return envelope_unsupported(state, &doc, other),
             };
             let atm = match state.atm.as_ref() {
                 Some(atm) => atm,
-                None => {
-                    return reject_with(
-                        &doc,
-                        RejectReason::InternalError {
-                            reason: "ATM not configured — server cannot unpack DIDComm envelopes"
-                                .into(),
-                        },
-                    );
-                }
+                None => return envelope_unsupported(state, &doc, env),
             };
             use crate::operations::vault::upsert::UnsealError;
             match crate::operations::vault::upsert::unseal_secret(atm, &auth.did, jwe).await {
@@ -1597,6 +1628,14 @@ pub(super) async fn handle_release(
         return r;
     }
 
+    // Before the daily quota below, so a release this VTA cannot answer does not
+    // use one up.
+    let (atm, vta_did) = match secret_sealer(state, &doc, release_codes::ENVELOPE_UNSUPPORTED).await
+    {
+        Ok(sealer) => sealer,
+        Err(r) => return r,
+    };
+
     // Context policy is a resource-bound guardrail: release (secret export) is
     // gated by the entry's context regardless of the actor — even the
     // super-admin — so a fleet/owner-set policy binds every release. Resolved
@@ -1638,32 +1677,6 @@ pub(super) async fn handle_release(
 
     // Step-up gate (P0.13): honour an operator-configured `vault/release`
     // Step-up (vault/release floor) is enforced centrally by the PDP gate.
-
-    // ATM + vta_did readiness — checked here so the error is clearly
-    // "infrastructure not configured" rather than a packing failure mid-flow.
-    let atm = match state.atm.as_ref() {
-        Some(atm) => atm,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "ATM not configured — server cannot pack DIDComm envelopes".into(),
-                },
-            );
-        }
-    };
-    let vta_did = match state.config.read().await.vta_did.clone() {
-        Some(d) => d,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "vta_did not configured — server cannot identify itself as signer"
-                        .into(),
-                },
-            );
-        }
-    };
 
     // Seal the secret to the holder (operations layer; P2.4). The seal step
     // camelCases the `VaultSecret.kind` sealed inside the JWE — the edge
@@ -1775,31 +1788,11 @@ pub(super) async fn handle_proxy_login(
 
     // Step-up (vault/proxy-login floor) is enforced centrally by the PDP gate.
 
-    // ATM + vta_did readiness — checked here so the error is clearly
-    // "infrastructure not configured" rather than a packing failure mid-flow.
-    let atm = match state.atm.as_ref() {
-        Some(atm) => atm,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "ATM not configured — server cannot pack DIDComm envelopes".into(),
-                },
-            );
-        }
-    };
-    let vta_did = match state.config.read().await.vta_did.clone() {
-        Some(d) => d,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "vta_did not configured — server cannot identify itself as signer"
-                        .into(),
-                },
-            );
-        }
-    };
+    let (atm, vta_did) =
+        match secret_sealer(state, &doc, proxy_login_codes::ENVELOPE_UNSUPPORTED).await {
+            Ok(sealer) => sealer,
+            Err(r) => return r,
+        };
 
     // Driver dispatch + session-blob sealing (operations layer; P2.4). The
     // typed `ProxyLoginError` maps back to the canonical spec reject codes.
@@ -2223,9 +2216,12 @@ async fn sign_trust_task(
 
     // 0.4 item 7a, before anything else is spent: an approval signed for
     // `authentication` that does not decline is signed only on the principal's
-    // user verification for exactly this envelope (VTI-KEY-089). The versions
-    // item 9 signs for `assertionMethod` keep the maintainer's own policy (the
-    // sign-in gate, below), and are refused as a key-role principal's.
+    // user verification for exactly this envelope (VTI-KEY-089). Of the
+    // versions item 9 signs for `assertionMethod`, an approval
+    // (approve-response 0.7, decision 0.2) is held to the same rule — the
+    // maintainer's policy, read from `signing_classification` — and a sign-in
+    // grant keeps the sign-in gate (below); both are refused as a key-role
+    // principal's.
     let mut verified_uv: Option<uv7a::VerifiedUserVerification> = None;
     if v0_4 {
         // Item 2 first: an entry with no signing identity is refused as such,
@@ -2241,13 +2237,25 @@ async fn sign_trust_task(
                 serde_json::json!({ "reason": "secretKind" }),
             );
         }
-        let signed_for_authentication = unsigned_envelope
+        let envelope_type = unsigned_envelope
             .get("type")
             .and_then(Value::as_str)
-            .and_then(|t| t.parse::<trust_tasks_rs::TypeUri>().ok())
-            .and_then(|t| vti_common::auth::required_proof_purpose(&t).ok())
+            .and_then(|t| t.parse::<trust_tasks_rs::TypeUri>().ok());
+        let signed_for_authentication = envelope_type
+            .as_ref()
+            .and_then(|t| vti_common::auth::required_proof_purpose(t).ok())
             .is_some_and(|p| p == vti_common::auth::ProofPurpose::Authentication);
-        if signed_for_authentication
+        // An approval the registry classifies `UserVerified` needs item 7a in
+        // every version, its `assertionMethod` ones (approve-response 0.7,
+        // decision 0.2) included; a sign-in grant signed for `assertionMethod`
+        // keeps the sign-in gate's own UV decision (item 9).
+        let user_verified = envelope_type.as_ref().is_some_and(|t| {
+            matches!(
+                crate::operations::signing_classification::vault_gate(t),
+                crate::operations::signing_classification::VaultGate::UserVerified { .. }
+            )
+        });
+        if (signed_for_authentication || user_verified)
             && uv7a::requirement(&unsigned_envelope) == uv7a::Requirement::Needed
         {
             match uv7a::verify(
@@ -3069,33 +3077,115 @@ mod tsp_unseal_tests {
         TrustTask::new(format!("urn:uuid:{}", uuid::Uuid::new_v4()), uri, payload)
     }
 
-    /// With the `tsp` feature on but no mediator session (the default test
-    /// state), a `tspMessage` envelope must be refused with an `InternalError`
-    /// (cause logged, "TSP not configured") rather than panicking or attempting an
-    /// unpack. This exercises the configuration gate in the TSP arm —
-    /// `state.tsp_transport()` is `None` here, because the harness leaves the
-    /// bridge a placeholder.
-    #[tokio::test]
-    async fn tsp_message_without_tsp_configured_is_rejected() {
-        let (state, _dir) = build_signing_test_app_state().await;
-        let auth = super_admin_claims();
-        let out = handle_upsert(&state, &auth, upsert_tsp_doc()).await;
+    async fn refusal(
+        state: &crate::server::AppState,
+        envelope: serde_json::Value,
+    ) -> (String, serde_json::Value) {
+        let mut doc = upsert_tsp_doc();
+        doc.payload["sealedSecret"] = envelope;
+        let out = handle_upsert(state, &super_admin_claims(), doc).await;
+        let body: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+        let code = body["payload"]["code"].as_str().unwrap().to_string();
+        (code, body["payload"].clone())
+    }
 
-        assert!(
-            !out.status.is_success(),
-            "tspMessage with no TSP configured must be rejected, got {}",
-            out.status
+    /// A VTA with no messaging set up takes no sealed envelope, and says so:
+    /// `envelopeUnsupported` with what it does accept, not an internal error.
+    /// Nothing is stored.
+    #[tokio::test]
+    async fn a_sealed_secret_is_refused_where_no_messaging_is_set_up() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        for envelope in [
+            json!({ "envelope": "tspMessage", "message": "not-a-real-tsp-message" }),
+            json!({ "envelope": "didcommAuthcrypt", "jwe": "eyJ0eXAiOiJKV0UifQ" }),
+        ] {
+            let (code, payload) = refusal(&state, envelope).await;
+            assert_eq!(code, "vault/upsert:envelopeUnsupported", "{payload}");
+            assert_eq!(payload["details"]["supportedEnvelopes"], json!([]));
+        }
+        assert!(state.vault_ks.prefix_keys("").await.unwrap().is_empty());
+    }
+
+    /// With a mediator configured but no session to it, TSP is only down for
+    /// now, which the caller is told in a code it may retry on.
+    #[tokio::test]
+    async fn a_tsp_secret_is_unavailable_while_the_mediator_session_is_down() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        state.config.write().await.messaging = Some(
+            serde_json::from_value(json!({ "mediator_did": "did:web:mediator.example" })).unwrap(),
         );
-        // An `internalError`: the configuration gap goes to the operator's
-        // log under the correlation id, not onto the wire (framework 0.5.0,
-        // *What a `message` May Not Say*).
-        let body = String::from_utf8_lossy(&out.body);
-        assert!(body.contains("\"internalError\""), "{body}");
-        assert!(
-            body.contains(vti_trust_task_server::reject::OPAQUE_INTERNAL_ERROR),
-            "{body}"
-        );
-        assert!(!body.contains("TSP not configured"), "{body}");
+        let envelope = json!({ "envelope": "tspMessage", "message": "not-a-real-tsp-message" });
+        let (code, payload) = refusal(&state, envelope).await;
+        assert_eq!(code, "unavailable", "{payload}");
+    }
+}
+
+/// A VTA whose messaging is not set up cannot seal a secret or a session to the
+/// caller. It says so in each task's `envelopeUnsupported`, and a refused
+/// release does not use up the context's daily quota.
+#[cfg(test)]
+mod unsealable_answer_tests {
+    use super::*;
+    use crate::test_support::{build_signing_test_app_state, super_admin_claims};
+    use serde_json::json;
+    use vta_sdk::context_policy::ContextPolicy;
+
+    fn payload(out: TrustTaskOutcome) -> Value {
+        let body: Value = serde_json::from_slice(&out.body).unwrap();
+        body["payload"].clone()
+    }
+
+    fn doc(uri: &str) -> TrustTask<Value> {
+        TrustTask::new(
+            format!("urn:uuid:{}", Uuid::new_v4()),
+            uri.parse().unwrap(),
+            json!({ "entryId": "entry-1" }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_release_or_proxy_login_is_refused_where_no_messaging_is_set_up() {
+        use vta_sdk::trust_tasks::{TASK_VAULT_PROXY_LOGIN_0_2, TASK_VAULT_RELEASE_0_2};
+        let (state, _dir) = build_signing_test_app_state().await;
+        let mut context = crate::contexts::create_context(&state.contexts_ks, "vaulted", "Vaulted")
+            .await
+            .unwrap();
+        context.context_policy = Some(ContextPolicy {
+            quotas: serde_json::from_value(json!({ "perDay": { "vault/release": 1 } })).unwrap(),
+            ..ContextPolicy::unrestricted()
+        });
+        crate::contexts::store_context(&state.contexts_ks, &context)
+            .await
+            .unwrap();
+        let entry: StoredVaultEntry = serde_json::from_value(json!({
+            "entry": {
+                "id": "entry-1",
+                "contextId": "vaulted",
+                "targets": [{ "kind": "web-origin", "origin": "https://example.com" }],
+                "label": "test entry",
+                "secretKind": "password",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "version": 1,
+            },
+            "secret": { "kind": "password", "password": "hunter2" },
+        }))
+        .unwrap();
+        put_stored_vault_entry(&state.vault_ks, &entry)
+            .await
+            .unwrap();
+        let auth = super_admin_claims();
+
+        for _ in 0..2 {
+            let out = handle_release(&state, &auth, doc(TASK_VAULT_RELEASE_0_2)).await;
+            let p = payload(out);
+            assert_eq!(p["code"], "vault/release:envelopeUnsupported", "{p}");
+            assert_eq!(p["details"], json!({ "supportedEnvelopes": [] }));
+        }
+        let out = handle_proxy_login(&state, &auth, doc(TASK_VAULT_PROXY_LOGIN_0_2)).await;
+        let p = payload(out);
+        assert_eq!(p["code"], "vault/proxy-login:envelopeUnsupported", "{p}");
+        assert_eq!(p["details"], json!({ "supportedEnvelopes": [] }));
     }
 }
 
@@ -3157,6 +3247,7 @@ mod remote_approval_tests {
             subject_context: None,
             requester_authorized: true,
             bound_approver: Some(PHONE.into()),
+            approval_reach: None,
             created_at: now,
             expires_at: now + 120,
         };

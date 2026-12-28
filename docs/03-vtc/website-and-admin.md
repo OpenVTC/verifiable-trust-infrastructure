@@ -897,14 +897,16 @@ member but not an administrator passes `prove` like any member and is shown
 step 2 — the requester, its location and the `sameNetwork` signal — before it
 decides. If it declines, or never answers, the console sees only a plain
 decline or an expiry. If it approves, `respond` (or `redeem`, if the entry
-changed in between) declines the request, and `redeem` answers `declined`
-with `details.reason: "notAdministrator"`, which the console shows as **"This
+changed in between) declines the request, and `redeem/0.7` answers
+`{ "state": "declined", "reason": "notAdministrator" }`, which the console shows as **"This
 identity is not an administrator of this community."** No session of either
 kind is issued, and the request is spent. Refusing at `prove` instead would
 let anyone who relays a console sign-in code to a chosen person learn that
 they are a member but not an administrator, without their approval
-(VTI-OPS-035; the told reason is the divergence recorded in
-dtgwg-vti-spec#208 until `auth/oob/redeem/0.7` declares it). The wallet's own
+(VTI-OPS-035, `auth/oob/redeem/0.7` service item 3b). A page still on
+`redeem/0.2` gets the reason in `details.reason`, which 0.2 does not declare:
+the divergence recorded in the specification's Appendix F until 0.2 is
+retired. The wallet's own
 `notAuthorized` answers never carry a reason. A DID the community does not know at all is refused before
 anything is resolved, as on the portal. Each step is audited as
 `AdminWalletSignIn`.
@@ -1109,8 +1111,11 @@ the host breaks those rules.
 The exchange is the **key grant** of `auth/oob/*`, every step a signed
 Trust Task document on `POST /v1/trust-tasks`.
 
-**Which versions.** The browser's tasks are `request/0.2`, `redeem/0.2`
-and `cancel/0.1`. The wallet's come in two exchanges, which differ in how
+**Which versions.** The browser's tasks are `request/0.2`, `redeem/0.7`
+and `cancel/0.1`; `redeem/0.2` is still served for pages loaded before the
+move. Under 0.7 "not yet" is a `trust-task-next-step/0.1` asking the page to
+poll again, and a declined or cancelled request is a response, not an
+error. The wallet's come in two exchanges, which differ in how
 the VTC signs step 1 and step 2:
 
 | Exchange | Wallet sends | Step 1 and step 2 signed | Served at |

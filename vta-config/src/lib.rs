@@ -1526,6 +1526,22 @@ pub struct TeeConfig {
     pub bootstrap_claim_did: Option<String>,
 }
 
+#[cfg(feature = "tee")]
+impl TeeConfig {
+    /// The configured claim identifier (VTI-ACL-059): the one Ed25519 `did:key`
+    /// whose signed Mode B claim the node honours, once, to write its first
+    /// administrator as a bootstrap entry. `bootstrap_claim_did`, or else
+    /// `[tee.kms] admin_did`, which names the same thing — the operator's
+    /// first administrator, fixed in attested configuration — and is no longer
+    /// written as a standing entry at boot (VTI-ACL-001). `validate` refuses a
+    /// config that sets both to different DIDs.
+    pub fn configured_claim_did(&self) -> Option<&str> {
+        self.bootstrap_claim_did
+            .as_deref()
+            .or_else(|| self.kms.as_ref().and_then(|k| k.admin_did.as_deref()))
+    }
+}
+
 /// KMS configuration for TEE secret bootstrap.
 #[cfg(feature = "tee")]
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1579,21 +1595,21 @@ pub struct TeeKmsConfig {
     /// Not overlay-settable: a fleet tenant overlay cannot ask for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vta_did_webs: Option<TeeWebsIdentityConfig>,
-    /// Context ID used for the auto-bootstrapped admin (default: "default").
-    ///
-    /// On first boot, the VTA auto-creates this context and grants the
-    /// admin_did super-admin access.
+    /// Context ID the first boot creates for the administrator (default:
+    /// "default").
     #[serde(default = "default_admin_context_id")]
     pub admin_context_id: String,
-    /// DID to grant super-admin access on first boot.
+    /// The first administrator's **claim identifier** (VTI-ACL-059): an
+    /// Ed25519 `did:key` the operator holds, fixed here before the EIF is
+    /// built, so it is part of the attested configuration.
     ///
-    /// The operator generates a `did:key` locally (e.g., via `pnm setup`),
-    /// sets it here before building the EIF, and connects to the VTA using
-    /// the corresponding private key after boot. The private key never
-    /// touches the TEE or the parent instance.
-    ///
-    /// If not set, the VTA auto-generates a random `did:key` and stores
-    /// the credential in the bootstrap keyspace (retrievable via REST).
+    /// It is not written as an entry at boot — configuration confers no
+    /// standing (VTI-ACL-001). Its holder claims the node once with
+    /// `pnm bootstrap connect --claim-did <did>` (`POST /bootstrap/request`):
+    /// the node writes it as a bootstrap entry with a claim deadline, and the
+    /// client rotates that entry onto a long-term key it mints (VTI-CLT-014,
+    /// VTI-CLT-025). The same as `tee.bootstrap_claim_did`, which takes
+    /// precedence; setting both to different DIDs is refused.
     #[serde(default)]
     pub admin_did: Option<String>,
     /// Allow falling back to non-attested KMS calls when the attested path
@@ -2571,6 +2587,27 @@ impl AppConfig {
                  printed by `pnm bootstrap claim-did create`"
             ));
         }
+        // `[tee.kms] admin_did` is a configured claim identifier too
+        // (VTI-ACL-059): the same check, and no second, different one.
+        #[cfg(feature = "tee")]
+        if let Some(did) = self.tee.kms.as_ref().and_then(|k| k.admin_did.as_deref()) {
+            if affinidi_crypto::did_key::did_key_to_ed25519_pub(did).is_err() {
+                errors.push(format!(
+                    "tee.kms.admin_did is not an Ed25519 did:key: {did} — it is the first \
+                     administrator's claim identifier (VTI-ACL-059); use the DID printed by \
+                     `pnm bootstrap claim-did create`"
+                ));
+            }
+            if let Some(claim) = self.tee.bootstrap_claim_did.as_deref()
+                && claim != did
+            {
+                errors.push(format!(
+                    "tee.kms.admin_did ({did}) and tee.bootstrap_claim_did ({claim}) name \
+                     different claim identifiers; a node honours one claim only \
+                     (VTI-ACL-059) — set one of them"
+                ));
+            }
+        }
 
         if !errors.is_empty() {
             return Err(AppError::Config(format!(
@@ -2635,9 +2672,43 @@ impl AppConfig {
     pub fn save(&self) -> Result<(), AppError> {
         let contents = toml::to_string_pretty(self)
             .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
-        std::fs::write(&self.config_path, contents).map_err(AppError::Io)?;
-        Ok(())
+        write_config_file(&self.config_path, &contents).map_err(AppError::Io)
     }
+}
+
+/// Write `contents` to the config file, putting back what it held when that
+/// fails part way (a full disk), so the VTA can still start from it. A file
+/// that was not there before is removed again.
+///
+/// In place rather than by rename: the file may be a single bind mount, which
+/// cannot be renamed over. A process killed during the write can therefore
+/// still leave a short file.
+pub fn write_config_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    replace_file(path, |path| std::fs::write(path, contents))
+}
+
+fn replace_file(
+    path: &std::path::Path,
+    write: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let before = match std::fs::read(path) {
+        Ok(before) => Some(before),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    write(path).inspect_err(|_| {
+        let put_back = match before {
+            Some(before) => std::fs::write(path, before),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        if let Err(e) = put_back {
+            tracing::error!(path = %path.display(), error = %e,
+                "the config file could not be put back after a failed write");
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2693,6 +2764,47 @@ mod validate_tests {
         cfg("[tee]\nbootstrap_claim_did = \"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK\"\n")
             .validate()
             .expect("an Ed25519 did:key is accepted");
+    }
+
+    /// VTI-ACL-059: `[tee.kms] admin_did` is a configured claim identifier —
+    /// an Ed25519 `did:key`, read as the claim DID when `bootstrap_claim_did`
+    /// is unset, and never a second, different one.
+    #[cfg(feature = "tee")]
+    #[test]
+    fn vti_acl_059_kms_admin_did_is_the_configured_claim_identifier() {
+        const DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        const OTHER: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        let kms = |admin: &str| {
+            format!(
+                "[tee.kms]\nregion = \"eu-west-1\"\nkey_arn = \"arn:aws:kms:eu-west-1:0:key/x\"\n\
+                 admin_did = \"{admin}\"\n"
+            )
+        };
+        let only_kms = cfg(&kms(DID));
+        only_kms.validate().expect("an Ed25519 did:key is accepted");
+        assert_eq!(only_kms.tee.configured_claim_did(), Some(DID));
+
+        let err = cfg(&kms("did:web:example.com"))
+            .validate()
+            .expect_err("a non-did:key admin_did is refused");
+        assert!(format!("{err:?}").contains("tee.kms.admin_did"), "{err:?}");
+
+        let both_same = cfg(&format!(
+            "[tee]\nbootstrap_claim_did = \"{DID}\"\n{}",
+            kms(DID)
+        ));
+        both_same
+            .validate()
+            .expect("the same DID twice is one identifier");
+        let both_differ = cfg(&format!(
+            "[tee]\nbootstrap_claim_did = \"{OTHER}\"\n{}",
+            kms(DID)
+        ));
+        let err = both_differ
+            .validate()
+            .expect_err("two identifiers are refused");
+        assert!(format!("{err:?}").contains("one claim only"), "{err:?}");
+        assert_eq!(both_differ.tee.configured_claim_did(), Some(OTHER));
     }
 
     #[test]
@@ -3231,6 +3343,29 @@ mod validate_tests {
         let written = config.to_runtime_toml().expect("serialise");
         assert!(written.contains("from-file"), "{written}");
         assert!(!written.contains("from-env"), "{written}");
+    }
+
+    /// A write that stops part way leaves the file as it was, or absent when
+    /// there was none.
+    #[test]
+    fn a_partial_write_puts_the_old_file_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let partial = |path: &std::path::Path| {
+            std::fs::write(path, "[mess")?;
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        };
+
+        let err = replace_file(&path, partial).expect_err("the write failed");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!path.exists());
+
+        std::fs::write(&path, "vta_name = \"before\"\n").expect("write");
+        replace_file(&path, partial).expect_err("the write failed");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "vta_name = \"before\"\n"
+        );
     }
 
     #[test]

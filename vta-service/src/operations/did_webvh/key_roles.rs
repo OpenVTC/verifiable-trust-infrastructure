@@ -447,6 +447,9 @@ impl WebvhCreateParameters {
                 .and_then(Value::as_u64)
                 .map(|t| u32::try_from(t).unwrap_or(u32::MAX)),
         };
+        if let Some(ttl) = out.ttl_seconds {
+            super::check_document_ttl(ttl).map_err(AppError::Validation)?;
+        }
         match (&out.server_id, &out.url) {
             (Some(_), Some(_)) => Err(AppError::Validation(
                 "methodParameters names both `serverId` and `url`: publish through a hosting \
@@ -2019,7 +2022,7 @@ pub(crate) fn provision_lock_key(holder: &str, context_id: &str) -> String {
 
 /// `rollover:<holder>\0<request id>` in `dids_plans`: the admin rollover a
 /// key-role provisioning still owes once its answer is recorded — the
-/// holder's hand-off to its successor, or its retirement — written in the
+/// holder's bootstrap entry claimed onto its successor, or its retirement — written in the
 /// same batch as the answer, removed once done
 /// (`operations::provision_integration::rollover`; #3387 review, S1, L1).
 /// Opaque here.
@@ -2538,7 +2541,7 @@ pub(crate) enum RecordedSeal {
 ///
 /// `rollover`, when the request rolls its admin over, is the rollover still
 /// owed (`ROLLOVER_PREFIX`), written in the same batch: an answer is never
-/// recorded without it, so a process dying before the hand-off or the
+/// recorded without it, so a process dying before the claim or the
 /// retirement leaves it for a resubmission or the reconciler (#3387 review,
 /// S1, L1).
 pub(crate) async fn record_sealed_provision(

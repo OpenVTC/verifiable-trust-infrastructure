@@ -12,12 +12,30 @@
 //! request), then [`render_change`] writes the next document.
 //!
 //! **The operational ML-DSA-65 key** ([`PLAN_OPERATIONAL_ML_DSA`], on) is
-//! minted under `authentication` for TSP signing (VTI-KEY-223). Trust Task
-//! requests and replies stay single Ed25519: nothing requires or emits an
-//! ML-DSA proof on a Trust Task document until the framework defines proof
-//! sets for them, and the published-algorithm rule (VTI-KEY-222) binds only
-//! attestation proofs. With it, a `hybrid` change publishes the whole suite
-//! and declares `cryptoPosture`.
+//! minted under `authentication`. It signs "Trust Task request and response
+//! proofs, TSP signatures, audit checkpoints" (§21.2), not TSP alone:
+//! VTI-KEY-223 asks for a post-quantum key in `operational`, beside the
+//! classical one, "wherever it signs messages or Trust Task requests and
+//! replies under a binding that defines one". §21.5 says what a `hybrid` or
+//! `pq` identity then does:
+//!
+//! - Trust Task proofs it signs: "a proof set: Ed25519 and ML-DSA-65";
+//! - Trust Task proofs it verifies, at `hybrid`: "requires the ML-DSA proof
+//!   wherever the signer publishes an ML-DSA key"; at `pq` it "also refuses a
+//!   signer that publishes no post-quantum key".
+//!
+//! That is the framework's published-algorithm rule (SPEC §4.7.4), for either
+//! relationship. VTI-KEY-222, which states it for attestation artefacts, does
+//! not limit it to them.
+//!
+//! **What the workspace does today is less.** The VTA's own identity signs
+//! every reply with a proof set once its DID lists the key
+//! (`vta/contexts/secrets/2.0` *Conformance* item 10; `vta-service`'s
+//! `trust_tasks::sign_response`). Other signers still send requests with one
+//! Ed25519 proof, and `vta_sdk::trust_task_proof` requires the ML-DSA proof
+//! only of a signer that declares `pq`, whatever the verifier's own posture.
+//! A `hybrid` recipient that applies §21.5 refuses such a request, so signers
+//! come first, then the verifier.
 //!
 //! **The `mlkem768x25519` TSP key** (`keys/_shared/0.5` §10; §21.3, §21.6):
 //! a `hybrid` or `pq` change to a document with a `TSPTransport` service mints
@@ -42,9 +60,10 @@ use crate::render::{
 };
 
 /// Whether a `hybrid` or `pq` plan mints the operational ML-DSA-65 key of
-/// suite `2026` (§21.2 item 1), under `authentication` (VTI-KEY-223). It signs
-/// TSP only: Trust Task documents keep their single Ed25519 proof. Turning it
-/// off again is this one line, and leaves `hybrid` undeclared.
+/// suite `2026` (§21.2 item 1), under `authentication` (VTI-KEY-223): the
+/// key of the ML-DSA proof in a Trust Task proof set, and of TSP signatures
+/// (§21.5; the module documentation says which signers send a set today).
+/// Turning it off again is this one line, and leaves `hybrid` undeclared.
 pub const PLAN_OPERATIONAL_ML_DSA: bool = true;
 
 /// `vta/dids:postureUnsupported` (CONVENTIONS §17, §21).

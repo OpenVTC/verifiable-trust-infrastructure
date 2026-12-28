@@ -121,6 +121,14 @@ pub async fn on_granter_changed(
         {
             continue;
         }
+        // A granter's departure is carried out by `departure`: what it wrote
+        // was transferred or suspended in the batch that removed it, and a
+        // suspended dependant is withdrawn at its own deadline (VTI-ACL-075,
+        // VTI-ACL-078). A review here is for a narrowing, or for a row whose
+        // writer was never recorded.
+        if e.lineage.suspension.is_some() || (after.is_none() && e.lineage.writer_entry.is_some()) {
+            continue;
+        }
         if after.is_some_and(|a| super::granting::covers_entry(a, &e, now)) {
             continue;
         }
@@ -214,6 +222,7 @@ pub async fn repoint(state: &AppState, old: &str, new: &str) -> Result<u32, AppE
     }
     drop(_git);
     crate::groups::bindings::repoint(state.directory.ks(), old, new).await?;
+    super::departure::repoint_binders(&state.acl_ks, old, new).await?;
     for mut review in list(state).await? {
         let moved = review.subject == old;
         if review.granter == old {
@@ -371,6 +380,9 @@ pub async fn sweep(state: &AppState) -> Result<usize, AppError> {
     let mut departed: Vec<String> = entries
         .iter()
         .filter(|e| !e.is_expired(now) && e.admin.is_administrator())
+        // A recorded writer's departure — removal or lapse — is carried out
+        // by `departure` (and its sweep), not reviewed here.
+        .filter(|e| e.lineage.writer_entry.is_none() && e.lineage.suspension.is_none())
         .filter_map(|e| e.delegated_by.clone())
         .filter(|g| {
             entries

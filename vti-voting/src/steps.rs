@@ -132,7 +132,9 @@ pub fn read(
     election: Election<'_>,
     signer: &str,
 ) -> Result<TrusteeStep, StepError> {
+    // No fragment and `#request` name the same document (framework SPEC §4.4.1).
     let ty = request["type"].as_str().unwrap_or_default();
+    let ty = ty.strip_suffix("#request").unwrap_or(ty);
     let payload = &request["payload"];
     if request["issuer"].as_str() != Some(signer) {
         return Err(StepError::Unproven);
@@ -207,8 +209,8 @@ fn digest(request: &Value) -> Option<[u8; 32]> {
 
 impl ProvenRequests {
     /// Ask `verify` for the signer of every `trusteeStep` request among `entries`, and of the
-    /// community's `decryptionAuthorized` request (CONVENTIONS §9.7): the DID its
-    /// proof verifies as (framework SPEC §4.7), or `None`. A request it does not vouch for is
+    /// community's `decryptionAuthorized` (CONVENTIONS §9.7) and `ticketCount` (§10.3) requests:
+    /// the DID its proof verifies as (framework SPEC §4.7), or `None`. A request it does not vouch for is
     /// [`StepError::Unproven`] when read.
     pub async fn prove<F, Fut>(entries: &[Value], mut verify: F) -> Self
     where
@@ -216,10 +218,9 @@ impl ProvenRequests {
         Fut: Future<Output = Option<String>>,
     {
         let mut signers = HashMap::new();
-        for e in entries
-            .iter()
-            .filter(|e| e["kind"] == KIND || e["kind"] == "decryptionAuthorized")
-        {
+        for e in entries.iter().filter(|e| {
+            e["kind"] == KIND || e["kind"] == "decryptionAuthorized" || e["kind"] == "ticketCount"
+        }) {
             let request = &e["request"];
             if let (Some(d), Some(signer)) = (digest(request), verify(request.clone()).await) {
                 signers.insert(d, signer);

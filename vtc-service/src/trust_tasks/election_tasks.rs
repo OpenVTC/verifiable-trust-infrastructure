@@ -80,6 +80,7 @@ pub(crate) const TOMBSTONE_SHOW_TYPE: &str =
     <tombstone_show::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 #[cfg(test)]
+#[allow(deprecated)] // superseded by show/0.8, and still served
 pub(crate) const SHOW_TYPE: &str = <show::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 #[allow(deprecated)] // superseded by show/0.7, and still served
@@ -739,6 +740,7 @@ async fn handle_show(
         Err(reject) => return reject,
     };
     let parsed = match (shared, carries_box) {
+        #[allow(deprecated)] // superseded by show/0.8, which this service does not serve yet
         (Shared::V0_4, true) => parse_spec_payload::<show::Payload>(&doc).map(drop),
         #[allow(deprecated)]
         (Shared::V0_4, false) => parse_spec_payload::<show_0_6::Payload>(&doc).map(drop),
@@ -863,7 +865,10 @@ async fn handle_show(
     });
     // Item 4.
     if manager {
-        body["ticketsIssued"] = json!(rec.tickets_issued);
+        body["ticketsIssued"] = match store::tickets_issued(state.elections.ks(), &rec).await {
+            Ok(n) => json!(n),
+            Err(e) => return app_error_to_reject(&doc, &e),
+        };
     }
     // Items 9 – 10 (0.7): managers only.
     if manager && carries_box {

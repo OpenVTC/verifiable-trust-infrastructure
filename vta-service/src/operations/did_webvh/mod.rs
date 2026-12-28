@@ -60,6 +60,7 @@ pub use servers::{
     list_webvh_server_domains, list_webvh_servers, reconcile_webvh_server_dids,
     register_webvh_server, remove_webvh_server, retire_orphan_slot,
 };
+pub(crate) use update::own_head_unconfirmed;
 pub use update::{
     AgentNameVerb, Commit, DID_NOT_REACHABLE, OwnPqHybrid, RotateDidWebvhKeysOptions,
     StagedRotationRecovery, UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult,
@@ -102,6 +103,7 @@ use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::keys::seeds::get_active_seed_id;
 use crate::keys::{self, KeyType as SdkKeyType, encode_private_multibase};
+use crate::operations::dids::holder_record::{self, Owner, other_owner};
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
@@ -790,8 +792,11 @@ impl From<CreateDidWebvhBody> for CreateDidWebvhParams {
 
 /// Load an existing key record and return it as a `Secret` for use in DID creation.
 ///
-/// Validates key type, status, and context access. Returns the Secret,
-/// public key multibase, and the original KeyRecord.
+/// Validates key type, status, and context access, and that the key is
+/// `target_context`'s own (`key_custody::require_key_of_context`): the DID's
+/// records are written in `target_context` carrying this key's derivation
+/// path. Returns the Secret, public key multibase, and the original KeyRecord.
+#[allow(clippy::too_many_arguments)]
 async fn load_key_as_secret(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
@@ -801,11 +806,42 @@ async fn load_key_as_secret(
     key_id: &str,
     expected_type: KeyType,
     auth: &AuthClaims,
+    acl_ks: Option<&KeyspaceHandle>,
+    target_context: &str,
 ) -> Result<(Secret, String, KeyRecord), AppError> {
-    let record: KeyRecord = keys_ks
-        .get(keys::store_key(key_id))
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
+    // Scope first, through the keys surface's own door: it resolves a name the
+    // caller gave a key in its own namespace (VTI-B084), so a key `keys/create`
+    // returned is reachable here by that name; it answers a key out of the
+    // caller's reach as it answers a missing one; and it holds the key to the
+    // caller's own `allowed_keys` filter, live from the ACL row, as signing
+    // does — naming a key as a DID's verification method is controlling it.
+    // Only the on-host offline CLI principal runs without an ACL keyspace (it
+    // has no row to narrow it). Anyone else arriving without one is a wiring
+    // mistake that would silently drop the `allowed_keys` filter, so it is
+    // refused rather than trusted — checked here, in release builds too.
+    let record = match acl_ks {
+        Some(acl_ks) => {
+            crate::operations::keys::require_key_nameable(keys_ks, acl_ks, auth, key_id).await?
+        }
+        None if auth.is_local_cli_principal() => {
+            crate::operations::keys::load_record_in_caller_scope(keys_ks, auth, key_id).await?
+        }
+        None => {
+            tracing::error!(
+                security_alert = true,
+                actor = %auth.did,
+                key_id,
+                "a caller-named key reached did:webvh create without an ACL keyspace; \
+                 refusing, since the caller's allowed_keys filter could not be read"
+            );
+            return Err(AppError::Internal(
+                "a named key cannot be checked against the caller's allowed keys here; \
+                 refusing"
+                    .into(),
+            ));
+        }
+    };
+    let key_id = record.key_id.as_str();
 
     // Validate key type
     if record.key_type != expected_type {
@@ -823,14 +859,29 @@ async fn load_key_as_secret(
         )));
     }
 
-    // Validate context access
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can use keys without a context".into(),
-        ));
-    }
+    // The new DID's records live in `target_context` and carry this key's
+    // derivation path, so the key must be that context's own: a key from
+    // another context the caller also reaches would otherwise be planted under
+    // `target_context`'s holders, and every later release or export there would
+    // hand out the other context's key (VTI-KEY-030, VTI-KEY-032; custody
+    // rule 9). After the scope check, so a refusal says nothing about a key the
+    // caller could not reach.
+    let custody_contexts = crate::operations::key_custody::list_custody_contexts(
+        contexts_ks,
+        audit,
+        &auth.did,
+        "did-webvh",
+    )
+    .await?;
+    crate::operations::key_custody::require_key_of_context(
+        &custody_contexts,
+        &record,
+        target_context,
+        audit,
+        &auth.did,
+        "did-webvh",
+    )
+    .await?;
 
     // A key bound to a role of an identity serves that identity alone
     // (CONVENTIONS §2.1 item 3; VTI-KEY-113): it never becomes the update
@@ -995,6 +1046,28 @@ pub(crate) fn check_pre_rotation_count(count: u32) -> Result<(), String> {
     }
 }
 
+/// The longest `ttl` a request may give a DID document, in seconds: 30 days.
+///
+/// A key removed from the document stays readable, and its removal or switch
+/// waits, for as long as somebody may still rely on an old copy
+/// (`vta_key_roles::rotate::horizon_secs`). Without a ceiling one request could
+/// hold a replaced key for 136 years. A longer `ttl` already published is
+/// honoured. An update can shorten it on a single-key identity; on one with key
+/// roles no update changes it yet (`key_roles_update`, VTI-KEY-180).
+pub const MAX_DOCUMENT_TTL_SECS: u32 = 30 * 86_400;
+
+/// Refuse a caller-supplied `ttl` above [`MAX_DOCUMENT_TTL_SECS`].
+pub(crate) fn check_document_ttl(ttl: u32) -> Result<(), String> {
+    if ttl > MAX_DOCUMENT_TTL_SECS {
+        Err(format!(
+            "ttl {ttl} exceeds the maximum of {MAX_DOCUMENT_TTL_SECS} seconds (30 days): a \
+             replaced key is kept until the last cached copy of the document has expired"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) async fn ensure_may_mint(
     acl_ks: Option<&KeyspaceHandle>,
     auth: &AuthClaims,
@@ -1123,6 +1196,53 @@ pub async fn create_did_webvh(
     // `KeyMint` decides *whether*; the context check below still bounds *where*.
     ensure_may_mint(acl_ks, auth).await?;
     auth.require_context(&params.context_id)?;
+
+    // Minting is not naming: setting (or replacing) the context's primary DID
+    // is an administrator's act (VTI-CTX-028), and `setPrimary` is true unless
+    // sent false, so without this every `key-mint` holder repointed the primary
+    // DID of each context it reaches. Checked before anything is minted.
+    //
+    // VTI-CTX-043: a service entry holding `context-did-create` may instead
+    // name, on a context in its reach with no primary DID, the identity this
+    // create mints from that context's own keys. Decided here, before
+    // anything is minted; the DID is set below only while the context still
+    // has none (`set_primary_if_unset`).
+    // No ACL store (an internal create) means no entry to hold the capability.
+    let did_create_entry = if let Some(acl_ks) = acl_ks
+        && params.set_primary
+        && auth.require_admin().is_err()
+    {
+        let mints_every_key = params.signing_key_id.is_none()
+            && params.ka_key_id.is_none()
+            && params.did_document.is_none()
+            && params.did_log.is_none()
+            && params.template.is_none()
+            && params.pre_derived.is_none()
+            && !params.is_vta_identity;
+        crate::operations::dids::primary::context_did_create_entry(
+            acl_ks,
+            contexts_ks,
+            auth,
+            audit,
+            &params.context_id,
+            "did:webvh",
+            mints_every_key,
+            channel,
+        )
+        .await?
+    } else {
+        None
+    };
+    if params.set_primary && did_create_entry.is_none() {
+        crate::operations::dids::primary::require_primary_authority(
+            auth,
+            audit,
+            &params.context_id,
+            "did:webvh",
+            channel,
+        )
+        .await?;
+    }
 
     // No create repoints the context that holds this VTA's own identity: that
     // is a re-identification (new keys installed, peers told), which setup
@@ -1271,6 +1391,10 @@ pub async fn create_did_webvh(
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, did_log).await?;
+        // Setup importing this VTA's own identity: nobody else can own it.
+        if !params.is_vta_identity {
+            holder_record::record_imported(webvh_ks, &final_did).await?;
+        }
         record_scid_identity(webvh_ks, &final_did, applied).await?;
         refresh_resolver_doc_from_log(did_resolver, &final_did, did_log, channel).await;
 
@@ -1450,6 +1574,8 @@ pub async fn create_did_webvh(
             signing_key_id,
             KeyType::Ed25519,
             auth,
+            acl_ks,
+            &params.context_id,
         )
         .await?;
 
@@ -1470,6 +1596,8 @@ pub async fn create_did_webvh(
                     ka_key_id,
                     KeyType::X25519,
                     auth,
+                    acl_ks,
+                    &params.context_id,
                 )
                 .await?;
                 named_ka_seed_id = Some(ka_record.seed_id);
@@ -2081,7 +2209,20 @@ pub async fn create_did_webvh(
     let identity = presented_identity(&final_did, applied);
 
     // Optionally set as primary DID
-    if params.set_primary {
+    if let Some(entry_id) = did_create_entry.as_deref() {
+        crate::operations::dids::primary::set_primary_if_unset(
+            contexts_ks,
+            audit,
+            auth,
+            entry_id,
+            &params.context_id,
+            &identity.context_did(),
+            now,
+            channel,
+        )
+        .await?;
+        ctx.did = Some(identity.context_did());
+    } else if params.set_primary {
         ctx.did = Some(identity.context_did());
         ctx.updated_at = now;
         crate::contexts::store_context(contexts_ks, &ctx)
@@ -2302,9 +2443,10 @@ async fn record_scid_identity(
 #[non_exhaustive]
 pub struct DeleteDidOptions<'a> {
     /// Delete the local record even though its hosting server is no longer
-    /// registered, leaving the published log on that host. Refused for a DID
-    /// whose server *is* registered (the host copy can be deleted there) and
-    /// for a serverless DID (there is no host copy).
+    /// registered, or another party owns the DID's key changes (VTI-KEY-226),
+    /// leaving the published log on that host. Refused for any other DID whose
+    /// server *is* registered (the host copy can be deleted there) and for a
+    /// serverless DID (there is no host copy).
     pub local_only: bool,
     /// Contexts going away in the same operation as this DID.
     ///
@@ -2332,7 +2474,7 @@ pub struct DeleteDidOptions<'a> {
 
 impl<'a> DeleteDidOptions<'a> {
     /// Opt in to deleting only the local record of a DID whose hosting server
-    /// is no longer registered. See [`DeleteDidOptions::local_only`].
+    /// is no longer registered, or whose log another party owns. See [`DeleteDidOptions::local_only`].
     #[must_use]
     pub fn local_only() -> Self {
         Self {
@@ -2381,8 +2523,9 @@ pub enum HostCopy {
 /// Remove `did`'s published log from its hosting server, and say what
 /// happened rather than failing.
 ///
-/// Every way the host copy can fail to go — the server no longer registered
-/// here, no VTA DID to authenticate as, the host refusing or not answering —
+/// Every way the host copy can fail to go — another party owning it (then the
+/// host is not contacted: the log is not this VTA's to end), the server no
+/// longer registered here, no VTA DID to authenticate as, the host refusing or not answering —
 /// is [`HostCopy::Unconfirmed`], because the caller decides what an orphan
 /// means; an `Err` is reserved for this VTA's own store failing. A host that
 /// answers `notFound` or `alreadyDeleted` has, for this purpose, removed it:
@@ -2404,6 +2547,9 @@ pub async fn remove_host_copy(
         server: Some(record.server_id.clone()),
         reason,
     };
+    if let Some(owner) = other_owner(deps.webvh_ks, &record.did).await? {
+        return Ok(unconfirmed(left_with_owner(&owner)));
+    }
     let Some(server) = webvh_store::get_server(deps.webvh_ks, &record.server_id).await? else {
         return Ok(unconfirmed(format!(
             "hosting server `{}` is no longer registered here, so the log could not be \
@@ -2539,7 +2685,16 @@ pub async fn delete_did_webvh_with(
     // failure on the result body.)
     let mut daemon_cleanup_error: Option<String> = None;
     // Already removed (or knowingly left) by the caller, who reports it.
+    let owner = other_owner(deps.webvh_ks, &record.did).await?;
     let server = if record.server_id == SERVERLESS_SERVER_ID || options.host_copy_settled {
+        None
+    } else if let Some(owner) = owner {
+        // Only ever reached with `local_only`: the pre-flight check refuses
+        // every other deletion of it. Never the host's copy, whatever the
+        // options say.
+        let msg = format!("deleted locally only: {}", left_with_owner(&owner));
+        tracing::warn!(did = %did, server_id = %record.server_id, "{msg}");
+        daemon_cleanup_error = Some(msg);
         None
     } else {
         match webvh_store::get_server(deps.webvh_ks, &record.server_id).await? {
@@ -2663,7 +2818,27 @@ pub async fn delete_did_webvh_with(
     // issued and go the same way.
     let mut sessions_revoked = 0;
     for name in &names {
-        vti_common::acl::delete_acl_entry(cascade.acl_ks, name).await?;
+        // A removal, and so a departure (VTI-ACL-074): what the entry wrote is
+        // suspended with it, never left standing on it (VTI-ACL-075).
+        let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
+        while let Some((_, bytes)) =
+            vti_common::acl::get_acl_entry_with_bytes(cascade.acl_ks, name).await?
+        {
+            if crate::operations::acl::remove_entry_departing(
+                cascade.acl_ks,
+                name,
+                bytes,
+                None,
+                "system:did-delete",
+            )
+            .await?
+            {
+                break;
+            }
+            if !retry.another() {
+                return Err(retry.exhausted(name));
+            }
+        }
         sessions_revoked += revoke_sessions_for_did(cascade.sessions_ks, name).await?;
     }
 
@@ -2709,6 +2884,9 @@ pub struct DidDeletionPlan {
     pub sessions_to_revoke: usize,
     /// Whether an ACL entry names this DID, and would go with it.
     pub has_acl_entry: bool,
+    /// The other party that owns the DID's key changes, if one does
+    /// (VTI-KEY-226). Its published log is then never deleted from here.
+    pub other_owner: Option<Owner>,
 }
 
 impl DidDeletionPlan {
@@ -2744,12 +2922,14 @@ pub async fn plan_did_deletion_with(
     options: DeleteDidOptions<'_>,
 ) -> Result<DidDeletionPlan, AppError> {
     let blockers = delete_blockers(deps, auth, did, vta_did, options).await?;
+    let other_owner = other_owner(deps.webvh_ks, did).await?;
 
     // Without the cascade keyspaces there is nothing further to report — and
     // the deletion itself will refuse for the same reason.
     let Some(cascade) = deps.delete_cascade.as_ref() else {
         return Ok(DidDeletionPlan {
             blockers,
+            other_owner,
             ..Default::default()
         });
     };
@@ -2773,6 +2953,7 @@ pub async fn plan_did_deletion_with(
         unreadable_credential_rows,
         sessions_to_revoke,
         has_acl_entry,
+        other_owner,
     })
 }
 
@@ -2833,17 +3014,33 @@ async fn delete_blockers(
             || webvh_store::get_server(deps.webvh_ks, &record.server_id)
                 .await?
                 .is_some();
-        match (registered, options.local_only) {
-            (false, false) => blockers.push(unregistered_server_refusal(did, &record.server_id)),
-            (false, true) | (true, false) => {}
-            // `local_only` exists for the unregistered case alone. Honoured
+        let owner = if serverless {
+            None
+        } else {
+            other_owner(deps.webvh_ks, &record.did).await?
+        };
+        match (&owner, registered, options.local_only) {
+            // Its published log is another party's to end, whether or not the
+            // host would still take this VTA's word for it.
+            (Some(owner), _, false) => blockers.push(format!(
+                "its key changes, and so its published log, belong to {owner} (VTI-KEY-226): \
+                 deleting it here would take the DID away from its owner. To forget only the \
+                 record here, leaving the published log, use \
+                 `vta did-mgmt dids delete {did} --local-only` (offline, VTA stopped)"
+            )),
+            (Some(_), _, true) => {}
+            (None, false, false) => {
+                blockers.push(unregistered_server_refusal(did, &record.server_id))
+            }
+            (None, false, true) | (None, true, false) => {}
+            // `local_only` exists for those two cases alone. Honoured
             // anywhere else it would orphan a host copy that can be deleted,
             // so it is refused rather than quietly ignored.
-            (true, true) if serverless => blockers.push(format!(
+            (None, true, true) if serverless => blockers.push(format!(
                 "--local-only was given, but {did} is serverless: there is no host copy to \
                  leave behind. Delete it without --local-only"
             )),
-            (true, true) => blockers.push(format!(
+            (None, true, true) => blockers.push(format!(
                 "--local-only was given, but hosting server `{}` is still registered, so the \
                  published log can be deleted there. Delete {did} without --local-only",
                 record.server_id
@@ -2887,6 +3084,12 @@ async fn delete_blockers(
 
 /// The `server_id` a DID record stores when no hosting server publishes it.
 pub(crate) const SERVERLESS_SERVER_ID: &str = "serverless";
+
+/// What is said of the published log of a DID `owner` owns, when the DID is
+/// deleted here.
+fn left_with_owner(owner: &Owner) -> String {
+    format!("the published log belongs to {owner} (VTI-KEY-226) and was left in place")
+}
 
 /// The refusal for a DID whose hosting server is no longer registered, naming
 /// the commands that get the operator unstuck.
@@ -3934,6 +4137,37 @@ mod reserved_template_vars_tests {
         assert!(
             fx.held_keys().await.is_empty(),
             "a refused request mints no key"
+        );
+    }
+
+    /// The built-ins that once took `WITNESSES` and dropped it refuse it: no
+    /// DID is created without the witnesses its caller asked for.
+    #[tokio::test]
+    async fn a_template_witnesses_value_is_refused_and_creates_no_did() {
+        let fx = Fx::new().await;
+        for name in ["room", "vtc-group", "vtc-event"] {
+            let err = fx
+                .create_from(
+                    name,
+                    vars(&[
+                        ("WEBVH_SERVER", json!("host-1")),
+                        ("MEDIATOR_DID", json!("did:example:mediator")),
+                        ("WITNESSES", json!(["did:key:z6MkWitness"])),
+                    ]),
+                )
+                .await
+                .expect_err("WITNESSES is refused");
+            assert!(
+                matches!(&err, AppError::Validation(m) if m.contains("aren't supported yet")),
+                "{name}: {err}"
+            );
+        }
+        assert!(
+            webvh_store::list_dids(&fx.ts.webvh_ks)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a refused request records no DID"
         );
     }
 

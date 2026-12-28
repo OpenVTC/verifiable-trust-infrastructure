@@ -280,12 +280,18 @@ When adding a flow, add it here and a line to the root index.
   ended (once: the swap before it asks no end of its own, #3340 L2). The
   document is read with no fallback (`self_keys::self_keys_strict`) — after a
   raise `#key-0`/`#key-1` are the retired keys — so a failed switch takes
-  out every key held under an id the document does not list (all of them
-  when it cannot be read; withdrawn, retired only where a successful strict
+  out every key held that the document does not list under its id with its
+  public key, compared decoded (#3524; the key an own rotation not yet
+  confirmed on its host replaces stays, as that host still serves it), or all of them
+  when it cannot be read (withdrawn, retired only where a successful strict
   read proves the material unlisted), ends the session, and leaves the switch owed
   (`own_key_switch::switch_owed`): `/readyz` answers 503, a pending own
   rotation stays pending (`refuse_while_switch_owed`; its retry waits), and
-  `retry_owed_switch` is the one retry owner, bounded. `switch_own_keys`
+  `retry_owed_switch` is the one retry owner, bounded. Keys load by record,
+  and each must be the key the document lists under its id (or, while the
+  head is unconfirmed on its host, the one it replaces); a retry first
+  promotes the records of a rotation already confirmed
+  (`server::retry_own_key_switch`). `switch_own_keys`
   refuses retired material, so no retry brings an old key back. Never clear
   `RETIRED_OWN_SECRETS`.
   **Raising the VTA's own identity** (`vta/dids/upgrade/1.3` or `1.5` only,
@@ -336,8 +342,15 @@ When adding a flow, add it here and a line to the root index.
   messaging service (main session, collector, watch addresses, transient
   handshake; the VTC's; `vta-sdk`'s `DIDCommSession`) is built
   `MessagingService::with_receipts` with an `AtmReceiptPacker` for its own
-  profile, so a message that asks is receipted to its authenticated sender
-  (VTI-TRN-061). The push engine (`vti_common::trust_task_push`) asks for a
+  profile and a receipt policy (delivery 0.4 sends none without one), so a
+  message that asks is receipted to its authenticated sender only when that
+  sender has standing (VTI-TRN-061): `messaging::receipt_policy::VtaReceiptPolicy`
+  (a live ACL entry by the sign-in rule, a membership or relationship credential
+  in any context, or `[notifications] accept_from` — never `accept_any`), the
+  VTC's `notifications::inbox::VtcReceiptPolicy` (VTI-NTF-034), the SDK
+  session's peer alone. Each charges the operation budget (VTI-TRN-029): the
+  credential lookup to the bound of senders without standing, the receipt to the
+  sender's own share. The transient handshake installs none (it pings itself). The push engine (`vti_common::trust_task_push`) asks for a
   receipt on every DIDComm and TSP attempt under the attempt's outbox key
   (`request_receipt`, `tsp_envelope`; VTI-TRN-060). Cross-mediator TSP is scoped
   `Relayed` (`TspPushTransport::delivery_scope`). The confirmation sweep runs
@@ -346,7 +359,9 @@ When adding a flow, add it here and a line to the root index.
   first; with none, `messaging::mediator_wake::request_wake` sends one
   `messaging/wake/request/0.1` to the recipient's mediator naming the first
   attempt's stored id (`trust_task_push::stored_message_id`).
-- **Invariants to preserve**: a receipt settles an entry only from the party it
+- **Invariants to preserve**: never install a policy that answers `true` for
+  every sender (VTI-TRN-061 forbids it), and never charge a receipt before
+  standing is decided. A receipt settles an entry only from the party it
   was addressed to (the delivery layer's rule, VTI-TRN-062) — never settle one
   from a payload DID. A `Relayed` attempt to a recipient not in `ReceiptReach`
   finishes `unconfirmable` and is **not** escalated (VTI-TRN-042 as amended,
@@ -359,7 +374,7 @@ When adding a flow, add it here and a line to the root index.
   is not asked again for an hour — never surface it as an error. `urgency` is
   constant, never chosen by task type (VTI-TRN-071).
 - **Code**: `vti-common/src/{trust_task_push,outbox_store}.rs`,
-  `vta-service/src/messaging/{mediator_wake,service,collector,watch_addresses,transient_handshake}.rs`,
+  `vta-service/src/messaging/{mediator_wake,receipt_policy,service,collector,watch_addresses,transient_handshake}.rs`,
   `vta-service/src/trust_tasks/step_up.rs` (`trigger_gateway_wake`),
   `vtc-service/src/messaging.rs`, `vta-sdk/src/didcomm_session.rs`.
 - **Docs**: `docs/02-vta/task-consent.md` (*Reaching the approver's device*),
@@ -434,21 +449,25 @@ When adding a flow, add it here and a line to the root index.
   in the attested config digest — a `403` at the real operator's `connect` is
   the substitution signal (VTI-CLT-016).
 - **What is written**: an ACL entry for the claim DID itself — `Admin`,
-  unrestricted, expiring after 24h (VTI-CLT-014), marked as a **hand-off**
-  (VTI-ACL-054) whose granter is the VTA DID as first-boot authority and whose
-  bound is an unrestricted permanent admin. The answer (`FirstBootAck`) is the
+  unrestricted, **no expiry**, a bootstrap entry with `claimBy` = now + 24h
+  (VTI-CLT-014, VTI-ACL-059), written by the first-boot authority
+  (`createdBy` `tee:mode-b`). The answer (`FirstBootAck`) is the
   attested acknowledgement: no key, no bundle.
 - **Then**: `pnm` mints the long-term `did:key` locally, persists it staged
   under the claim (`bootstrap-handover:<claim DID>`, never the slug), and as the
-  claim DID exercises the hand-off with `acl/grant` +
-  `ext["org.openvtc"].handoffRollover` (VTI-CLT-017). It confirms by
+  claim DID rotates the entry onto it with `acl/swap-key` (VTI-CLT-025 – 030),
+  which clears `claimBy` and keeps everything else. It confirms by
   authenticating as the new key **and** reading its entry back — an admin entry
-  `createdBy` the claim DID — then installs it as the slug's session and
-  destroys the claim key (VTI-CLT-034). Only a resumed run reuses a staged key;
-  a fresh acknowledgement always mints (VTI-CLT-036, the #3248 class). **Not `acl/swap-key`**: a rotation
-  preserves expiry exactly (VTI-CLT-029), which would leave the VTA's only admin
-  expiring. An interrupted run is resumed by re-running `connect` (410 + the slug
-  already registered after a verified ack) before the entry expires.
+  `createdBy` the first-boot authority (or, from before the withdrawal, the
+  claim DID) — then installs it as the slug's session and
+  destroys the claim key (VTI-CLT-033 – 036). Only a resumed run reuses a staged key;
+  a fresh acknowledgement always mints (VTI-CLT-036, the #3248 class). The short
+  window is `claimBy`, **never `expiresAt`**: a rotation preserves expiry exactly
+  (VTI-CLT-029), so an expiring bootstrap entry would leave the VTA's only admin
+  expiring. Until claimed the entry writes for no other subject
+  (`writerUnclaimed`, VTI-ACL-053). An interrupted run is resumed by re-running
+  `connect` (410 + the slug already registered after a verified ack) before
+  `claimBy`, when the entry lapses.
 - **Trust anchor**: Nitro attestation quote committing to the client's
   Ed25519 pubkey + nonce + producer's Ed25519 pubkey via SHA-256 (unchanged),
   plus the claim signature's binding of the VTA DID. `--expect-pcr0` pins the
@@ -461,7 +480,7 @@ When adding a flow, add it here and a line to the root index.
   syntax-checked before the POST — a malformed `--expect-pcr0/8` caught at
   `check_pcrs` is caught after the VTA's one and only first boot has been spent.
 - **Code**: `vta-service/src/routes/bootstrap.rs`, `vta-sdk/src/tee_bootstrap.rs`,
-  `vta-service/src/operations/acl.rs` (`rollover_from_entry`),
+  `vta-service/src/operations/acl.rs` (`swap_acl`, `rotate_claim_onto`),
   `pnm-cli/src/bootstrap.rs` (`run_connect`, `hand_over_claim`), `vta-tee/src/`.
 - **Docs**: `docs/05-design-notes/sealed-bootstrap.md` (*Mode B since #2066*),
   `docs/02-vta/tee-architecture.md`.
@@ -583,6 +602,20 @@ When adding a flow, add it here and a line to the root index.
   admin credential.
 - **Derivation**: `m/26'/2'/<ctx_idx>'/<key_idx>'` — the context's BIP-32
   base path is allocated at creation and is immutable.
+- **Bootstrap entries (`claimBy`)**: a setup/ephemeral admin is granted with a
+  claim deadline, not a short expiry (`pnm acl create --claim-by 1h`,
+  `pnm|cnm|vta contexts create --admin-claim-by 1h`; VTI-CLT-014,
+  VTI-ACL-002/004). Carried as `ext["org.openvtc.claim-by"]` on the acl 0.3
+  wire, set only by the writer at grant time, earlier than any `expiresAt`.
+  Until its subject rotates it with `acl/swap-key` (which clears `claimBy` and
+  keeps everything else, VTI-CLT-025 – 030) it writes for no other subject
+  (`writerUnclaimed`, VTI-ACL-053) and lapses at `claimBy` — a removal, not a
+  revocation (VTI-ACL-083). The one-time hand-off (VTI-ACL-054 – 058,
+  VTI-CLT-017) is withdrawn: `--handoff` / `--admin-handoff` are hidden
+  deprecated aliases (claim-by = the `--expires` value, no expiry), a grant
+  asking for the marker or the rollover is refused, and stored markers are
+  migrated at boot (`acl::migrate_handoff_entries`, audited
+  `acl.handoff.migrated` / `acl.attestation_grant.unbound`).
 - **Code**: `vta-service/src/trust_tasks/contexts.rs`,
   `vta-service/src/operations/contexts.rs`.
 
@@ -644,7 +677,7 @@ When adding a flow, add it here and a line to the root index.
   `vta/dids/attest` as the caller, who must hold `sign-attestation` for the
   VTA's own identity (a super-admin, in practice); refused before minting,
   with the super-admin grant for a setup DID (`pnm acl delete <did>` then
-  `pnm acl create --did <did> --role admin --expires 1h --handoff`, no
+  `pnm acl create --did <did> --role admin --claim-by 1h`, no
   `--contexts`) and `pnm acl update <did> --capabilities-all` in the error.
   The SDK's provision runners recognise that refusal and print the same fix
   (`vta_sdk::provision_client::grant`), and `vtc setup` reads the VTA's
@@ -672,15 +705,17 @@ When adding a flow, add it here and a line to the root index.
   copy gets that same bundle; never re-seal a recorded answer, and never spend
   the nonce before the record. A spent nonce with no answer kept is refused
   before the mint; the sweep spends an expired answer's nonce before dropping
-  it. An admin rollover (the hand-off, or the holder's retirement) happens
-  only after the answer is recorded: checked before the seal
-  (`acl::check_handoff`), written from the `rollover:` row recorded with the
-  answer (`provision_integration::rollover`), settled by the resubmission or
-  retried by the reconciler — never exercise a key-role hand-off before the
-  record. The row names the marker it was checked against
-  (`rollover::HandOffBinding`) and exercises only that one; an entry carrying
-  another marker, or a marked entry or granter bound that has expired, is
-  terminal — alerted and audited once, the row dropped, never retried (#3388
+  it. An admin rollover (the claim rotation of the holder's bootstrap entry
+  onto the minted admin, audited `acl.swap`, or the holder's retirement)
+  happens only after the answer is recorded: checked before the seal
+  (`acl::check_claim_rotation`), written from the `rollover:` row recorded
+  with the answer (`provision_integration::rollover`,
+  `acl::rotate_claim_onto`), settled by the resubmission or retried by the
+  reconciler — never rotate a key-role holder before the record. The claim
+  rotation keeps the entry's expiry and may only narrow it. The row names the
+  bootstrap entry it was checked against (`rollover::ClaimBinding`) and
+  rotates only that one; a lapsed bootstrap entry, or one that is no longer
+  the entry checked, is terminal — alerted and audited once, the row dropped, never retried (#3388
   review, L2, L3). The creation's preview, record and claim run under a lock
   keyed per holder and context (`provision_lock_key`, the scope a creation
   plan supersedes within), never a process-wide one: the preview may wait on
@@ -866,14 +901,27 @@ When adding a flow, add it here and a line to the root index.
   `did:key` exceeds it), 4,096 at 0.5 (which every `did:key` that signs fits),
   8,192 at 0.6 (a post-quantum `did:peer`, trust-tasks-tf #1648;
   `operations::keys::SIGNER_DID_MAX_CHARS{,_0_5,_THROUGH_0_4}`). Gated on `sign-document`
-  **only**; never sign a document that names no signer or already has a proof,
-  nor one that carries the member's authority — `auth/oob/{identify,grant}` or
-  `auth/signing-key/authorize`, any version or host
-  (`oob_sign_in::gated_document_slug`, also applied by
-  `keys/derive-and-sign-document`). Those are signed only through
-  `vault/sign-trust-task`, where `oob_sign_in::authorize` holds a grant and a
-  key authorization to the device's UV decision and one signature per `id`.
-  Never add another path that signs a persona's Trust Task without that gate.
+  **only**; never sign a document that names no signer, already has a proof or
+  has an `expiresAt` that has passed, nor one whose type
+  `operations::signing_classification` classifies `UserVerified`
+  (`auth/step-up/approve-response`, `task-consent/decision`: item 7a, VTI-KEY-089)
+  or `MemberOnly` — `WalletSignIn` (`auth/oob/{identify,grant}`,
+  `auth/signing-key/authorize`) or `OwnDevice` (`auth/step-up/approver/attest`,
+  `consent/decision`, `confirm/response`, `git-ns/right/ratify`,
+  `hcp/entries/confirm`, `hcp/grants/elect`, `hcp/grants/vta-answer`) — by slug in any version, fragment
+  or host, nor a registry type it does not classify (an unpinned slug).
+  `keys/derive-and-sign-document`, `rooms/keys/act` and `rooms/keys/seal` apply
+  the same refusal. In `vault/sign-trust-task` (`vault_gate`, inside
+  `sign_envelope_with_uv`): a `UserVerified` type that does not decline needs
+  item 7a in **every** version and purpose, the `assertionMethod` ones
+  (approve-response 0.7, decision 0.2) included, so 0.1 and 0.2 refuse it; a
+  `WalletSignIn` type goes to `oob_sign_in::authorize`; an `OwnDevice` type, a
+  gated slug outside the registry's request type and an unclassified registry
+  type are refused. One table, read by every door: a new approval type gets a
+  row there, the registry's census fails on an approval-shaped pinned type
+  without one, and `operations::signing_door_census` fails on a function that
+  signs with a held key without being listed as a door that reads it (or as
+  not one, with why).
 - **ML-DSA-87 and `keys/_shared/0.3`**: only the `keys/*` versions over
   `keys/_shared/0.3` (`list/0.4`, `create/0.3`, `import/0.4`, `show/0.3`,
   `set-exportability/0.3`, `export-secret/0.3`, `sign/0.3`, `sign-jws/0.3`,
@@ -951,8 +999,9 @@ When adding a flow, add it here and a line to the root index.
   within its act scope (the VTA's own identity: unrestricted only), or from a
   DID-qualified grant on an `initiator` or `application` entry
   (`AclEntry::attestation_grants`, VTI-ACL-111). Every grant names its writer
-  by **entry** (`AclEntry::entry_id`, carried by rotation and handed to a
-  rollover's successor with the marker's bound in `handoff_bounds`), never by
+  by **entry** (`AclEntry::entry_id`, carried by rotation; a withdrawn hand-off
+  rollover's successor had its `handoff_bounds` dropped at boot and its grants
+  settled unbound, `acl.attestation_grant.unbound`), never by
   subject, and counts only while that entry is live and holds
   `sign-attestation` for the identity (`operations::attestation_grants`,
   VTI-ACL-112), re-checked at every use for every identity; a renewed expired
@@ -1018,8 +1067,40 @@ When adding a flow, add it here and a line to the root index.
   leave an operator no way back. The
   operational ML-DSA-65 key (`PLAN_OPERATIONAL_ML_DSA`, on) is minted under
   `authentication` for **TSP signing only** (VTI-KEY-223), so `hybrid`
-  publishes the whole suite and declares `cryptoPosture`. VTA replies stay a
-  single Ed25519 proof; a request's ML-DSA proof is required only as above
+  publishes the whole suite and declares `cryptoPosture`. Once the VTA's
+  **own** DID lists an ML-DSA authentication key, every reply it signs is a
+  proof set — the operational key's proof and that key's
+  (`trust_tasks::own_reply_keys`, `sign_as_authentication_with`;
+  `vta/contexts/secrets/2.0` Conformance item 10) — because a client of that
+  DID refuses a reply without the ML-DSA proof; if that key cannot sign
+  (not resident, retired) a success is withheld as `cannot_sign`, never sent
+  with the classical proof alone. Which key that is is read with the own key
+  ids (`OwnKeyIds::reply_pq`, `self_keys::reply_pq_key`) at boot, at a switch
+  and by an in-place posture change as soon as it publishes, before its keys
+  load (so successes are withheld until they do) — never per reply; a
+  periodic or no-op refresh sets it only by compare-and-set against the ids
+  it read first (`LiveOwnKeys::set_reply_pq_if_current`); the raise reads and
+  sets it under `OWN_SECRETS_LOCK`. A switch records the own document's
+  version when it loads its keys and, under that lock just before storing
+  them (`own_identity::switch_own_keys_at`), reads it again: moved, the load
+  is discarded and done again (up to `MAX_SWITCH_LOADS`, then the failure
+  path, which withdraws every id the document does not list and ends the
+  session); unchanged, the ids are stored with `reply_pq` from that read. A
+  post-quantum key the document lists that cannot be loaded fails the switch
+  (`server::load_own_pq_tsp_secrets_strict`), never left out as if unlisted;
+  `switch_after_replace` ends an owed session on any failure. Both are
+  intended fail-closed behaviour: a load error, also in a raise's activation
+  window, fails the switch closed and it stays owed and is retried; and the
+  strict load is all or nothing, so a listed key that cannot be loaded
+  withholds successes rather than letting the switch retire anything. The
+  reconciler's completion of an own posture change (only that) runs the same
+  post-raise steps, and the periodic own-key pass holds a named ML-DSA key a
+  holder lacks (`own_key_switch::hold_reply_pq_key`) — and an unreadable
+  key-role document reads as `Unreadable` (successes withheld), never as
+  classical. Only ML-DSA-65 is minted for and loaded into the own identity; a
+  document listing only an ML-DSA-44 or -87 authentication key is
+  `NotSignable`. A classical own DID still signs one proof.
+  A request's ML-DSA proof is required only as above
   (`pq`), never elsewhere, and the published-algorithm rule (VTI-KEY-222,
   attestation only) is never applied to authentication proofs
   (`dids_posture_tests` holds this). Never change an existing attestation key's
@@ -1045,9 +1126,23 @@ When adding a flow, add it here and a line to the root index.
   `attestation` or `update` key (never exported), never for an apply resuming
   its own signed entry.
 - **Held** = the `provisioned:` marker (collection), the
-  `secrets_exported:` marker (`webvh`, written by `build_did_secrets_bundle`
-  for every release), a `key.secret_export` audit row naming one of its keys
-  (releases before the marker), or the configured mediator DID.
+  `secrets_exported:` marker (`webvh`, written by `record_exported`
+  for every release), under any name of the log, a `key.secret_export` audit row naming one of its keys
+  (releases before the marker), or the configured mediator DID; less what an
+  operator cleared (`vta holders clear`), until the next release.
+- **Holder record** (`dids::holder_record`, `webvh ▸ holder:<log DID>`): the
+  DID's owner (VTI-KEY-226; this VTA unless handed over offline), the
+  credentials that took its keys, and the operator's corrections; joined at
+  read with the ACL's holder rows, which carry what each last proved
+  (`confirm_secrets_holder`). `check_owner` runs after every `read_head` that
+  leads to a change, and `refuse_other_owner` on the single-key and
+  deactivation paths: a new path that writes a log entry, **deletes a
+  published log or pushes one to a host** must call one (`delete_blockers` and
+  `remove_host_copy`; `register_did_with_server`), before anything that asks
+  for or audits an acknowledgement. Every key release records its marker and
+  its credential together (`record_exported`); the markers are never deleted,
+  `cleared_at` ends what they say. did:webs has no holder record yet.
+  Corrections are offline only, audited before they are made.
 - **Invariants to preserve**: `heldElsewhere` is overridable only by an
   explicit acknowledgement — `ext["org.openvtc.holder-break"].acknowledge` on
   the versions before `vta/dids/_shared/0.6`, the typed
@@ -1067,13 +1162,16 @@ When adding a flow, add it here and a line to the root index.
   is the existing conflict with the code as its message's first word.
   `vta-cli-common::render` prints the fix for both. The SDK sends §22's
   versions and falls back to the earlier one, carrying an acknowledgement as
-  the `ext` form (`VtaClient::dispatch_held_keys`). `notOwner` and
-  `capabilityStranded`, also declared, are not emitted yet (baselined in
-  `error_code_census`). The webvh guard runs only for a
+  the `ext` form (`VtaClient::dispatch_held_keys`). `notOwner` is
+  emitted while another party owns the DID's key changes; `capabilityStranded`,
+  also declared, is not emitted yet (baselined in `error_code_census`). The
+  webvh guard runs only for a
   caller with standing over the DID, so a refusal never tells a stranger
   what holds it. The offline revoke/apply command the refusals name does not
   exist yet.
 - **Code**: `vta-service/src/operations/did_webvh/holder_guard.rs`,
+  `vta-service/src/operations/dids/holder_record.rs`,
+  `vta-service/src/holders_cli.rs`,
   `vta-sdk/src/client/dids.rs` (`dispatch_held_keys`),
   `key_roles_{upgrade,retire,revoke,posture}.rs`,
   `vta-service/src/trust_tasks/webvh.rs` (`refuse_held_key_change`),
@@ -1870,8 +1968,8 @@ When adding a flow, add it here and a line to the root index.
   (persona issuer and proof) with the same receipt; everything else is `unsupportedType` as the
   persona — never dispatched to the spine, never naming the VTA. Budget: no standing → the
   unauthenticated bound; never per identifier. Conflicts: 5 short-lived connections in 15 min →
-  stop, `conflict:` record, `collection.conflict` audit, cleared by a claim. Rollover / swap-key
-  carry claims (`carry_claims`); context deletion purges them and the context's setting; sweeps
+  stop, `conflict:` record, `collection.conflict` audit, cleared by a claim. Swap-key
+  carries claims (`carry_claims`); context deletion purges them and the context's setting; sweeps
   drop claims on DIDs no longer collectable. Keyspace `collection` is backed up (settings included).
   An identifier is resolved before its keys are loaded (each load is a `key.internal_use` row); one
   that does not resolve loads nothing, and after `UNRESOLVED_PARK_AFTER` failures in a row is

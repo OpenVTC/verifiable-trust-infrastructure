@@ -36,11 +36,19 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "vta-service/src/operations/own_identity.rs",
-        2,
-        "own_secret itself: the door, refusing a retired own key before it reads; and \
+        3,
+        "own_secret itself: the door, refusing a retired own key before it reads; \
          held_secret, which reads a key a replacement or a switch is about to take out of the \
-         holders only to retire its material (RETIRED_OWN_SECRETS) — nothing is signed with \
-         what it reads",
+         holders only to retire its material (RETIRED_OWN_SECRETS), and a failed switch \
+         compares with the key the document lists to decide what to withdraw; and \
+         hold_missing_own_secrets, which reads whether a holder already has a key only to \
+         leave it as it is — nothing is signed with what any of them reads",
+    ),
+    (
+        "vta-service/src/operations/own_key_switch.rs",
+        1,
+        "hold_reply_pq_key: whether every holder already has the ML-DSA key replies need, to \
+         load it where one lacks it; nothing is signed with what it reads",
     ),
     (
         "vta-service/src/server.rs",
@@ -226,7 +234,15 @@ fn the_store_loaders_refuse_the_material_refused() {
         );
     }
     let custody = read("vta-service/src/operations/key_custody.rs");
+    // `require_key_in_force` is `require_key_in_force_as` under
+    // `InForce::Strict`; the refusal lives in the latter, which every
+    // variant passes through.
     let gate = function_body(&custody, "require_key_in_force").expect("require_key_in_force");
+    assert!(
+        gate.contains("require_key_in_force_as(") && gate.contains("InForce::Strict"),
+        "require_key_in_force must be require_key_in_force_as under InForce::Strict"
+    );
+    let gate = function_body(&custody, "require_key_in_force_as").expect("require_key_in_force_as");
     assert!(
         gate.contains("own_refused_material("),
         "require_key_in_force must refuse the own material refused"
@@ -323,7 +339,7 @@ fn function_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 /// removed, so a call chain rustfmt splits across lines
 /// (`.secrets_resolver()` on one, `.insert(` on the next) counts as the
 /// one-line form does. `pattern` itself holds no whitespace.
-fn count_calls(text: &str, pattern: &str) -> usize {
+pub(crate) fn count_calls(text: &str, pattern: &str) -> usize {
     debug_assert!(
         !pattern.chars().any(char::is_whitespace),
         "a census pattern is matched against code with its whitespace removed"
@@ -588,7 +604,7 @@ fn the_census_refuses_an_unterminated_literal() {
     }
 }
 
-fn rust_files(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();

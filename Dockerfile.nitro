@@ -187,6 +187,7 @@ COPY vti-specs-vta/ vti-specs-vta/
 COPY vti-specs-vtc/ vti-specs-vtc/
 COPY vti-specs-vtn/ vti-specs-vtn/
 COPY vti-trust-task-server/ vti-trust-task-server/
+COPY vti-oidc-provider/ vti-oidc-provider/
 COPY vti-oob-server/ vti-oob-server/
 COPY vti-passkey/ vti-passkey/
 COPY vti-vetting-pcs/ vti-vetting-pcs/
@@ -270,7 +271,13 @@ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5
 # `libc6-compat` used to be listed as well; in Alpine 3.24 it is only a name
 # gcompat provides, so pinning gcompat pins it. libssl3 / libcrypto3 (socat,
 # ca-certificates) come from the base image at its digest.
-RUN apk add --no-cache \
+#
+# `--no-logfile` (#2653): apk-tools 3 appends each run to /var/log/apk.log with
+# the wall-clock time it ran ("Running `apk add ...` at 2026-12-26 19:16:30").
+# That timestamp is file content, which `rewrite-timestamp` does not touch, so
+# it was the one difference between two builds of this layer and moved PCR0 on
+# every rebuild. Nothing in the enclave runs apk or reads its log.
+RUN apk --no-logfile add --no-cache \
         ca-certificates=20261020-r0 \
         socat=1.8.1.3-r0 \
         readline=8.3.3-r1 \

@@ -29,7 +29,7 @@ use vti_specs::vtc::storage::credentials::recipient::{
 };
 use vti_specs::vtc::storage::credentials::set::v0_3 as set;
 
-use crate::git::{send_change, signing_key, terminal_safe};
+use crate::git::{is_parked, send_change, signing_key, terminal_safe};
 use crate::vtc::{self as vtc_target, VtcTarget};
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -210,7 +210,7 @@ async fn community_recipient(
     let published = community_signing_key(did).await?;
     let answer: Value = match ask_recipient(client, key).await {
         Ok(v) => v,
-        Err(VtcError::Http { body, .. }) if body.contains("unsupportedType") => {
+        Err(e) if is_unsupported_type(&e) => {
             eprintln!(
                 "{DIM}{did} does not publish a post-quantum key yet \
                  (vtc/storage/credentials/recipient/0.2): sealing under version 1{RESET}"
@@ -250,7 +250,7 @@ async fn ask_recipient(client: &VtcClient, key: &HolderKey) -> Result<Value, Vtc
     for uri in [RECIPIENT, RECIPIENT_0_3] {
         let doc = client.git_ns_sign(uri, &json!({}), key).await?;
         match client.git_ns_send_signed_authenticated(uri, &doc).await {
-            Err(VtcError::Http { body, .. }) if body.contains("unsupportedType") => {}
+            Err(e) if is_unsupported_type(&e) => {}
             other => return other,
         }
     }
@@ -258,6 +258,18 @@ async fn ask_recipient(client: &VtcClient, key: &HolderKey) -> Result<Value, Vtc
     client
         .git_ns_send_signed_authenticated(RECIPIENT_0_2, &doc)
         .await
+}
+
+/// Whether `err` is the community's own `unsupportedType` refusal, so that a
+/// step down to an older version (and with it an older sealing suite) is sound.
+///
+/// Read from the `code` of the refusal document ([`task_error`]): over HTTPS
+/// only a document whose proof verified as the community's is ever a refusal
+/// with a code, and over a session the transport authenticated it. Never a
+/// substring of a body: an unsigned `400 {"error":"unsupportedType"}` from
+/// whoever answers on the wire must not downgrade the seal.
+fn is_unsupported_type(err: &VtcError) -> bool {
+    task_error(err).is_some_and(|(code, _)| code == "unsupportedType")
 }
 
 /// The Ed25519 public key of the signing key `doc`, the community's own
@@ -375,7 +387,19 @@ async fn run_task(
                 "reason": reason,
             });
             let payload = serde_json::to_value(serde_json::from_value::<set::Payload>(payload)?)?;
-            let v = send_change(client, &target.base, SET, &payload, &did, &key).await?;
+            let v = match send_change(client, &target.base, SET, &payload, &did, &key).await {
+                Ok(v) => v,
+                // Parked for other administrators' approval: not a failure.
+                Err(e) if is_parked(&*e) => {
+                    println!(
+                        "{}\nIt takes effect when they agree. Follow it with `{} actions list`.",
+                        terminal_safe(&e.to_string()),
+                        bin_name()
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             if is_json_output() {
                 return Ok(print_json(&v)?);
             }
@@ -398,6 +422,118 @@ async fn run_task(
 
 #[cfg(test)]
 mod tests {
+
+    /// A community stand-in answering every document with `body`.
+    async fn answering(
+        body: impl wiremock::Respond + 'static,
+    ) -> (wiremock::MockServer, VtcClient, HolderKey) {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/v1/trust-tasks"))
+            .respond_with(body)
+            .mount(&server)
+            .await;
+        let seed = [0x21u8; 32];
+        let public = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        let did = format!(
+            "did:key:{}",
+            vta_sdk::did_key::ed25519_multibase_pubkey(&public)
+        );
+        let mut private = vec![0x80, 0x26];
+        private.extend_from_slice(&seed);
+        let key = HolderKey::from_did_key(
+            &did,
+            multibase::encode(multibase::Base::Base58Btc, &private),
+        )
+        .unwrap();
+        let client = VtcClient::with_key(
+            &format!("{}/v1", server.uri()),
+            vtc_client::test_support::CLASSICAL_DID,
+            key.clone(),
+        );
+        (server, client, key)
+    }
+
+    /// A forged refusal cannot step the seal down: an unsigned
+    /// `400 {"error":"unsupportedType"}` is a bare status whose body nothing
+    /// reads, and nothing older (`recipient/0.3`, `0.2`, whose answers carry
+    /// weaker keys) is asked.
+    #[tokio::test]
+    async fn an_unsigned_unsupported_type_refusal_does_not_downgrade_the_seal() {
+        let body = wiremock::ResponseTemplate::new(400)
+            .set_body_raw(r#"{"error":"unsupportedType"}"#, "application/json");
+        let (server, client, key) = answering(body).await;
+        let err = ask_recipient(&client, &key).await.unwrap_err();
+        assert!(
+            matches!(err, VtcError::HttpStatus { status: 400, .. }),
+            "{err:?}"
+        );
+        assert!(!is_unsupported_type(&err));
+        let asked = server.received_requests().await.unwrap();
+        assert_eq!(asked.len(), 1, "nothing older is asked: {asked:?}");
+    }
+
+    /// The VTC's own throttle is unsigned JSON (it refuses before admission,
+    /// so it cannot sign). It reads as the `429` it is, and the operator gets
+    /// the rate-limit message, not a forgery report.
+    #[tokio::test]
+    async fn an_unsigned_429_from_the_vtcs_throttle_is_the_throttle() {
+        let body = wiremock::ResponseTemplate::new(429).set_body_raw(
+            r#"{"error":"rate_limited","limiter":"trust_tasks","message":"slow down","retry_after_secs":3}"#,
+            "application/json",
+        );
+        let (server, client, key) = answering(body).await;
+        let err = ask_recipient(&client, &key).await.unwrap_err();
+        assert!(
+            matches!(err, VtcError::HttpStatus { status: 429, .. }),
+            "{err:?}"
+        );
+        assert!(!is_unsupported_type(&err));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let shown =
+            crate::vtc::super_admin_call_error("VTC backup request", err, "did:key:z", "cnm");
+        assert!(
+            shown.starts_with("the VTC rate-limited VTC backup request (429)"),
+            "{shown}"
+        );
+    }
+
+    /// The same refusal as plain text (a proxy's page) is not the community's
+    /// code either: it is passed on as it is, and nothing older is asked.
+    #[tokio::test]
+    async fn a_plain_text_unsupported_type_body_does_not_downgrade_the_seal() {
+        let body = wiremock::ResponseTemplate::new(400).set_body_string("unsupportedType");
+        let (server, client, key) = answering(body).await;
+        let err = ask_recipient(&client, &key).await.unwrap_err();
+        assert!(
+            matches!(err, VtcError::HttpStatus { status: 400, .. }),
+            "{err:?}"
+        );
+        assert!(!is_unsupported_type(&err));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// The community's own, signed `unsupportedType` still steps down to the
+    /// version it serves.
+    #[tokio::test]
+    async fn the_community_s_signed_unsupported_type_steps_down() {
+        let refusal = crate::signed_replies::Signed::new(
+            400,
+            json!({
+                "id": "urn:uuid:11111111-1111-4111-8111-111111111111",
+                "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+                "payload": { "code": "unsupportedType", "message": "not served" },
+            }),
+        );
+        let (server, client, key) = answering(refusal).await;
+        let err = ask_recipient(&client, &key).await.unwrap_err();
+        assert!(is_unsupported_type(&err), "{err:?}");
+        // 0.4, then 0.3, then 0.2: each refusal was the community's own.
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
 
     /// A did:webs community publishes its signing key as a JWK under its own id;
     /// a did:webvh one as multibase at `#key-0`. Both are found by role.

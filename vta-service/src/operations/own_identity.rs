@@ -940,6 +940,38 @@ pub struct OwnKeyIds {
     pub key_agreement: Option<String>,
     /// Every id an own secret is held under in the live holders.
     pub held: std::collections::BTreeSet<String>,
+    /// The ML-DSA authentication key every Trust Task reply also carries a
+    /// proof by (`vta/contexts/secrets/2.0` *Conformance* item 10), read from
+    /// the own document when the ids are: one snapshot with `signing`.
+    pub reply_pq: ReplyPqKey,
+}
+
+/// What the VTA's own document says about the post-quantum proof its replies
+/// carry beside the operational key's (`vta/contexts/secrets/2.0`
+/// *Conformance* item 10): a client of a DID listing an ML-DSA
+/// `authentication` key refuses a reply without one (producer item 4). Read at
+/// boot, at every switch of the own keys and after an in-place posture change
+/// (`self_keys::reply_pq_key`), never per reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplyPqKey {
+    /// The document lists no ML-DSA authentication key: one classical proof.
+    #[default]
+    None,
+    /// Every reply also carries a proof by this ML-DSA-65 key (its method id).
+    MlDsa65(String),
+    /// The document lists an ML-DSA authentication key of another parameter
+    /// set and none of ML-DSA-65, the one the VTA mints for its own identity
+    /// and loads: a reply cannot carry the proof its clients require, so a
+    /// success is withheld rather than signed short.
+    NotSignable,
+    /// A raised did:webvh own identity (its raise marker set, or unreadable)
+    /// whose document could not be read: whether its replies need an ML-DSA
+    /// proof is unknown, so a success is withheld rather than signed
+    /// classical-only. A did:webs or level-1 own identity whose document
+    /// cannot be read is `None`: neither can list an ML-DSA key, since only a
+    /// posture change of a did:webvh key-role identity adds one.
+    Unreadable,
 }
 
 impl OwnKeyIds {
@@ -956,7 +988,16 @@ impl OwnKeyIds {
             signing,
             key_agreement,
             held,
+            reply_pq: ReplyPqKey::None,
         }
+    }
+
+    /// These ids, with replies carrying the post-quantum proof `reply_pq`
+    /// says.
+    #[must_use]
+    pub fn with_reply_pq(mut self, reply_pq: ReplyPqKey) -> Self {
+        self.reply_pq = reply_pq;
+        self
     }
 }
 
@@ -1006,6 +1047,40 @@ impl LiveOwnKeys {
     /// [`OWN_SECRETS_LOCK`].
     pub(crate) fn store(&self, ids: OwnKeyIds) {
         *self.0.write().unwrap_or_else(|p| p.into_inner()) = std::sync::Arc::new(ids);
+    }
+
+    /// Replace what replies' post-quantum proof is read from, the other ids
+    /// unchanged: after an in-place posture change of the own identity, which
+    /// keeps the method ids and is the newest word on it.
+    pub(crate) fn set_reply_pq(&self, reply_pq: ReplyPqKey) {
+        let mut guard = self.0.write().unwrap_or_else(|p| p.into_inner());
+        if guard.reply_pq != reply_pq {
+            let mut ids = (**guard).clone();
+            ids.reply_pq = reply_pq;
+            *guard = std::sync::Arc::new(ids);
+        }
+    }
+
+    /// [`Self::set_reply_pq`], only if the ids are still `before`, the
+    /// snapshot taken before the document `reply_pq` came from was read: a
+    /// compare-and-set, so a read that a switch ([`Self::store`]), a posture
+    /// change or another refresh overtook never overwrites what they stored.
+    /// Whether it was set.
+    pub(crate) fn set_reply_pq_if_current(
+        &self,
+        before: &std::sync::Arc<OwnKeyIds>,
+        reply_pq: ReplyPqKey,
+    ) -> bool {
+        let mut guard = self.0.write().unwrap_or_else(|p| p.into_inner());
+        if !std::sync::Arc::ptr_eq(&guard, before) {
+            return false;
+        }
+        if guard.reply_pq != reply_pq {
+            let mut ids = (**guard).clone();
+            ids.reply_pq = reply_pq;
+            *guard = std::sync::Arc::new(ids);
+        }
+        true
     }
 
     /// Record that `removed` left the holders and `added` joined them, the
@@ -1096,7 +1171,8 @@ impl OwnSecretHolders for Vec<ThreadedSecretsResolver> {
 }
 
 /// The secret `id` names in the first holder holding it: what a replacement
-/// or a switch retires, read before it leaves them.
+/// or a switch retires, read before it leaves them, and what a failed switch
+/// compares with the key the document lists.
 async fn held_secret(resolvers: &[ThreadedSecretsResolver], id: &str) -> Option<Secret> {
     for resolver in resolvers {
         if let Some(secret) = resolver.get_secret(id).await {
@@ -1202,6 +1278,38 @@ pub async fn replace_own_secrets(
     ended
 }
 
+/// Hold each of `secrets` in every holder of this VTA's own secrets that
+/// lacks it, under [`OWN_SECRETS_LOCK`]: a key a holder already has is left
+/// as it is, and material retired or withdrawn ([`own_secret_retired`]) is
+/// left out, read under the lock, so a retirement or withdrawal that ran
+/// meanwhile is never undone. Nothing is retired and no session ends. How
+/// many secrets were held anywhere. Never call while holding
+/// [`OWN_SECRETS_LOCK`].
+pub(crate) async fn hold_missing_own_secrets(
+    holders: &dyn OwnSecretHolders,
+    secrets: &[Secret],
+) -> usize {
+    let _serialised = OWN_SECRETS_LOCK.lock().await;
+    let installable: Vec<Secret> = secrets
+        .iter()
+        .filter(|s| !own_secret_retired(s))
+        .cloned()
+        .collect();
+    let mut held = std::collections::BTreeSet::new();
+    for resolver in holders.holders() {
+        for secret in &installable {
+            if resolver.get_secret(&secret.id).await.is_none() {
+                resolver.insert(secret.clone()).await;
+                held.insert(secret.id.clone());
+            }
+        }
+    }
+    if let Some(live) = holders.live_keys() {
+        live.note_held(&[], &installable);
+    }
+    held.len()
+}
+
 /// Take `ids` out of every holder of this VTA's own secrets, under
 /// [`OWN_SECRETS_LOCK`], **without** retiring their material: it is withdrawn
 /// ([`WITHDRAWN_OWN_SECRETS`]) — refused at every door, a copy a request in
@@ -1213,26 +1321,109 @@ pub async fn replace_own_secrets(
 /// [`OWN_SECRETS_LOCK`].
 pub async fn withdraw_own_secrets(holders: &dyn OwnSecretHolders, ids: &[String]) {
     let _serialised = OWN_SECRETS_LOCK.lock().await;
-    let resolvers = holders.holders();
-    for id in ids {
-        if let Some(secret) = held_secret(&resolvers, id).await {
-            let material = retired_material_of(&secret);
-            if !retired_own().contains(&material) {
-                withdrawn_own().insert(material);
+    withdraw_unlisted_of(holders, ids, &crate::self_keys::ListedOwnKeys::default()).await;
+}
+
+/// [`withdraw_own_secrets`] for every secret held that `listed` does not list
+/// under its id **with its public key** (VTI-KEY-125, #3524): an id the
+/// document still lists keeps the key it lists there, and no other.
+///
+/// `listed` reads the document under [`OWN_SECRETS_LOCK`], where what is held
+/// is compared with it: a rotation that publishes and installs a successor
+/// under the same id meanwhile is either read with its successor held or
+/// installs it after, so the successor is never taken for the unlisted key.
+pub(crate) async fn withdraw_unlisted_own_secrets<F, Fut>(
+    holders: &dyn OwnSecretHolders,
+    live: &LiveOwnKeys,
+    listed: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = crate::self_keys::ListedOwnKeys>,
+{
+    let _serialised = OWN_SECRETS_LOCK.lock().await;
+    let listed = listed().await;
+    let held: Vec<String> = live.snapshot().held.iter().cloned().collect();
+    withdraw_unlisted_of(holders, &held, &listed).await;
+}
+
+/// Whether some holder has, under one of `ids`, a key other than the one
+/// `listed` lists there. An id it does not list is not looked at.
+pub(crate) async fn holds_other_material(
+    holders: &dyn OwnSecretHolders,
+    ids: &[String],
+    listed: &crate::self_keys::ListedOwnKeys,
+) -> bool {
+    let _serialised = OWN_SECRETS_LOCK.lock().await;
+    for resolver in holders.holders() {
+        for id in ids.iter().filter(|id| listed.names(id)) {
+            if let Some(secret) = held_secret(std::slice::from_ref(&resolver), id).await
+                && !listed.lists(id, &secret)
+            {
+                return true;
             }
+        }
+    }
+    false
+}
+
+/// Withdraw each secret held under one of `ids` that `listed` does not list
+/// there, re-issue the pushes it signed and end the live session. The caller
+/// holds [`OWN_SECRETS_LOCK`].
+async fn withdraw_unlisted_of(
+    holders: &dyn OwnSecretHolders,
+    ids: &[String],
+    listed: &crate::self_keys::ListedOwnKeys,
+) {
+    let mut ids: std::collections::BTreeSet<&String> = ids.iter().collect();
+    let mut unlisted = Vec::new();
+    let mut in_force = Vec::new();
+    let mut stale = std::collections::BTreeSet::new();
+    for resolver in holders.holders() {
+        for id in &ids {
+            if let Some(secret) = held_secret(std::slice::from_ref(&resolver), id).await {
+                if listed.lists(id, &secret) {
+                    in_force.push(retired_material_of(&secret));
+                } else {
+                    stale.insert(*id);
+                    unlisted.push(retired_material_of(&secret));
+                }
+            }
+        }
+    }
+    ids.retain(|id| stale.contains(id) || !listed.names(id));
+    for material in unlisted {
+        // A withdrawal refuses material whatever id it is held under: one also
+        // held where the document lists it stays in force, and only the
+        // unlisted id goes.
+        if !in_force.iter().any(|kept| kept.same_key(&material))
+            && !retired_own().contains(&material)
+        {
+            withdrawn_own().insert(material);
         }
     }
     for _ in 0..2 {
         for resolver in holders.holders() {
-            for id in ids {
-                resolver.remove_secret(id).await;
+            for id in &ids {
+                let kept = held_secret(std::slice::from_ref(&resolver), id)
+                    .await
+                    .is_some_and(|secret| listed.lists(id, &secret));
+                if !kept {
+                    resolver.remove_secret(id).await;
+                }
             }
         }
     }
     if let Some(live) = holders.live_keys() {
-        live.note_held(ids, &[]);
+        let resolvers = holders.holders();
+        let mut gone = Vec::new();
+        for id in &ids {
+            if held_secret(&resolvers, id).await.is_none() {
+                gone.push((*id).clone());
+            }
+        }
+        live.note_held(&gone, &[]);
     }
-    for id in ids {
+    for id in &ids {
         if let Some((did, _)) = id.split_once('#') {
             set_own_push_reissue_due(did, true);
         }
@@ -1372,28 +1563,66 @@ pub async fn switch_own_keys(
     holders: &dyn OwnSecretHolders,
     next: OwnKeySwitch,
 ) -> Result<SwitchedOwnKeys, SwitchRefused> {
+    match switch_own_keys_at(holders, next, || async { Ok(None) }).await {
+        Ok(outcome) => outcome,
+        // `at` never answers moved.
+        Err(DocumentMoved) => Err(SwitchRefused::Incomplete(
+            "the document moved while its keys were loaded".into(),
+        )),
+    }
+}
+
+/// The own document changed between the load of a switch's keys and their
+/// store ([`switch_own_keys_at`]): nothing was changed, and the caller loads
+/// again from the document stored now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocumentMoved;
+
+/// [`switch_own_keys`], asking `at` under [`OWN_SECRETS_LOCK`], just before
+/// anything held is changed, whether the document the keys were loaded from
+/// is still the one stored (`own_key_switch` compares its version), and what
+/// replies' post-quantum proof is read from in it (`OwnKeyIds::reply_pq`;
+/// `None` keeps `next.ids.reply_pq`). `Err(DocumentMoved)` from `at` returns
+/// at once with nothing changed: no key installed, taken out or retired on
+/// the strength of keys loaded from an older document.
+pub(crate) async fn switch_own_keys_at<F, Fut>(
+    holders: &dyn OwnSecretHolders,
+    mut next: OwnKeySwitch,
+    at: F,
+) -> Result<Result<SwitchedOwnKeys, SwitchRefused>, DocumentMoved>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<ReplyPqKey>, DocumentMoved>>,
+{
     let Some(live) = holders.live_keys() else {
-        return Err(SwitchRefused::NoLiveKeys);
+        return Ok(Err(SwitchRefused::NoLiveKeys));
     };
     let (Some(signing), Some(_)) = (&next.ids.signing, &next.ids.key_agreement) else {
-        return Err(SwitchRefused::Incomplete(
+        return Ok(Err(SwitchRefused::Incomplete(
             "no authentication or no key-agreement key".into(),
-        ));
+        )));
     };
     for id in &next.ids.held {
         if !next.secrets.iter().any(|s| &s.id == id) {
-            return Err(SwitchRefused::Incomplete(format!("no secret for {id}")));
+            return Ok(Err(SwitchRefused::Incomplete(format!(
+                "no secret for {id}"
+            ))));
         }
     }
     // Retired material is never reinstalled, not even by a switch whose
     // document still lists it. Material a failed switch only withdrew is: the
     // caller read a document listing it (#3342 review, S1).
     if let Some(retired) = next.secrets.iter().find(|s| own_secret_retired_for_good(s)) {
-        return Err(SwitchRefused::Retired(retired.id.clone()));
+        return Ok(Err(SwitchRefused::Retired(retired.id.clone())));
     }
     let _serialised = OWN_SECRETS_LOCK.lock().await;
     let before = live.snapshot();
     let resolvers = holders.holders();
+    // The document the keys were loaded from is still the stored one, or
+    // nothing is changed; and what replies' proof is read from, from it.
+    if let Some(reply_pq) = at().await? {
+        next.ids.reply_pq = reply_pq;
+    }
     // Ids held before and not held from now on; an id kept whose material
     // changed is replaced in place (step 1 overwrites it) and its old
     // material retired with the rest.
@@ -1482,11 +1711,11 @@ pub async fn switch_own_keys(
          only with the ids its published document lists now, and the replaced keys are \
          refused at every door"
     );
-    Ok(SwitchedOwnKeys {
+    Ok(Ok(SwitchedOwnKeys {
         retired,
         ids_changed,
         session_ended,
-    })
+    }))
 }
 
 /// How [`session_secrets`]'s refusal begins, so the supervisor can tell it
@@ -1935,5 +2164,38 @@ mod tests {
             "cleared"
         );
         assert!(!own_material_refused("z6MkHeld"));
+    }
+
+    /// #3524: a withdrawal refuses material under any id, so material also
+    /// held where the document lists it is not withdrawn with the unlisted
+    /// copy: only that copy goes. What is held is compared under the lock.
+    #[tokio::test]
+    async fn an_unlisted_copy_of_a_listed_key_goes_alone() {
+        let did = format!("did:webvh:copy-{}.example", uuid::Uuid::new_v4().simple());
+        let (listed_id, copy_id) = (format!("{did}#key-0"), format!("{did}#old"));
+        let genuine = Secret::generate_ed25519(Some(&listed_id), None);
+        let mut copy = genuine.clone();
+        copy.id = copy_id.clone();
+        let (resolver, _t) = ThreadedSecretsResolver::new(None).await;
+        resolver.insert(genuine.clone()).await;
+        resolver.insert(copy).await;
+        let holders = vec![resolver.clone()];
+        let live = LiveOwnKeys::new(OwnKeyIds::new(
+            Some(listed_id.clone()),
+            None,
+            [copy_id.clone()],
+        ));
+        let document = serde_json::json!({ "verificationMethod": [{
+            "id": listed_id,
+            "publicKeyMultibase": genuine.get_public_keymultibase().unwrap(),
+        }] });
+        withdraw_unlisted_own_secrets(&holders, &live, || async {
+            assert!(OWN_SECRETS_LOCK.try_lock().is_err(), "read under the lock");
+            crate::self_keys::ListedOwnKeys::of(&did, &document)
+        })
+        .await;
+        assert!(resolver.get_secret(&copy_id).await.is_none());
+        assert!(resolver.get_secret(&listed_id).await.is_some());
+        assert!(!own_secret_retired(&genuine), "the listed key signs on");
     }
 }

@@ -366,6 +366,43 @@ pub const TASK_ACL_CHANGE_ROLE_0_3: &str = "https://trusttasks.org/spec/acl/chan
 /// Auth: Admin or Initiator.
 pub const TASK_ACL_REVOKE_0_3: &str = "https://trusttasks.org/spec/acl/revoke/0.3";
 
+/// `acl/revoke/0.4` — remove an entry, stating whether everything it wrote is
+/// transferred to a named adopting administrator or suspended (or stating it
+/// compromised, which suspends everything), or narrow its act scope
+/// (VTI-ACL-074 – 076). Auth: Admin or Initiator.
+pub const TASK_ACL_REVOKE_0_4: &str = "https://trusttasks.org/spec/acl/revoke/0.4";
+
+/// `acl/show/0.5` — read one entry as AclEntry 0.5: with its `writer`,
+/// `version`, `claimBy` and any `suspension`.
+pub const TASK_ACL_SHOW_0_5: &str = "https://trusttasks.org/spec/acl/show/0.5";
+
+/// `acl/suspended/list/0.1` — the suspended dependants of departed
+/// administrators the caller's act scope covers, earliest deadline first
+/// (VTI-ACL-078).
+pub const TASK_ACL_SUSPENDED_LIST_0_1: &str = "https://trusttasks.org/spec/acl/suspended/list/0.1";
+
+/// `acl/revoke/0.5` — [`TASK_ACL_REVOKE_0_4`] on AclEntry 0.6: a narrowing
+/// answers with an entry whose suspension may be `removed`.
+pub const TASK_ACL_REVOKE_0_5: &str = "https://trusttasks.org/spec/acl/revoke/0.5";
+
+/// `acl/show/0.6` — read one entry as AclEntry 0.6, whose suspension may be
+/// `removed`: its writer departed by a removal that was not a revocation
+/// (VTI-ACL-078). [`TASK_ACL_SHOW_0_5`] answers such an entry as absent.
+pub const TASK_ACL_SHOW_0_6: &str = "https://trusttasks.org/spec/acl/show/0.6";
+
+/// `acl/list/0.7` — the entries as AclEntry 0.6, suspended ones included,
+/// with the filters of [`TASK_ACL_LIST_0_4`].
+pub const TASK_ACL_LIST_0_7: &str = "https://trusttasks.org/spec/acl/list/0.7";
+
+/// `acl/suspended/list/0.2` — [`TASK_ACL_SUSPENDED_LIST_0_1`] on AclEntry
+/// 0.6: every suspended dependant under its own cause, `removed` included.
+pub const TASK_ACL_SUSPENDED_LIST_0_2: &str = "https://trusttasks.org/spec/acl/suspended/list/0.2";
+
+/// `acl/suspended/re-establish/0.1` — the caller adopts one suspended
+/// dependant, unchanged, so it confers authority again (VTI-ACL-077).
+pub const TASK_ACL_SUSPENDED_REESTABLISH_0_1: &str =
+    "https://trusttasks.org/spec/acl/suspended/re-establish/0.1";
+
 /// `spec/acl/swap-key/0.1` — self-service rotation of the caller's own ACL
 /// entry onto a new subject DID, proven by a `link_proof` VP-JWT. Payload:
 /// [`crate::protocols::acl_management::swap::SwapKeyBody`]. Auth: any
@@ -423,6 +460,15 @@ pub const TASK_CONTEXTS_GET_1_0: &str = "https://trusttasks.org/spec/vta/context
 /// mnemonic export: it took a `key_id` and returned one key, and a caller
 /// assembling a bundle made one Admin-gated call per key.
 pub const TASK_CONTEXTS_SECRETS_1_0: &str = "https://trusttasks.org/spec/vta/contexts/secrets/1.0";
+
+/// `spec/vta/contexts/secrets/2.0` — the private keys of a context's own DID,
+/// sealed with sealed transfer v3 to the request's single-use ML-KEM-1024
+/// `sealingKey` (`ContextSecretsPayload`, never in the clear).
+///
+/// Served under the additive capability `context-secrets-release` (VTI-CTX-030
+/// – 037): an entry acting in exactly the named context, over TSP or DIDComm.
+/// Payload and response: `vti_specs::vta::contexts::secrets::v2_0`.
+pub const TASK_CONTEXTS_SECRETS_2_0: &str = "https://trusttasks.org/spec/vta/contexts/secrets/2.0";
 
 /// `spec/vta/contexts/update/1.0` — update name/did/description.
 /// Payload: [`crate::protocols::context_management::update::UpdateContextBody`].
@@ -1132,6 +1178,7 @@ pub const TASK_KEYS_LIST_0_5: &str = spec_uri!(
 );
 
 /// `keys/create/0.4` — `keys/create/0.3` over `keys/_shared/0.4`.
+#[allow(deprecated)] // 0.4 is superseded by 0.6 and still served.
 pub const TASK_KEYS_CREATE_0_4: &str = spec_uri!(
     core,
     vti_specs::keys::create::v0_4::Payload,
@@ -1161,6 +1208,7 @@ pub const TASK_KEYS_SET_EXPORTABILITY_0_4: &str = spec_uri!(
 );
 
 /// `keys/export-secret/0.4` — `keys/export-secret/0.3` over `keys/_shared/0.4`.
+#[allow(deprecated)] // 0.4 is superseded by 0.6 and still served.
 pub const TASK_KEYS_EXPORT_SECRET_0_4: &str = spec_uri!(
     core,
     vti_specs::keys::export_secret::v0_4::Payload,
@@ -4189,10 +4237,20 @@ pub const TASK_VTA_PCS_VOTER_REGISTER_0_3: &str = spec_uri!(
 );
 
 /// `vta/pcs/voter/register/0.5` — [`TASK_VTA_PCS_VOTER_REGISTER_0_3`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025): the `ticketDocument` is a `vtc/elections/tickets/issue/0.3` request carrying, under a credential roll, the member's presentation of `membershipCredential`. The version this SDK sends.
+#[allow(deprecated)] // superseded by vta/pcs/voter/register/0.6, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_VOTER_REGISTER_0_5: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::voter::register::v0_5::Payload,
     "https://trusttasks.org/spec/vta/pcs/voter/register/0.5"
+);
+
+/// `vta/pcs/voter/register/0.6` — [`TASK_VTA_PCS_VOTER_REGISTER_0_5`] whose manifest may be the
+/// voting/_shared/0.5 one or its projection without text (VTI-VOT-011, VTI-VOT-012), and which
+/// refuses a small group vote unless `smallGroupConfirmed` is true (VTI-VOT-067).
+pub const TASK_VTA_PCS_VOTER_REGISTER_0_6: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::register::v0_6::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/register/0.6"
 );
 
 /// `vta/pcs/voter/read/0.2` — `vtc/elections/list` or `show`, signed as the member.
@@ -4224,10 +4282,19 @@ pub const TASK_VTA_PCS_VOTER_READ_0_6: &str = spec_uri!(
 /// `vta/pcs/voter/read/0.7` — [`TASK_VTA_PCS_VOTER_READ_0_6`] that also signs
 /// `vtc/elections/tombstones/show/0.1`, what a community keeps of an election once its board is
 /// deleted (VTI-BRD-009). The version this SDK sends for a `tombstone` read.
+#[allow(deprecated)] // superseded by vta/pcs/voter/read/0.8, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_VOTER_READ_0_7: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::voter::read::v0_7::Payload,
     "https://trusttasks.org/spec/vta/pcs/voter/read/0.7"
+);
+
+/// `vta/pcs/voter/read/0.8` — [`TASK_VTA_PCS_VOTER_READ_0_7`] whose `show` is
+/// `vtc/elections/show/0.8`.
+pub const TASK_VTA_PCS_VOTER_READ_0_8: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::read::v0_8::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/read/0.8"
 );
 
 /// `vta/pcs/member/enrol-request/0.1` — blinded requests for the community's event classes,
@@ -4307,17 +4374,37 @@ pub const TASK_VTA_PCS_VOTE_0_3: &str = spec_uri!(
 );
 
 /// `vta/pcs/vote/0.4` — [`TASK_VTA_PCS_VOTE_0_3`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
+#[allow(deprecated)] // superseded by vta/pcs/vote/0.6, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_VOTE_0_4: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::vote::v0_4::Payload,
     "https://trusttasks.org/spec/vta/pcs/vote/0.4"
 );
 
+/// `vta/pcs/vote/0.6` — [`TASK_VTA_PCS_VOTE_0_4`] over the voting/_shared/0.5 manifest or its
+/// projection, building a `voting/ballot/cast/0.2` request, whose receipt carries the board entry
+/// a committed cast is checked by (VTI-VOT-061).
+pub const TASK_VTA_PCS_VOTE_0_6: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote::v0_6::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote/0.6"
+);
+
 /// `vta/pcs/voter/receipt/0.1` — keep a cast's receipt and check its inclusion.
+#[allow(deprecated)] // superseded by vta/pcs/voter/receipt/0.2, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_VOTER_RECEIPT_0_1: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::voter::receipt::v0_1::Payload,
     "https://trusttasks.org/spec/vta/pcs/voter/receipt/0.1"
+);
+
+/// `vta/pcs/voter/receipt/0.2` — [`TASK_VTA_PCS_VOTER_RECEIPT_0_1`] that also recognises a
+/// committed cast by its board `entry` and, after close, checks its `reveal` (VTI-VOT-053,
+/// VTI-VOT-061).
+pub const TASK_VTA_PCS_VOTER_RECEIPT_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::receipt::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/receipt/0.2"
 );
 
 /// `vta/pcs/voter/receipts/list/0.1` — the receipts kept for an election and its ballot box, to
@@ -4351,10 +4438,19 @@ pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_4: &str = spec_uri!(
 );
 
 /// `vta/pcs/vote-encrypted/0.5` — [`TASK_VTA_PCS_VOTE_ENCRYPTED_0_4`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
+#[allow(deprecated)] // superseded by vta/pcs/vote-encrypted/0.6, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_5: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::vote_encrypted::v0_5::Payload,
     "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.5"
+);
+
+/// `vta/pcs/vote-encrypted/0.6` — [`TASK_VTA_PCS_VOTE_ENCRYPTED_0_5`] over the voting/_shared/0.5
+/// manifest or its projection.
+pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_6: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote_encrypted::v0_6::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.6"
 );
 
 /// `vta/pcs/trustee/enrol/0.2` — the trustee's transport key and its enrolment, signed as it.
@@ -4375,10 +4471,19 @@ pub const TASK_VTA_PCS_TRUSTEE_ENROL_0_3: &str = spec_uri!(
 );
 
 /// `vta/pcs/trustee/enrol/0.4` — [`TASK_VTA_PCS_TRUSTEE_ENROL_0_3`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
+#[allow(deprecated)] // superseded by vta/pcs/trustee/enrol/0.5, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_TRUSTEE_ENROL_0_4: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::trustee::enrol::v0_4::Payload,
     "https://trusttasks.org/spec/vta/pcs/trustee/enrol/0.4"
+);
+
+/// `vta/pcs/trustee/enrol/0.5` — [`TASK_VTA_PCS_TRUSTEE_ENROL_0_4`] which records the rules the
+/// election runs under, from `crowdFloor` and `manifestDigest` (VTI-VOT-066).
+pub const TASK_VTA_PCS_TRUSTEE_ENROL_0_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::enrol::v0_5::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/enrol/0.5"
 );
 
 /// `vta/pcs/trustee/deal/0.3` — the trustee's dealing, signed as it.
@@ -4399,10 +4504,19 @@ pub const TASK_VTA_PCS_TRUSTEE_DEAL_0_4: &str = spec_uri!(
 );
 
 /// `vta/pcs/trustee/deal/0.5` — [`TASK_VTA_PCS_TRUSTEE_DEAL_0_4`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
+#[allow(deprecated)] // superseded by vta/pcs/trustee/deal/0.6, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_TRUSTEE_DEAL_0_5: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::trustee::deal::v0_5::Payload,
     "https://trusttasks.org/spec/vta/pcs/trustee/deal/0.5"
+);
+
+/// `vta/pcs/trustee/deal/0.6` — [`TASK_VTA_PCS_TRUSTEE_DEAL_0_5`] over the voting/_shared/0.5
+/// manifest or its projection.
+pub const TASK_VTA_PCS_TRUSTEE_DEAL_0_6: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::deal::v0_6::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/deal/0.6"
 );
 
 /// `vta/pcs/trustee/keys/0.3` — check the shares dealt, confirm, and keep the key share.
@@ -4423,10 +4537,19 @@ pub const TASK_VTA_PCS_TRUSTEE_KEYS_0_4: &str = spec_uri!(
 );
 
 /// `vta/pcs/trustee/keys/0.5` — [`TASK_VTA_PCS_TRUSTEE_KEYS_0_4`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
+#[allow(deprecated)] // superseded by vta/pcs/trustee/keys/0.6, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_TRUSTEE_KEYS_0_5: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::trustee::keys::v0_5::Payload,
     "https://trusttasks.org/spec/vta/pcs/trustee/keys/0.5"
+);
+
+/// `vta/pcs/trustee/keys/0.6` — [`TASK_VTA_PCS_TRUSTEE_KEYS_0_5`] over the voting/_shared/0.5
+/// manifest or its projection.
+pub const TASK_VTA_PCS_TRUSTEE_KEYS_0_6: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::keys::v0_6::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/keys/0.6"
 );
 
 /// `vta/pcs/trustee/justify/0.3` — answer a complaint with the share that was dealt.
@@ -4447,17 +4570,36 @@ pub const TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_4: &str = spec_uri!(
 );
 
 /// `vta/pcs/trustee/justify/0.5` — [`TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_4`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
+#[allow(deprecated)] // superseded by vta/pcs/trustee/justify/0.6, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_5: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::trustee::justify::v0_5::Payload,
     "https://trusttasks.org/spec/vta/pcs/trustee/justify/0.5"
 );
 
+/// `vta/pcs/trustee/justify/0.6` — [`TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_5`] over the
+/// voting/_shared/0.5 manifest or its projection.
+pub const TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_6: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::justify::v0_6::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/justify/0.6"
+);
+
 /// `vta/pcs/trustee/decrypt/0.1` — the trustee's partial decryptions, signed as it.
+#[allow(deprecated)] // superseded by vta/pcs/trustee/decrypt/0.3, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_TRUSTEE_DECRYPT_0_2: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::trustee::decrypt::v0_2::Payload,
     "https://trusttasks.org/spec/vta/pcs/trustee/decrypt/0.2"
+);
+
+/// `vta/pcs/trustee/decrypt/0.3` — [`TASK_VTA_PCS_TRUSTEE_DECRYPT_0_2`] which decrypts only with
+/// the community's signed `ticketCount`, at or above the crowd floor, and at or above the text
+/// threshold where it applies (VTI-VOT-065, VTI-VOT-066).
+pub const TASK_VTA_PCS_TRUSTEE_DECRYPT_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::decrypt::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/decrypt/0.3"
 );
 
 /// `vta/pcs/trustee/read/0.2` — `voting/trustees/status` or `voting/election/show`, signed as
@@ -4480,10 +4622,19 @@ pub const TASK_VTA_PCS_TRUSTEE_READ_0_3: &str = spec_uri!(
 );
 
 /// `vta/pcs/trustee/read/0.4` — [`TASK_VTA_PCS_TRUSTEE_READ_0_3`] signing `voting/trustees/status/0.1` or `voting/election/show/0.4`, whose manifest may carry a `credential` roll (VTI-VOT-025). The version this SDK sends.
+#[allow(deprecated)] // superseded by vta/pcs/trustee/read/0.5, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_TRUSTEE_READ_0_4: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::trustee::read::v0_4::Payload,
     "https://trusttasks.org/spec/vta/pcs/trustee/read/0.4"
+);
+
+/// `vta/pcs/trustee/read/0.5` — [`TASK_VTA_PCS_TRUSTEE_READ_0_4`] signing
+/// `voting/trustees/status/0.2` or `voting/election/show/0.5`.
+pub const TASK_VTA_PCS_TRUSTEE_READ_0_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::read::v0_5::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/read/0.5"
 );
 
 // ─── Witnessed party (`vta/witness/*/0.2`, trust-tasks-tf #779, #799) ──────
@@ -5727,7 +5878,15 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ACL_UPDATE_0_3,
     TASK_ACL_CHANGE_ROLE_0_3,
     TASK_ACL_REVOKE_0_3,
+    TASK_ACL_REVOKE_0_4,
+    TASK_ACL_SHOW_0_5,
+    TASK_ACL_SUSPENDED_LIST_0_1,
+    TASK_ACL_SUSPENDED_REESTABLISH_0_1,
     TASK_ACL_SWAP_KEY_0_1,
+    TASK_ACL_REVOKE_0_5,
+    TASK_ACL_SHOW_0_6,
+    TASK_ACL_LIST_0_7,
+    TASK_ACL_SUSPENDED_LIST_0_2,
     // Contexts slice
     TASK_CONTEXTS_LIST_1_0,
     TASK_CONTEXTS_CREATE_1_0,
@@ -5735,6 +5894,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_CONTEXTS_UPDATE_1_0,
     TASK_CONTEXTS_UPDATE_DID_1_2,
     TASK_CONTEXTS_SECRETS_1_0,
+    TASK_CONTEXTS_SECRETS_2_0,
     TASK_CONTEXTS_PREVIEW_DELETE_2_0,
     TASK_CONTEXTS_DELETE_1_2,
     // Method-neutral DIDs (spec/vta/dids/*)
@@ -6107,10 +6267,12 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_VOTER_REGISTER_0_2,
     TASK_VTA_PCS_VOTER_REGISTER_0_3,
     TASK_VTA_PCS_VOTER_REGISTER_0_5,
+    TASK_VTA_PCS_VOTER_REGISTER_0_6,
     TASK_VTA_PCS_VOTER_READ_0_2,
     TASK_VTA_PCS_VOTER_READ_0_3,
     TASK_VTA_PCS_VOTER_READ_0_6,
     TASK_VTA_PCS_VOTER_READ_0_7,
+    TASK_VTA_PCS_VOTER_READ_0_8,
     TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
     TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2,
     TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1,
@@ -6121,27 +6283,36 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_VOTE_0_2,
     TASK_VTA_PCS_VOTE_0_3,
     TASK_VTA_PCS_VOTE_0_4,
+    TASK_VTA_PCS_VOTE_0_6,
     TASK_VTA_PCS_VOTER_RECEIPT_0_1,
+    TASK_VTA_PCS_VOTER_RECEIPT_0_2,
     TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1,
     TASK_VTA_PCS_VOTE_ENCRYPTED_0_3,
     TASK_VTA_PCS_VOTE_ENCRYPTED_0_4,
     TASK_VTA_PCS_VOTE_ENCRYPTED_0_5,
+    TASK_VTA_PCS_VOTE_ENCRYPTED_0_6,
     TASK_VTA_PCS_TRUSTEE_ENROL_0_2,
     TASK_VTA_PCS_TRUSTEE_ENROL_0_3,
     TASK_VTA_PCS_TRUSTEE_ENROL_0_4,
+    TASK_VTA_PCS_TRUSTEE_ENROL_0_5,
     TASK_VTA_PCS_TRUSTEE_DEAL_0_3,
     TASK_VTA_PCS_TRUSTEE_DEAL_0_4,
     TASK_VTA_PCS_TRUSTEE_DEAL_0_5,
+    TASK_VTA_PCS_TRUSTEE_DEAL_0_6,
     TASK_VTA_PCS_TRUSTEE_KEYS_0_3,
     TASK_VTA_PCS_TRUSTEE_KEYS_0_4,
     TASK_VTA_PCS_TRUSTEE_KEYS_0_5,
+    TASK_VTA_PCS_TRUSTEE_KEYS_0_6,
     TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_3,
     TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_4,
     TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_5,
+    TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_6,
     TASK_VTA_PCS_TRUSTEE_DECRYPT_0_2,
+    TASK_VTA_PCS_TRUSTEE_DECRYPT_0_3,
     TASK_VTA_PCS_TRUSTEE_READ_0_2,
     TASK_VTA_PCS_TRUSTEE_READ_0_3,
     TASK_VTA_PCS_TRUSTEE_READ_0_4,
+    TASK_VTA_PCS_TRUSTEE_READ_0_5,
     TASK_VTA_WITNESS_OPEN_0_2,
     TASK_VTA_WITNESS_PRESENT_0_2,
     TASK_VTA_WITNESS_ACCEPT_0_2,

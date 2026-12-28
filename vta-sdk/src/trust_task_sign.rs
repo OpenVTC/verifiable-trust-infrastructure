@@ -138,16 +138,25 @@ pub fn build_unsigned(
 pub struct HolderKey {
     verification_method: String,
     private_key_multibase: String,
-    /// The holder's ML-DSA-65 key, when it signs post-quantum as well: every
-    /// proof is then a proof set, the classical key's and this key's
-    /// (`mldsa65-jcs-2024`), both under the same DID.
-    ml_dsa_65: Option<PqKey>,
+    /// The holder's ML-DSA key (65 or 87), when it signs post-quantum as
+    /// well: every proof is then a proof set, the classical key's and this
+    /// key's (`mldsa65-jcs-2024` or `mldsa87-jcs-2024`), both under the same
+    /// DID.
+    ml_dsa: Option<PqKey>,
 }
 
-/// An ML-DSA-65 signing key: the verification method it is listed under and
-/// its 32-byte seed, multibase-encoded.
+/// The ML-DSA parameter set of a holder's post-quantum key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MlDsaLevel {
+    L65,
+    L87,
+}
+
+/// An ML-DSA signing key: its parameter set, the verification method it is
+/// listed under and its 32-byte seed, multibase-encoded.
 #[derive(Clone, PartialEq, Eq)]
 struct PqKey {
+    level: MlDsaLevel,
     verification_method: String,
     seed_multibase: crate::secret_string::SecretString,
 }
@@ -159,8 +168,11 @@ impl std::fmt::Debug for HolderKey {
             .field("verification_method", &self.verification_method)
             .field("private_key_multibase", &"<redacted>")
             .field(
-                "ml_dsa_65",
-                &self.ml_dsa_65.as_ref().map(|k| &k.verification_method),
+                "ml_dsa",
+                &self
+                    .ml_dsa
+                    .as_ref()
+                    .map(|k| (k.level, &k.verification_method)),
             )
             .finish()
     }
@@ -189,7 +201,7 @@ impl HolderKey {
         Ok(Self {
             verification_method,
             private_key_multibase: private_key_multibase.into(),
-            ml_dsa_65: None,
+            ml_dsa: None,
         })
     }
 
@@ -204,11 +216,38 @@ impl HolderKey {
     /// document has one key, cannot take one. `seed_multibase` is the key's
     /// 32-byte seed.
     pub fn with_ml_dsa_65(
-        mut self,
+        self,
         verification_method: impl Into<String>,
         seed_multibase: impl Into<String>,
     ) -> Result<Self, TrustTaskSignError> {
-        let verification_method = verification_method.into();
+        self.with_ml_dsa(
+            MlDsaLevel::L65,
+            verification_method.into(),
+            seed_multibase.into(),
+        )
+    }
+
+    /// As [`with_ml_dsa_65`](Self::with_ml_dsa_65), with an ML-DSA-87 key: the
+    /// set's second proof is `mldsa87-jcs-2024` (NIST level 5, CNSA 2.0).
+    /// `seed_multibase` is the key's 32-byte seed.
+    pub fn with_ml_dsa_87(
+        self,
+        verification_method: impl Into<String>,
+        seed_multibase: impl Into<String>,
+    ) -> Result<Self, TrustTaskSignError> {
+        self.with_ml_dsa(
+            MlDsaLevel::L87,
+            verification_method.into(),
+            seed_multibase.into(),
+        )
+    }
+
+    fn with_ml_dsa(
+        mut self,
+        level: MlDsaLevel,
+        verification_method: String,
+        seed_multibase: String,
+    ) -> Result<Self, TrustTaskSignError> {
         let (did, fragment) = verification_method.split_once('#').ok_or_else(|| {
             TrustTaskSignError::NotAVerificationMethod(verification_method.clone())
         })?;
@@ -222,18 +261,19 @@ impl HolderKey {
                 verification_method.clone(),
             ));
         }
-        self.ml_dsa_65 = Some(PqKey {
+        self.ml_dsa = Some(PqKey {
+            level,
             verification_method,
             seed_multibase: crate::secret_string::SecretString::new(seed_multibase),
         });
         Ok(self)
     }
 
-    /// Whether this holder signs with an ML-DSA-65 key as well, so its proofs
+    /// Whether this holder signs with an ML-DSA key (65 or 87) as well, so its proofs
     /// are proof sets.
     #[must_use]
     pub fn signs_post_quantum(&self) -> bool {
-        self.ml_dsa_65.is_some()
+        self.ml_dsa.is_some()
     }
 
     /// A `did:key` holder, whose verification method is `<did>#<multibase>` and
@@ -247,7 +287,7 @@ impl HolderKey {
         Ok(Self {
             verification_method: vm,
             private_key_multibase: private_key_multibase.into(),
-            ml_dsa_65: None,
+            ml_dsa: None,
         })
     }
 
@@ -356,7 +396,7 @@ pub async fn sign_object_for_assertion(
 }
 
 /// The holder's Data Integrity proof over `signing_doc` (with any `proof`
-/// removed), as JSON: one proof object, or — for a holder with an ML-DSA-65
+/// removed), as JSON: one proof object, or — for a holder with an ML-DSA
 /// key — the proof set of both, as an array.
 async fn proof_over(
     mut signing_doc: Value,
@@ -380,10 +420,17 @@ async fn proof_over(
     if let Some(obj) = signing_doc.as_object_mut() {
         obj.remove("proof");
     }
-    if let Some(pq) = &key.ml_dsa_65 {
+    if let Some(pq) = &key.ml_dsa {
         let pq_seed = decode_private_key_multibase(pq.seed_multibase.expose())
             .map_err(|e| TrustTaskSignError::BadPrivateKey(e.to_string()))?;
-        let pq_signer = Secret::generate_ml_dsa_65(Some(&pq.verification_method), Some(&pq_seed));
+        let pq_signer = match pq.level {
+            MlDsaLevel::L65 => {
+                Secret::generate_ml_dsa_65(Some(&pq.verification_method), Some(&pq_seed))
+            }
+            MlDsaLevel::L87 => {
+                Secret::generate_ml_dsa_87(Some(&pq.verification_method), Some(&pq_seed))
+            }
+        };
         let signers: [&dyn affinidi_data_integrity::signer::Signer; 2] = [&signer, &pq_signer];
         let proofs = DataIntegrityProof::sign_multi(
             &signing_doc,

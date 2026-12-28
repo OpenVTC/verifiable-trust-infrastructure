@@ -63,17 +63,15 @@ use crate::error::VtaError;
 /// The grant a setup DID needs, scoped to the context it provisions into — never
 /// an unscoped `--role admin`, which would make it an unrestricted admin.
 ///
-/// A flow that mints (`rolls_over`) rolls the setup DID over to a long-term
-/// admin the VTA mints, so the grant is the canonical time-boxed one-time
-/// hand-off (VTI-ACL-054): without the marker, the rollover is refused
-/// (VTI-ACL-053). A flow that mints nothing keeps the setup DID as the admin,
+/// A flow that mints (`rolls_over`) rotates the setup DID's entry onto a
+/// long-term admin the VTA mints, so the grant is a bootstrap entry with a
+/// claim deadline (`--claim-by`, VTI-CLT-014): without one, the rotation is
+/// refused (VTI-ACL-053). A flow that mints nothing keeps the setup DID as the admin,
 /// so its grant is a scoped one with no expiry.
 pub(super) fn grant_hint(setup_did: &str, ask: &ProvisionAsk, rolls_over: bool) -> String {
     let context = &ask.context;
     let mut hint = if rolls_over {
-        format!(
-            "pnm acl create --did {setup_did} --role admin --contexts {context} --expires 1h --handoff"
-        )
+        format!("pnm acl create --did {setup_did} --role admin --contexts {context} --claim-by 1h")
     } else {
         format!("pnm acl create --did {setup_did} --role admin --contexts {context}")
     };
@@ -402,17 +400,17 @@ mod grant_hint_tests {
     use super::ProvisionAsk;
     use super::grant_hint;
 
-    /// A flow that rolls over is told the scoped, time-boxed hand-off grant
-    /// (VTI-ACL-054); one that does not, a scoped permanent one. Neither is
+    /// A flow that rolls over is told the scoped bootstrap grant with a claim
+    /// deadline (VTI-CLT-014); one that does not, a scoped permanent one. Neither is
     /// ever told an unscoped `--role admin`, which would be an unrestricted
     /// admin.
     #[test]
-    fn the_grant_hint_is_scoped_and_carries_the_handoff_when_it_rolls_over() {
+    fn the_grant_hint_is_scoped_and_carries_the_claim_window_when_it_rolls_over() {
         let ask = ProvisionAsk::vta_admin_rotated("vtc");
         let rolling = grant_hint("did:key:zSetup", &ask, true);
         assert_eq!(
             rolling,
-            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --expires 1h --handoff"
+            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --claim-by 1h"
         );
         let staying = grant_hint("did:key:zSetup", &ask, false);
         assert_eq!(
@@ -429,8 +427,8 @@ mod grant_hint_tests {
         let ask = ProvisionAsk::vta_admin_rotated("vtc").as_holder();
         assert_eq!(
             grant_hint("did:key:zSetup", &ask, true),
-            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --expires 1h \
-             --handoff --capabilities persona-holder"
+            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --claim-by 1h \
+             --capabilities persona-holder"
         );
         assert_eq!(
             grant_hint("did:key:zSetup", &ask, false),

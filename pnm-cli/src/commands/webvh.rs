@@ -141,7 +141,9 @@ pub(crate) async fn run(
             level,
             previous_keys,
             compromised_since,
+            layout,
             reason,
+            acknowledge_holder_break,
             no_confirm,
             approve,
         } => {
@@ -153,7 +155,9 @@ pub(crate) async fn run(
                 to_level,
                 &previous_keys,
                 compromised_since,
+                layout,
                 reason,
+                acknowledge_holder_break,
                 no_confirm,
                 approve,
             )
@@ -164,6 +168,7 @@ pub(crate) async fn run(
             posture,
             attestation_key_type,
             reason,
+            acknowledge_holder_break,
             no_confirm,
             approve,
         } => {
@@ -173,6 +178,7 @@ pub(crate) async fn run(
                 &posture,
                 attestation_key_type,
                 reason,
+                acknowledge_holder_break,
                 no_confirm,
                 approve,
             )
@@ -263,12 +269,57 @@ async fn cmd_reconcile(
         return Ok(());
     }
 
-    if !report.host_only.is_empty() {
+    let theirs = report.other_owner_slots();
+    let held = report.held_here_slots();
+    let (kept, rest): (Vec<_>, Vec<_>) = report
+        .host_only
+        .iter()
+        .partition(|e| theirs.iter().any(|t| t.slot_id == e.slot_id));
+    let (ours, orphans): (Vec<_>, Vec<_>) = rest
+        .into_iter()
+        .partition(|e| held.iter().any(|h| h.slot_id == e.slot_id));
+    if !kept.is_empty() {
+        println!(
+            "On the host and another party's — {}, not orphans:",
+            kept.len()
+        );
+        for t in &theirs {
+            let how = if t.named_by_host { "" } else { "may be " };
+            println!("  {:<20} {how}{}  (owned by {})", t.slot_id, t.did, t.owner);
+        }
+        println!("\n  Leave them: removing one would take the DID away from its owner.");
+        if !ours.is_empty() || !orphans.is_empty() {
+            println!();
+        }
+    }
+    if !ours.is_empty() {
+        println!(
+            "On the host and held by this VTA, but not as `{server_id}`'s — {}, not orphans:",
+            ours.len()
+        );
+        for h in &held {
+            let on = match &h.server_id {
+                Some(server) => format!("recorded on `{server}`"),
+                None => "recorded on no server".into(),
+            };
+            println!("  {:<20} {}  ({on})", h.slot_id, h.did);
+        }
+        println!(
+            "\n  One recorded on no server was detached by a restore, or never registered:\n  \
+             `pnm did-mgmt dids register --did <did> --server {server_id}` attaches it\n  \
+             again. One recorded on another server is a copy; if it is left over,\n  \
+             remove it at the host."
+        );
+        if !orphans.is_empty() {
+            println!();
+        }
+    }
+    if !orphans.is_empty() {
         println!(
             "On the host but NOT in this VTA — {} orphan(s):",
-            report.host_only.len()
+            orphans.len()
         );
-        for e in &report.host_only {
+        for e in &orphans {
             let did = e.did.as_deref().unwrap_or("(slot never published)");
             let domain = e
                 .domain
@@ -279,10 +330,11 @@ async fn cmd_reconcile(
             println!("  {:<20} {did}{domain}{disabled}", e.slot_id);
         }
         println!(
-            "\n  This VTA holds no update key for these, so nothing can sign a new\n  \
-             version of them. That is what a delete leaves behind when the host\n  \
-             call fails. Remove them on the host, or re-create them here if the\n  \
-             DID is still wanted."
+            "\n  This VTA has no record of these. A delete whose host call failed leaves\n  \
+             one behind; so does a restore from a backup made before the DID was\n  \
+             created, and then the DID may still be in use, here or by whoever it\n  \
+             was handed to. Find out which before you remove one: a removal cannot\n  \
+             be undone."
         );
     }
 

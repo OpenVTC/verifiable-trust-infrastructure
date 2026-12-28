@@ -117,6 +117,10 @@ impl SessionBackend for AzureBackend {
         result.map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })
     }
 
+    fn protection(&self) -> crate::session::BackendProtection {
+        crate::session::BackendProtection::SecretStore
+    }
+
     fn clear(&self, key: &str) {
         let vault_url = self.vault_url.clone();
         let secret_name = self.secret_name(key);

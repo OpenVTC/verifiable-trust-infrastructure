@@ -1404,6 +1404,7 @@ mod p0_14_role_change_policy_tests {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )

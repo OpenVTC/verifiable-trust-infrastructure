@@ -6,12 +6,13 @@
 //! holder of that key asking the enclave to enrol **that same DID** as its
 //! bootstrap administrator.
 //!
-//! The enclave mints nothing for the client. It writes an expiring, hand-off
-//! marked ACL entry for the claim DID (VTI-CLT-010, VTI-CLT-014, VTI-CLT-017)
-//! and answers with an attested acknowledgement that carries no key material:
-//! the client's private key never leaves the client (VTI-CLT-001,
-//! VTI-CLT-002). The client then authenticates as the claim DID, rolls the
-//! entry over onto a long-term key it mints itself, and destroys the claim key
+//! The enclave mints nothing for the client. It writes a bootstrap ACL entry
+//! for the claim DID, with a claim deadline (`claimBy`) and no expiry
+//! (VTI-CLT-010, VTI-CLT-014, VTI-ACL-059), and answers with an attested
+//! acknowledgement that carries no key material: the client's private key
+//! never leaves the client (VTI-CLT-001, VTI-CLT-002). The client then
+//! authenticates as the claim DID, rotates the entry onto a long-term key it
+//! mints itself with `acl/swap-key` (VTI-CLT-025), and destroys the claim key
 //! (VTI-CLT-034).
 //!
 //! # Wire version 2
@@ -240,8 +241,9 @@ pub struct FirstBootAck {
     pub vta_did: String,
     /// The DID now holding the bootstrap admin entry: the claim DID itself.
     pub admin_did: String,
-    /// Unix-epoch seconds at which the bootstrap entry expires unless rolled
-    /// over first. Informational: not covered by the quote.
+    /// Unix-epoch seconds of the bootstrap entry's claim deadline (`claimBy`):
+    /// it lapses then unless rotated first. Informational: not covered by the
+    /// quote.
     pub expires_at: u64,
     /// The enclave's per-request producer `did:key`, committed to by the quote.
     pub producer_did: String,

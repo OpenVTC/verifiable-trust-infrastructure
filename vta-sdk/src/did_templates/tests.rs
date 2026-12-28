@@ -2135,6 +2135,52 @@ fn a_slot_cannot_name_an_algorithm_that_cannot_serve_its_purpose() {
     assert!(err.to_string().contains("cannot serve"), "got: {err}");
 }
 
+/// A signing slot takes every key type that signs and refuses every one that
+/// does not, whatever else it is good for.
+#[test]
+fn a_signing_slot_takes_exactly_the_key_types_that_sign() {
+    use crate::keys::KeyType;
+
+    // No wildcard: a new key type does not compile here until it is classified
+    // and, so that the loop below reaches it, added to `all`.
+    let signs = |key_type: &KeyType| match key_type {
+        KeyType::Ed25519
+        | KeyType::P256
+        | KeyType::MlDsa44
+        | KeyType::MlDsa65
+        | KeyType::MlDsa87 => true,
+        KeyType::X25519 | KeyType::MlKem1024 | KeyType::MlKem768X25519 | KeyType::MlKem1024P384 => {
+            false
+        }
+    };
+    let all = [
+        KeyType::Ed25519,
+        KeyType::P256,
+        KeyType::MlDsa44,
+        KeyType::MlDsa65,
+        KeyType::MlDsa87,
+        KeyType::X25519,
+        KeyType::MlKem1024,
+        KeyType::MlKem768X25519,
+        KeyType::MlKem1024P384,
+    ];
+    for key_type in all {
+        let name = serde_json::to_value(&key_type).unwrap();
+        // Alone, and as a fallback behind an algorithm that does sign.
+        for algorithms in [json!([name]), json!(["ed25519", name])] {
+            let result = DidTemplate::from_json(v2_template(json!({
+                "signing": { "purpose": "signing", "algorithms": algorithms },
+            })));
+            if signs(&key_type) {
+                result.unwrap_or_else(|e| panic!("{name} signs, but was refused: {e}"));
+            } else {
+                let err = result.expect_err("a key type that cannot sign is refused");
+                assert!(err.to_string().contains("cannot serve"), "{name}: {err}");
+            }
+        }
+    }
+}
+
 /// An algorithm this build does not know is named, not ignored.
 #[test]
 fn an_unknown_algorithm_is_named() {
@@ -2894,4 +2940,61 @@ fn an_ml_kem_1024_slot_is_a_second_key_agreement_slot_only() {
             .expect_err("ML-KEM-1024 in the ka slot or a signing slot");
         assert!(err.to_string().contains("cannot serve"), "{err}");
     }
+}
+
+/// Witnesses aren't supported yet: a value the document would silently drop is
+/// refused, in the three built-ins that once declared it and in a stored copy
+/// that still does. An empty value names none, and is what a stored copy's
+/// default is.
+#[test]
+fn a_witnesses_value_no_document_uses_is_refused() {
+    for name in ["room", "vtc-group", "vtc-event"] {
+        let tpl = load_embedded(name).unwrap();
+        assert!(!tpl.optional_vars.contains_key("WITNESSES"), "{name}");
+        let mut stored = tpl.clone();
+        stored.optional_vars.insert("WITNESSES".into(), json!([]));
+        for tpl in [tpl, stored] {
+            let mut vars = ambient_vars();
+            vars.insert_string("KA_KEY_MB", "z6LSka");
+            for required in tpl.required_vars.clone() {
+                vars.insert_string(required, "did:example:value");
+            }
+            tpl.render(&vars).expect("no WITNESSES");
+            for none in [json!([]), json!(null), json!({}), json!("")] {
+                vars.insert("WITNESSES", none.clone());
+                tpl.render(&vars)
+                    .unwrap_or_else(|e| panic!("{name}: {none} names no witness: {e}"));
+            }
+            for some in [
+                json!(["did:key:z6MkWitness"]),
+                json!("did:key:z6MkWitness"),
+                json!({ "threshold": 1, "witnesses": [{ "id": "z6MkWitness" }] }),
+            ] {
+                vars.insert("WITNESSES", some);
+                let err = tpl.render(&vars).expect_err(name).to_string();
+                assert!(
+                    err.contains("WITNESSES") && err.contains("aren't supported yet"),
+                    "{name}: {err}"
+                );
+            }
+        }
+    }
+}
+
+/// A template of one's own that writes `{WITNESSES}` into its document uses
+/// the value, so it is not refused.
+#[test]
+fn a_witnesses_variable_a_document_uses_is_rendered() {
+    let tpl = DidTemplate::from_json(json!({
+        "schemaVersion": 1,
+        "name": "own",
+        "kind": "own",
+        "methods": ["webvh"],
+        "requiredVars": ["WITNESSES"],
+        "document": { "id": "{DID}", "seenBy": "{WITNESSES}" }
+    }))
+    .unwrap();
+    let mut vars = ambient_vars();
+    vars.insert("WITNESSES", json!(["a"]));
+    assert_eq!(tpl.render(&vars).unwrap()["seenBy"], json!(["a"]));
 }

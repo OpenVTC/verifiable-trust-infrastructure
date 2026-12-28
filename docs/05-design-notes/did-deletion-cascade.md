@@ -125,6 +125,9 @@ keeps resolving and that nobody can update or remove any more. VTI R2.1
   --did <server-did>`, then retry. The refusal is a `Conflict`, the same typed
   error as every other blocker, on REST, DIDComm and TSP alike.
 - **Serverless → unaffected.** There is no host copy.
+- **Another party owns the DID's key changes (VTI-KEY-226) → refused.** Its
+  published log is that party's to end. `vta/contexts/delete/1.1` reports it as
+  a host copy not removed. The preview names the owner.
 - **Server registered but the host delete fails → partial success, reported.**
   The `webvh/dids/delete/1.0` response defines `daemonCleanupError` for exactly
   this, and says a consumer MUST surface it. `pnm` used to discard it (the SDK's
@@ -133,9 +136,10 @@ keeps resolving and that nobody can update or remove any more. VTI R2.1
 
 `--local-only` (offline `vta did-mgmt dids delete` only) is the explicit opt-in
 for a host that is gone for good, where `servers add` cannot succeed because the
-server DID no longer resolves. It is not the `--force` decision 3 rules out: it
-acknowledges one specific leftover, it is refused for a registered or serverless
-DID (where it would orphan a deletable copy, or mean nothing), and the result
+server DID no longer resolves, and for a DID another party owns, whose log must
+stay. It is not the `--force` decision 3 rules out: it
+acknowledges one specific leftover, it is refused for any other registered DID and for a serverless
+one (where it would orphan a deletable copy, or mean nothing), and the result
 still says the host copy remains.
 
 It is offline-only because the request payload is generated from the

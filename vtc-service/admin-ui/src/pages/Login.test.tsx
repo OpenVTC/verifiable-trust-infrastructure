@@ -169,15 +169,11 @@ describe("operator console login", () => {
           },
         });
       }
-      return json(422, {
-        type: "https://trusttasks.org/spec/trust-task-error/0.6",
-        payload: {
-          code: "auth/oob/redeem:declined",
-          // The daemon's own message is not what the page shows: it reads
-          // the reason and says it in its own words.
-          message: "the sign-in was declined",
-          details: { state: "declined", reason: "notAdministrator" },
-        },
+      // redeem 0.7: a decline after approval is a response with its reason;
+      // the page says it in its own words.
+      return json(200, {
+        type: "https://trusttasks.org/spec/auth/oob/redeem/0.7#response",
+        payload: { state: "declined", reason: "notAdministrator" },
       });
     });
     renderLogin();
@@ -201,13 +197,9 @@ describe("operator console login", () => {
           },
         });
       }
-      return json(422, {
-        type: "https://trusttasks.org/spec/trust-task-error/0.6",
-        payload: {
-          code: "auth/oob/redeem:declined",
-          message: "the sign-in was declined",
-          details: { state: "declined" },
-        },
+      return json(200, {
+        type: "https://trusttasks.org/spec/auth/oob/redeem/0.7#response",
+        payload: { state: "declined" },
       });
     });
     renderLogin();

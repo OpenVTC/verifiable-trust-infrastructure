@@ -37,6 +37,11 @@ pub trait HcpWire: Send + Sync {
     fn transport(&self) -> &'static str {
         "test"
     }
+    /// Name the VTA this connection sends to, and the leg to send on, for a
+    /// connection opened before the VTA was known (an open one-scan offer,
+    /// [`crate::open_scan`]). The default does nothing: a connection to a known
+    /// VTA already has both.
+    fn bind_peer(&self, _vta_did: &str, _leg: Leg) {}
 }
 
 /// Which leg of the client's one mediator session carries its documents.
@@ -104,12 +109,43 @@ pub fn choose_leg(vta_did: &str, vta_document: &Value) -> Result<(Leg, String), 
 /// The client's session with its mediator: one socket, the documents on the
 /// leg chosen from what the VTA advertises.
 pub(crate) struct SessionWire {
-    pub(crate) session: vta_sdk::didcomm_session::DIDCommSession,
-    pub(crate) vta_did: String,
-    pub(crate) leg: Leg,
+    session: vta_sdk::didcomm_session::DIDCommSession,
+    /// The VTA sent to and the leg sent on. Empty until [`HcpWire::bind_peer`]
+    /// when the session was opened before the VTA was known.
+    peer: std::sync::RwLock<(String, Leg)>,
 }
 
 impl SessionWire {
+    pub(crate) fn new(
+        session: vta_sdk::didcomm_session::DIDCommSession,
+        vta_did: String,
+        leg: Leg,
+    ) -> Self {
+        Self {
+            session,
+            peer: std::sync::RwLock::new((vta_did, leg)),
+        }
+    }
+
+    /// A session that only receives until a VTA is bound.
+    pub(crate) fn unbound(session: vta_sdk::didcomm_session::DIDCommSession) -> Self {
+        Self::new(session, String::new(), Leg::Tsp)
+    }
+
+    fn peer(&self) -> Result<(String, Leg), VtaError> {
+        let peer = self
+            .peer
+            .read()
+            .map_err(|_| VtaError::Protocol("the wire's peer lock is poisoned".into()))?
+            .clone();
+        if peer.0.is_empty() {
+            return Err(VtaError::Protocol(
+                "no VTA is bound to this connection yet; nothing is sent".into(),
+            ));
+        }
+        Ok(peer)
+    }
+
     /// A reply or push read off either leg: the Trust Task document.
     fn document_of(raw: &str, leg: Leg) -> Result<Option<Value>, VtaError> {
         let value: Value = serde_json::from_str(raw).map_err(|e| {
@@ -133,19 +169,16 @@ impl SessionWire {
 #[async_trait::async_trait]
 impl HcpWire for SessionWire {
     async fn exchange(&self, document: Value) -> Result<Value, VtaError> {
-        match self.leg {
+        let (vta_did, leg) = self.peer()?;
+        match leg {
             Leg::Tsp => {
                 // TSP §7.2.2: no application message before the relationship.
-                self.session.relate_tsp(&self.vta_did).await?;
+                self.session.relate_tsp(&vta_did).await?;
                 let body = serde_json::to_vec(&document)
                     .map_err(|e| VtaError::Protocol(format!("serialising the document: {e}")))?;
                 let raw = self
                     .session
-                    .request_tsp(
-                        &self.vta_did,
-                        &body,
-                        Duration::from_secs(REPLY_TIMEOUT_SECS),
-                    )
+                    .request_tsp(&vta_did, &body, Duration::from_secs(REPLY_TIMEOUT_SECS))
                     .await?;
                 Self::document_of(&raw, Leg::Tsp)?.ok_or_else(|| {
                     VtaError::Protocol("the VTA's TSP reply is not a Trust Task document".into())
@@ -160,16 +193,17 @@ impl HcpWire for SessionWire {
     }
 
     async fn send(&self, document: Value) -> Result<(), VtaError> {
-        match self.leg {
+        let (vta_did, leg) = self.peer()?;
+        match leg {
             Leg::Tsp => {
-                self.session.relate_tsp(&self.vta_did).await?;
+                self.session.relate_tsp(&vta_did).await?;
                 let body = serde_json::to_vec(&document)
                     .map_err(|e| VtaError::Protocol(format!("serialising the document: {e}")))?;
-                self.session.send_tsp_document(&self.vta_did, &body).await
+                self.session.send_tsp_document(&vta_did, &body).await
             }
             Leg::Didcomm => {
                 self.session
-                    .send_one_way(&self.vta_did, ENVELOPE, document)
+                    .send_one_way(&vta_did, ENVELOPE, document)
                     .await
             }
         }
@@ -201,7 +235,19 @@ impl HcpWire for SessionWire {
     }
 
     fn transport(&self) -> &'static str {
-        self.leg.as_str()
+        self.peer.read().map_or("unbound", |p| {
+            if p.0.is_empty() {
+                "unbound"
+            } else {
+                p.1.as_str()
+            }
+        })
+    }
+
+    fn bind_peer(&self, vta_did: &str, leg: Leg) {
+        if let Ok(mut peer) = self.peer.write() {
+            *peer = (vta_did.to_string(), leg);
+        }
     }
 }
 

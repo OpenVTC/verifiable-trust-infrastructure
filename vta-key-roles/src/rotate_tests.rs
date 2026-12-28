@@ -388,3 +388,51 @@ fn a_switch_and_a_schedule_carry_no_key_material() {
         );
     }
 }
+
+/// CONVENTIONS §8, "The delivery wait": seven days wherever a mediator is or
+/// may be named, and none only where no document names one.
+#[test]
+fn the_delivery_wait_is_zero_only_without_a_mediator() {
+    let with = |service: Value| json!({ "id": DID, "service": service });
+    let wait = |d: &Value| delivery_wait_secs([Some(d)]);
+    let didcomm = |endpoint: Value| {
+        with(json!([{ "id": "#m", "type": "DIDCommMessaging", "serviceEndpoint": endpoint }]))
+    };
+
+    for direct in [
+        json!({ "id": DID }),
+        with(json!([])),
+        didcomm(json!("https://vtc.example/didcomm")),
+        didcomm(
+            json!([{ "uri": "wss://vtc.example/ws", "accept": ["didcomm/v2"], "routingKeys": [] }]),
+        ),
+        with(
+            json!([{ "id": "#w", "type": "LinkedDomains", "serviceEndpoint": "did:web:other.example" }]),
+        ),
+    ] {
+        assert_eq!(wait(&direct), 0, "{direct}");
+    }
+    for waits in [
+        didcomm(json!("did:web:mediator.example")),
+        didcomm(json!({ "uri": "did:web:mediator.example" })),
+        didcomm(json!([{ "uri": "https://a.example" }, { "uri": "did:web:mediator.example" }])),
+        didcomm(json!([{ "uri": "https://a.example", "routingKeys": ["did:web:m.example#k"] }])),
+        with(
+            json!([{ "id": "#t", "type": ["TSPTransport"], "serviceEndpoint": "did:web:mediator.example" }]),
+        ),
+        // Forms this cannot read count as a mediator.
+        didcomm(json!([])),
+        didcomm(json!({ "url": "https://a.example" })),
+        with(json!([{ "id": "#m", "type": "DIDCommMessaging" }])),
+        with(json!({ "id": "#m", "type": "DIDCommMessaging" })),
+    ] {
+        assert_eq!(wait(&waits), UNKNOWN_DELIVERY_WAIT_SECS, "{waits}");
+    }
+
+    let (none, some) = (json!({ "id": DID }), didcomm(json!("did:web:m.example")));
+    assert_eq!(
+        delivery_wait_secs([Some(&none), Some(&some)]),
+        UNKNOWN_DELIVERY_WAIT_SECS
+    );
+    assert_eq!(delivery_wait_secs([None]), UNKNOWN_DELIVERY_WAIT_SECS);
+}

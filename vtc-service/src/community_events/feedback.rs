@@ -157,6 +157,11 @@ pub struct Form {
     /// The answers were deleted on the retention schedule (VTI-EVT-298): these counts remain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<Kept>,
+    /// How many of its class credentials were issued, frozen when the records of whom they were
+    /// issued to were deleted (VTI-EVT-298), so the floor still decides whether its results are
+    /// shown (VTI-EVT-296). `None` while those records stand: [`issued_count`] reads them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued: Option<u64>,
 }
 
 /// What a form keeps once its answers are deleted (VTI-EVT-298): counts, never text or
@@ -443,6 +448,32 @@ pub async fn record_issued(
         &clock::rfc3339_offset(at),
     )
     .await
+}
+
+/// How many class credentials `form` has issued (VTI-EVT-295): an answer is hidden only among
+/// these respondents, not among those who checked in (VTI-EVT-296).
+///
+/// # Errors
+/// A store failure.
+pub async fn issued_count(ks: &KeyspaceHandle, form: &Form) -> Result<u64, AppError> {
+    if let Some(n) = form.issued {
+        return Ok(n);
+    }
+    let prefix = format!("fbiss:{}:", form.form_id);
+    Ok(ks.prefix_keys(prefix.into_bytes()).await?.len() as u64)
+}
+
+/// Whether `form` is `anonymous` with fewer class credentials issued than its floor
+/// (VTI-EVT-296, VTI-CRD-053): it takes no answer, and once closed shows no results.
+///
+/// # Errors
+/// A store failure.
+pub async fn below_issued_floor(ks: &KeyspaceHandle, form: &Form) -> Result<bool, AppError> {
+    if form.mode != Mode::Anonymous {
+        return Ok(false);
+    }
+    let floor = u64::from(form.floor.unwrap_or(super::MIN_ANONYMITY_FLOOR));
+    Ok(issued_count(ks, form).await? < floor)
 }
 
 /// Open `form` if its event has ended (VTI-EVT-293): with at least the floor of check-ins for an
@@ -963,6 +994,7 @@ pub async fn sweep(state: &AppState, retention_days: u32) -> Result<usize, AppEr
             kept.questions
                 .insert(id, (q["answered"].as_u64().unwrap_or(0), counts));
         }
+        fresh.issued = Some(issued_count(ks, &fresh).await?);
         fresh.kept = Some(kept);
         put(ks, &fresh).await?;
         for prefix in ["fbans", "fbiss", "fbnote"] {
@@ -1000,6 +1032,7 @@ mod tests {
             created_by: "did:example:host".into(),
             opened_at: Some(now),
             below_floor: false,
+            issued: None,
             checked_in: Some(12),
             closed_at: None,
             pcs_identity: None,

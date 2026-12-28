@@ -1,5 +1,5 @@
-//! The Type URIs the client sends, and the ones it answers. Each is the pinned
-//! version `vta-sdk` names, never a literal.
+//! The Type URIs the client sends, and the ones it answers. Each is a pinned
+//! version, never a literal.
 
 use vta_sdk::trust_tasks as t;
 
@@ -11,6 +11,8 @@ pub const RENEW: &str = t::TASK_HCP_GRANTS_RENEW_0_1;
 pub const QUERY: &str = t::TASK_HCP_ENTRIES_QUERY_0_1;
 /// `hcp/grants/revoked/0.1` — the notice the VTA pushes; answered, never sent.
 pub const REVOKED: &str = t::TASK_HCP_GRANTS_REVOKED_0_1;
+/// `hcp/entries/create/0.2` — a write under a grant that holds the `write` action.
+pub const ENTRIES_CREATE: &str = t::TASK_HCP_ENTRIES_CREATE_0_2;
 /// `hcp/entries/get/0.3`.
 pub const ENTRIES_GET: &str = t::TASK_HCP_ENTRIES_GET_0_3;
 /// `hcp/entries/revise/0.3`.
@@ -29,3 +31,10 @@ pub const FETCH_REQUEST: &str = t::TASK_HCP_GRANTS_FETCH_REQUEST_0_1;
 /// `hcp/grants/issued/0.1` — the VTA pushing a one-scan site its grant;
 /// acknowledged, never sent.
 pub const ISSUED: &str = t::TASK_HCP_GRANTS_ISSUED_0_1;
+
+/// `hcp/grants/vta-answer/0.1` — the VTA's signed answer to a site's "which
+/// VTA?" code (the connect scan); read, never sent. From the generated type:
+/// `vta-sdk` names the tasks a VTA serves or sends itself, and a wallet sends
+/// this one.
+pub const VTA_ANSWER: &str =
+    <vta_sdk::specs::hcp::grants::vta_answer::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;

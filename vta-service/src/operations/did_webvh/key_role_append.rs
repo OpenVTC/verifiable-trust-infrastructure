@@ -165,6 +165,10 @@ pub struct AppendDeps<'a> {
     pub config: &'a crate::config::AppConfig,
     pub did_resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
     pub didcomm_bridge: &'a std::sync::Arc<crate::didcomm_bridge::DIDCommBridge>,
+    /// The running VTA's live own key ids, which an in-place posture change
+    /// of its own identity updates (`OwnKeyIds::reply_pq`); `None` where no
+    /// VTA is running (an offline reconciler).
+    pub own_keys: Option<&'a crate::operations::own_identity::LiveOwnKeys>,
     #[cfg(feature = "tsp")]
     pub tsp: Option<crate::operations::outbound::TspSender>,
 }
@@ -178,6 +182,7 @@ impl<'a> AppendDeps<'a> {
             audit_ks: self.audit_ks,
             audit: self.audit,
             mediator_did: super::holder_guard::mediator_did(self.config),
+            acl_ks: self.acl_ks,
         }
     }
 
@@ -207,6 +212,7 @@ impl<'a> AppendDeps<'a> {
             didcomm_bridge: &s.didcomm_bridge,
             #[cfg(not(any(feature = "didcomm", feature = "tsp")))]
             didcomm_bridge: crate::didcomm_bridge::DIDCommBridge::placeholder_ref(),
+            own_keys: Some(&s.own_keys),
             #[cfg(feature = "tsp")]
             tsp: crate::operations::outbound::TspSender::from_app_state(s),
         }
@@ -682,6 +688,9 @@ async fn sign_entry(
 
     let state = state_from_jsonl_pub(&head.log)
         .map_err(|e| AppError::Internal(format!("read the log of {did}: {e}")))?;
+    // Before the update key signs anything: a head that names witnesses takes
+    // no entry this VTA can complete.
+    super::update::refuse_witnessed_log(&did, &state).map_err(AppError::from)?;
     let prior_time = state
         .log_entries()
         .last()
@@ -1240,14 +1249,35 @@ pub async fn apply_for(
             // too near its switch (#3272 review) — nothing is held or
             // published: the plan is handed back, and any plans set aside
             // for it are put back.
-            if let Err(e) = crate::operations::dids::role_keys::mark_pending_retirements(
-                deps.keys_ks,
-                &plan,
-                did,
-                compromise,
-            )
-            .await
-            {
+            // The identity's holders of record, snapshot here, before the
+            // entry is held for publication: the decryption hold of a
+            // `messaging` key the entry removes names them as they stand at
+            // publication, never an entry that became one later, whoever
+            // activates the plan (VTI-KEY-236 item 1).
+            let held_then = async {
+                let holds = crate::operations::dids::role_keys::RemovalHolds::read(
+                    deps.acl_ks,
+                    did,
+                    head.ttl,
+                    &head.document,
+                )
+                .await?;
+                crate::operations::dids::role_keys::snapshot_holders(
+                    deps.keys_ks,
+                    &plan,
+                    did,
+                    &holds,
+                )
+                .await?;
+                crate::operations::dids::role_keys::mark_pending_retirements(
+                    deps.keys_ks,
+                    &plan,
+                    did,
+                    compromise,
+                )
+                .await
+            };
+            if let Err(e) = held_then.await {
                 // An earlier attempt of this plan that died before holding
                 // its entry may have left marks (a resume takes an unprepared
                 // claim once its lease has passed). No entry is held, so

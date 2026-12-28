@@ -24,7 +24,7 @@
 //!    role within its act scope — for the VTA's own identity only by
 //!    unrestricted act scope — or, for an `initiator` or `application` entry,
 //!    by a grant qualified by `did` (VTI-ACL-111) whose writing entry, followed
-//!    through its rotation and hand-off rollover, is live and still holds
+//!    through its rotation, is live and still holds
 //!    `sign-attestation` for `did` — for the VTA's own identity, with
 //!    unrestricted act authority — checked here at every use, for every
 //!    identity (VTI-ACL-112, `operations::attestation_grants`). Otherwise
@@ -705,7 +705,7 @@ async fn authorize(
         };
     };
     let now = crate::auth::session::now_epoch();
-    if entry.is_expired(now) {
+    if !vti_common::acl::entry_stands(deps.acl_ks, &entry, now).await {
         return deny(denial(own));
     }
     match entry.role {
@@ -722,7 +722,12 @@ async fn authorize(
             Ok(HeldBy::Role)
         }
         ref role if attestation_grants::role_admits_grant(role) => {
-            let Some(grant) = entry.attestation_grant_for(did) else {
+            // A suspended grant confers nothing until it is re-established
+            // (VTI-ACL-075 item 2).
+            let Some(grant) = entry
+                .attestation_grant_for(did)
+                .filter(|g| g.suspension.is_none())
+            else {
                 return deny(denial(own));
             };
             // VTI-ACL-112, checked at every use and for every identity: the

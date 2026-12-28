@@ -139,6 +139,7 @@ async fn build_fixture() -> Fixture {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -531,6 +532,7 @@ async fn rest_submit_refuses_a_current_member_before_review() {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -765,6 +767,7 @@ async fn approve_409_when_duplicate_acl_exists() {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -2285,6 +2288,7 @@ async fn seed_member(fix: &Fixture, did: &str) {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -2762,6 +2766,7 @@ async fn the_vetter_role_credential_is_revocable_and_verifies_for_an_applicant()
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )

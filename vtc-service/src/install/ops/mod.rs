@@ -675,6 +675,7 @@ pub(crate) async fn claim_finish(
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         };
         // Created only while the DID still has no entry (checked above,

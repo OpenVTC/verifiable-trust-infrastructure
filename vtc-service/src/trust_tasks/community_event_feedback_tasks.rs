@@ -354,6 +354,7 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         created_by: who.did.clone(),
         opened_at: None,
         below_floor: false,
+        issued: None,
         checked_in: None,
         closed_at: None,
         pcs_identity,
@@ -735,6 +736,16 @@ async fn handle_results(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
         );
     }
     let ks = &state.events_ks;
+    // VTI-EVT-296: an `anonymous` form that closed with fewer class credentials issued than
+    // the floor shows no results — an answer is hidden only among those it was issued to.
+    if tri!(&doc, fb::below_issued_floor(ks, &st.form).await) {
+        return declared(
+            &doc,
+            FB_RESULTS_ERR_RESULTS_WITHHELD,
+            "This anonymous form closed with fewer class credentials issued than the \
+             community's floor, so its results are not shown.",
+        );
+    }
     let answers = tri!(&doc, fb::answers_of(ks, &st.form.form_id).await);
     let respondents = tri!(&doc, fb::respondents(ks, &st.form).await).len() as u64;
     // Items 3, 4.
@@ -1040,8 +1051,19 @@ pub(crate) mod anonymous {
                 "This form is not taking answers now.",
             );
         }
-        // Item 3: before anything else, to the form's identity under its class.
         let ks = &state.events_ks;
+        // VTI-EVT-296, VTI-CRD-053: an answer is hidden only among the respondents issued the
+        // form's class credential, so none is taken until that many reach the floor; the
+        // respondent's agent may hold it and send it once they do.
+        if tri!(&doc, fb::below_issued_floor(ks, &form).await) {
+            return declared(
+                &doc,
+                FB_ANON_ERR_FORM_NOT_OPEN,
+                "Fewer of this form's class credentials have been issued than the community's \
+                 floor; it takes answers once the floor is reached.",
+            );
+        }
+        // Item 3: before anything else, to the form's identity under its class.
         let Some(att) = doc
             .payload
             .get("attestation")

@@ -337,15 +337,18 @@ fn the_box_counts_a_communitys_unfinished_elections() {
     let mut s = setup("public", "replace", false);
     assert!(s.bb.holds(COMMUNITY, "agm-2027"));
     assert!(!s.bb.holds(COMMUNITY, "another"));
-    assert_eq!(s.bb.unfinished(COMMUNITY), 1);
-    assert_eq!(s.bb.unfinished("did:webvh:QmOther:other.example.org"), 0);
+    assert_eq!(s.bb.load(COMMUNITY).unfinished, 1);
+    assert_eq!(
+        s.bb.load("did:webvh:QmOther:other.example.org").unfinished,
+        0
+    );
     s.bb.cancel(
         COMMUNITY,
         &json!({ "community": COMMUNITY, "electionId": "agm-2027", "reason": "test" }),
         t("2026-11-04T00:00:00Z"),
     )
     .unwrap();
-    assert_eq!(s.bb.unfinished(COMMUNITY), 0);
+    assert_eq!(s.bb.load(COMMUNITY).unfinished, 0);
 }
 
 #[test]

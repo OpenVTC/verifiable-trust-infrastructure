@@ -1286,6 +1286,9 @@ pub async fn run(
     // (#2603).
     let indexed = crate::acl::rebuild_authority_index(&state.acl_ks).await?;
     tracing::debug!(indexed, "ACL authority index rebuilt");
+    // Every row has an entry id, and every recorded writer is named by its
+    // entry, before anything is authorized (VTI-ACL-074).
+    crate::acl::departure::assign_entry_ids(&state.acl_ks).await?;
     let indexed =
         crate::relationships::storage::rebuild_hash_index(&state.relationships_ks).await?;
     tracing::debug!(indexed, "relationship digest index rebuilt");

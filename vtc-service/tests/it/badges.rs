@@ -3277,3 +3277,40 @@ async fn every_badges_task_answers_its_declared_not_found() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
+
+/// VTI-BDG-033, 031: a badge's holder list leaves out every holder whose own badge visibility
+/// does not admit the viewer — and states its total over the holders shown, so the count says
+/// nothing of those left out. The holder still sees themselves.
+#[tokio::test]
+async fn vti_bdg_033_holders_list_honours_each_holders_visibility() {
+    let fix = fixture().await;
+    let badge_id = fix.community_badge("Workshop host", false).await["badge"]["badgeId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fix.hold(&badge_id).await;
+    let (other, _) = fix.another_member().await;
+    let (status, doc) = fix
+        .as_party(&other, "holders/list", json!({ "badgeId": badge_id }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(doc["payload"]["total"], 1, "{doc}");
+
+    let (status, doc) = fix
+        .as_member("mine/arrange", json!({ "visibility": "nobody" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let (status, doc) = fix
+        .as_party(&other, "holders/list", json!({ "badgeId": badge_id }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(doc["payload"]["total"], 0, "{doc}");
+    assert_eq!(doc["payload"]["items"], json!([]), "{doc}");
+    let (_, doc) = fix
+        .as_member("holders/list", json!({ "badgeId": badge_id }))
+        .await;
+    assert_eq!(
+        doc["payload"]["total"], 1,
+        "the holder sees themselves: {doc}"
+    );
+}

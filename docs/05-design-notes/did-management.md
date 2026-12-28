@@ -112,6 +112,14 @@ Each is now one rule, in one place:
   `vta/webs/dids/create/0.2` to false. Those are wire semantics; changing either
   needs a new create version. The guard above makes the difference safe — a
   default can no longer replace a node's own identity — but not uniform.
+  Setting or replacing a primary DID is an administrator's act (VTI-CTX-028),
+  so a caller without the administrator role — an initiator minting with
+  `key-mint`, or a context's creator under `context-create` — must send
+  `setPrimary: false` to a webvh create (`--no-primary` in `pnm`), and is
+  refused `setPrimary: true` on either method
+  (`primary::require_primary_authority`, audited as
+  `context.primary_did_denied`). A creator names its context only with a
+  `did:key`, through `vta/contexts/update-did`.
 - **Deactivate versus delete.** A webvh delete removes the DID; a webs delete
   deactivates the AID and keeps the record. That follows the methods
   (a KEL can be ended, a webvh log can be deactivated too). Whether webvh should

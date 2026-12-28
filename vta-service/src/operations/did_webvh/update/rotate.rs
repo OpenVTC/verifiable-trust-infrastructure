@@ -192,6 +192,9 @@ pub async fn rotate_did_webvh_keys(
     let last = state.log_entries().last().ok_or_else(|| {
         UpdateDidWebvhError::Library(format!("DID {} has no log entries", record.did))
     })?;
+    // Refused here, before any key is minted or staged, as well as in the
+    // update it would end in.
+    super::validate::refuse_witnessed_log(&record.did, &state)?;
     // Pinned for the append below: a concurrent update between this read and
     // the append is refused, so two rotations cannot both promote keys for the
     // same method ids.
@@ -1098,6 +1101,12 @@ async fn recover(
                 report.held.push(vm_id);
                 continue;
             }
+            #[cfg(test)]
+            if crate::operations::key_custody::test_hooks::should_fail("promote-staged", &vm_id) {
+                return Err(AppError::Internal(format!(
+                    "test: the record of {vm_id} cannot be promoted"
+                )));
+            }
             let active: Option<KeyRecord> = keys_ks.get(store_key(&vm_id)).await?;
             let already = active
                 .as_ref()
@@ -1204,6 +1213,31 @@ async fn own_head_confirmed(
         .await?
         .as_deref()
         == Some(head))
+}
+
+/// Whether the head of this VTA's own log (`store_did`, the did:webvh log of a
+/// did:scid) is not confirmed on its host: where the head is a rotation, the
+/// keys in force are then still the ones it replaces. Not read from the
+/// pending mark, which is set only once a publish has failed: while one is in
+/// flight the log already lists the successors too. A store that cannot be
+/// read answers `false`, which keeps nothing extra.
+pub(crate) async fn own_head_unconfirmed(webvh_ks: &KeyspaceHandle, store_did: &str) -> bool {
+    let Ok(Some(log)) = webvh_store::get_did_log(webvh_ks, store_did).await else {
+        return false;
+    };
+    let head = state_from_jsonl(&log).ok().and_then(|state| {
+        state
+            .log_entries()
+            .last()
+            .map(|e| e.get_version_id().to_string())
+    });
+    match head {
+        Some(head) => matches!(
+            own_head_confirmed(webvh_ks, store_did, &head).await,
+            Ok(false)
+        ),
+        None => false,
+    }
 }
 
 /// Finish a rotation of this VTA's own hosted DID that is staged but not

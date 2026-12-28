@@ -897,9 +897,10 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     "https://trusttasks.org/spec/auth/whoami/0.1",
     // The member portal's wallet sign-in (`trust_tasks::oob_tasks`): the
     // starter's request, long-poll redeem and cancel, signed by the browser's
-    // `K_b` (`admin-ui/src/members/oob.ts`).
+    // `K_b` (`admin-ui/src/members/oob.ts`). The console polls `redeem/0.7`;
+    // `0.2` is still served for pages loaded before the move.
     "https://trusttasks.org/spec/auth/oob/request/0.2",
-    "https://trusttasks.org/spec/auth/oob/redeem/0.2",
+    "https://trusttasks.org/spec/auth/oob/redeem/0.7",
     "https://trusttasks.org/spec/auth/oob/cancel/0.1",
     // What this VTC serves (`trust_tasks::discovery`): the dashboard reads it
     // to say whether the build does hidden vetting.

@@ -40,6 +40,8 @@ mod did_key;
 mod did_peer;
 #[cfg(feature = "setup")]
 mod did_webvh;
+#[cfg(feature = "webvh")]
+mod holders_cli;
 mod import_did;
 #[cfg(feature = "webvh")]
 mod key_roles_cli;
@@ -184,6 +186,17 @@ enum Commands {
     KeyRoles {
         #[command(subcommand)]
         command: KeyRolesCommands,
+    },
+    /// Who outside this VTA holds a DID's keys, and who owns its key changes
+    /// (offline; not for TEE deployments).
+    ///
+    /// A key change waits for, or is refused because of, the holders recorded
+    /// here. The list shows what each last proved it loaded; the other two
+    /// correct the record, audited.
+    #[cfg(feature = "webvh")]
+    Holders {
+        #[command(subcommand)]
+        command: HoldersCommands,
     },
     /// Inspect and remove stored policy modules (offline break-glass).
     ///
@@ -820,10 +833,24 @@ enum ContextCommands {
         /// Requires `--admin-did`.
         #[arg(long, requires = "admin_did")]
         admin_expires: Option<String>,
-        /// Mark the admin entry as a one-time hand-off (VTI-ACL-054), so the
-        /// admin DID can roll over once to a VTA-minted long-term admin.
-        /// Requires `--admin-expires`.
-        #[arg(long, requires = "admin_expires")]
+        /// Bootstrap claim deadline for the admin entry (`claimBy`,
+        /// VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). The admin DID
+        /// must rotate the entry onto a key its client minted (`acl/swap-key`,
+        /// or provision-integration's VTA-minted admin) before then, or the
+        /// entry lapses; until then it writes no entry for anyone else
+        /// (VTI-ACL-053). `--admin-expires`, if given, is the entry's whole
+        /// life, which the rotation keeps. Requires `--admin-did`.
+        #[arg(long, requires = "admin_did")]
+        admin_claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--admin-claim-by <the --admin-expires value>` with no
+        /// expiry of its own, which leaves what the hand-off did.
+        #[arg(
+            long,
+            hide = true,
+            requires = "admin_expires",
+            conflicts_with = "admin_claim_by"
+        )]
         admin_handoff: bool,
     },
     /// Update an existing context.
@@ -866,11 +893,11 @@ enum ContextCommands {
     /// When the recipient's request declares it can take up an admin grant
     /// (`pnm bootstrap request` does), their own request key becomes the
     /// admin: its `did:key` gets a provisional admin entry for this context
-    /// (24h, or `--admin-expires`) marked as a hand-off, and the bundle
-    /// carries no admin private key (VTI-CLT-001/002). The recipient takes it
-    /// up with `pnm bootstrap open --out` once the VTA is running, which
-    /// rolls the entry over to a long-term key minted on their side
-    /// (VTI-CLT-017). A request without the declaration (an older pnm,
+    /// with a claim deadline (`claimBy`: 24h, or `--admin-expires`), and the
+    /// bundle carries no admin private key (VTI-CLT-001/002). The recipient
+    /// takes it up with `pnm bootstrap open --out` once the VTA is running,
+    /// which rotates the entry onto a long-term key minted on their side
+    /// (`acl/swap-key`, VTI-CLT-025). A request without the declaration (an older pnm,
     /// mediator setup, a trust registry) gets an admin key minted here and
     /// sealed into the bundle, and the command says so. `--grant` requires
     /// the grant; `--mint-admin-key` always mints; `--admin-key <id>` exports
@@ -1016,8 +1043,10 @@ enum WebvhCommands {
         did: String,
         /// Delete only the local record of a DID whose hosting server is no
         /// longer registered, leaving its published log on that host.
-        /// Without it such a delete is refused. Refused for a DID whose
-        /// server is registered, or that is serverless.
+        /// Without it such a delete is refused. Also for a DID whose key
+        /// changes another party owns (`vta holders`): its published log is
+        /// that party's and is never deleted from here. Refused for any other
+        /// DID whose server is registered, or that is serverless.
         #[arg(long)]
         local_only: bool,
         /// Skip the confirmation prompt. Skips the *prompt* only — a DID
@@ -1263,8 +1292,10 @@ enum DidMgmtDidCommands {
         did: String,
         /// Delete only the local record of a DID whose hosting server is no
         /// longer registered, leaving its published log on that host.
-        /// Without it such a delete is refused. Refused for a DID whose
-        /// server is registered, or that is serverless.
+        /// Without it such a delete is refused. Also for a DID whose key
+        /// changes another party owns (`vta holders`): its published log is
+        /// that party's and is never deleted from here. Refused for any other
+        /// DID whose server is registered, or that is serverless.
         #[arg(long)]
         local_only: bool,
         /// Skip the confirmation prompt. Skips the *prompt* only — a DID
@@ -1394,6 +1425,49 @@ enum ConfigCommands {
         /// Print the diff and write nothing.
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum HoldersCommands {
+    /// Every DID held outside this VTA, owned by another party, or imported
+    /// and not yet given an owner; or one DID.
+    List {
+        /// Only this DID, held or not.
+        did: Option<String>,
+    },
+    /// Forget who took a DID's keys: for a holder that is gone, or never kept
+    /// them. The next key change no longer allows for it, so a holder still
+    /// running is cut off by that change. Holders by ACL entry are not cleared
+    /// here: remove the entry's capability.
+    Clear {
+        did: String,
+        /// Only this credential (`vta holders list`), not everything recorded.
+        #[arg(long)]
+        credential: Option<String>,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Record who owns a DID's key changes. While another party does, this VTA
+    /// refuses to change the DID. Records the hand-over only: moving the
+    /// update key is done separately.
+    #[command(group(clap::ArgGroup::new("owner").required(true)))]
+    SetOwner {
+        did: String,
+        /// Another VTA, by its DID.
+        #[arg(long, group = "owner", value_name = "DID")]
+        vta: Option<String>,
+        /// A service that rotates its own keys, by its DID.
+        #[arg(long, group = "owner", value_name = "DID")]
+        service: Option<String>,
+        /// Take it back.
+        #[arg(long, group = "owner")]
+        this_vta: bool,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -1582,7 +1656,8 @@ enum AclCommands {
         /// Delegated step-up approver VID (`stepUp.approver`).
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Per-entry step-up override (`self` | `delegated`).
+        /// Entry step-up requirement (`stepUp.require`): `self`, or `none`.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts.
@@ -1641,8 +1716,9 @@ enum AclCommands {
         /// write, no wire auth.
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Set the per-entry step-up override (`self` | `delegated`;
-        /// `stepUp.require`). Empty string clears it; omit to keep unchanged.
+        /// Set the entry's step-up requirement (`stepUp.require`): `self`.
+        /// Empty string (or `none`) clears it; omit to keep unchanged.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts.
@@ -1671,6 +1747,12 @@ enum AclCommands {
         /// Skip confirmation prompt
         #[arg(short, long)]
         yes: bool,
+        /// Suspend every entry and grant this entry wrote (VTI-ACL-075). An
+        /// entry with dependants is not deleted without it (VTI-ACL-076);
+        /// adopt them instead with `pnm acl delete --adopt` against the
+        /// running VTA, or re-establish them afterwards.
+        #[arg(long)]
+        suspend_dependants: bool,
     },
     /// List revocation records: DIDs that were revoked, and the scope each
     /// is barred from (VTI-ACL-083).
@@ -2056,6 +2138,40 @@ async fn main() {
             }
         }
         #[cfg(feature = "webvh")]
+        Some(Commands::Holders { command }) => {
+            if !matches!(command, HoldersCommands::List { .. }) {
+                check_seal(&cli.config).await;
+            }
+            let result = match command {
+                HoldersCommands::List { did } => holders_cli::run_list(cli.config, did).await,
+                HoldersCommands::Clear {
+                    did,
+                    credential,
+                    reason,
+                } => holders_cli::run_clear(cli.config, did, credential, reason).await,
+                HoldersCommands::SetOwner {
+                    did,
+                    vta,
+                    service,
+                    this_vta: _,
+                    reason,
+                } => {
+                    use operations::dids::holder_record::Owner;
+                    // The argument group requires exactly one of the three.
+                    let owner = match (vta, service) {
+                        (Some(v), _) => Owner::Vta(v),
+                        (_, Some(s)) => Owner::Service(s),
+                        _ => Owner::ThisVta,
+                    };
+                    holders_cli::run_set_owner(cli.config, did, owner, reason).await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webvh")]
         Some(Commands::KeyRoles {
             command: KeyRolesCommands::Plans { command },
         }) => {
@@ -2328,6 +2444,7 @@ async fn main() {
                     admin_did,
                     admin_label,
                     admin_expires,
+                    admin_claim_by,
                     admin_handoff,
                 } => {
                     bootstrap_cli::run_context_create(
@@ -2339,6 +2456,7 @@ async fn main() {
                         admin_did,
                         admin_label,
                         admin_expires,
+                        admin_claim_by,
                         admin_handoff,
                     )
                     .await
@@ -2485,9 +2603,11 @@ async fn main() {
                     )
                     .await
                 }
-                AclCommands::Delete { did, yes } => {
-                    acl_cli::run_acl_delete(cli.config, did, yes).await
-                }
+                AclCommands::Delete {
+                    did,
+                    yes,
+                    suspend_dependants,
+                } => acl_cli::run_acl_delete(cli.config, did, yes, suspend_dependants).await,
                 AclCommands::Revoked => acl_cli::run_acl_revoked(cli.config).await,
                 AclCommands::LiftRevocation { did, reason, yes } => {
                     acl_cli::run_acl_lift_revocation(cli.config, did, reason, yes).await

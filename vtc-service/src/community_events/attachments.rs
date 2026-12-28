@@ -624,8 +624,59 @@ pub async fn standing(
     Ok((host, going))
 }
 
+/// The local code a `listed` roll is refused by on an event whose roster is `hidden` or
+/// `anonymous` (VTI-EVT-250, VTI-EVT-262): the roll would show the registrants to every party
+/// it lists (VTI-VOT-015), and an anonymous registrant has no identifier to list. Carried as the
+/// registrar's own code in an `electionRefused` refusal, which no task version names otherwise.
+pub const ROSTER_NOT_LISTABLE: &str = "rosterNotListable";
+
+/// The DIDs of `ev`'s hosts as the records stand now (VTI-EVT-250): for a booking, the
+/// directory entries it is hosted by (VTI-BKG-050); otherwise every holder of authority who
+/// runs its calendar or holds `vtc.events.manage` at it — exactly whom
+/// [`super::Viewer::hosts`] answers for.
+///
+/// # Errors
+/// A store failure.
+pub async fn host_dids(state: &AppState, ev: &EventRecord) -> Result<BTreeSet<String>, AppError> {
+    use crate::acl::{Capability, ResourceQualifier};
+    let dir = state.directory.ks();
+    let mut out = BTreeSet::new();
+    if ev.is_booking() {
+        let entries = std::iter::once(&ev.created_by).chain(ev.booking_hosts.iter());
+        for entry in entries {
+            let Some(card) = crate::directory::cards::get(dir, entry).await? else {
+                continue;
+            };
+            if crate::member_portal::active::active_member(state, &card.did)
+                .await?
+                .is_some()
+            {
+                out.insert(card.did);
+            }
+        }
+        return Ok(out);
+    }
+    let cal = super::get_calendar(&state.events_ks, &ev.calendar_id).await?;
+    let group = cal
+        .as_ref()
+        .and_then(|c| c.group_id.clone())
+        .map(ResourceQualifier::Group);
+    let at_event = ResourceQualifier::Event(ev.event_id.clone());
+    for e in crate::acl::list_authority_entries(&state.acl_ks).await? {
+        let runs_calendar = e.can(Capability::EventsManage, None)
+            || group.as_ref().is_some_and(|g| {
+                e.can(Capability::EventsManage, Some(g)) || e.can(Capability::GroupsManage, Some(g))
+            });
+        if runs_calendar || e.can(Capability::EventsManage, Some(&at_event)) {
+            out.insert(e.did.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// The DIDs of `event_id`'s registrants who are going, members of the community and active,
-/// for the roll of an election its board starts for an idea (VTI-EVT-250: roll rule `listed`).
+/// and of its hosts, for the roll of an election its board starts for an idea (VTI-EVT-250:
+/// roll rule `listed`, "naming the registrants going, and the hosts").
 ///
 /// # Errors
 /// A store failure.
@@ -633,6 +684,9 @@ pub async fn going_dids(state: &AppState, event_id: &str) -> Result<Vec<String>,
     let ks = &state.events_ks;
     let dir = state.directory.ks();
     let mut out = BTreeSet::new();
+    if let Some(ev) = super::get_event(ks, event_id).await? {
+        out.extend(host_dids(state, &ev).await?);
+    }
     for reg in super::registrations_of(ks, event_id).await? {
         if reg.status != RegStatus::Going || reg.guest || reg.registrant_did.is_some() {
             continue;

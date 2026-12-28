@@ -54,7 +54,9 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, vti_specs::acl::list::v0_3::Payload => handle_list);
     let routes = on!(routes, vti_specs::acl::update::v0_2::Payload => handle_update);
     let routes = on!(routes, vti_specs::acl::revoke::v0_2::Payload => handle_revoke);
-    on!(routes, vti_specs::acl::swap_key::v0_1::Payload => handle_swap_key)
+    let routes = on!(routes, vti_specs::acl::swap_key::v0_1::Payload => handle_swap_key);
+    // acl/revoke/0.4 and acl/suspended/* (VTI-ACL-074 – 079).
+    super::acl_departure_tasks::register(routes)
 }
 
 // ─── reading ─────────────────────────────────────────────────────────────
@@ -476,18 +478,28 @@ pub(super) async fn handle_revoke(
     };
     if revocation["kind"] == "entry" {
         let reason = doc.payload["reason"].as_str();
+        // 0.2 cannot state a disposition: an entry with dependants is refused
+        // and the refusal names acl/revoke/0.4 (VTI-ACL-076).
         return match ops::remove_entry(
             state,
             &actor.did,
             &subject,
             reason,
             op,
-            error_codes::SUBJECT_NOT_PRESENT.code,
-            error_codes::LAST_AUTHORITY_PROTECTED.code,
+            ops::Removal {
+                disposition: ops::Disposition::Unstated,
+                compromised: false,
+                codes: ops::RevokeCodes {
+                    not_present: error_codes::SUBJECT_NOT_PRESENT.code,
+                    last_authority: error_codes::LAST_AUTHORITY_PROTECTED.code,
+                    disposition_required: None,
+                    adopter_not_entry: None,
+                },
+            },
         )
         .await
         {
-            Ok(()) => success_response(&doc, json!({ "entry": null })),
+            Ok(_) => success_response(&doc, json!({ "entry": null })),
             Err(e) => task_error_to_reject(&doc, &e),
         };
     }
@@ -985,6 +997,7 @@ mod tests {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )

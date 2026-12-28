@@ -25,7 +25,10 @@
 //!   names are that version's.
 //!
 //! `request/0.2`, `redeem/0.2` and `cancel/0.1` are the starter's, and serve
-//! both. The 0.2/0.3 revisions spell every instant an RFC 3339 `…At`
+//! both. `redeem/0.7` is served beside `redeem/0.2` (trust-tasks-tf #1656):
+//! "not yet" is a `trust-task-next-step/0.1`, a declined or cancelled request
+//! is a response, and a decline decided after the person approved may say
+//! why (`reason`). The `…V0_7` names are that version's. The 0.2/0.3 revisions spell every instant an RFC 3339 `…At`
 //! (`claimClosesAt`, `decisionClosesAt`, `sessionEndsAt`) where 0.1 had
 //! integer epoch seconds; the record keeps epoch seconds and converts at the
 //! wire.
@@ -48,6 +51,10 @@ pub use spec::grant::v0_3::{Payload as GrantPayload, PayloadDecision as GrantDec
 pub use spec::identify::v0_1::Payload as IdentifyPayload;
 pub use spec::prove::v0_3::{Payload as ProvePayload, Requester, Response as Step2};
 pub use spec::redeem::v0_2::{Payload as RedeemPayload, Response as RedeemResponse};
+pub use spec::redeem::v0_7::{
+    Payload as RedeemPayloadV0_7, PendingHint as PendingHintV0_7, Response as RedeemResponseV0_7,
+    ResponseReason as RedeemReasonV0_7,
+};
 pub use spec::request::v0_2::{Payload as RequestPayload, Response as RequestResponse};
 pub use spec::respond::v0_3::{Payload as RespondPayload, Response as RespondResponse};
 
@@ -74,6 +81,10 @@ pub const RESPOND_TYPE: &str = <RespondPayload as trust_tasks_rs::Payload>::TYPE
 pub const GRANT_TYPE: &str = <GrantPayload as trust_tasks_rs::Payload>::TYPE_URI;
 pub const REDEEM_TYPE: &str = <RedeemPayload as trust_tasks_rs::Payload>::TYPE_URI;
 pub const CANCEL_TYPE: &str = <CancelPayload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `auth/oob/redeem/0.7`: "not yet" as a next step, declined and cancelled as
+/// responses, and a decline's `reason` once the person approved.
+pub const REDEEM_V0_7_TYPE: &str = <RedeemPayloadV0_7 as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `auth/oob/claim/0.4`: step 1 signed for `authentication`.
 pub const CLAIM_V0_4_TYPE: &str = <ClaimPayloadV0_4 as trust_tasks_rs::Payload>::TYPE_URI;

@@ -20,7 +20,9 @@ use super::options::{UpdateDidWebvhOptions, UpdateDidWebvhResult};
 use super::plan::UpdatePlan;
 use super::scid_alias;
 use super::state::{find_record_by_scid, state_from_jsonl, state_to_jsonl};
-use super::validate::{validate_document_for_update, validate_watchers, validate_witnesses};
+use super::validate::{
+    refuse_witnessed_log, refuse_witnesses, validate_document_for_update, validate_watchers,
+};
 use crate::audit;
 use crate::auth::AuthClaims;
 use crate::keys::paths::peek_path_counter;
@@ -625,6 +627,17 @@ pub(super) async fn refuse_key_role_identity(
     record: &vta_sdk::webvh::WebvhDidRecord,
     channel: &str,
 ) -> Result<(), UpdateDidWebvhError> {
+    match crate::operations::dids::holder_record::refuse_other_owner(webvh_ks, &record.did).await {
+        Ok(()) => {}
+        Err(crate::error::AppError::Conflict(why)) => {
+            return Err(UpdateDidWebvhError::Conflict(why));
+        }
+        Err(e) => {
+            return Err(UpdateDidWebvhError::Persistence(format!(
+                "read the holder record: {e}"
+            )));
+        }
+    }
     let plans = crate::operations::dids::plans::PlanStore::new(plans_ks);
     if let Err(why) = crate::operations::did_webvh::key_role_append::refuse_in_flight(
         &plans,
@@ -722,6 +735,10 @@ async fn run_update(
     //    a key — a plan derives too, before any approval (VTI-B003).
     if let Some(n) = opts.pre_rotation_count {
         crate::operations::did_webvh::check_pre_rotation_count(n)
+            .map_err(UpdateDidWebvhError::InvalidParameter)?;
+    }
+    if let Some(ttl) = opts.ttl {
+        crate::operations::did_webvh::check_document_ttl(ttl)
             .map_err(UpdateDidWebvhError::InvalidParameter)?;
     }
     // 1. Resolve SCID → record. Snapshot the version-vector fields
@@ -918,7 +935,7 @@ async fn run_update(
         channel,
     };
     if let Some(ref w) = opts.witnesses {
-        validate_witnesses(w, did_resolver).await?;
+        refuse_witnesses(w)?;
     }
     if let Some(ref watch) = opts.watchers {
         validate_watchers(watch)?;
@@ -935,6 +952,7 @@ async fn run_update(
     let last_state = state.log_entries().last().ok_or_else(|| {
         UpdateDidWebvhError::Library(format!("DID {} has no log entries", record.did))
     })?;
+    refuse_witnessed_log(&record.did, &state)?;
 
     // 4a. Optimistic-concurrency precondition. Check BEFORE key
     //     derivation / signing so a stale `get → edit → save` cycle

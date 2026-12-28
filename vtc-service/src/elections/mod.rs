@@ -84,7 +84,8 @@ pub struct Elections {
     #[cfg(feature = "voting")]
     registrar: tokio::sync::OnceCell<Arc<vti_voting::registrar::Registrar>>,
     /// Ticket issuance for one election is one critical section (tickets/issue item 8), and a
-    /// rotation carrying a member's tickets to a new DID is inside it too.
+    /// rotation carrying a member's tickets to a new DID is inside it too. An early close stops
+    /// issuance inside it, so no ticket is being issued once the close is sent.
     issue_lock: tokio::sync::Mutex<()>,
 }
 

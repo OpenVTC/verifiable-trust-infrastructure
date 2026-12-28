@@ -386,13 +386,7 @@ pub fn authentication_guidance(
     let refused = matches!(
         err,
         VtcError::Auth(e) if e.is_auth()
-    ) || matches!(
-        err,
-        VtcError::Http {
-            status: 401 | 403,
-            ..
-        }
-    );
+    ) || matches!(err.http_status(), Some(401 | 403));
     if refused {
         format!(
             "the community at {base} ({vtc}) did not accept {client_did}.\n\n`{bin}` \
@@ -422,18 +416,25 @@ pub fn authentication_guidance(
 /// authenticated but is not a *super*-admin — an admin scoped to contexts —
 /// and gets the same ACL fix as a refusal at sign-in.
 pub fn super_admin_call_error(what: &str, err: VtcError, client_did: &str, bin: &str) -> String {
-    match err {
-        VtcError::Http { status: 403, body } => format!(
+    // The VTC's own throttle and address gate are unsigned (it refuses before
+    // admission), so they arrive as `HttpStatus`: the status is believed, the
+    // body only shown.
+    let (status, body) = match err {
+        VtcError::Http { status, body } => (status, body),
+        VtcError::HttpStatus { status, body } => (status, body.to_string()),
+        other => return format!("{what} failed: {other}"),
+    };
+    match status {
+        403 => format!(
             "{what} needs a super-admin, and the VTC refused {client_did} (403): {body}\n\
              Give that DID an unscoped admin entry. On the VTC host, with the daemon stopped:\n  \
              vtc --config <config.toml> acl add --did {client_did} --role admin --label {bin}"
         ),
-        VtcError::Http { status: 429, body } => format!(
+        429 => format!(
             "the VTC rate-limited {what} (429): {body}\nWait a moment and re-run it; retrying \
              at once only extends the wait."
         ),
-        VtcError::Http { status, body } => format!("{what} failed ({status}): {body}"),
-        other => format!("{what} failed: {other}"),
+        status => format!("{what} failed ({status}): {body}"),
     }
 }
 

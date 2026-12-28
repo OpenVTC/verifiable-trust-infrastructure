@@ -123,12 +123,49 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
 | 1 | client → VTA | `vta/pcs/voter/register` — a fresh key for this election and the blinded ticket request; a repeat before the ticket is held answers with the same request. With `member` (a persona this VTA holds), also `ticketDocument`: the request to the community already signed as that member, kept and returned unchanged on a repeat |
 | 2 | client → community | `vtc/elections/tickets/issue` — `ticketDocument` as it came (or the request signed by a member DID the client holds); the community signs the ticket blind, one per eligible member |
 | 3 | client → VTA | `vta/pcs/voter/accept` — unblinded and kept wrapped |
-| 4 | client → VTA | `vta/pcs/vote` — the ballot checked against the manifest, the cast built, and the `voting/ballot/cast` document returned **signed by a key made for that cast alone** and never kept |
+| 4 | client → VTA | `vta/pcs/vote` — the ballot checked against the manifest, the cast built, and the `voting/ballot/cast` document returned **signed by a key made for that cast alone** and never kept: neither the ballot nor the response is recorded, so if the answer is lost the client asks again in a new document |
 | 5 | client → ballot box | the cast document, from the client's own connection, after a pause; resent unchanged if the answer is lost |
-| 6 | client → VTA | `vta/pcs/voter/receipt` — the ballot box's signed receipt kept, and checked for inclusion in a head the community kept |
-| 7 | client → VTA → ballot box → VTA | after close (VTI-VOT-053): `vta/pcs/voter/receipts/list` returns the receipts kept and the ballot box; the client reads the head the community kept at close from `show` — or, once the election's board is deleted, from `vtc/elections/tombstones/show` (VTI-BRD-009) — fetches each cast's `voting/board/inclusion` from the ballot box over its own connection, unsigned, with the receipt's token, and hands both to `voter/receipt`, which answers `included` or `notIncluded`. A head smaller than the cast's leaf omits it, with no path to fetch |
+| 6 | client → VTA | `vta/pcs/voter/receipt` — the ballot box's signed receipt kept, and checked for inclusion in a head the community kept; a head that omits the cast is kept with it, and its proof, as evidence. For a committed cast, with the board `entry` the receipt carries |
+| 7 | client → VTA → ballot box → VTA | after close (VTI-VOT-053): `vta/pcs/voter/receipts/list` returns the receipts kept and the ballot box; the client reads the head the community kept at close from `show` — or, once the election's board is deleted, from `vtc/elections/tombstones/show` (VTI-BRD-009) — fetches each cast's `voting/board/inclusion` from the ballot box over its own connection, unsigned, with the receipt's token, and hands both to `voter/receipt`, which answers `included` or `notIncluded` (or, of a reveal, as below). A head smaller than the cast's leaf omits it, with no path to fetch |
 
-**Versions.** The voter and trustee tasks that carry the manifest take voting/_shared/0.4's,
+**Elections registered under `voting/election/register/0.5`.** The voter's tasks for these are
+`voter/register/0.6`, `voter/read/0.8` (which signs `vtc/elections/show/0.8`), `vote/0.6`,
+`vote-encrypted/0.6` and `voter/receipt/0.2`.
+
+- **The rules are recorded at registration** and never read from a later request. Such an election
+  is known by the digest of its manifest's *projection*, which leaves the texts out (CONVENTIONS
+  §10.1); an earlier one by the digest of the whole manifest. `voter/register/0.6` takes the digest
+  the election was registered under as `manifestDigest`. Without it, the election is taken for one
+  registered under 0.5, and naming the other digest later is `electionChanged`, so a client always
+  names it. A digest of neither form is `manifestMismatch`.
+- **A small group vote** (`smallGroup`, VTI-VOT-067) is registered for only with
+  `smallGroupConfirmed: true`: the member was told that others may work out their vote, and
+  agreed. Without it the engine refuses `smallGroupNotConfirmed`, and no client may send it on its
+  own account. `voter/register/0.5` and earlier cannot carry it, so they refuse such a manifest
+  with `malformedRequest`.
+- **A cast is committed until close, then revealed** (VTI-VOT-061). An open election's board holds
+  a commitment to each cast, so its receipt names an entry the VTA did not make. `vote/0.6` builds
+  a `voting/ballot/cast/0.2` request, whose receipt carries that `entry`; the client passes it on
+  to `voter/receipt/0.2`. The engine recognises the entry by the tag of the casts it built.
+- **After the result**, `voter/receipt/0.2` also takes the `reveal` at its board position and its
+  `revealInclusion`. It answers `revealed` when the reveal opens the commitment and is
+  exactly the cast the receipt answers, by the one-time key it is addressed to, or one of the
+  same ballot; `revealMismatch` when it is not, which is evidence against the
+  ballot box and is kept. An election withheld for good reveals nothing, and `included` is then
+  all there is to show.
+
+The engine records a cast's tag, digest and one-time `did:key` (never the key itself), and flushes
+them to the disk, before it returns the cast, so a revote, a retry or a
+lost answer leaves every cast that could be counted checkable.
+
+**Older versions in such an election.** The versions before these take a manifest's digest over the
+whole of it. Where the manifest has no title, question text or label, the two digests are one and
+the older versions vote as ever; otherwise they refuse (`manifestMismatch`, or `ballotInvalid` from
+`vote-encrypted`). A cast from `vote/0.4` is a `cast/0.1` request, whose receipt has no `entry`: the client reads the
+entry from the board, and where it cannot (a private board) the receipt is `receiptInvalid`,
+never `included`.
+
+**Versions before those.** The voter and trustee tasks that carry the manifest take voting/_shared/0.4's,
 whose roll may be a **credential roll** (`roll.rule: credential`, `roll.memberOf` a DID;
 VTI-VOT-025) and whose `textReleaseThreshold` may be as low as 1 (VTI-VOT-065):
 `voter/register/0.5`, `vote/0.4`, `vote-encrypted/0.5`, `trustee/enrol/0.4` and
@@ -192,13 +229,13 @@ and stops unless given `--now`. Under a credential roll, `pnm elections ticket <
 read presents it too; `pnm elections show` takes the same two flags.
 
 What the VTA keeps never pairs the member with a cast without the seed: the documents signed
-as the member go once the ticket is held, and the casts' leaf hashes and receipts are wrapped
-like the ticket. The storage sweeper discards the ticket when voting closes, and the record,
+as the member go once the ticket is held, and the casts' leaf hashes, tags, digests and receipts are
+wrapped like the ticket. The storage sweeper discards the ticket when voting closes, and the record,
 casts and receipts 30 days later (`pcs_voter::RECEIPT_RETENTION`), with the voter key's path;
 CONVENTIONS §5 item 3.
 
 In a **sealed** or **tallied-encrypted** election (VTI-VOT-060 – 064, conventions §9) step 4
-is `vta/pcs/vote-encrypted/0.5` (0.4 and 0.3 still served), given the ceremony `vtc/elections/show` carries — the
+is `vta/pcs/vote-encrypted/0.6` (0.5, 0.4 and 0.3 still served), given the ceremony `vtc/elections/show` carries — the
 trustees' signed steps, from which the VTA forms the election key itself (at least `threshold`
 qualified dealers and confirmations), never a key the ballot box or the community merely
 reports: the ballot is sealed to that key whole, or encrypted option
@@ -216,7 +253,7 @@ The VTA is the custodian of both, and signs each `voting/trustees/*` request as 
 persona it holds, named in the manifest's `trustees.dids`. The client carries the documents to
 the ballot box (TSP or DIDComm; HTTPS where it has no session).
 
-From step 2 on, every task is version 0.2 and takes `ceremony`: the trustees' signed steps, as
+From step 2 on, every task takes `ceremony`: the trustees' signed steps, as
 `voting/trustees/status` lists them in `steps`. **The VTA acts on those alone, each proof
 verified against its trustee's DID** — never on a value the ballot box reports, because a box
 that could choose the transport keys, the complaints, the dealings or the decryption targets
@@ -229,7 +266,7 @@ could collect the shares or decrypt a single voter's ballot (CONVENTIONS §9.6).
 | 3 | `vta/pcs/trustee/keys` — each share dealt to this trustee in a signed dealing opened and checked; the dealers whose shares fail are the complaints | `voting/trustees/confirm` |
 | 4 | `vta/pcs/trustee/justify`, with the manifest, only for a complaint in the complainant's own signed confirm (else `noComplaint`) — the share dealt to the complainant, in the clear | `voting/trustees/justify` |
 | 5 | `vta/pcs/trustee/keys` again — the key formed from the steps, the trustee's share computed, checked against its verification key, and kept. A held share is never replaced (`keyMismatch`) | — |
-| 6 | after close, `vta/pcs/trustee/decrypt` with the `targets` and the community's signed `authorization` of them (`voting/trustees/authorize`, a `decryptionAuthorized` entry) — one partial decryption per target, each with its proof. Refused without a valid authorization (`authorizationInvalid`), and once per election (`alreadyDecrypted`) | `voting/trustees/decrypt` |
+| 6 | after close, `vta/pcs/trustee/decrypt` with the `targets` and the community's signed `authorization` of them (`voting/trustees/authorize`, a `decryptionAuthorized` entry) — one partial decryption per target, each with its proof. Refused without a valid authorization, or one that says voting closed before it opened (`authorizationInvalid`), and once per election (`alreadyDecrypted`). For an election registered under 0.5, only version 0.3 and with the community's `ticketCount`, as below | `voting/trustees/decrypt` |
 
 Every step reads the ballot box first: `voting/election/show` for the manifest and
 `voting/trustees/status` for where the ceremony stands. A private board answers those only to
@@ -242,6 +279,29 @@ ceremony needs of this trustee now, and carries each document to the ballot box'
 Run it again at any time, or pass `--watch` to repeat every 30 seconds until the result is out.
 `pnm elections trustee status` shows where the ceremony stands. After close it waits for the
 community to authorize the decryption before it decrypts anything.
+
+**The crowd floor.** An election registered under `voting/election/register/0.5` is decrypted only
+once the community has stated how many tickets it issued, and only if that is at least the
+election's crowd floor (VTI-VOT-066, CONVENTIONS §10.3). The trustee's VTA holds it to that itself,
+with `trustee/enrol/0.5`, `trustee/{deal,keys,justify}/0.6`, `trustee/read/0.5` and
+`trustee/decrypt/0.3`:
+
+- `trustee/enrol/0.5` records the rules: the digest the election was registered under
+  (`manifestDigest`) and its `crowdFloor`, both from `voting/election/show/0.5`. A floor
+  under the least the manifest admits (10, or 2 for a small group vote) is `manifestMismatch`; with
+  no floor named the least is recorded. Where the manifest has no text the digest does not say which
+  rules the election runs under, and `rulesNotStated` asks for the floor. Enrolling again can raise
+  a floor and never lower it.
+- `trustee/decrypt/0.3` takes `ticketCount`: the community's signed `voting/election/ticket-count`
+  request, whole, as `voting/trustees/status/0.2` reports it. The VTA verifies the proof as the
+  community's, over this election and manifest digest. Without it, or below the floor, it refuses
+  `belowCrowdFloor`. Where the manifest asks a text question, an authorization for fewer casts than
+  `textReleaseThreshold` is `belowTextThreshold` (VTI-VOT-065).
+- `trustee/decrypt/0.2` has no place for the count, so it refuses such an election with
+  `permissionDenied`. An election a trustee enrolled in with `trustee/enrol/0.4` or earlier has no
+  floor recorded: 0.2 decrypts it as before, and 0.3 refuses it until the trustee enrols again with
+  0.5, naming the floor. **Enrol with 0.5** in any election registered under 0.5: an older
+  enrolment in one without text cannot tell it from an earlier election.
 
 **Why the community authorizes the targets.** The targets are what the trustees decrypt: the
 totals of a tallied election, or each sealed ballot. Only someone who has checked the board can

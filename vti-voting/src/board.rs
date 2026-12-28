@@ -182,6 +182,23 @@ fn subproof(m: usize, leaves: &[Hash], b: bool, out: &mut Vec<Hash>) {
     }
 }
 
+/// How many hashes RFC 9162 §2.1.3.1 puts in the audit path of leaf `index` in a tree of `size`
+/// leaves; `None` where there is no such leaf.
+///
+/// A path of another length is not a proof for that leaf and tree at all, which is not the same
+/// as one that fails: [`verify_inclusion`] answers `false` to both, so a verifier that would
+/// blame the log for a failed proof checks the length first.
+pub fn inclusion_path_len(index: usize, size: usize) -> Option<usize> {
+    if index >= size {
+        return None;
+    }
+    // Below the level where the leaf's path joins the tree's right edge every level has a
+    // sibling; above it, only those where the path is a right child.
+    let shared = usize::BITS - (index ^ (size - 1)).leading_zeros();
+    let border = index.checked_shr(shared).unwrap_or(0).count_ones();
+    Some((shared + border) as usize)
+}
+
 /// RFC 9162 §2.1.3.2: does `path` prove `leaf` at `index` in a tree of `size` with `root`?
 pub fn verify_inclusion(
     index: usize,
@@ -341,6 +358,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_path_length_is_every_proofs_own() {
+        let mut b = Board::new();
+        for size in 1..=130 {
+            b.append(&[size as u8]);
+            for index in 0..size {
+                let path = b.inclusion_proof(index, size).unwrap();
+                assert_eq!(
+                    inclusion_path_len(index, size),
+                    Some(path.len()),
+                    "leaf {index} of {size}"
+                );
+            }
+            assert_eq!(inclusion_path_len(size, size), None);
+        }
+        assert_eq!(inclusion_path_len(0, 0), None);
+        assert_eq!(
+            inclusion_path_len(0, usize::MAX),
+            Some(usize::BITS as usize)
+        );
+        assert_eq!(
+            inclusion_path_len(usize::MAX - 1, usize::MAX),
+            Some(usize::BITS as usize - 1)
+        );
     }
 
     #[test]

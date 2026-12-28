@@ -2,12 +2,10 @@
   "schemaVersion": 1,
   "name": "vtc-group",
   "kind": "group",
-  "description": "A community group's own identity (vtc/groups/create). The community's VTA mints and holds it; the community never does. The group's DID issues its members' membership credentials, under an authorization credential the community issues it, so a verifier chains member → group → community. The document carries a signing key (assertion and authentication) and a key-agreement key, and nothing else: no service, because nothing delivers messages to a group yet (group messaging adds one by a DID update), and no name, description or label, so resolving the DID reveals nothing about the group. did:webvh rather than did:peer, so the group's keys can rotate and a DID update can add a service. WITNESSES is recommended where the DID host is not fully trusted.",
+  "description": "A community group's own identity (vtc/groups/create). The community's VTA mints and holds it; the community never does. The group's DID issues its members' membership credentials, under an authorization credential the community issues it, so a verifier chains member → group → community. The document carries a signing key (assertion and authentication) and a key-agreement key, and nothing else: no service, because nothing delivers messages to a group yet (group messaging adds one by a DID update), and no name, description or label, so resolving the DID reveals nothing about the group. did:webvh rather than did:peer, so the group's keys can rotate and a DID update can add a service. A log with witnesses is not supported yet, and a WITNESSES variable is refused.",
   "methods": ["webvh"],
   "requiredVars": ["WEBVH_SERVER"],
-  "optionalVars": {
-    "WITNESSES": []
-  },
+  "optionalVars": {},
   "document": {
     "@context": [
       "https://www.w3.org/ns/did/v1",

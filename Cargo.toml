@@ -77,6 +77,13 @@ members = [
   # The voting service binary (a ballot box host service): `publish = false`,
   # not a default member.
   "vti-voting-service",
+  # The optional OIDC provider (docs/05-design-notes/oidc-provider.md): wallet
+  # sign-in for existing web apps. `publish = false`, not a default member.
+  "vti-oidc-provider",
+  # The conformance harness for that provider (plan step 3): plays the sign-in
+  # page and a wallet for generated test DIDs. `publish = false`, not a default
+  # member, and nothing depends on it.
+  "vti-oidc-provider/conformance",
 ]
 # `vta-mobile-core` is a UniFFI client crate that cross-compiles to Android/iOS.
 # Keep it out of `default-members` so a bare `cargo build`/`test` for the server
@@ -200,15 +207,18 @@ uniffi = "0.33"
 # 0.55 is the chrono-free trust-tasks generation (trust-tasks-rs 0.46), with
 # `affinidi-messaging-sdk` 0.55, tdk-common 0.10, data-integrity 0.11,
 # did-resolver-cache-sdk 0.11 and affinidi-tsp 0.7.
-# 0.61 goes with `affinidi-messaging-sdk` 0.59 (hybrid post-quantum TSP,
-# affinidi-tdk-rs #1266).
-affinidi-tdk = "0.61"
+# 0.61 went with `affinidi-messaging-sdk` 0.59 (hybrid post-quantum TSP,
+# affinidi-tdk-rs #1266). 0.62 goes with `affinidi-messaging-sdk` 0.60 and
+# `affinidi-messaging-delivery` 0.4 (receipt policy, VTI-TRN-061), the
+# generation mediator 0.72 is built on.
+affinidi-tdk = "0.62"
 # Raw crypto primitives (ed25519↔x25519 conversion, did:key helpers). Pulled
 # directly so sealed-transfer can use `affinidi_crypto::did_key::*` without
 # going through the higher-level Secret wrapper in secrets-resolver.
 # 0.5.4: ML-KEM-1024 key generation and its multicodecs.
 # 0.5.5: the MLKEM768-X25519 TSP key (keys/_shared/0.5 §10).
-affinidi-crypto = "0.5.5"
+# 0.5.7: `hpke-10-ke` (HPKE-10 key-encapsulation keys).
+affinidi-crypto = "0.5.7"
 # W3C VC Data Model 2.0 + Data Integrity proofs. Used by the
 # provision-integration flow (VP-framed bootstrap request, VC-issued
 # admin authorization). See CLAUDE.md "Authorization claims" principle.
@@ -287,7 +297,8 @@ x509-parser = { version = "0.18", features = ["verify-aws"] }
 affinidi-openid4vci = "0.3"
 # 0.7.4 `ml-kem`: ML-KEM-1024 secrets for the hybrid DIDComm envelope.
 # 0.7.5 `mlkem768-x25519`: the TSP hybrid KEM key, from its 32-byte seed.
-affinidi-secrets-resolver = { version = "0.7.5", features = ["ml-dsa", "ml-kem", "mlkem768-x25519"] }
+# 0.7.6 `hpke-10-ke`: HPKE-10 key-encapsulation secrets.
+affinidi-secrets-resolver = { version = "0.7.6", features = ["hpke-10-ke", "ml-dsa", "ml-kem", "mlkem768-x25519"] }
 # Reliable messaging delivery layer (durable outbox + drain + §5a confirmation)
 # over the MessageTransport contract — the D1 delivery layer the VTI cut-over
 # (D2) wires in. `VtiOutboxStore` (vti-common) backs its OutboxStore with fjall.
@@ -301,7 +312,12 @@ affinidi-secrets-resolver = { version = "0.7.5", features = ["ml-dsa", "ml-kem",
 # `Relayed`), a relayed entry with no receipt settles `NoEvidencePath`, and the
 # receipt packer (`AtmReceiptPacker`) emits receipts on request (#2553,
 # VTI-TRN-060 - 064).
-affinidi-messaging-delivery = "0.3.5"
+#
+# 0.4 is breaking: a service built `with_receipts` sends no receipt until a
+# `ReceiptPolicy` is installed (`with_receipt_policy`) saying who has standing
+# (VTI-TRN-061); the VTA and VTC install theirs (`VtaReceiptPolicy`,
+# `VtcReceiptPolicy`).
+affinidi-messaging-delivery = "0.4"
 # Transport-agnostic messaging contract (`MessageTransport`, `Inbound`,
 # `ReceivedMessage`, `MessagingError`) the delivery layer builds on. Referenced
 # directly by services that demux `MessagingService::subscribe()` inbound.
@@ -395,7 +411,13 @@ affinidi-messaging-core = "0.1.12"
 # under a hybrid/pq posture; receive opens with every key the profile holds. A
 # peer on 0.58 cannot open hybrid-sealed TSP, so this lands before any DID
 # publishes a hybrid TSP key.
-affinidi-messaging-sdk = { version = "0.59", default-features = false }
+# 0.60.2: an `anoncrypt(sign(plaintext))` frame reaches the delivery layer as
+# from its `from` only when a verified signature is by a key `from` lists under
+# `authentication` and the receiver is named in `to` (affinidi-tdk-rs #1285).
+# Every VTI receiver accepts that wrapping (VTI-KEY-152,
+# `vta_sdk::didcomm_policy`); on 0.60.1 it authenticates no one, so it would
+# be accepted and then refused.
+affinidi-messaging-sdk = { version = "0.60.2", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.
@@ -1193,10 +1215,12 @@ affinidi-messaging-didcomm = "0.17.3"
 # holds one didwebvh-rs again.
 # 0.71.1 is the first that signs in a client whose did:peer holds a post-quantum
 # key for DIDComm and one for TSP (`pnm auth upgrade-pq`).
-affinidi-messaging-test-mediator = { version = "0.71.1", features = ["tsp"] }
+# 0.72.0 is on `affinidi-messaging-sdk` 0.60 / `affinidi-tdk` 0.62, the
+# workspace's line (affinidi-messaging-mediator #491).
+affinidi-messaging-test-mediator = { version = "0.72.0", features = ["tsp"] }
 # The test mediator's store trait, for tests that inspect what it holds
 # (already in the graph through the test mediator, same release line).
-affinidi-messaging-mediator-common = "0.71.1"
+affinidi-messaging-mediator-common = "0.72.0"
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).

@@ -248,6 +248,81 @@ async fn one_election_held_holds_up_no_other() {
     assert!(!Arc::ptr_eq(&a, &b));
 }
 
+/// One election the journal cannot give back holds up no other: the service starts and serves the
+/// rest. The damaged one is `unavailable` to every task and never `electionUnknown`, and it cannot
+/// be registered again over the record that is there; repaired, it is served as it was.
+#[tokio::test]
+async fn an_unreadable_election_stops_no_other_and_is_never_started_again() {
+    let community = Identity::from_seed(&[0x3b; 32]).unwrap();
+    // An entry as the journal frames it, of a kind no release has written.
+    let later_kind = {
+        let entry = br#"{"kind":"fromALaterRelease"}"#;
+        let mut record = u32::try_from(entry.len()).unwrap().to_be_bytes().to_vec();
+        record.extend(entry);
+        record
+    };
+    for (file, damage) in [
+        ("election.json", Some(b"{ cut sh".to_vec())),
+        ("election.json", None),
+        ("entries.log", Some(later_kind)),
+    ] {
+        let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+        let svc = state(&dir);
+        let box_did = svc.identity.did.clone();
+        let agm = registration(&community, &box_did, "agm");
+        for payload in [agm.clone(), registration(&community, &box_did, "egm")] {
+            let request = doc("election/register", &box_did, Some(&community), payload).await;
+            let (status, answer) = send(&svc, request).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        let sel = |id: &str| json!({ "community": community.did, "electionId": id });
+        let (_, head) = send(&svc, doc("board/head", &box_did, None, sel("agm")).await).await;
+        let root = head["payload"]["head"]["rootHash"].clone();
+        assert!(root.is_string(), "{head}");
+        drop(svc);
+
+        let held = std::fs::read_dir(dir.join("journal"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                std::fs::read_to_string(p.join("election.json"))
+                    .unwrap()
+                    .contains("\"agm\"")
+            })
+            .unwrap();
+        let sound = std::fs::read(held.join(file)).unwrap();
+        match &damage {
+            Some(bytes) => std::fs::write(held.join(file), bytes).unwrap(),
+            None => std::fs::remove_file(held.join(file)).unwrap(),
+        }
+
+        let svc = state(&dir);
+        let (status, answer) =
+            send(&svc, doc("election/show", &box_did, None, sel("egm")).await).await;
+        assert_eq!(status, StatusCode::OK, "{file}: {answer}");
+        for request in [
+            doc("election/show", &box_did, None, sel("agm")).await,
+            doc("election/register", &box_did, Some(&community), agm.clone()).await,
+        ] {
+            let (status, answer) = send(&svc, request).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{file}: {answer}");
+            assert_eq!(answer["payload"]["code"], "unavailable", "{file}");
+        }
+        assert_eq!(
+            std::fs::read(held.join(file)).ok(),
+            damage,
+            "{file}: nothing was written over it"
+        );
+        drop(svc);
+
+        std::fs::write(held.join(file), sound).unwrap();
+        let svc = state(&dir);
+        let (_, head) = send(&svc, doc("board/head", &box_did, None, sel("agm")).await).await;
+        assert_eq!(head["payload"]["head"]["rootHash"], root, "{file}: {head}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The box serves `voting/election/{register,show}` at 0.3 and 0.2 and `voting/board/read` at
 /// 0.2 — the manifest and the lifecycle entries name their instants `…At` (voting/_shared/0.2
 /// and later) — and says so to a 0.1 request rather than reading one it cannot.
@@ -428,6 +503,76 @@ async fn vti_vot_025_a_credential_roll_is_registered_and_shown_at_0_4_only() {
         let (status, answer) = send(&svc, show(version, "usual").await).await;
         assert_eq!(status, StatusCode::OK, "{version}: {answer}");
     }
+}
+
+/// CONVENTIONS §10: an election registered under `voting/election/register/0.5`, found in the
+/// journal, runs under its own rules for every older version of a task that names it, and what was
+/// not published stays so across the restart (VTI-VOT-054).
+#[tokio::test]
+async fn a_0_5_election_in_the_journal_keeps_its_rules_for_every_older_task() {
+    use vti_voting::service::ElectionVersion;
+    let community = Identity::from_seed(&[0x3c; 32]).unwrap();
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let box_did = state(&dir).identity.did.clone();
+    let earlier = registration(&community, &box_did, "agm");
+    let mut later = earlier.clone();
+    later["crowdFloor"] = json!(10);
+    // An hour ahead of the service's clock, so that no hour of its own ends during the test: the
+    // opening is on the board and in no batch.
+    let ahead = SystemTime::now() + std::time::Duration::from_secs(3600);
+    {
+        let journal = Arc::new(FileJournal::open(&dir.join("journal")).unwrap());
+        let mut bb = vti_voting::service::BallotBox::with_journal(&box_did, journal);
+        let answer = bb
+            .register_at(ElectionVersion::V0_5, &community.did, &later, ahead)
+            .unwrap();
+        assert_eq!(answer["election"]["state"], "voting");
+    }
+
+    let svc = state(&dir);
+    let sel = |extra: Value| {
+        let mut v = json!({ "community": community.did, "electionId": "agm" });
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let ask = async |task: &str, version: &str, payload: Value| {
+        let d = doc_at(task, version, &box_did, Some(&community), payload).await;
+        let (_, answer) = send(&svc, d).await;
+        answer["payload"].clone()
+    };
+    for v in ["0.2", "0.3", "0.4"] {
+        let a = ask("election/show", v, sel(json!({}))).await;
+        assert_eq!(a["code"], "unsupportedVersion", "{v}: {a}");
+        let a = ask("election/register", v, earlier.clone()).await;
+        assert_eq!(
+            a["code"], "voting/election/register:alreadyRegistered",
+            "{v}: {a}"
+        );
+    }
+    let a = ask("board/head", "0.1", sel(json!({}))).await;
+    assert_eq!(a["head"]["treeSize"], 0, "{a}");
+    let a = ask("board/read", "0.2", sel(json!({ "from": 0, "limit": 5 }))).await;
+    assert_eq!(a, json!({ "treeSize": 0, "entries": [] }));
+    for (task, q) in [
+        ("inclusion", json!({ "leafIndex": 0, "treeSize": 1 })),
+        ("consistency", json!({ "firstSize": 1, "secondSize": 1 })),
+    ] {
+        let a = ask(&format!("board/{task}"), "0.1", sel(q)).await;
+        assert_eq!(a["code"], format!("voting/board/{task}:outOfRange"), "{a}");
+    }
+    let a = ask("result/show", "0.1", sel(json!({}))).await;
+    assert_eq!(a["code"], "voting/result/show:notTallied", "{a}");
+    // Cancelling publishes the board.
+    let a = ask(
+        "election/cancel",
+        "0.1",
+        sel(json!({ "reason": "Withdrawn." })),
+    )
+    .await;
+    assert_eq!(a["election"]["head"]["treeSize"], 2, "{a}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 async fn send(state: &Arc<AppState>, doc: Value) -> (StatusCode, Value) {

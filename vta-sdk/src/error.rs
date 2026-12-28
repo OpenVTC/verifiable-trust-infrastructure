@@ -8,6 +8,15 @@ pub(crate) fn instant_text(t: std::time::SystemTime) -> String {
     affinidi_time::format_rfc3339(t).unwrap_or_else(|_| format!("{t:?}"))
 }
 
+/// `tsp: …; didcomm: …`, for [`VtaError::NotReached`].
+fn attempts_text(attempts: &[(crate::protocol::matching::Protocol, VtaError)]) -> String {
+    let each: Vec<String> = attempts
+        .iter()
+        .map(|(protocol, e)| format!("{protocol}: {e}"))
+        .collect();
+    each.join("; ")
+}
+
 /// Errors returned by VTA SDK client operations.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -124,6 +133,25 @@ pub enum VtaError {
         consecutive_timeouts: u32,
     },
 
+    /// None of the transports allowed brought the caller what it asked for, and
+    /// on at least one the VTA was not heard from.
+    ///
+    /// Raised by [`crate::integration`] when it steps from one transport to the
+    /// next. `attempts` holds each transport's own error, in the order tried.
+    /// The last may be a refusal, and is not to be read as the VTA's verdict on
+    /// the credential ([`Self::is_auth`] is `false`): a VTA may refuse over REST
+    /// what it answers over TSP or DIDComm, the release of private keys above
+    /// all. A refusal on the first transport the VTA was heard from is returned
+    /// as itself.
+    #[error(
+        "the VTA could not be used over any transport: {}",
+        attempts_text(attempts)
+    )]
+    NotReached {
+        /// Each transport tried, with its error.
+        attempts: Vec<(crate::protocol::matching::Protocol, VtaError)>,
+    },
+
     /// Remote endpoint returned a DIDComm problem-report whose `code`
     /// did not match any of the standard `e.p.msg.*` taxonomy variants
     /// (which map to the typed REST-aligned variants above). Inspect
@@ -173,6 +201,51 @@ pub enum VtaError {
         /// The rejection's `details`, as sent; `None` when it carried none.
         details: Option<serde_json::Value>,
     },
+
+    /// `vta/contexts/secrets:failedPrecondition`: the context exists within
+    /// the caller's entitlement, but has no DID whose keys may be used — no DID
+    /// is recorded on it, the DID is deactivated, or every key the VTA holds
+    /// for it is withdrawn (revoked, retired, or retiring with its hold
+    /// passed).
+    ///
+    /// Typed because the holder must act on it, not retry: it **stops
+    /// operating as the DID and destroys the keys it holds for it**, rather
+    /// than wait for keys (2.0 producer item 9) — which it does only once the
+    /// error's proof verifies against the VTA. A `VtaClient` or
+    /// `DetachedTrustTasks` makes this variant only from a refusal whose proof
+    /// verified as the VTA's: an unsigned `vta/contexts/secrets:*` refusal is
+    /// [`Self::UnsignedReply`], even under `trusting_unsigned_replies`. Code
+    /// that builds this variant from a refusal it has not verified must not act
+    /// on it. Distinct from a
+    /// release with no keys, which is an answer
+    /// ([`crate::client::ContextSecretsRelease::is_empty`]).
+    #[error("the context has no DID whose keys may be used: {0}")]
+    ContextKeysWithdrawn(String),
+
+    /// `vta/contexts/secrets:notReleasable`: the context's DID has key
+    /// material, but the VTA's policy marks it non-releasable. A refusal about
+    /// the key, the same for every caller: asking as a more privileged one
+    /// does not change it.
+    #[error("the key material is not releasable: {0}")]
+    KeysNotReleasable(String),
+
+    /// A reply to a `vta/contexts/secrets/2.0` request that is neither its
+    /// `#response` nor a `trust-task-error`, and carries key material — a 1.x
+    /// response, say — whose proof verified as the VTA's (an unproven one is
+    /// [`Self::Protocol`]). Nothing was installed. The keys crossed the wire outside
+    /// the seal, so the holder **treats them as exposed** (2.0 producer item
+    /// 2): it rotates them out rather than use them, and does not ask again
+    /// with a 1.x request.
+    #[error("key material arrived outside the seal and must be treated as exposed: {0}")]
+    KeysExposed(String),
+
+    /// A `vta/contexts/secrets` reply whose proof verified, from a VTA whose DID
+    /// document lists an ML-DSA method under `authentication`, carried no
+    /// ML-DSA proof by one of them: a classical proof alone. Refused unread
+    /// (2.0 producer item 4) — the request may have been answered, but this
+    /// answer is not one the holder may act on.
+    #[error("the reply's proof is classical only, from a VTA with ML-DSA authentication keys: {0}")]
+    ClassicalReplyProof(String),
 
     /// The task needs a human approval that has not been given yet.
     ///
@@ -458,6 +531,12 @@ pub enum TypedErrorPayload {
     NoPriorMutation,
     UnsupportedTransport { detail: String },
 }
+
+/// The `vta/contexts/secrets` code typed as [`VtaError::ContextKeysWithdrawn`].
+pub(crate) const CONTEXT_SECRETS_FAILED_PRECONDITION: &str =
+    "vta/contexts/secrets:failedPrecondition";
+/// The `vta/contexts/secrets` code typed as [`VtaError::KeysNotReleasable`].
+pub(crate) const CONTEXT_SECRETS_NOT_RELEASABLE: &str = "vta/contexts/secrets:notReleasable";
 
 /// The message prefix every TSP reply-timeout carries. Shared between the
 /// producers (`DIDCommSession::await_tsp_reply` / `TspSession::await_reply`) and
@@ -795,6 +874,9 @@ impl VtaError {
     pub fn rejection_code(&self) -> Option<&str> {
         match self {
             Self::Rejected { code, .. } => Some(code),
+            // Typed from these codes alone, so the code is still answerable.
+            Self::ContextKeysWithdrawn(_) => Some(CONTEXT_SECRETS_FAILED_PRECONDITION),
+            Self::KeysNotReleasable(_) => Some(CONTEXT_SECRETS_NOT_RELEASABLE),
             _ => None,
         }
     }
@@ -883,6 +965,11 @@ impl VtaError {
                  reach the VTA over another transport: `--transport didcomm` / \
                  `--transport rest`.",
             ),
+            Self::NotReached { .. } => Some(
+                "Each transport's own error is in the message. Start with the first: a \
+                 later refusal may only mean that the VTA does not answer this request over \
+                 that transport.",
+            ),
             Self::DeliveryRefused { .. } => Some(
                 "The mediator is up but does not accept messages for this recipient. If it \
                  is a VTA, check that it is running and connected to the mediator its DID \
@@ -958,6 +1045,27 @@ impl VtaError {
             // The task is open, not failed: what to do depends on what it waits
             // on, which the next step names.
             Self::NextStep(_) => None,
+            Self::ContextKeysWithdrawn(_) => Some(
+                "Stop operating as this DID and destroy every key held for it: the VTA \
+                 holds no usable key for the context's DID (none recorded, deactivated, or \
+                 every key withdrawn). An administrator gives the context a DID with usable \
+                 keys before it is released again.",
+            ),
+            Self::KeysNotReleasable(_) => Some(
+                "The VTA's policy does not release this key material to any caller. Use the \
+                 key through the VTA (the signing oracle) instead, or ask an administrator \
+                 whether the key's exportability should change.",
+            ),
+            Self::ClassicalReplyProof(_) => Some(
+                "The VTA publishes an ML-DSA authentication key but signed this reply with a \
+                 classical key alone. Upgrade the VTA so it signs replies with its ML-DSA key, \
+                 or check that the reply came from it.",
+            ),
+            Self::KeysExposed(_) => Some(
+                "Do not install these keys: they crossed the wire outside the seal. Rotate \
+                 the DID's keys (an administrator, through the VTA) and treat the old ones \
+                 as exposed; do not retry with vta/contexts/secrets 1.x.",
+            ),
             Self::NotFound(_)
             | Self::DidcommRemote { .. }
             | Self::Protocol(_)

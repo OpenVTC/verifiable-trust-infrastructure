@@ -722,10 +722,28 @@ fn guidance(code: &str, message: &str, did: &str) -> String {
 }
 
 fn explain(err: VtcError, did: &str) -> Box<dyn std::error::Error> {
+    // A parked operation stays the typed error it is, so a caller can tell it
+    // from a failure with `is_parked` rather than by its text.
+    if matches!(err, VtcError::Parked { .. }) {
+        return Box::new(err);
+    }
     match task_error(&err) {
         Some((code, message)) => guidance(&code, &message, did).into(),
         None => err.to_string().into(),
     }
+}
+
+/// Whether `err` is a [`VtcError::Parked`]: the community parked the operation
+/// for other administrators' approval (VTI-APV-017), which is not a failure.
+///
+/// Read off the type, never the text: an error message can carry whatever a
+/// refusal or a proxy put in it, and text that merely reads like a parked
+/// operation must not turn a failure into a success.
+pub(crate) fn is_parked(err: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        err.downcast_ref::<VtcError>(),
+        Some(VtcError::Parked { .. })
+    )
 }
 
 fn show<T: serde::Serialize>(value: &T) -> CliResult {
@@ -1090,27 +1108,39 @@ async fn send_with_step_up(
                 {
                     eprintln!("{note}");
                 }
-                let reason = terminal_safe(req["reason"].as_str().unwrap_or_default());
-                let bound = terminal_safe(req["boundTo"].as_str().unwrap_or_default());
-                eprintln!(
-                    "{BOLD}This needs a passkey gesture bound to this one request.{RESET}\n  \
-                     {reason}\n  bound to: {bound}\nOpen this in a browser and confirm with \
-                     your passkey — a console passkey, or the step-up passkey a community \
-                     administrator invited you to enrol (no sign-in needed):\n  {}\nPaste the \
-                     answer code the page shows and press Enter; if the page says the gesture \
-                     is recorded, just press Enter (within five minutes).",
-                    step_up_url(base, &req)
-                );
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line)?;
-                let answer = line.trim();
-                if !answer.is_empty() {
-                    answer_step_up(client, &req, answer, key).await?;
-                }
+                ask_step_up(client, base, &req, key).await?;
             }
         }
     }
     Err("the step-up was not completed; nothing was changed".into())
+}
+
+/// Show where the passkey gesture `req` asks for is made, wait for the operator, and send the
+/// answer code when the page gave one. Then the refused operation can be sent again.
+pub(crate) async fn ask_step_up(
+    client: &VtcClient,
+    base: &str,
+    req: &Value,
+    key: &HolderKey,
+) -> CliResult {
+    let reason = terminal_safe(req["reason"].as_str().unwrap_or_default());
+    let bound = terminal_safe(req["boundTo"].as_str().unwrap_or_default());
+    eprintln!(
+        "{BOLD}This needs a passkey gesture bound to this one request.{RESET}\n  \
+         {reason}\n  bound to: {bound}\nOpen this in a browser and confirm with \
+         your passkey — a console passkey, or the step-up passkey a community \
+         administrator invited you to enrol (no sign-in needed):\n  {}\nPaste the \
+         answer code the page shows and press Enter; if the page says the gesture \
+         is recorded, just press Enter (within five minutes).",
+        step_up_url(base, req)
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let answer = line.trim();
+    if !answer.is_empty() {
+        answer_step_up(client, req, answer, key).await?;
+    }
+    Ok(())
 }
 
 /// What to say before the gesture, when the step-up stands in for a second

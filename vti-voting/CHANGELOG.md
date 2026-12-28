@@ -2,7 +2,184 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.47.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-voting-v0.44.0...vti-voting-v0.47.0) — 2026-12-18
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-voting-v0.50.0...vti-voting-v0.51.0) — 2026-12-27
+
+
+### Added
+
+- **vta-service**: Voters and trustees take part in voting/election/register/0.5 elections ([#3554](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3554))
+
+
+## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-voting-v0.49.0...vti-voting-v0.50.0) — 2026-12-27
+
+
+### Added
+
+- **voting-service**: Serve voting/election/register/0.5 and every task it needs ([#3550](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3550))
+
+All pinned `voting/*` versions are now served: register and show 0.5,
+  ticket-count 0.1, close, cast, board/head, board/consistency, result/show,
+  trustees/decrypt and trustees/status 0.2, and board/read 0.3. The version an
+  election was registered under decides its rules; a request's version decides
+  only the form of its answer (CONVENTIONS §10). Elections registered earlier are
+  answered as before.
+
+  - `BallotBox` gains `board_head_at`, `board_consistency_at`, `result_at` and
+    `trustees_decrypt_at`, each answering in the form of the version asked.
+  - `voting/trustees/status/0.1` is refused `unsupportedVersion` once the board
+    holds a ticket count: a trustee has to check it (VTI-VOT-066), and 0.1 has
+    no member for it.
+  - The ticket count is the community's own signed request and goes on the board
+    as received. Nobody else learns from it whether an election is held.
+  - A refused cast, or a refused question about a receipt, is logged without its
+    reason or its signer: a schema error can quote the ballot, the attestation or
+    the receipt token (VTI-VOT-004).
+  - A request that waited for its election across the hour is taken after the
+    hour's batch, which so holds no entry of the hour it opens (VTI-VOT-054).
+
+- **voting**: An auditor verifies a register/0.5 election for itself, whatever its end ([#3535](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3535))
+- **voting**: Hidden votes, the ticket count and one path to disclosure for register/0.5 elections ([#3533](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3533))
+
+* feat(voting)!: a register/0.5 election is committed, counted and disclosed or withheld for good
+
+  `BallotBox` runs an election under voting/election/register/0.5 to its end.
+
+  An open election's casts go on the board as a tag and a commitment
+  (VTI-VOT-061, CONVENTIONS §10.2). What opens each, the cast and its nonce, is
+  journalled first. At restore each is checked against its commitment, and an
+  election that lacks one it needs is not served.
+
+- **voting**: The ballot box holds a register/0.5 election and publishes it hourly ([#3526](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3526))
+
+`BallotBox` registers, keeps, restores and shows an election under
+  voting/election/register/0.5 (VTI-VOT-012, VTI-VOT-013). It keeps the rules it
+  was registered under: an older register naming it is `alreadyRegistered`, an
+  older show `unsupportedVersion`. No service accepts the new versions yet.
+
+  Until its voting closes, or it is cancelled, readers see such an election's
+  board as it stood when the hour began (VTI-VOT-054): its head, entries, proofs
+  and ballot count, in every answer that carries them. The first request in an
+  hour of UTC fixes that hour's batch before it appends or answers, and the batch
+  is journalled before it is used, so a restart shows no more and takes nothing
+  back. An election whose batch is lost or damaged is not served.
+
+  Casts, the ticket count, decryption and results are not run under these rules
+  yet and are refused: the election closes and stays closed, never tallied under
+  the earlier rules. Elections registered before 0.5 are kept, answered and
+  published as they were.
+
+
+
+### Fixed
+
+- **voting**: A trustee's step or a decryption approval typed #request no longer strands an election ([#3537](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3537))
+
+* fix(voting): a trustee's step whose type ends in #request survives a restart
+
+  A request's type may carry the `#request` fragment (framework SPEC §4.4.1), and
+  the ballot box accepts a trustee's step sent so and enters it as received.
+  Reading it back refused it as "not a trustee step": after a restart the whole
+  election could not be rebuilt, and an auditor or another trustee refused its
+  board. `steps::read` now takes both forms, as the ticket count's reader does
+  (CONVENTIONS §9.6). A journal that holds such a step is served again.
+
+- **voting**: Results list written answers in board order, and none follows a cancellation ([#3528](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3528))
+
+The ballot box and the audit each listed an open election's written answers in
+  hash-map order, so the audit of an honest election that releases them failed
+  with ResultMismatch and it could not be certified. Both now go by board order,
+  as voting/result/show says (VTI-VOT-065, VTI-VOT-070).
+
+  The audit also took a `cancelled` entry for a close, so a ballot box could
+  append a result to a cancelled election and have it verify. It is refused
+  (VTI-VOT-071).
+
+
+
+## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-voting-v0.48.0...vti-voting-v0.49.0) — 2026-12-26
+
+
+### Added
+
+- **voting**: Shared privacy rules for elections registered under register/0.5 ([#3519](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3519))
+
+* build(specs): pin the crowd-floor voting task versions, not yet served
+
+  voting/election/register/0.5, show/0.5, close/0.2, ticket-count/0.1;
+  ballot/cast/0.2; board/{read/0.3,head/0.2,consistency/0.2}; result/show/0.2;
+  trustees/{decrypt,status}/0.2 (VTI-VOT-054, VTI-VOT-061, VTI-VOT-065 – 067).
+  Every older version stays pinned at the bytes it had: the registry changed
+  those only to mark them superseded, which would deprecate types every voting
+  service still serves.
+
+  The ballot box's routing test names the versions pinned and not served, each
+  to be removed as it is routed.
+
+
+
+### Fixed
+
+- **voting**: Receipt evidence, a trustee's early close, and resending a held cast ([#3514](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3514))
+
+`vta/pcs/voter/receipt/0.1` (VTI-VOT-053):
+
+  - An inclusion path of the wrong length for the leaf and tree is refused
+    `evidenceInvalid`, the receipt still kept. It was answered `notIncluded`,
+    which accuses the ballot box of omitting a cast on a proof that says nothing
+    either way. `vti_voting::board::inclusion_path_len` gives the length. A head
+    whose tree size cannot be read is refused the same way.
+  - The checkpoint and inclusion behind a `notIncluded` are kept with the
+    receipt, wrapped like it and swept with it: at most 8 a cast, the oldest
+    going first, and 64 KiB each.
+  - `notFound` until a ticket was accepted, not only until one was asked for.
+
+  `vta/pcs/trustee/decrypt/0.2` item 4: an authorization whose `closedAt` is
+  before the manifest's voting opens is refused `authorizationInvalid`. The
+  trustee's record now keeps the opening time; one enrolled earlier gets it when
+  `trustee/keys` forms the key share, and one that already holds its share
+  decrypts as before.
+
+  `vta/pcs/voter/read/0.6` signs `vtc/elections/list/0.5`, as its specification
+  says. It signed 0.3, which its own response type refused, so every list read
+  at 0.6 was answered `internalError`.
+
+  `pnm elections vote`: when the ballot box's answer is lost (no answer, a 5xx,
+  or a receipt that cannot be read) the same cast document is sent again, up to
+  three more times (VTI-VOT-042), open and encrypted casts alike. A refusal is
+  never retried. The cast is never written to disk; if every attempt is lost the
+  member is told the vote may or may not have arrived, and what voting again does
+  under the election's revote rule. It used to say that running the command again
+  resends the same cast, which it does not.
+
+- **voting**: A revote and its replacement are one journal write, unknown board entries are refused, an election past its close is not registered ([#3512](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3512))
+
+A replacing cast and its `replaced` entry (VTI-VOT-041) were two journal
+  writes. A crash or a failed write between them left a board the audit refuses
+  (`ReplacementInvalid`), so the election could never be certified. At both the
+  open and the encrypted levels they are now one write, and nothing changes in
+  memory until it has succeeded. A board that ends with the cast alone (the
+  write torn by a crash, or an earlier release's journal) gets its `replaced`
+  entry on restore, before anything else can follow. A board that already went
+  on past such a cast cannot be mended by appending: it is served unchanged,
+  and the service names the election and the entry in an error log line.
+
+  The trustees' steps had the same fault: a step whose write failed stayed in
+  memory and its retry was answered as a repeat without ever reaching the board,
+  and a crash between the last confirmation and the election key lost the key's
+  entry. Both now follow the same rule.
+
+  The file journal no longer appends after a failed write it could not cut off.
+
+  Replaying a board refuses an entry of a kind this build does not know, by name,
+  instead of passing over it.
+
+  `voting/election/register` refuses a new election whose `votingClosesAt` has
+  passed with `invalidManifest` (consumer item 5). A repeat of an election
+  registered in time, and a restart, are answered as before.
+
+
+
+## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-voting-v0.44.0...vti-voting-v0.48.0) — 2026-12-18
 
 
 ## [0.44.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-voting-v0.42.0...vti-voting-v0.44.0) — 2026-12-17

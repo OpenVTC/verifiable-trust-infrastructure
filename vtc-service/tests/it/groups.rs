@@ -1316,8 +1316,9 @@ async fn managers_remove_refuses_what_its_specification_declares() {
     assert_eq!(doc["payload"]["managers"], json!([carol_entry]));
 }
 
-/// A manager appointed by a manager who then loses the group is reviewed, and
-/// withdrawn at the review's deadline unless someone re-affirms it.
+/// A manager appointed by a manager who then loses the group is reviewed —
+/// conferring nothing meanwhile (VTI-VTC-055) — and withdrawn at the review's
+/// deadline unless someone re-affirms it.
 #[tokio::test]
 async fn an_appointment_whose_granter_no_longer_covers_it_is_reviewed_then_withdrawn() {
     let fix = fixture().await;
@@ -1360,15 +1361,15 @@ async fn an_appointment_whose_granter_no_longer_covers_it_is_reviewed_then_withd
         .clone()
         .expect("under review");
     assert_eq!(review.granter, carol.did);
-    // Still in force while under review.
-    let (status, _) = call(
+    // VTI-VTC-055: while under review it confers nothing.
+    let (_, b) = call(
         &fix.vtc,
         &dave,
-        &task("members/list"),
-        json!({ "groupId": group_id }),
+        &task("members/add"),
+        json!({ "groupId": group_id, "entryId": carol_entry }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tt_error_code(&b), "permissionDenied", "{b}");
 
     // The deadline passes with nobody re-affirming it.
     entry.resource_grants[0].review.as_mut().unwrap().deadline =
@@ -1388,6 +1389,103 @@ async fn an_appointment_whose_granter_no_longer_covers_it_is_reviewed_then_withd
     )
     .await;
     assert_eq!(tt_error_code(&b), "permissionDenied", "{b}");
+}
+
+/// VTI-VTC-055, VTI-ACL-074: an appointer's departure — here its entry
+/// lapsing — leaves the appointments it made standing on nothing: they confer
+/// nothing at once, the sweep suspends them, and an administrator who manages
+/// the group re-establishes one.
+#[tokio::test]
+async fn vti_vtc_055_an_appointers_lapse_suspends_its_appointments_until_re_established() {
+    let fix = fixture().await;
+    let group_id = fix.group("closed", "members", "members").await;
+    let (carol, carol_entry) = fix.another_member().await;
+    let (dave, dave_entry) = fix.another_member().await;
+    fix.as_admin(
+        "managers/add",
+        json!({ "groupId": group_id, "entryId": carol_entry }),
+    )
+    .await;
+    let (status, doc) = call(
+        &fix.vtc,
+        &carol,
+        &task("managers/add"),
+        json!({ "groupId": group_id, "entryId": dave_entry }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let state = &fix.vtc.state;
+    let carol_id = vtc_service::acl::get_acl_entry(&state.acl_ks, &carol.did)
+        .await
+        .unwrap()
+        .unwrap()
+        .lineage
+        .entry_id;
+    let dave_row = vtc_service::acl::get_acl_entry(&state.acl_ks, &dave.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dave_row.resource_grants[0].delegator_entry, carol_id);
+
+    // Carol's entry lapses.
+    let mut c = vtc_service::acl::get_acl_entry(&state.acl_ks, &carol.did)
+        .await
+        .unwrap()
+        .unwrap();
+    c.expires_at = Some(1);
+    vtc_service::acl::store_acl_entry(&state.acl_ks, &c)
+        .await
+        .unwrap();
+    let refused = |b: &Value| assert_eq!(tt_error_code(b), "permissionDenied", "{b}");
+    let add_carol = json!({ "groupId": group_id, "entryId": carol_entry });
+    let (_, b) = call(&fix.vtc, &dave, &task("members/add"), add_carol.clone()).await;
+    refused(&b);
+
+    // The sweep carries out the departure: suspended, not reviewed.
+    vtc_service::acl::suspended::sweep(state).await.unwrap();
+    assert_eq!(
+        vtc_service::groups::managers::sweep(state).await.unwrap(),
+        0
+    );
+    let row = vtc_service::acl::get_acl_entry(&state.acl_ks, &dave.did)
+        .await
+        .unwrap()
+        .unwrap();
+    let g = &row.resource_grants[0];
+    assert!(g.suspension.is_some() && g.review.is_none(), "{g:?}");
+    let (_, b) = call(&fix.vtc, &dave, &task("members/add"), add_carol.clone()).await;
+    refused(&b);
+
+    // An administrator who manages the group re-establishes it.
+    let (status, doc) = call(
+        &fix.vtc,
+        &fix.admin,
+        "https://trusttasks.org/spec/acl/suspended/re-establish/0.1",
+        json!({
+            "dependant": {
+                "kind": "appointment",
+                "subject": dave.did,
+                "resource": g.display(),
+            },
+            "departed": carol.did,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let row = vtc_service::acl::get_acl_entry(&state.acl_ks, &dave.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.resource_grants[0].suspension.is_none());
+    assert_eq!(row.resource_grants[0].delegated_by, fix.admin.did);
+    let (status, b) = call(
+        &fix.vtc,
+        &dave,
+        &task("members/list"),
+        json!({ "groupId": group_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{b}");
 }
 
 #[tokio::test]

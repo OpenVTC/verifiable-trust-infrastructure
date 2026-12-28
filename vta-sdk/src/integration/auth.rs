@@ -1,257 +1,521 @@
-//! Transport selection + authentication for the integration layer.
+//! Transport selection and authentication for the integration layer.
 //!
-//! Tier sequence, in priority order (actual order per invocation is driven
-//! by [`TransportPreference`] + whether a `mediator_did` is configured —
-//! see [`decide_transport`]):
+//! The workspace order, TSP, then DIDComm, then REST, limited to the transports
+//! [`TransportPreference`] allows:
 //!
-//! 1. **DIDComm** — identity-native: connecting is authenticating. No
-//!    separate challenge-response round-trip, no bearer token to refresh.
-//!    Requires a `mediator_did` in [`VtaServiceConfig`]. Preferred when
-//!    the integration already speaks DIDComm for its primary workload
-//!    (mediators, the typical case).
-//! 2. **Lightweight REST** via [`VtaClient::from_credential`]. Works for
-//!    VTAs reachable via HTTP(S); uses the `didcomm_light` message
-//!    packer to produce the challenge-response envelope and stores the
-//!    resulting bearer token with auto-refresh enabled. Resolves
-//!    `did:key` (inline, no I/O) and `did:webvh` (fetch + verify the
-//!    log) VTAs.
-//! 3. **Session-based REST** via [`crate::session::challenge_response`].
-//!    Same wire flow as tier 2 but routed through the full TDK stack;
-//!    kept as a defensive fallback for VTA DID methods tier 2 doesn't
-//!    resolve directly (anything other than `did:key` / `did:webvh`),
-//!    where the TDK's full DID resolver is needed.
+//! 1. **TSP**, when this build has the `tsp` feature and the VTA's DID document
+//!    names a mediator in a `TSPTransport` service. The connect forms the
+//!    relationship the VTA requires before it answers.
+//! 2. **DIDComm**, when [`VtaContextConfig::mediator_did`] or the VTA's DID
+//!    document (`DIDCommMessaging`) names a mediator. As with TSP, the sender
+//!    is authenticated by the message, so there is no token to fetch.
+//! 3. **REST** at the VTA's URL: [`VtaClient::from_credential`], then, for a
+//!    VTA whose DID method that cannot resolve,
+//!    [`crate::session::challenge_response`] through the full TDK stack.
+//!    Network errors at the first are final: the VTA is unreachable.
 //!
-//! Network errors at tier 2 are returned immediately (the VTA is
-//! unreachable; retrying via tier 3 won't help). Non-network errors at
-//! tier 2 fall through to tier 3.
+//! A transport that cannot be connected, or on which the VTA does not answer,
+//! gives way to the next with a `transport_downgrade` event. An answer from the
+//! VTA, a refusal included, is final: the next transport would carry the same
+//! one. A failure after more than one transport is [`VtaError::NotReached`],
+//! with every transport's error: a refusal over REST after silence on TSP or
+//! DIDComm does not say that the VTA refuses the credential.
+//!
+//! **Silence can force the step down.** Whoever can stop the messages of one
+//! transport (its mediator, or the network before it) can move a service to the
+//! next, REST included under [`TransportPreference::Auto`]. Where that matters,
+//! leave REST out with [`TransportPreference::Allow`]: a transport left out is
+//! never used, whatever fails.
+//!
+//! Every step has a deadline: an equal share of the time left among the steps
+//! left, closing its session included, so a dead route cannot use up what the
+//! next one needs. The time, for all of them together, is
+//! [`VtaAuthConfig::timeout`].
+//!
+//! [`VtaContextConfig::mediator_did`]: super::VtaContextConfig::mediator_did
+//! [`VtaAuthConfig::timeout`]: super::VtaAuthConfig::timeout
+
+use std::collections::VecDeque;
+
+use tokio::time::Instant;
 
 use crate::client::VtaClient;
+use crate::connect_teardown::{Route, Teardown};
 use crate::error::VtaError;
+use crate::protocol::matching::Protocol;
 
-#[cfg(feature = "session")]
-use super::TransportPreference;
-use super::VtaServiceConfig;
+use super::{AllowedTransports, DEFAULT_STARTUP_TIMEOUT, TransportPreference, VtaServiceConfig};
 
-/// Outcome of the transport-selection decision. Pure, deterministic,
-/// unit-testable — lets the rest of [`authenticate`] stay focused on
-/// side-effectful connect logic.
-#[cfg(feature = "session")]
+/// How long, in seconds, the reachability check waits for the VTA. The step's
+/// own deadline usually comes first.
+const PROBE_TIMEOUT_SECS: u64 = 15;
+
+/// One transport to try, with the mediator it goes through.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TransportPlan {
-    /// Try DIDComm first. On failure, fall back to REST tiers (2 → 3).
-    DidCommThenRest { mediator_did: String },
-    /// Try DIDComm. On failure, error out — do not fall back to REST.
-    DidCommOnly { mediator_did: String },
-    /// Skip DIDComm, go straight to the REST tiers.
-    RestOnly,
-    /// Preference required DIDComm but no mediator DID is configured —
-    /// fail before any connection attempt with a clear operator message.
-    DidCommUnavailable,
+enum Step {
+    Tsp { mediator_did: String },
+    DidComm { mediator_did: String },
+    Rest,
 }
 
-/// Decide which tier sequence to try, from preference + mediator
-/// availability. Pure function; returned [`TransportPlan`] drives
-/// [`authenticate`].
-///
-/// Matrix:
-///
-/// | preference     | mediator_did | plan                    |
-/// |----------------|--------------|-------------------------|
-/// | `Auto`         | `Some`       | DIDComm → REST fallback |
-/// | `Auto`         | `None`       | REST only               |
-/// | `PreferRest`   | any          | REST only               |
-/// | `DidCommOnly`  | `Some`       | DIDComm, no fallback    |
-/// | `DidCommOnly`  | `None`       | Error (unavailable)     |
-#[cfg(feature = "session")]
-pub(crate) fn decide_transport(
-    preference: TransportPreference,
-    mediator_did: Option<&str>,
-) -> TransportPlan {
-    match (preference, mediator_did) {
-        (TransportPreference::PreferRest, _) => TransportPlan::RestOnly,
-        (TransportPreference::DidCommOnly, None) => TransportPlan::DidCommUnavailable,
-        (TransportPreference::DidCommOnly, Some(m)) => TransportPlan::DidCommOnly {
-            mediator_did: m.to_string(),
-        },
-        (TransportPreference::Auto, None) => TransportPlan::RestOnly,
-        (TransportPreference::Auto, Some(m)) => TransportPlan::DidCommThenRest {
-            mediator_did: m.to_string(),
-        },
+impl Step {
+    fn protocol(&self) -> Protocol {
+        match self {
+            Self::Tsp { .. } => Protocol::Tsp,
+            Self::DidComm { .. } => Protocol::Didcomm,
+            Self::Rest => Protocol::Rest,
+        }
+    }
+
+    fn mediator_did(&self) -> Option<&str> {
+        match self {
+            Self::Tsp { mediator_did } | Self::DidComm { mediator_did } => Some(mediator_did),
+            Self::Rest => None,
+        }
+    }
+
+    /// The error for a deadline that passed on this transport.
+    fn timed_out(&self, doing: &str) -> VtaError {
+        let msg = format!("timed out {doing}");
+        match self {
+            Self::Tsp { .. } => VtaError::TspTransport(msg),
+            Self::DidComm { .. } => VtaError::DidcommTransport(msg),
+            Self::Rest => VtaError::Server {
+                status: 504,
+                body: msg,
+            },
+        }
     }
 }
 
-/// Authenticate to VTA, selecting a transport per the configured
-/// [`TransportPreference`].
-///
-/// See the module-level doc for the tier policy.
-pub async fn authenticate(config: &VtaServiceConfig) -> Result<VtaClient, VtaError> {
-    let url_override = config.auth.url_override.as_deref();
+/// The mediators a VTA can be reached through.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Mediators {
+    tsp: Option<String>,
+    didcomm: Option<String>,
+}
 
-    #[cfg(feature = "session")]
+/// The transports to try, in order. Never empty.
+///
+/// REST is left out when the VTA has no URL and a mediator transport was
+/// found: trying it could only replace that transport's error with "no URL".
+fn plan(
+    allowed: AllowedTransports,
+    mediators: &Mediators,
+    has_rest_url: bool,
+    vta_did: &str,
+) -> Result<Vec<Step>, VtaError> {
+    let mut steps = Vec::new();
+    if allowed.contains(Protocol::Tsp)
+        && cfg!(feature = "tsp")
+        && let Some(mediator_did) = mediators.tsp.clone()
     {
-        let effective_mediator = resolve_effective_mediator_did(config).await?;
-        let plan = decide_transport(
-            config.context.transport_preference,
-            effective_mediator.as_deref(),
-        );
-        let context_id = &config.context.id;
-        match plan {
-            TransportPlan::DidCommThenRest { mediator_did } => {
-                match try_didcomm(config, &mediator_did).await {
-                    Ok(client) => return Ok(client),
+        steps.push(Step::Tsp { mediator_did });
+    }
+    if allowed.contains(Protocol::Didcomm)
+        && let Some(mediator_did) = mediators.didcomm.clone()
+    {
+        steps.push(Step::DidComm { mediator_did });
+    }
+    if allowed.contains(Protocol::Rest) && (has_rest_url || steps.is_empty()) {
+        steps.push(Step::Rest);
+    }
+    if steps.is_empty() {
+        return Err(VtaError::NoMatchingProtocol {
+            counterparty_did: vta_did.to_string(),
+            ours: allowed
+                .iter()
+                .filter(|p| *p != Protocol::Tsp || cfg!(feature = "tsp"))
+                .collect(),
+            theirs: [
+                (Protocol::Tsp, mediators.tsp.is_some()),
+                (Protocol::Didcomm, mediators.didcomm.is_some()),
+                (Protocol::Rest, has_rest_url),
+            ]
+            .into_iter()
+            .filter_map(|(p, offered)| offered.then_some(p))
+            .collect(),
+        });
+    }
+    Ok(steps)
+}
+
+/// `true` when the VTA did not answer: the message or its reply was lost, so
+/// another transport may do better. `false` for anything the VTA said.
+fn went_unanswered(e: &VtaError) -> bool {
+    e.is_network()
+        || matches!(
+            e,
+            VtaError::TspTransport(_)
+                | VtaError::DidcommTransport(_)
+                | VtaError::DeliveryRefused { .. }
+                | VtaError::RepliesNotArriving { .. }
+                | VtaError::UnsupportedTransport(_)
+        )
+}
+
+/// Authenticate to the VTA over the first transport it answers on, among those
+/// [`TransportPreference`] allows. See the module docs for the order.
+///
+/// On a mediator transport that is not the last to try, the VTA is asked to
+/// answer a `messaging/ping` first: the mediator accepting a message does not
+/// show that the VTA reads it, and a caller whose own request goes unanswered
+/// cannot know whether sending it again is safe.
+///
+/// Call [`VtaClient::shutdown`] when done, on an error too: a TSP or DIDComm
+/// client holds a session that reconnects until it is shut down.
+pub async fn authenticate(config: &VtaServiceConfig) -> Result<VtaClient, VtaError> {
+    let (live, ()) = first_to_answer(config, &Ping).await?;
+    Ok(live.into_client())
+}
+
+/// What to ask the VTA on each transport, until it answers.
+///
+/// A trait rather than an async closure, whose future is not provably `Send`
+/// for a caller that spawns it.
+pub(super) trait Ask {
+    type Answer: Send;
+
+    /// `last` says no other transport is left to try.
+    fn ask(
+        &self,
+        client: &VtaClient,
+        last: bool,
+    ) -> impl Future<Output = Result<Self::Answer, VtaError>> + Send;
+}
+
+/// Only whether it answers at all.
+struct Ping;
+
+impl Ask for Ping {
+    type Answer = ();
+
+    async fn ask(&self, client: &VtaClient, last: bool) -> Result<(), VtaError> {
+        if last || client.trust_task_transport() == crate::client::SurfaceTransport::Rest {
+            return Ok(());
+        }
+        let answer = client
+            .dispatch_trust_task(
+                crate::trust_tasks::TASK_MESSAGING_PING_0_2,
+                serde_json::json!({}),
+                PROBE_TIMEOUT_SECS,
+            )
+            .await;
+        match answer {
+            Err(e) if went_unanswered(&e) => Err(e),
+            // Any answer shows the route works, a refusal too: what this DID
+            // may do is for the caller's own request to find out.
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Connect over each allowed transport in turn and put `question` to the
+/// VTA, until it answers.
+///
+/// The client of a transport given up on is shut down here. The one returned
+/// is live until its [`Live`] is closed, dropped or turned into the client.
+pub(super) async fn first_to_answer<Q: Ask + Sync>(
+    config: &VtaServiceConfig,
+    question: &Q,
+) -> Result<(Live, Q::Answer), VtaError> {
+    let deadline = Instant::now() + config.auth.timeout.unwrap_or(DEFAULT_STARTUP_TIMEOUT);
+    let allowed = config.context.transport_preference.allowed();
+    let (mediators, unresolved) = discover_mediators(config, allowed, deadline).await?;
+    let has_rest_url =
+        config.auth.url_override.is_some() || config.auth.credential.vta_url.is_some();
+    let mut steps = VecDeque::from(plan(
+        allowed,
+        &mediators,
+        has_rest_url,
+        &config.auth.credential.vta_did,
+    )?);
+
+    // What went wrong on the transports given up on, in order. Those the VTA's
+    // unresolved DID kept from being tried count: they went unanswered too.
+    let mut given_up = unresolved;
+    while let Some(step) = steps.pop_front() {
+        let next = steps.front().map(Step::protocol);
+        let until = share_of(deadline, 1 + steps.len());
+        let failed = match tokio::time::timeout_at(until, connect(config, &step)).await {
+            Err(_) => step.timed_out("connecting to the VTA"),
+            Ok(Err(e)) => e,
+            Ok(Ok(client)) => {
+                let live = Live::new(client, &step, &config.auth.credential.did);
+                let outcome =
+                    tokio::time::timeout_at(until, question.ask(live.client(), next.is_none()))
+                        .await
+                        .unwrap_or_else(|_| Err(step.timed_out("waiting for the VTA's answer")));
+                match outcome {
+                    Ok(answer) => return Ok((live, answer)),
                     Err(e) => {
-                        // `event = "transport_downgrade"` is a stable,
-                        // machine-grep-able tag ops dashboards can count
-                        // without parsing the human-readable message.
-                        // A rising rate of this event on an otherwise-
-                        // healthy DIDComm deployment is a DoS / routing
-                        // signal worth paging on.
-                        tracing::warn!(
-                            event = "transport_downgrade",
-                            from = "didcomm",
-                            to = "rest",
-                            context = context_id,
-                            mediator_did = %mediator_did,
-                            error = %e,
-                            "DIDComm connect failed; falling back to REST tiers",
-                        );
+                        live.close(until).await;
+                        if !went_unanswered(&e) {
+                            return Err(all_errors(given_up, step.protocol(), e));
+                        }
+                        e
                     }
                 }
             }
-            TransportPlan::DidCommOnly { mediator_did } => {
-                return try_didcomm(config, &mediator_did).await.map_err(|e| {
-                    tracing::error!(
-                        event = "transport_didcomm_only_failed",
-                        context = context_id,
-                        mediator_did = %mediator_did,
-                        error = %e,
-                        "DIDComm connect failed and transport_preference is DidCommOnly; \
-                         not falling back to REST",
-                    );
-                    e
-                });
-            }
-            TransportPlan::DidCommUnavailable => {
-                return Err(VtaError::Validation(
-                    "transport_preference is DidCommOnly but no mediator_did is configured — \
-                     set VtaContextConfig::mediator_did or relax to TransportPreference::Auto"
-                        .into(),
-                ));
-            }
-            TransportPlan::RestOnly => { /* fall through to REST below */ }
-        }
-    }
-
-    try_rest(config, url_override).await
-}
-
-/// Resolve the mediator DID to use for the DIDComm tier, walking this
-/// decision tree:
-///
-/// 1. Explicit [`VtaServiceConfig::mediator_did`] wins — return it
-///    verbatim, skip the resolver round-trip.
-/// 2. If the caller asked for [`TransportPreference::PreferRest`],
-///    return `None` without touching the network — DIDComm tier is
-///    not going to run anyway.
-/// 3. Otherwise call [`crate::session::resolve_mediator_did_with_resolver`]
-///    on the VTA DID in the credential:
-///    - Use the caller-supplied resolver when present (shared cache).
-///    - Otherwise create a one-shot [`DIDCacheClient`] on demand.
-/// 4. On resolver success, return whatever the DID-document walk
-///    produced (`Some(mediator_did)` when a `DIDCommMessaging` service
-///    is found, `None` when the doc has no such service).
-/// 5. On resolver failure:
-///    - [`TransportPreference::DidCommOnly`] → propagate as an error
-///      (the caller is asking to fail loud on DIDComm issues).
-///    - Otherwise log WARN + return `None` so the authentication
-///      flow falls through to REST.
-#[cfg(feature = "session")]
-async fn resolve_effective_mediator_did(
-    config: &VtaServiceConfig,
-) -> Result<Option<String>, VtaError> {
-    // (1) Explicit always wins.
-    if let Some(m) = config.context.mediator_did.as_deref() {
-        return Ok(Some(m.to_string()));
-    }
-    // (2) PreferRest short-circuit — don't pay for a resolver call we
-    //     won't use.
-    if matches!(
-        config.context.transport_preference,
-        TransportPreference::PreferRest
-    ) {
-        return Ok(None);
-    }
-
-    // (3) Resolver call. Reuse caller-supplied resolver when provided.
-    let vta_did = &config.auth.credential.vta_did;
-    let context_id = &config.context.id;
-    let result = match config.context.did_resolver.as_ref() {
-        Some(resolver) => {
-            crate::session::resolve_mediator_did_with_resolver(vta_did, resolver.as_ref()).await
-        }
-        None => crate::session::resolve_mediator_did(vta_did).await,
-    };
-
-    match result {
-        Ok(Some(mediator)) => {
-            tracing::info!(
-                context = context_id,
-                vta_did = %vta_did,
-                mediator_did = %mediator,
-                "Auto-resolved mediator DID from VTA DID document",
-            );
-            Ok(Some(mediator))
-        }
-        Ok(None) => {
-            tracing::debug!(
-                context = context_id,
-                vta_did = %vta_did,
-                "VTA DID document has no DIDCommMessaging service; DIDComm tier unavailable",
-            );
-            Ok(None)
-        }
-        Err(e) => match config.context.transport_preference {
-            TransportPreference::DidCommOnly => Err(VtaError::UnsupportedTransport(format!(
-                "mediator DID auto-resolve failed and transport_preference is DidCommOnly \
-                 (no REST fallback): {e}"
-            ))),
-            _ => {
-                tracing::warn!(
-                    context = context_id,
-                    vta_did = %vta_did,
-                    error = %e,
-                    "Mediator DID auto-resolve failed; will try REST tiers",
+        };
+        let Some(next) = next else {
+            if config.context.transport_preference == TransportPreference::DidCommOnly {
+                tracing::error!(
+                    event = "transport_didcomm_only_failed",
+                    context = %config.context.id,
+                    error = %failed,
+                    "DIDComm failed and transport_preference is DidCommOnly; \
+                     not falling back to REST",
                 );
-                Ok(None)
             }
-        },
+            return Err(all_errors(given_up, step.protocol(), failed));
+        };
+        // `event = "transport_downgrade"` is a stable, machine-grep-able tag
+        // ops dashboards can count without parsing the human-readable message.
+        // A rising rate of this event on an otherwise healthy deployment is a
+        // DoS / routing signal worth paging on.
+        tracing::warn!(
+            event = "transport_downgrade",
+            from = %step.protocol(),
+            to = %next,
+            context = %config.context.id,
+            vta_did = %config.auth.credential.vta_did,
+            error = %failed,
+            "the VTA was not reached over {}; trying {}",
+            step.protocol(),
+            next,
+        );
+        given_up.push((step.protocol(), failed));
+    }
+    unreachable!("plan() returns at least one step, and the last one returns")
+}
+
+/// `last`, with the errors of the transports given up on before it.
+///
+/// After an unanswered transport the last one's refusal is not the VTA's whole
+/// answer: it may refuse over REST what it does over TSP or DIDComm.
+fn all_errors(
+    mut given_up: Vec<(Protocol, VtaError)>,
+    protocol: Protocol,
+    last: VtaError,
+) -> VtaError {
+    if given_up.is_empty() {
+        return last;
+    }
+    given_up.push((protocol, last));
+    VtaError::NotReached { attempts: given_up }
+}
+
+/// A connected client that is shut down when dropped, in the background.
+///
+/// The connects clean up after themselves when cancelled part way; from there
+/// until the client is handed to the caller, its session is ours to close,
+/// whatever becomes of the future holding it.
+pub(super) struct Live {
+    client: VtaClient,
+    teardown: Teardown,
+}
+
+impl Live {
+    fn new(client: VtaClient, step: &Step, did: &str) -> Self {
+        let closing = client.clone();
+        // REST holds no session, so nothing ever waits for its teardown.
+        let mediator_did = step.mediator_did().unwrap_or_default();
+        let teardown = Teardown::arm(
+            Route::new(did, mediator_did),
+            "integration client",
+            async move { closing.shutdown().await },
+        );
+        Self { client, teardown }
+    }
+
+    pub(super) fn client(&self) -> &VtaClient {
+        &self.client
+    }
+
+    /// Hand the client over, live: closing it is now the caller's to do.
+    fn into_client(self) -> VtaClient {
+        self.teardown.disarm();
+        self.client
+    }
+
+    /// Shut the session down, waiting for it no later than `until`.
+    ///
+    /// A DIDComm session whose mediator stopped answering takes up to a minute
+    /// to close, which must not be taken from the next transport or the
+    /// caller. What is left then runs in the background, and the next connect
+    /// for this DID at the same mediator waits for it within its own time.
+    pub(super) async fn close(self, until: Instant) -> VtaClient {
+        let Self { client, teardown } = self;
+        if tokio::time::timeout_at(until, client.shutdown())
+            .await
+            .is_ok()
+        {
+            teardown.disarm();
+        } else {
+            drop(teardown);
+        }
+        client
     }
 }
 
-/// Tier 1: DIDComm via a mediator. Identity-native auth; no separate
-/// bearer token.
-#[cfg(feature = "session")]
-async fn try_didcomm(config: &VtaServiceConfig, mediator_did: &str) -> Result<VtaClient, VtaError> {
+/// When the next of `steps_left` steps must end: an equal share of the time to
+/// `deadline`.
+fn share_of(deadline: Instant, steps_left: usize) -> Instant {
+    let now = Instant::now();
+    let left = deadline.saturating_duration_since(now);
+    now + left / u32::try_from(steps_left.max(1)).unwrap_or(u32::MAX)
+}
+
+/// The mediators to reach the VTA through, for the transports allowed.
+///
+/// [`VtaContextConfig::mediator_did`](super::VtaContextConfig::mediator_did)
+/// names the DIDComm mediator outright. Everything else comes from one
+/// resolution of the VTA's DID, skipped when nothing would be read from it. A
+/// VTA that does not resolve leaves what the configuration names, and is an
+/// error only when that is nothing and REST is not allowed; otherwise the
+/// transports it kept from being tried are returned beside, with the reason.
+async fn discover_mediators(
+    config: &VtaServiceConfig,
+    allowed: AllowedTransports,
+    deadline: Instant,
+) -> Result<(Mediators, Vec<(Protocol, VtaError)>), VtaError> {
+    let mut found = Mediators::default();
+    let mut want_didcomm = false;
+    if allowed.contains(Protocol::Didcomm) {
+        found.didcomm.clone_from(&config.context.mediator_did);
+        want_didcomm = found.didcomm.is_none();
+    }
+    let want_tsp = allowed.contains(Protocol::Tsp) && cfg!(feature = "tsp");
+    if !want_tsp && !want_didcomm {
+        return Ok((found, Vec::new()));
+    }
+
+    let vta_did = &config.auth.credential.vta_did;
+    let resolve = async {
+        match config.context.did_resolver.as_ref() {
+            Some(resolver) => {
+                crate::session::advertised_mediators(vta_did, resolver.as_ref()).await
+            }
+            None => {
+                let resolver = crate::resolver::shared_did_resolver_from_env()
+                    .await
+                    .map_err(|e| format!("DID resolver init failed: {e}"))?;
+                crate::session::advertised_mediators(vta_did, &resolver).await
+            }
+        }
+        .map_err(|e| e.to_string())
+    };
+    // The resolution is one more step before those it finds.
+    let until = share_of(deadline, 1 + allowed.iter().count());
+    let resolved: Result<_, String> = tokio::time::timeout_at(until, resolve)
+        .await
+        .unwrap_or_else(|_| Err("timed out".to_string()));
+
+    match resolved {
+        Ok((tsp, didcomm)) => {
+            if want_didcomm {
+                found.didcomm = didcomm;
+            }
+            if tsp.is_some() && allowed.contains(Protocol::Tsp) && !cfg!(feature = "tsp") {
+                tracing::debug!(
+                    context = %config.context.id,
+                    vta_did = %vta_did,
+                    "the VTA advertises TSP, but this build has no `tsp` feature",
+                );
+            }
+            found.tsp = tsp.filter(|_| want_tsp);
+            tracing::debug!(
+                context = %config.context.id,
+                vta_did = %vta_did,
+                tsp_mediator = ?found.tsp,
+                didcomm_mediator = ?found.didcomm,
+                "mediators the VTA can be reached through",
+            );
+            Ok((found, Vec::new()))
+        }
+        Err(e) if found.didcomm.is_none() && !allowed.contains(Protocol::Rest) => {
+            Err(VtaError::UnsupportedTransport(format!(
+                "the VTA's DID {vta_did} could not be resolved to find its mediator, and only \
+                 {allowed} may be used: {e}"
+            )))
+        }
+        Err(e) => {
+            tracing::warn!(
+                context = %config.context.id,
+                vta_did = %vta_did,
+                error = %e,
+                "the VTA's DID could not be resolved to find its mediators; using what is \
+                 configured",
+            );
+            let unresolved = [(Protocol::Tsp, want_tsp), (Protocol::Didcomm, want_didcomm)]
+                .into_iter()
+                .filter(|(_, wanted)| *wanted)
+                .map(|(protocol, _)| {
+                    let why =
+                        format!("the VTA's DID could not be resolved to find a mediator: {e}");
+                    (protocol, VtaError::UnsupportedTransport(why))
+                })
+                .collect();
+            Ok((found, unresolved))
+        }
+    }
+}
+
+/// Open a client over one transport.
+async fn connect(config: &VtaServiceConfig, step: &Step) -> Result<VtaClient, VtaError> {
     let credential = &config.auth.credential;
-    let client = VtaClient::connect_didcomm(
-        &credential.did,
-        &credential.private_key_multibase,
-        &credential.vta_did,
-        mediator_did,
-        credential.vta_url.clone(),
-    )
-    .await?;
+    // What a mediator client's REST-only calls (`health()`) use. With REST not
+    // allowed it gets no URL, so it cannot call one. `DidCommOnly` keeps it, as
+    // it always has: it chooses the transport, and leaves those calls alone.
+    let rest_url = match config.context.transport_preference {
+        TransportPreference::Allow(allowed) if !allowed.contains(Protocol::Rest) => None,
+        _ => credential.vta_url.clone(),
+    };
+    let (client, mediator_did) = match step {
+        Step::Rest => return try_rest(config, config.auth.url_override.as_deref()).await,
+        #[cfg(feature = "tsp")]
+        Step::Tsp { mediator_did } => (
+            VtaClient::connect_tsp(
+                &credential.did,
+                &credential.private_key_multibase,
+                &credential.vta_did,
+                mediator_did,
+                rest_url,
+            )
+            .await?,
+            mediator_did,
+        ),
+        #[cfg(not(feature = "tsp"))]
+        Step::Tsp { .. } => {
+            return Err(VtaError::UnsupportedTransport(
+                "this build has no `tsp` feature".into(),
+            ));
+        }
+        Step::DidComm { mediator_did } => (
+            VtaClient::connect_didcomm(
+                &credential.did,
+                &credential.private_key_multibase,
+                &credential.vta_did,
+                mediator_did,
+                rest_url,
+            )
+            .await?,
+            mediator_did,
+        ),
+    };
     tracing::info!(
-        context = config.context.id,
+        context = %config.context.id,
+        transport = %step.protocol(),
         mediator_did = %mediator_did,
         vta_did = %credential.vta_did,
-        "Connected to VTA (DIDComm)",
+        "Connected to the VTA's mediator",
     );
     Ok(client)
 }
 
-/// Tiers 2 + 3: REST. Lightweight (auto-refresh) first, session-REST as
-/// a defensive fallback for non-network errors at tier 2. Network errors
+/// REST. Lightweight (auto-refresh) first, session-REST as
+/// a defensive fallback for non-network errors at the first. Network errors
 /// propagate immediately — retrying a different REST packer against an
 /// unreachable VTA won't help.
 async fn try_rest(
@@ -310,53 +574,170 @@ async fn try_rest(
     }
 }
 
-#[cfg(all(test, feature = "session"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    const VTA: &str = "did:example:vta";
+
+    fn mediators(tsp: Option<&str>, didcomm: Option<&str>) -> Mediators {
+        Mediators {
+            tsp: tsp.map(Into::into),
+            didcomm: didcomm.map(Into::into),
+        }
+    }
+
+    fn order(preference: TransportPreference, found: &Mediators, url: bool) -> Vec<Protocol> {
+        plan(preference.allowed(), found, url, VTA)
+            .expect("a transport")
+            .iter()
+            .map(Step::protocol)
+            .collect()
+    }
+
+    fn allow(list: &str) -> TransportPreference {
+        TransportPreference::Allow(list.parse().expect("valid list"))
+    }
+
+    /// TSP when this build has it, then whatever follows.
+    fn tsp_then(rest: &[Protocol]) -> Vec<Protocol> {
+        let mut v = vec![Protocol::Tsp];
+        v.retain(|_| cfg!(feature = "tsp"));
+        v.extend_from_slice(rest);
+        v
+    }
 
     #[test]
-    fn plan_auto_with_mediator_picks_didcomm_then_rest() {
-        let plan = decide_transport(TransportPreference::Auto, Some("did:key:zMed"));
+    fn auto_goes_tsp_didcomm_rest() {
+        use Protocol::*;
+        let both = mediators(Some("did:t"), Some("did:d"));
         assert_eq!(
-            plan,
-            TransportPlan::DidCommThenRest {
-                mediator_did: "did:key:zMed".into()
-            }
+            order(TransportPreference::Auto, &both, true),
+            tsp_then(&[Didcomm, Rest])
+        );
+        assert_eq!(
+            order(
+                TransportPreference::Auto,
+                &mediators(None, Some("did:d")),
+                true
+            ),
+            [Didcomm, Rest],
+            "no #tsp: straight to DIDComm"
+        );
+        assert_eq!(
+            order(TransportPreference::Auto, &Mediators::default(), true),
+            [Rest]
         );
     }
 
     #[test]
-    fn plan_auto_without_mediator_picks_rest_only() {
-        let plan = decide_transport(TransportPreference::Auto, None);
-        assert_eq!(plan, TransportPlan::RestOnly);
-    }
-
-    #[test]
-    fn plan_prefer_rest_ignores_mediator() {
+    fn a_vta_without_a_url_is_not_tried_over_rest_when_it_has_a_mediator() {
+        use Protocol::*;
+        let found = mediators(None, Some("did:d"));
+        assert_eq!(order(TransportPreference::Auto, &found, false), [Didcomm]);
+        // Nothing else to try: REST says what is missing.
         assert_eq!(
-            decide_transport(TransportPreference::PreferRest, Some("did:key:zMed")),
-            TransportPlan::RestOnly
-        );
-        assert_eq!(
-            decide_transport(TransportPreference::PreferRest, None),
-            TransportPlan::RestOnly
+            order(TransportPreference::Auto, &Mediators::default(), false),
+            [Rest]
         );
     }
 
     #[test]
-    fn plan_didcomm_only_with_mediator_does_not_fall_back() {
-        let plan = decide_transport(TransportPreference::DidCommOnly, Some("did:key:zMed"));
+    fn the_older_preferences_mean_what_they_did() {
+        use Protocol::*;
+        let both = mediators(Some("did:t"), Some("did:d"));
+        assert_eq!(order(TransportPreference::PreferRest, &both, true), [Rest]);
         assert_eq!(
-            plan,
-            TransportPlan::DidCommOnly {
-                mediator_did: "did:key:zMed".into()
-            }
+            order(TransportPreference::DidCommOnly, &both, true),
+            [Didcomm]
         );
     }
 
     #[test]
-    fn plan_didcomm_only_without_mediator_errors() {
-        let plan = decide_transport(TransportPreference::DidCommOnly, None);
-        assert_eq!(plan, TransportPlan::DidCommUnavailable);
+    fn without_rest_there_is_never_a_rest_step() {
+        use Protocol::*;
+        let both = mediators(Some("did:t"), Some("did:d"));
+        assert_eq!(
+            order(allow("tsp,didcomm"), &both, true),
+            tsp_then(&[Didcomm])
+        );
+        for preference in [allow("tsp,didcomm"), TransportPreference::DidCommOnly] {
+            let err = plan(preference.allowed(), &Mediators::default(), true, VTA)
+                .expect_err("nothing to use");
+            assert!(matches!(err, VtaError::NoMatchingProtocol { .. }), "{err}");
+        }
+    }
+
+    /// Services run these on a spawned task.
+    #[test]
+    fn the_entry_points_are_send() {
+        fn send<T: Send>(_: T) {}
+        let config = VtaServiceConfig::new(
+            crate::credentials::CredentialBundle::new("did:example:me", "z", VTA),
+            "ctx",
+        );
+        send(authenticate(&config));
+        send(super::super::startup(&config, &NoCache));
+    }
+
+    struct NoCache;
+
+    impl super::super::SecretCache for NoCache {
+        async fn store(
+            &self,
+            _: &crate::did_secrets::DidSecretsBundle,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+        async fn load(
+            &self,
+        ) -> Result<
+            Option<crate::did_secrets::DidSecretsBundle>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn only_a_lost_message_moves_on() {
+        for e in [
+            VtaError::TspTransport("x".into()),
+            VtaError::DidcommTransport("x".into()),
+            VtaError::DeliveryRefused {
+                recipient: VTA.into(),
+                detail: String::new(),
+            },
+        ] {
+            assert!(went_unanswered(&e), "{e}");
+        }
+        for e in [
+            VtaError::Auth("x".into()),
+            VtaError::Forbidden("x".into()),
+            VtaError::Conflict("x".into()),
+            VtaError::UnsignedReply("x".into()),
+        ] {
+            assert!(!went_unanswered(&e), "{e}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_step_gets_an_equal_share_of_what_is_left() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(30);
+        assert_eq!(share_of(deadline, 3) - start, Duration::from_secs(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(
+            share_of(deadline, 2) - Instant::now(),
+            Duration::from_secs(10)
+        );
+        // An early failure leaves its time to the others.
+        assert_eq!(
+            share_of(deadline, 1) - Instant::now(),
+            Duration::from_secs(20)
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(share_of(deadline, 1), Instant::now(), "past is now");
     }
 }

@@ -706,31 +706,52 @@ pub async fn build_signing_test_app_state() -> (crate::server::AppState, tempfil
 pub async fn build_signing_test_app_state_with_sink(
     audit_sink: Option<vta_audit::SharedAuditSink>,
 ) -> (crate::server::AppState, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = open_signing_test_store(dir.path());
+    let state = build_signing_test_app_state_on(&store, dir.path(), audit_sink).await;
+    (state, dir)
+}
+
+/// A new store in `dir`, as [`build_signing_test_app_state_on`] takes it:
+/// every keyspace there and empty.
+pub fn open_signing_test_store(dir: &std::path::Path) -> vti_common::store::Store {
+    vti_common::store::test_fixture::open_with_keyspaces(dir, crate::keyspaces::ALL)
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS)
+}
+
+/// As [`build_signing_test_app_state_with_sink`], over a `store` the caller
+/// opened, whose keyspaces must be empty, and with its other files (the seed)
+/// in `data_dir`.
+///
+/// For the audit-coverage census, which builds one state per dispatched task:
+/// opening a store writes and reads several files for every keyspace, and was
+/// nearly all of that census's time.
+pub async fn build_signing_test_app_state_on(
+    store: &vti_common::store::Store,
+    data_dir: &std::path::Path,
+    audit_sink: Option<vta_audit::SharedAuditSink>,
+) -> crate::server::AppState {
     use crate::server::{AppStateParts, build_app_state};
     use tokio::sync::watch;
 
     init_jwt_provider();
-    let dir = tempfile::tempdir().expect("temp dir");
-    let store =
-        vti_common::store::test_fixture::open_with_keyspaces(dir.path(), crate::keyspaces::ALL)
-            .expect("open store")
-            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
     // Provision the VTA's `{vta_did}#key-0` VC-issuance key into the keystore
     // and point the config at the resulting self-resolving did:key.
     let keys_ks = store.keyspace(crate::keyspaces::KEYS).expect("keys ks");
     let (vta_did, seed_store, _own_signer) =
-        provision_vta_signing_identity(&keys_ks, dir.path(), None).await;
+        provision_vta_signing_identity(&keys_ks, data_dir, None).await;
     let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> = seed_store;
 
-    let mut config = test_app_config(dir.path().to_path_buf());
+    let mut config = test_app_config(data_dir.to_path_buf());
     config.vta_did = Some(vta_did);
     config.public_url = Some("https://vta.test".into());
 
     let (restart_tx, _rx) = watch::channel(false);
     let state = build_app_state(
         config,
-        &store,
+        store,
         seed_store,
         None,
         restart_tx,
@@ -757,7 +778,7 @@ pub async fn build_signing_test_app_state_with_sink(
     {
         seed_acl_entry(&state.acl_ks, &admin.did, admin.role, Vec::new()).await;
     }
-    (state, dir)
+    state
 }
 
 /// The context [`bootstrap_provisionable_test_vta`] registers and the one a

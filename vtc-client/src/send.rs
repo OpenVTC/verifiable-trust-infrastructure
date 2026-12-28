@@ -167,7 +167,7 @@ impl VtcClient {
     /// or as [`VtcError::NotFound`] where it carries one of the task's
     /// declared codes saying the thing is absent, exactly as over HTTPS.
     #[cfg(feature = "didcomm")]
-    async fn session_task(
+    pub(crate) async fn session_task(
         &self,
         type_uri: &str,
         payload: Value,
@@ -682,6 +682,11 @@ mod tests {
             (
                 "not a document",
                 ReplyRefusal::NotADocument,
+                Box::new(|_| Box::pin(async { (200, "[]".to_string()) })),
+            ),
+            (
+                "an object with no proof",
+                ReplyRefusal::Unsigned,
                 Box::new(|_| Box::pin(async { (200, "{}".to_string()) })),
             ),
         ];
@@ -753,8 +758,9 @@ mod tests {
         }
     }
 
-    /// A refusal decides what a caller does next, so a forged one is refused
-    /// like a forged success: it must not become a typed `NotFound`.
+    /// A refusal decides what a caller does next, so an unsigned one is only
+    /// its status: it must not become a typed `NotFound`, and its code is
+    /// never read.
     #[tokio::test]
     async fn a_forged_https_refusal_is_not_believed() {
         let (_, key) = holder();
@@ -784,13 +790,52 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, VtcError::UnverifiedReply { status: 404, .. }),
+            matches!(err, VtcError::HttpStatus { status: 404, .. }),
+            "{err}"
+        );
+        assert_eq!(crate::git_ns::task_error(&err), None);
+    }
+
+    /// A git-ns or community-rooms change the community parks for approval
+    /// (a signed `trust-task-next-step/0.1`) is `VtcError::Parked`, never the
+    /// next-step payload passed off as the answer.
+    #[tokio::test]
+    async fn a_parked_git_ns_change_over_https_is_parked() {
+        let (_, key) = holder();
+        let (base, _) = serve_once(Box::new(|request| {
+            Box::pin(async move {
+                let vtc = FakeVtc::classical().await;
+                let mut next = vtc.reply(
+                    crate::NEXT_STEP_TYPE,
+                    request["id"].as_str().unwrap(),
+                    serde_json::json!({
+                        "message": "Sent for approval",
+                        "expects": [{ "hint": { "actionId": "act_1" } }]
+                    }),
+                );
+                next["type"] = crate::NEXT_STEP_TYPE.into();
+                (200, vtc.sign(next).await.to_string())
+            })
+        }))
+        .await;
+        let client = client_of(&base, key.clone()).await;
+        let type_uri = crate::git_ns::RESEAT_TYPE_URI;
+        let doc = client
+            .git_ns_sign(type_uri, &serde_json::json!({}), &key)
+            .await
+            .unwrap();
+        let err = client
+            .git_ns_send_signed::<Value>(type_uri, &doc)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, VtcError::Parked { action_id, .. } if action_id == "act_1"),
             "{err}"
         );
     }
 
-    /// A failure that is not a document, such as a proxy's `502`, stays the
-    /// plain HTTP error it was.
+    /// A failure that is not a document, such as a proxy's `502`, is the plain
+    /// HTTP status it was, with a body nothing reads.
     #[tokio::test]
     async fn a_non_document_failure_is_still_an_http_error() {
         let (_, key) = holder();
@@ -803,7 +848,85 @@ mod tests {
             .send_task(MEMBERS_LIST, serde_json::json!({}))
             .await
             .unwrap_err();
-        assert!(matches!(err, VtcError::Http { status: 502, .. }), "{err}");
+        assert!(
+            matches!(err, VtcError::HttpStatus { status: 502, .. }),
+            "{err}"
+        );
+    }
+
+    /// A one-request VTC that answers `status` with a refusal document, signed
+    /// as the community and threaded to the request.
+    async fn refusing_vtc(status: u16, code: &str, reason: Option<&str>) -> String {
+        let mut payload = serde_json::json!({ "code": code, "message": "refused" });
+        if let Some(reason) = reason {
+            payload["details"] = serde_json::json!({ "reason": reason });
+        }
+        let (base, _) = serve_once(Box::new(move |request| {
+            Box::pin(async move {
+                let vtc = FakeVtc::classical().await;
+                let mut refusal = vtc.reply(
+                    "https://trusttasks.org/spec/trust-task-error/0.3",
+                    request["id"].as_str().unwrap(),
+                    payload,
+                );
+                refusal["type"] = "https://trusttasks.org/spec/trust-task-error/0.3".into();
+                (status, vtc.sign(refusal).await.to_string())
+            })
+        }))
+        .await;
+        base
+    }
+
+    const SHOW: &str = "https://trusttasks.org/spec/vtc/members/show/0.1";
+
+    #[tokio::test]
+    async fn show_member_returns_the_member_the_vtc_names() {
+        let (_, key) = holder();
+        let (base, served) = one_shot_vtc(
+            &response_uri(SHOW),
+            serde_json::json!({ "member": {
+                "did": "did:key:z6MkAlice", "role": "moderator",
+                "joinedAt": "2026-01-02T03:04:05Z", "statusListIndex": 7
+            } }),
+        )
+        .await;
+        let client = client_of(&base, key).await;
+        let member = client
+            .show_member("did:key:z6MkAlice")
+            .await
+            .unwrap()
+            .expect("a member");
+        assert_eq!(member.did, "did:key:z6MkAlice");
+        assert_eq!(member.role, "moderator");
+        assert_eq!(member.status_list_index, Some(7));
+        let (_, document) = served.await.unwrap();
+        assert_eq!(document["type"], SHOW);
+        assert_eq!(
+            document["payload"],
+            serde_json::json!({ "did": "did:key:z6MkAlice" })
+        );
+    }
+
+    #[tokio::test]
+    async fn show_member_answers_none_for_the_declared_not_found() {
+        let (_, key) = holder();
+        let base = refusing_vtc(404, "vtc/members/show:notFound", Some("notFound")).await;
+        let client = client_of(&base, key).await;
+        assert_eq!(client.show_member("did:key:z6MkBob").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn show_member_never_reads_a_refusal_as_not_a_member() {
+        let (_, key) = holder();
+        // The provider's own entry was removed: that is not "Bob is not a member".
+        let base = refusing_vtc(403, "permissionDenied", None).await;
+        let client = client_of(&base, key).await;
+        assert!(client.show_member("did:key:z6MkBob").await.is_err());
+        // A bare 404 (a proxy, a VTC without the route) is not the declared code either.
+        let (_, key) = holder();
+        let base = refusing_vtc(404, "unsupportedType", None).await;
+        let client = client_of(&base, key).await;
+        assert!(client.show_member("did:key:z6MkBob").await.is_err());
     }
 
     #[tokio::test]

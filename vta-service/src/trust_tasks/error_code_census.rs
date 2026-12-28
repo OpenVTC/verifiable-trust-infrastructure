@@ -215,10 +215,7 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::rooms::owner::anchor::v0_1::error_codes::HOST_UNREACHABLE,
         s::rooms::owner::anchor::v0_1::error_codes::NOT_THE_OWNER,
         s::rooms::owner::anchor::v0_1::error_codes::NOT_WITNESSED,
-        s::rooms::owner::invite::v0_1::error_codes::NO_SIGNING_KEY,
         s::rooms::owner::issue_authority::v0_2::error_codes::EMPTY_ACTIONS,
-        s::rooms::owner::issue_authority::v0_2::error_codes::NO_SIGNING_KEY,
-        s::rooms::owner::issue_membership::v0_1::error_codes::NO_SIGNING_KEY,
         s::task_consent::decision::v0_2::error_codes::CHALLENGE_MISMATCH,
         // This VTA states no evidence policy, so it never asks for a kind
         // (`evidenceRequired`); and it offers no `approverSigned` gate, so the
@@ -253,13 +250,11 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vault::list::v0_1::error_codes::CURSOR_INVALID,
         s::vault::list::v0_1::error_codes::FILTER_CONFLICT,
         s::vault::proxy_login::v0_1::error_codes::CREDENTIAL_REJECTED,
-        s::vault::proxy_login::v0_1::error_codes::ENVELOPE_UNSUPPORTED,
         s::vault::proxy_login::v0_1::error_codes::NOT_FOUND,
         s::vault::proxy_login::v0_1::error_codes::NOT_PROXYABLE,
         s::vault::proxy_login::v0_1::error_codes::POLICY_DENY,
         s::vault::proxy_login::v0_1::error_codes::STEP_UP_REQUIRED,
         s::vault::proxy_login::v0_1::error_codes::TARGET_UNREACHABLE,
-        s::vault::release::v0_1::error_codes::ENVELOPE_UNSUPPORTED,
         s::vault::release::v0_1::error_codes::NOT_FOUND,
         s::vault::release::v0_1::error_codes::POLICY_DENY,
         s::vault::release::v0_1::error_codes::STEP_UP_REQUIRED,
@@ -273,7 +268,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vault::sign_trust_task::v0_1::error_codes::STEP_UP_REQUIRED,
         s::vault::upsert::v0_1::error_codes::CONTEXT_CHANGE_FORBIDDEN,
         s::vault::upsert::v0_1::error_codes::CONTEXT_NOT_FOUND,
-        s::vault::upsert::v0_1::error_codes::ENVELOPE_UNSUPPORTED,
         s::vault::upsert::v0_1::error_codes::NOT_FOUND,
         s::vault::upsert::v0_1::error_codes::SEALED_SECRET_INVALID,
         s::vault::upsert::v0_1::error_codes::SECRET_REQUIRED,
@@ -318,8 +312,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::backup::put_chunk::v1_0::error_codes::TERMINAL_STATE,
         s::vta::contexts::create::v1_0::error_codes::PARENT_NOT_FOUND,
         s::vta::contexts::preview_delete::v2_0::error_codes::NOT_FOUND,
-        s::vta::contexts::secrets::v1_0::error_codes::NOT_FOUND,
-        s::vta::contexts::secrets::v1_0::error_codes::NOT_RELEASABLE,
         s::vta::contexts::update::v1_0::error_codes::NOT_FOUND,
         s::vta::credentials::issue::v0_2::error_codes::HOLDER_INVALID,
         s::vta::credentials::issue::v0_2::error_codes::PROFILE_VIOLATION,
@@ -411,7 +403,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::webvh::servers::remove::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::servers::retire_orphan::v0_1::error_codes::DID_MISMATCH,
         s::vta::webvh::servers::retire_orphan::v0_1::error_codes::LISTING_UNAVAILABLE,
-        s::vta::webvh::servers::retire_orphan::v0_1::error_codes::NOT_ORPHANED,
         s::vta::witness::open::v0_2::error_codes::WITNESS_UNRESOLVABLE,
         s::vta::witness::present::v0_2::error_codes::NOT_FOUND,
         // Dispatched only when a workspace build unifies features in; a
@@ -446,14 +437,12 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::dids::keys::rotate::v1_2::error_codes::RECOVERY_PROOF_INVALID,
         // `vta/dids/_shared/0.6` §22 (upgrade/1.5, posture/set/1.1, keys/retire/1.5,
         // keys/revoke/1.5): the VTA serves these versions for the held-key
-        // guard's codes (`holder_guard`), which are witnessed. `notOwner` (a
-        // caller other than the DID's owner rotating it) and
-        // `capabilityStranded` (a change leaving a published capability no
-        // key) need the lifecycle's ownership record and capability check,
-        // design note `did-key-change-lifecycle.md` phase A, not built yet.
-        // Witnessed when they are.
+        // guard's codes (`holder_guard`), which are witnessed, `notOwner`
+        // included. `capabilityStranded` (a change leaving a published
+        // capability no key) needs the lifecycle's capability check, design
+        // note `did-key-change-lifecycle.md` phase A, not built yet.
+        // Witnessed when it is.
         s::vta::dids::upgrade::v1_5::error_codes::CAPABILITY_STRANDED,
-        s::vta::dids::upgrade::v1_5::error_codes::NOT_OWNER,
         // BASELINE-END
     ]
 }
@@ -469,7 +458,10 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 /// 354: raised by two for `vta/dids/_shared/0.6` §22's `notOwner` and
 /// `capabilityStranded` (see their rows), pending a maintainer's approval on
 /// the PR that serves those versions.
-const UNWITNESSED_CEILING: usize = 354;
+///
+/// 353: `notOwner` is emitted and witnessed (`dids::holder_record`).
+/// 352: `retire-orphan:notOrphaned` is witnessed (a slot another party owns).
+const UNWITNESSED_CEILING: usize = 352;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.
 fn declared_in_scope() -> BTreeMap<&'static str, (&'static str, DeclaredErrorCode)> {

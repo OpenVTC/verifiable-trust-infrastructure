@@ -3502,3 +3502,45 @@ mod revoke;
 // this harness.
 #[path = "dids_held_key_guard_tests.rs"]
 mod held;
+
+/// VTI-ACL-074, VTI-ACL-075: deleting a `did:webvh` removes the ACL entry
+/// naming it as a departure — what that entry wrote is suspended, never left
+/// standing on an entry that is gone.
+#[tokio::test]
+async fn a_deleted_dids_entry_departs_and_suspends_what_it_wrote() {
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let writer = crate::acl::AclEntry::new(&did, crate::acl::Role::Admin, "seed")
+        .with_contexts(vec![CONTEXT.into()]);
+    crate::acl::store_acl_entry(&h.state.acl_ks, &writer)
+        .await
+        .unwrap();
+    let dep = crate::acl::AclEntry::new("did:key:zWrittenByTheDid", crate::acl::Role::Admin, &did)
+        .with_contexts(vec![CONTEXT.into()])
+        .written_by(&writer);
+    crate::acl::store_acl_entry(&h.state.acl_ks, &dep)
+        .await
+        .unwrap();
+    let resolver = h.state.did_resolver.as_ref().unwrap();
+    let deps = crate::operations::did_webvh::WebvhDeps::from_app_state(&h.state, resolver);
+    crate::operations::did_webvh::delete_did_webvh(
+        &deps,
+        &crate::test_support::super_admin_claims(),
+        &did,
+        None,
+        "test",
+    )
+    .await
+    .expect("deleted");
+    assert!(
+        crate::acl::get_acl_entry(&h.state.acl_ks, &did)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let dep = crate::acl::get_acl_entry(&h.state.acl_ks, "did:key:zWrittenByTheDid")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dep.suspension.expect("suspended").departed, did);
+}

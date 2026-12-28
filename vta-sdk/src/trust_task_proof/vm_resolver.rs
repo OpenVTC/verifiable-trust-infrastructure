@@ -212,7 +212,7 @@ impl TrustTaskVmResolver {
 
     /// The signer's current DID document, as this verifier resolves it: `None`
     /// for a `did:key`, which is one key and has no document to read.
-    async fn signer_document(
+    pub(crate) async fn signer_document(
         &self,
         did: &str,
     ) -> Result<Option<affinidi_did_common::Document>, DataIntegrityError> {
@@ -498,7 +498,8 @@ pub(crate) fn declared_key_type(
         crate::keys::KeyType::MlKem1024,
         crate::keys::KeyType::MlKem768X25519,
     ] {
-        if bytes.starts_with(candidate.multicodec_public()) {
+        let prefix = candidate.multicodec_public();
+        if !prefix.is_empty() && bytes.starts_with(prefix) {
             return Ok(match candidate {
                 crate::keys::KeyType::Ed25519 => KeyType::Ed25519,
                 crate::keys::KeyType::X25519 => KeyType::X25519,
@@ -515,6 +516,14 @@ pub(crate) fn declared_key_type(
                 // adding a `KeyType` variant breaks this match on purpose —
                 // whoever adds a key type is made to say how a verifier should
                 // read it, rather than having it silently fall to a default.
+                //
+                // No multicodec, so never read by prefix and unreachable here;
+                // refuse rather than invent a verifier type.
+                crate::keys::KeyType::MlKem1024P384 => {
+                    return Err(DataIntegrityError::Resolver(
+                        "mlkem1024p384 is a key-agreement key and cannot sign".to_string(),
+                    ));
+                }
             });
         }
     }
