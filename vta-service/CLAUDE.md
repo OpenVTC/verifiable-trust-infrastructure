@@ -393,6 +393,14 @@ When adding a flow, add it here and a line to the root index.
     don't add extras like `teeAttestation`.
 - **Claims**: `{ aud, sub, session_id, role, contexts, exp }`. Audience
   separates VTA from VTC — cross-audience tokens are rejected.
+  Sign-in and refresh read the stored entry (`auth::backend::current_authority`:
+  live, unexpired, device not disabled or wiped).
+  The intrinsic-sender path (`messaging::auth::auth_from_did`, DIDComm and TSP)
+  reads the **same** rule for every message, and so does a watch caller's
+  standing (`room_key_watch::standing_of`) (VTI-ACL-001, VTI-ACL-004). There is
+  no task a disabled device keeps — no answer tells a device its own state — so
+  never add a per-task exception; such a sender falls to the zero-authority
+  paths like any DID the ACL does not know.
 - **Code**: `vta-service/src/routes/auth.rs`, `vti-common/src/auth/`.
 
 ### Context + context-admin bootstrap

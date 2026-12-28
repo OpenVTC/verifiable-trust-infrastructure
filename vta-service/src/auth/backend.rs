@@ -141,20 +141,7 @@ impl AuthBackend for VtaAuthBackend {
     }
 
     async fn check_acl(&self, did: &str) -> Result<RoleResolution<Self::Role>, Self::Error> {
-        let (role, allowed_contexts) =
-            vti_common::acl::check_acl_full(&self.state.acl_ks, did).await?;
-
-        // A disabled or wiped device must not authenticate. The device kill
-        // switch (`device/disable`, `device/wipe`) is only meaningful if it
-        // actually revokes access — without this gate it would merely hide the
-        // binding from `device/list`. Only Service/Companion consumers carry a
-        // `DeviceBinding`; ordinary DIDs have none and pass straight through.
-        if let Some(entry) = vti_common::acl::get_acl_entry(&self.state.acl_ks, did).await? {
-            device_access_gate(&entry).inspect_err(|e| {
-                tracing::warn!(%did, "auth rejected: {e}");
-            })?;
-        }
-
+        let (role, allowed_contexts) = current_authority(&self.state.acl_ks, did).await?;
         Ok(RoleResolution::with_contexts(role, allowed_contexts))
     }
 
@@ -246,6 +233,29 @@ impl AuthBackend for VtaAuthBackend {
     fn refresh_reuse_grace(&self) -> u64 {
         self.refresh_reuse_grace
     }
+}
+
+/// The role and contexts `did` holds **now**, read from its stored ACL entry.
+///
+/// Refuses (`Forbidden`) a DID with no entry, a lapsed entry, and an entry whose
+/// device is disabled or wiped. Sign-in and refresh use it, and so does every
+/// message on an intrinsic-sender transport (`messaging::auth::auth_from_did`),
+/// so `device/disable` and `device/wipe` cut a device off DIDComm and TSP as they
+/// do its sign-in (VTI-ACL-001, VTI-ACL-004).
+pub(crate) async fn current_authority(
+    acl_ks: &vti_common::store::KeyspaceHandle,
+    did: &str,
+) -> Result<(vti_common::acl::Role, Vec<String>), AppError> {
+    let entry = vti_common::acl::check_acl_entry(acl_ks, did).await?;
+    // A disabled or wiped device must not authenticate. The device kill
+    // switch (`device/disable`, `device/wipe`) is only meaningful if it
+    // actually revokes access — without this gate it would merely hide the
+    // binding from `device/list`. Only Service/Companion consumers carry a
+    // `DeviceBinding`; ordinary DIDs have none and pass straight through.
+    device_access_gate(&entry).inspect_err(|e| {
+        tracing::warn!(%did, "auth rejected: {e}");
+    })?;
+    Ok((entry.role, entry.allowed_contexts))
 }
 
 /// Reject authentication for a disabled or wiped device binding.
