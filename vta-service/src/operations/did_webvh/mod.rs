@@ -1369,7 +1369,10 @@ pub async fn create_did_webvh(
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, did_log).await?;
-        holder_record::record_imported(webvh_ks, &final_did).await?;
+        // Setup importing this VTA's own identity: nobody else can own it.
+        if !params.is_vta_identity {
+            holder_record::record_imported(webvh_ks, &final_did).await?;
+        }
         record_scid_identity(webvh_ks, &final_did, applied).await?;
         refresh_resolver_doc_from_log(did_resolver, &final_did, did_log, channel).await;
 

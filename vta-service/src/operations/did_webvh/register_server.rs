@@ -180,6 +180,22 @@ pub async fn register_did_with_server(
         });
     }
 
+    // `force` takes a slot that holds another log. For a log signed elsewhere
+    // the party that signs it may still publish there.
+    if params.force
+        && crate::operations::dids::holder_record::row(deps.webvh_ks, &record.did)
+            .await?
+            .imported_at
+            .is_some()
+    {
+        tracing::warn!(
+            did = %record.did,
+            server_id = %params.server_id,
+            "registering an imported log with `force`: if another party still publishes this \
+             DID, its newer log may be replaced. Record who owns it with `vta holders set-owner`"
+        );
+    }
+
     // 2. Look up the target server.
     let server = webvh_store::get_server(deps.webvh_ks, &params.server_id)
         .await?

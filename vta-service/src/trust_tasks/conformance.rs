@@ -138,8 +138,9 @@ use vta_sdk::protocols::device_management::{
 };
 use vta_sdk::protocols::did_management::servers::{
     AgentOnlyDid, HostOnlyDid, ListWebvhServerDomainsBody, ListWebvhServerDomainsResultBody,
-    ReconcileWebvhServerDidsBody, ReconcileWebvhServerDidsResultBody, RetireOrphanSlotBody,
-    RetireOrphanSlotResultBody, WebvhServerDomainEntry,
+    OTHER_OWNER_EXT, OtherOwnerSlot, ReconcileWebvhServerDidsBody,
+    ReconcileWebvhServerDidsResultBody, RetireOrphanSlotBody, RetireOrphanSlotResultBody,
+    WebvhServerDomainEntry,
 };
 use vta_sdk::protocols::key_management::create::{
     CreateKeyBody, CreateKeyResponseBody, CreateKeyResultBody,
@@ -1551,6 +1552,14 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         context_id: "production".into(),
                     }],
                     in_both: 14,
+                    ext: Some(serde_json::json!({
+                        OTHER_OWNER_EXT: [OtherOwnerSlot::new(
+                            "attract-case",
+                            "did:webvh:QmZ4rT9xK2mN8vB5cD1sA7wE3fH6jL0pQ:did.example.com:attract-case",
+                            "the VTA did:web:vta.example",
+                            true,
+                        )],
+                    })),
                 })
             ),
         ),

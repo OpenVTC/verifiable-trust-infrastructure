@@ -125,10 +125,13 @@ pub struct Taken {
 
 impl Taken {
     /// Whether this row is of the holder `entry` / `credential` names: by its
-    /// ACL entry where both are known, else by the credential.
+    /// ACL entry where both are known, else by the credential. A credential's
+    /// name alone does not tell: it may be given to another entry later.
     fn is_of(&self, entry: Option<&str>, credential: Option<&str>) -> bool {
-        (self.entry.is_some() && self.entry.as_deref() == entry)
-            || self.credential.as_deref() == credential
+        match (self.entry.as_deref(), entry) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            _ => self.credential.as_deref() == credential,
+        }
     }
 }
 
@@ -228,7 +231,9 @@ pub async fn record_taken(
         {
             Some(t) => {
                 t.credential = credential.map(str::to_owned);
-                t.entry = entry.clone();
+                if entry.is_some() {
+                    t.entry = entry.clone();
+                }
                 t.last_at = now;
                 t.through = through.to_string();
                 if kind.is_some() {
@@ -352,6 +357,22 @@ pub async fn other_owner(
 ) -> Result<Option<Owner>, AppError> {
     let owner = row(webvh_ks, log_did).await?.owner;
     Ok(owner.other().is_some().then_some(owner))
+}
+
+/// Every DID whose key changes another party owns, with that owner, whether or
+/// not this VTA still holds its log. A row that cannot be read is an error: it
+/// may name an owner.
+pub async fn other_owners(webvh_ks: &KeyspaceHandle) -> Result<Vec<(String, Owner)>, AppError> {
+    let mut out = Vec::new();
+    for (key, raw) in webvh_ks.prefix_iter_raw(HOLDER_PREFIX).await? {
+        let row: Row = serde_json::from_slice(&raw)?;
+        if row.owner.other().is_some()
+            && let Some(did) = key.strip_prefix(HOLDER_PREFIX.as_bytes())
+        {
+            out.push((String::from_utf8_lossy(did).into_owned(), row.owner));
+        }
+    }
+    Ok(out)
 }
 
 /// Refuse to write `log_did`'s log while another party owns its key changes,
@@ -582,14 +603,17 @@ pub async fn clear(
     let now = crate::clock::now_secs_u64();
     edit(stores.webvh_ks, &record.did, |row| {
         match credential {
+            // Every row that is shown under this name, and no other: a stored
+            // row may carry a name its entry has since given up.
             Some(c) => {
-                let gone = record
-                    .row
-                    .taken
-                    .iter()
-                    .find(|t| t.credential.as_deref() == Some(c))
-                    .and_then(|t| t.entry.as_deref());
-                row.taken.retain(|t| !t.is_of(gone, Some(c)));
+                let shown = |t: &Taken| {
+                    record.row.taken.iter().any(|r| {
+                        r.credential.as_deref() == Some(c)
+                            && r.entry == t.entry
+                            && (t.entry.is_some() || t.credential == r.credential)
+                    })
+                };
+                row.taken.retain(|t| !shown(t));
             }
             None => {
                 row.taken.clear();
@@ -633,15 +657,26 @@ pub async fn set_owner(
             )));
         }
     }
-    if crate::webvh_store::get_did(stores.webvh_ks, &log_did)
-        .await?
-        .is_none()
+    let before = row(stores.webvh_ks, &log_did).await?;
+    // A DID handed over may have no log here any more: its record stays, and
+    // can still be corrected.
+    if before.owner.other().is_none()
+        && crate::webvh_store::get_did(stores.webvh_ks, &log_did)
+            .await?
+            .is_none()
     {
         return Err(AppError::NotFound(format!(
             "{did} is not a did:webvh identity held here"
         )));
     }
-    let before = row(stores.webvh_ks, &log_did).await?;
+    // A deactivation is kept here before it is published, so the published log
+    // may not show it yet: whoever took the DID over would lose it.
+    if owner.other().is_some() && is_deactivated(stores.webvh_ks, &log_did).await? {
+        return Err(AppError::Conflict(format!(
+            "{did} was deactivated here, which ends it for good once that is published: there \
+             is nothing to hand over"
+        )));
+    }
     if before.owner != owner || before.imported_at.is_some() {
         let assumed = if before.imported_at.is_some() {
             " (assumed at import)"
@@ -658,6 +693,19 @@ pub async fn set_owner(
         .await?;
     }
     read(stores, did).await
+}
+
+/// Whether the log held here of `log_did` ends in its deactivation, published
+/// or not. A log that does not read is an error.
+async fn is_deactivated(webvh_ks: &KeyspaceHandle, log_did: &str) -> Result<bool, AppError> {
+    let Some(log) = crate::webvh_store::get_did_log(webvh_ks, log_did).await? else {
+        return Ok(false);
+    };
+    let Some(head) = log.lines().rfind(|l| !l.trim().is_empty()) else {
+        return Ok(false);
+    };
+    let head: serde_json::Value = serde_json::from_str(head)?;
+    Ok(head["parameters"]["deactivated"].as_bool() == Some(true))
 }
 
 /// Audit a correction before it is made: one that cannot be audited does not

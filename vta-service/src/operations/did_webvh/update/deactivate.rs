@@ -342,6 +342,9 @@ pub async fn publish_deactivation(
     if record.server_id == super::super::SERVERLESS_SERVER_ID {
         return Ok(());
     }
+    // Handed over since it was signed: publishing it would end the identifier
+    // for its new owner.
+    crate::operations::dids::holder_record::refuse_other_owner(deps.webvh_ks, &record.did).await?;
     let log = webvh_store::get_did_log(deps.webvh_ks, did)
         .await?
         .ok_or_else(|| AppError::Internal(format!("this VTA holds no log of {did}")))?;
