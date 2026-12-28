@@ -411,6 +411,16 @@ pub(crate) async fn rotate_inner(
         ))
         .into());
     }
+    // Nor one with a directory entry: the member's own card could not follow.
+    if crate::directory::cards::entry_of(state.directory.ks(), &new_did)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Conflict(format!(
+            "newDid {new_did} already has a directory entry — refusing to clobber"
+        ))
+        .into());
+    }
     crate::acl::moves::check_target(&state.acl_ks, &old_did, &new_did).await?;
     // The member's election tickets follow them (VTI-VOT-022), before anything
     // moves — and only once nothing is left that could refuse the move, so a

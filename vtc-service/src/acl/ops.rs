@@ -2046,6 +2046,14 @@ pub(crate) async fn swap_key(
             "{new} gained an ACL entry or a membership concurrently"
         )));
     }
+    if crate::directory::cards::entry_of(state.directory.ks(), new)
+        .await?
+        .is_some()
+    {
+        return Err(SwapError::SubjectAlreadyInUse(format!(
+            "{new} already has a directory entry in this community"
+        )));
+    }
     crate::acl::moves::check_target(&state.acl_ks, current, new).await?;
     // The look-up may have taken long: the time and the entry are read now.
     let now = now_epoch();
@@ -2115,6 +2123,9 @@ pub(crate) async fn swap_key(
             "the member row could not follow the rotated entry"
         );
     }
+    // So does the directory card, keeping its entry identifier: the member's
+    // groups, and what those provision, name the card (VTI-DIR-122).
+    crate::directory::cards::rotate(state.directory.ks(), current, new).await?;
     // Held until here, so nobody is removed under one DID and kept under the other.
     drop(hold);
     let repointed = delegation::repoint(state, current, new).await?;
