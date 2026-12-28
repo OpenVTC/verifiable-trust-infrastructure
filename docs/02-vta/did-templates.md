@@ -364,7 +364,9 @@ template without explicit scope is **context → global → builtin**:
     key-agreement key, and **no service**: nothing delivers messages to a group
     yet, and group messaging adds one by a DID update. It takes no name,
     description or label, so resolving the DID says nothing about the group.
-    Requires `WEBVH_SERVER`; optional `WITNESSES`. The community's VTA mints and
+    Requires `WEBVH_SERVER`. A `WITNESSES` value is refused by any template
+    whose document does not use it: witnesses aren't supported yet. The
+    community's VTA mints and
     holds it; the group's DID issues its members' membership credentials under
     an authorization credential the community issues it.
   - `vtc-host-classical` — `vtc-host` without its post-quantum `pq-signing`

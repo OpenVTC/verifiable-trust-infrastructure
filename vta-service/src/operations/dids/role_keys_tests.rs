@@ -985,7 +985,11 @@ fn ending_plan(op: &str, key: &str, version_time: Option<&str>) -> Plan {
         NOW,
         600,
     );
-    plan.preview = json!({ "changes": [{ "op": op, "verificationMethod": key }] });
+    // A document that names no mediator, so nothing waits past the horizon.
+    plan.preview = json!({
+        "changes": [{ "op": op, "verificationMethod": key }],
+        "document": { "id": VTC },
+    });
     let mut prepared = json!({ "versionId": "3-Qc" });
     if let Some(t) = version_time {
         prepared["logEntry"] = json!(json!({ "versionTime": t }).to_string());
@@ -1182,6 +1186,7 @@ fn holds_for(holders: &[&str]) -> RemovalHolds {
     RemovalHolds {
         holders: holders.iter().map(|h| h.to_string()).collect(),
         ttl: Some(172_800),
+        delivery_wait: 0,
     }
 }
 
@@ -1282,7 +1287,7 @@ async fn vti_key_236_a_delayed_activation_records_the_hold_as_of_publication() {
     let published = crate::clock::now_secs() - 5 * 3_600;
     let version_time = crate::clock::unix_rfc3339_secs(published);
     let plan = ending_plan("retireKey", HELD_KEY, Some(&version_time));
-    let before = RemovalHolds::read(&h.acl_ks, VTC, Some(86_400))
+    let before = RemovalHolds::read(&h.acl_ks, VTC, Some(86_400), &json!({ "id": VTC }))
         .await
         .unwrap();
     assert_eq!(before.holders(), ["entry-1".to_string()]);
@@ -1331,6 +1336,57 @@ async fn vti_key_236_a_future_version_time_does_not_stretch_the_hold() {
         hold.published_at
     );
     assert_eq!(hold.hold_until, hold.published_at + 172_800);
+}
+
+/// CONVENTIONS §8, "The delivery wait": a hold outlasts the cache horizon by
+/// the time a message can wait at a mediator — one the document named before
+/// the change, or one it names after it. A snapshot written before the wait
+/// was recorded counts as an unknown expiry, not as none.
+#[tokio::test]
+async fn vti_key_236_the_hold_covers_messages_waiting_at_a_mediator() {
+    let at_mediator = json!({ "id": VTC, "service": [{
+        "id": "#didcomm", "type": "DIDCommMessaging",
+        "serviceEndpoint": [{ "uri": "did:web:mediator.example" }],
+    }] });
+    let direct = json!({ "id": VTC });
+    let wait = vta_key_roles::rotate::UNKNOWN_DELIVERY_WAIT_SECS;
+    for (before, after) in [
+        (&at_mediator, &direct),
+        (&direct, &at_mediator),
+        (&at_mediator, &at_mediator),
+    ] {
+        let h = H::new().await;
+        bound_record(&h, HELD_KEY, "messaging").await;
+        holder_of_record(&h, "entry-1").await;
+        let holds = RemovalHolds::read(&h.acl_ks, VTC, None, before)
+            .await
+            .unwrap();
+        let mut plan = ending_plan("retireKey", HELD_KEY, Some(PUBLISHED));
+        plan.preview["document"] = after.clone();
+        activate_with(&h, &plan, &holds).await;
+        let hold = decryption_hold(&h.keys_ks, HELD_KEY)
+            .await
+            .unwrap()
+            .expect("the hold is recorded");
+        assert_eq!(hold.hold_until, PUBLISHED_SECS + 86_400 + wait);
+    }
+
+    let h = H::new().await;
+    bound_record(&h, HELD_KEY, "messaging").await;
+    let plan = ending_plan("retireKey", HELD_KEY, Some(PUBLISHED));
+    h.keys_ks
+        .insert(
+            format!("{HOLD_HOLDERS_PREFIX}{}", plan.preview_id),
+            &json!({ "did": VTC, "holders": ["entry-1"] }),
+        )
+        .await
+        .unwrap();
+    activate(&h, &plan).await;
+    let hold = decryption_hold(&h.keys_ks, HELD_KEY)
+        .await
+        .unwrap()
+        .expect("the hold is recorded");
+    assert_eq!(hold.hold_until, PUBLISHED_SECS + 86_400 + wait);
 }
 
 /// VTI-KEY-236: a change with no snapshot (no holder of record before it
