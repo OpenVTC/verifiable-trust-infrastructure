@@ -300,3 +300,42 @@ async fn what_ends_during_a_rotation_does_not_come_back() {
     assert_eq!(delegation::list(state).await.unwrap(), []);
     assert_eq!(bindings::all(dir).await.unwrap(), []);
 }
+
+/// The directory card follows a member to the new key under its own identifier,
+/// whichever task moves them, and a DID that has a card takes no other's.
+#[tokio::test]
+async fn the_directory_card_follows_the_entry() {
+    use crate::directory::cards;
+    for swapped in [true, false] {
+        let vtc = vtc().await;
+        let state = &vtc.state;
+        let ks = state.directory.ks();
+        let settings = state.directory.settings();
+        let m = member(state, AdminAuthority::none()).await;
+        let (new, taken) = (Party::new(), Party::new());
+        let card = cards::ensure(ks, &m.did, &settings, None).await.unwrap();
+        cards::ensure(ks, &taken.did, &settings, None)
+            .await
+            .unwrap();
+
+        let refused = if swapped {
+            swap(state, &m, &taken).await
+        } else {
+            rotate(state, &m, &taken).await
+        };
+        assert!(refused.is_err());
+        assert!(
+            get_acl_entry(&state.acl_ks, &m.did)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        move_by(swapped, state, &m, &new).await;
+        assert_eq!(
+            cards::entry_of(ks, &new.did).await.unwrap(),
+            Some(card.entry_id)
+        );
+        assert_eq!(cards::entry_of(ks, &m.did).await.unwrap(), None);
+    }
+}
