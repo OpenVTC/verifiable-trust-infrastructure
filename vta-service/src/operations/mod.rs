@@ -1,6 +1,7 @@
 pub mod acl;
 
 pub mod acl_departure;
+pub mod acl_move;
 pub(crate) mod acl_service;
 pub mod acl_subject;
 pub mod acl_v0_3;

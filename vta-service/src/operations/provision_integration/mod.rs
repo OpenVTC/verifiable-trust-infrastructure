@@ -431,6 +431,19 @@ async fn provision_integration_inner<W: WebsHostSource>(
 
     // ── 1. Preconditions ────────────────────────────────────────────
     preconditions::preconditions(state, auth, &context, admin_scope, &request).await?;
+    // An administrator minted here replaces the holder's entry, which is a move
+    // like any other; without one the holder is given an entry itself. Asked
+    // before anything is minted.
+    if preconditions::extract_admin_template(request.ask()).is_some() {
+        super::acl_move::require_may_move(
+            &state.acl_ks,
+            &client_did,
+            vti_common::auth::session::now_epoch(),
+        )
+        .await?;
+    } else {
+        super::acl_move::require_free(&state.acl_ks, auth, &client_did).await?;
+    }
     // At level 2 or 3 the authorization credential is an attestation artefact
     // of this VTA's own identity, and the caller must hold `sign-attestation`
     // for it itself (vta/dids/attest/0.1, *The VTA's own identity*;
@@ -2016,6 +2029,8 @@ async fn retire_ephemeral_after_rollover(
     let Some(ephemeral) = get_acl_entry(&state.acl_ks, client_did).await? else {
         return Ok(());
     };
+    let now = vti_common::auth::session::now_epoch();
+    super::acl_move::record_replacement(&state.acl_ks, client_did, admin_did, now).await?;
     carry_additive_capabilities(state, &ephemeral, admin_did, context).await?;
     // A removal, and so a departure (VTI-ACL-074): whatever the ephemeral
     // entry wrote goes to the admin entry it rolled over to where that entry
@@ -4195,6 +4210,94 @@ mod tests {
         assert_eq!(swap.outcome, "success");
         assert_eq!(swap.channel.as_deref(), Some("provision-integration"));
         assert_eq!(swap.context_id.as_deref(), Some("ctx-swap"));
+
+        // A move like any other: counted, and the DID it left names the new one.
+        let row = format!("moved-at:{}", output.summary.admin_did);
+        let times: Option<Vec<u64>> = deps.acl_ks.get(row).await.unwrap();
+        assert_eq!(times.map(|times| times.len()), Some(1));
+        let named = crate::operations::acl_move::named_offline(&deps.acl_ks, &client_did).await;
+        assert!(named.unwrap().contains(&output.summary.admin_did));
+    }
+
+    /// One successor receives what the entry holds beyond an ordinary grant.
+    #[tokio::test]
+    async fn a_second_successor_carries_nothing_over_from_the_entry() {
+        use crate::acl::{AclEntry, Role, get_acl_entry, store_acl_entry};
+
+        let ts = open_test_store().await;
+        let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+        let entry = |did: &str| {
+            AclEntry::new(did, Role::Admin, "test")
+                .with_created_at(0)
+                .with_contexts(vec!["ctx".into()])
+        };
+        let (old, first, second) = ("did:key:zOld", "did:key:zFirst", "did:key:zSecond");
+        let held = entry(old).with_capabilities(vec![Capability::PersonaHolder]);
+        for row in [&held, &entry(first), &entry(second)] {
+            store_acl_entry(&deps.acl_ks, row).await.unwrap();
+        }
+        let now = vti_common::auth::session::now_epoch();
+        crate::operations::acl_move::record_replacement(&deps.acl_ks, old, first, now)
+            .await
+            .unwrap();
+
+        let refused = retire_ephemeral_after_rollover(&deps, old, second, "ctx").await;
+        assert!(matches!(refused, Err(AppError::Conflict(_))), "{refused:?}");
+        let holds = async |did: &str| {
+            let entry = get_acl_entry(&deps.acl_ks, did).await.unwrap();
+            entry.map(|entry| entry.capabilities)
+        };
+        assert_eq!(holds(second).await, Some(vec![]));
+
+        retire_ephemeral_after_rollover(&deps, old, first, "ctx")
+            .await
+            .unwrap();
+        assert_eq!(holds(first).await, Some(vec![Capability::PersonaHolder]));
+        assert_eq!(holds(old).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_moved_twice_is_not_replaced_by_a_new_admin_yet() {
+        use crate::acl::{AclEntry, Role, list_acl_entries, store_acl_entry};
+
+        let ts = open_test_store().await;
+        let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+        crate::contexts::create_context(&ts.contexts_ks, "ctx-moved", "Moved")
+            .await
+            .unwrap();
+        let request = signed_admin_rotation_request("vta-admin", "ctx-moved").await;
+        let client_did = request.holder().to_string();
+        let row = AclEntry::new(client_did.clone(), Role::Admin, "test")
+            .with_contexts(vec!["ctx-moved".into()]);
+        store_acl_entry(&deps.acl_ks, &row).await.unwrap();
+        let now = vti_common::auth::session::now_epoch();
+        deps.acl_ks
+            .insert(format!("moved-at:{client_did}"), &[now, now])
+            .await
+            .unwrap();
+        let before = list_acl_entries(&deps.acl_ks).await.unwrap().len();
+
+        let auth = super_admin_claims();
+        let refused = provision_integration(
+            &deps,
+            &auth,
+            ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
+                request,
+                context: "ctx-moved".into(),
+                admin_scope: AdminScope::Context,
+                assertion_mode: AssertionMode::PinnedOnly,
+                vc_validity: None,
+            },
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert!(matches!(refused, AppError::Conflict(_)), "{refused:?}");
+        let after = list_acl_entries(&deps.acl_ks).await.unwrap();
+        assert_eq!(after.len(), before, "no administrator was added");
+        assert!(after.iter().any(|entry| entry.did == client_did));
     }
 
     /// An ephemeral granted a time-boxed row (`pnm contexts create

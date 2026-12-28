@@ -2959,6 +2959,11 @@ fn run_storage_thread(
                         {
                             warn!("acl sweeper error: {e}");
                         }
+                        if let Err(e) =
+                            crate::operations::acl_move::sweep(&acl_ks, crate::auth::session::now_epoch()).await
+                        {
+                            warn!("acl move sweep error: {e}");
+                        }
                         // Removals of `context-secrets-release` the sweep's
                         // (or any) entry writes recorded, into the audit log
                         // (VTI-CTX-032).

@@ -318,6 +318,19 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"acl:",
             segments: &[Segment::hidden_rest()],
         },
+        // `moved-at:<DID>` — when the entry under a DID last moved; beside the
+        // entry, so that it moves and goes in the entry's own batch.
+        Family {
+            name: "acl_moved_at",
+            head: b"moved-at:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `moved-to:<DID>` — where the entry that was under a DID went.
+        Family {
+            name: "acl_moved_to",
+            head: b"moved-to:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `acl-revoked:<DID>` — a revoked subject's revocation record
         // (VTI-ACL-083).
         Family {

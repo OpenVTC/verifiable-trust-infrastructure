@@ -915,7 +915,7 @@ pub async fn rotate_claim_onto(
         &auth.did,
         &entry.did,
         channel,
-        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, expected, &entry).await,
+        super::acl_move::move_entry(acl_ks, &auth.did, expected, &entry, now_epoch()).await,
     )
     .await;
     let refusal = match outcome {
@@ -1392,6 +1392,7 @@ pub async fn create_acl(
             "ACL entry already exists for DID: {did}"
         )));
     }
+    super::acl_move::require_free(acl_ks, auth, did).await?;
     // One whose keys cannot be read could be any key, and holds back the
     // release of keys in contexts the caller may have nothing to do with.
     if !super::context_secrets_release::subject_decodes(did) {
@@ -1690,9 +1691,11 @@ async fn update_acl_as(
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
     let (entry, purposes_narrowed, landed_over) = loop {
         let params = params.clone();
-        let (mut entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
+        let Some((mut entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, did).await?
+        else {
+            return Err(super::acl_move::not_found(acl_ks, auth, did).await);
+        };
 
         if !is_acl_entry_visible(auth, &entry) {
             return Err(not_manageable(auth, &entry, did, "update"));
@@ -2226,9 +2229,11 @@ async fn change_role_as(
     let _lock = vti_common::acl::lock_acl_entry(subject).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
     let entry = loop {
-        let (mut entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, subject)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {subject}")))?;
+        let Some((mut entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, subject).await?
+        else {
+            return Err(super::acl_move::not_found(acl_ks, auth, subject).await);
+        };
 
         if !is_acl_entry_visible(auth, &entry) {
             return Err(not_manageable(auth, &entry, subject, "change-role"));
@@ -2705,9 +2710,11 @@ pub async fn revoke_entry(
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
     let (removed_entry_id, removed_service, outcomes) = loop {
-        let (entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
+        let Some((entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, did).await?
+        else {
+            return Err(super::acl_move::not_found(acl_ks, auth, did).await.into());
+        };
         if !is_acl_entry_visible(auth, &entry) {
             return Err(not_manageable(auth, &entry, did, "delete").into());
         }
@@ -2941,6 +2948,10 @@ pub async fn swap_acl_to(
     vta_did: &str,
     channel: &str,
 ) -> Result<CreateAclResultBody, AppError> {
+    // How often the entry has moved comes first, before anything is resolved
+    // or recorded; the move below asks again.
+    super::acl_move::require_may_move(acl_ks, &auth.did, now_epoch()).await?;
+
     // Resolve the *claimed* new DID so we can verify the proof was made by a
     // key in its document. The claim is untrusted until `verify` succeeds.
     let pres = AclSwapPresentation::new(presentation);
@@ -3027,13 +3038,15 @@ pub async fn swap_acl_to(
     // the new DID still has none. Two writes let a concurrent rotation, revoke
     // or update land between the read and the move — a revoked entry was
     // re-created under the new DID, or two rotations both moved it.
+    #[cfg(test)]
+    write_hook::run().await;
     match audit_revoked_refusal(
         audit,
         "acl.swap",
         &auth.did,
         &new_did,
         channel,
-        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, old_bytes, &entry).await,
+        super::acl_move::move_entry(acl_ks, &auth.did, old_bytes, &entry, now).await,
     )
     .await?
     {

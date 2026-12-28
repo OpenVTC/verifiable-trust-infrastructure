@@ -659,9 +659,13 @@ where
                 .flatten()
                 .is_some_and(|e| crate::acl::is_acl_entry_auditable(auth, &e));
             if !present {
+                let named = match operations::acl_move::named(&state.acl_ks, auth, &subject).await {
+                    Ok(named) => named,
+                    Err(e) => return app_error_to_reject(&doc, e),
+                };
                 return code(
                     codes.subject_not_present,
-                    format!("{subject} has no entry here"),
+                    format!("no ACL entry for {named}"),
                     None,
                 );
             }
