@@ -71,6 +71,8 @@ pub struct HostedDidEntry {
     pub did_id: Option<String>,
     pub domain: Option<String>,
     pub disabled: bool,
+    /// When the slot was reserved, by the host's clock.
+    pub created_at: std::time::SystemTime,
 }
 
 /// The agent-name registry entry the host keeps for a DID.
@@ -944,6 +946,7 @@ fn accumulate_did_page(
             did_id: r.did_id,
             domain: r.domain,
             disabled: r.disabled.unwrap_or(false),
+            created_at: r.created_at.system_time(),
         });
     }
     match response.next_cursor {

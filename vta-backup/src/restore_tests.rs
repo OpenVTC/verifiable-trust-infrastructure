@@ -418,6 +418,45 @@ async fn hcp_10_a_round_trip_keeps_tombstones_and_drops_token_hashes() {
     );
 }
 
+async fn restore_gap(target: &BackupTarget<'_>) -> vta_support::restore_gap::RestoreGap {
+    let webvh = target.keyspace(vta_keyspaces::WEBVH).unwrap();
+    vta_support::restore_gap::read(&webvh)
+        .await
+        .unwrap()
+        .expect("a restore leaves its gap")
+}
+
+/// Every restore records when its backup was made. A backup made after a
+/// restore, and restored in turn, still says from when the first one's DIDs
+/// may be missing; one an operator ended is not carried on.
+#[tokio::test]
+async fn a_restore_records_the_age_of_its_backup_and_of_the_one_before() {
+    let source = open_test_store().await;
+    let config = test_app_config(source.data_dir.clone());
+    let before = affinidi_time::now();
+    let first = export_from(&source, BackupEnvironment::Plain, &config).await;
+    let made = first.created_at.expect("an export says when it was made");
+    assert!(made >= before - std::time::Duration::from_secs(1) && made <= affinidi_time::now());
+
+    let middle = open_test_store().await;
+    let (after, _, _) = restore_into(&middle, BackupEnvironment::Plain, first, None, false).await;
+    assert_eq!(restore_gap(&after).await.since, Some(made));
+
+    let second = export_from(&middle, BackupEnvironment::Plain, &config).await;
+    assert!(second.created_at.unwrap() > made);
+    let last = open_test_store().await;
+    let (after, _, _) = restore_into(&last, BackupEnvironment::Plain, second, None, false).await;
+    assert_eq!(restore_gap(&after).await.since, Some(made));
+
+    let webvh = after.keyspace(vta_keyspaces::WEBVH).unwrap();
+    vta_support::restore_gap::end(&webvh).await.unwrap();
+    let third = export_from(&last, BackupEnvironment::Plain, &config).await;
+    let made = third.created_at;
+    let again = open_test_store().await;
+    let (after, _, _) = restore_into(&again, BackupEnvironment::Plain, third, None, false).await;
+    assert_eq!(restore_gap(&after).await.since, made);
+}
+
 /// VTI-CTX-035: a holder of record under `context-secrets-release` survives a
 /// round trip, beside the entry that took delivery, so the restored node's
 /// held-key guard still waits on it.
@@ -971,6 +1010,7 @@ async fn a_v1_backup_restores_with_its_fidelity() {
     let mut entry = AclEntry::new("did:key:zAcl", Role::Admin, "did:key:zSetup");
     entry.expires_at = Some(1_900_000_000);
     let payload = BackupPayload {
+        created_at: None,
         active_seed_hex: hex::encode(SOURCE_SEED),
         active_seed_id: 0,
         seed_records: vec![],
@@ -1007,6 +1047,11 @@ async fn a_v1_backup_restores_with_its_fidelity() {
     let target = open_test_store().await;
     let (after, config, _) =
         restore_into(&target, BackupEnvironment::Tee, payload, None, false).await;
+    assert_eq!(
+        restore_gap(&after).await.since,
+        None,
+        "a backup that does not say when it was made"
+    );
 
     let keys = after.keyspace(vta_keyspaces::KEYS).unwrap();
     assert_eq!(

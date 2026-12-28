@@ -386,4 +386,18 @@ async fn a_recorded_owner_survives_a_backup_round_trip() {
         listed,
         "the restored VTA lists what the source did"
     );
+
+    // The restore protects the slots created since the backup, until an
+    // operator ends that, once.
+    let end = [
+        "did-mgmt",
+        "servers",
+        "end-restore-protection",
+        "--reason",
+        "all accounted for",
+    ];
+    refused(&config, &end[..3]);
+    ok(&config, &end);
+    let out = refused(&config, &end);
+    assert!(out.contains("no protection is in force"), "{out}");
 }

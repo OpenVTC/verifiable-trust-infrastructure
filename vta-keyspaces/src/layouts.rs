@@ -744,6 +744,14 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"holder:",
             segments: &[Segment::hidden_rest()],
         },
+        // `restored:gap`: when the backup this store was restored from was
+        // made (`vta_support::restore_gap`). Backed up with the rest: a backup
+        // made after a restore does not know those DIDs either.
+        Family {
+            name: "restored",
+            head: b"restored:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 

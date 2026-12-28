@@ -155,6 +155,8 @@ pub async fn export_backup(
     vta_sdk::protocols::backup_management::validate_backup_password(password)
         .map_err(AppError::Validation)?;
 
+    // Before the first row is read: what is created meanwhile may be missing.
+    let created_at = affinidi_time::now();
     let seed_bytes = seed_store
         .get()
         .await
@@ -205,6 +207,7 @@ pub async fn export_backup(
     }
 
     let payload = BackupPayload {
+        created_at: Some(created_at),
         active_seed_hex,
         active_seed_id,
         jwt_signing_key: config.auth.jwt_signing_key.clone(),
@@ -1235,6 +1238,7 @@ pub(crate) mod tests {
 
     fn v2_payload() -> BackupPayload {
         BackupPayload {
+            created_at: None,
             active_seed_hex: hex::encode([42u8; 32]),
             active_seed_id: 1,
             seed_records: vec![],

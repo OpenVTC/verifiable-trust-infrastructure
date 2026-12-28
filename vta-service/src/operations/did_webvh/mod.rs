@@ -57,8 +57,9 @@ pub use register_server::{
     register_did_with_server,
 };
 pub use servers::{
-    list_webvh_server_domains, list_webvh_servers, reconcile_webvh_server_dids,
-    register_webvh_server, remove_webvh_server, retire_orphan_slot,
+    RESTORE_PROTECTION_ENDED_ACTION, end_restore_protection, list_webvh_server_domains,
+    list_webvh_servers, reconcile_webvh_server_dids, register_webvh_server, remove_webvh_server,
+    retire_orphan_slot,
 };
 pub(crate) use update::own_head_unconfirmed;
 pub use update::{
