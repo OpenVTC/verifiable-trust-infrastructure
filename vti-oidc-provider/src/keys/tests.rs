@@ -104,6 +104,49 @@ fn a_damaged_private_key_is_refused() {
     assert!(ProviderKeyring::new(damaged).is_err());
 }
 
+/// The messaging sessions sign with `trust_task_signing_key`, so every way a
+/// keyring takes a bundle must leave the service key first, whatever order the
+/// VTA's export listed the keys in.
+#[test]
+fn the_service_key_leads_however_the_bundle_was_ordered() {
+    // The order `keys bundle` gave after a rotation: key-1, id-token-eddsa,
+    // key-0 (then the P-256 key).
+    let exported = |salt| {
+        let mut b = bundle(salt);
+        b.secrets.swap(0, 1);
+        b.secrets.swap(1, 3);
+        assert!(
+            b.trust_task_signing_key()
+                .unwrap()
+                .key_id
+                .ends_with("#id-token-eddsa")
+        );
+        b
+    };
+    let signs_with = |ring: &ProviderKeyring| {
+        ring.bundle()
+            .trust_task_signing_key()
+            .unwrap()
+            .key_id
+            .clone()
+    };
+    let want = format!("{DID}#key-0");
+
+    let set_up = ProviderKeyring::new(exported(10)).unwrap();
+    assert_eq!(signs_with(&set_up), want, "setup");
+
+    let mut ring = ProviderKeyring::new(bundle(10)).unwrap();
+    ring.import(exported(50), 1_000, RetirePolicy::KeepFor(300))
+        .unwrap();
+    assert_eq!(signs_with(&ring), want, "import");
+
+    // A keyring stored before the order was corrected.
+    let mut stale = ProviderKeyring::new(bundle(10)).unwrap();
+    stale.bundle = exported(10);
+    let loaded = ProviderKeyring::from_bytes(&stale.to_bytes().unwrap()).unwrap();
+    assert_eq!(signs_with(&loaded), want, "load");
+}
+
 #[test]
 fn keys_import_keeps_the_old_public_keys() {
     let mut ring = ProviderKeyring::new(bundle(10)).unwrap();

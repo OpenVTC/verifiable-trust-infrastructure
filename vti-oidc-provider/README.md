@@ -109,6 +109,9 @@ Rotating the provider's DID in the VTA replaces the service identity key and bot
 §3.8). **Between the rotation and the import below, wallet sign-in fails closed**, because the provider still signs its
 `auth/oob` steps with a key the DID document no longer lists. Plan the import right after the rotation.
 
+**Restart the mediator after the rotation** if `[vtc] transport` uses DIDComm or TSP. Mediator 0.57.0 keeps the old DID
+document cached and answers the provider's new keys with 403 until it is restarted.
+
 ```sh
 vti-oidc-provider keys request --config provider.toml --out request.json     # keeps the request's secret in the store
 vta keys bundle -c <vta-config.toml> --context <context> --recipient request.json > bundle.armor   # on the VTA host; note the digest it prints
@@ -120,8 +123,8 @@ Export the bundle with the offline `vta keys bundle` on the VTA host. `pnm keys 
 is released only over a channel confidential end to end, DIDComm or TSP, or sealed to its recipient"), also with `--recipient`,
 so it works only when `pnm` reaches the VTA over DIDComm or TSP (not tried in the lab run). A VTA set up by `vta setup` is sealed
 against offline commands: run `vta unseal -c <vta-config.toml>` first, and answer its challenge with `pnm auth sign-challenge
-<challenge>` (an admin key). Lab run, 2026-12-19: this offline route worked; no rotation was run, because neither `pnm` nor `vta`
-has a command that rotates a DID's keys (the rotate-keys Trust Task has none), so what `keys import` does with new keys is untested.
+<challenge>` (an admin key). Neither `pnm` nor `vta` has a command that rotates a DID's keys: send the
+`vta/webvh/dids/rotate-keys/1.0` Trust Task with `ext["org.openvtc.holder-break"] = {"acknowledge": true}`.
 
 The old ID-token public keys stay in the JWKS for `tokens.id_token_ttl_secs`, so tokens signed with them still verify. An
 app that meets an unknown `kid` fetches the JWKS again (OIDC Core §10.1.1); one that does not fails until its cache
@@ -132,9 +135,8 @@ command again with it if you have already imported without it.
 refused, changing nothing, if the log that would be served does not list the new keys, and `--did-log` is refused if it
 does not continue the log the provider has. The import does not check the log's proofs; a wallet does. A log hosted
 anywhere else is republished there. Then start the provider. The subject secret is not derived from the keys, so rotation changes
-no `sub`. Assumption (design note §3.8, read in code, not yet run against a VTA): the export after a rotation carries every
-slot's new key; if it does not, run `setup` again into a new DID (every `sub` is kept only if you copy the subject secret,
-which `setup` does not do, so treat that as a new provider).
+no `sub`. In a lab run (2026-12-28, VTA 0.111.0) a rotation
+followed by this import kept every `sub`, and the export carried the new keys.
 
 ### 5. Connecting existing accounts
 
