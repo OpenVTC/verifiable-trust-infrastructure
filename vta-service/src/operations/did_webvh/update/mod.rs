@@ -2487,6 +2487,16 @@ mod pre_rotation_e2e_tests {
             !plan.rotates_update_keys(),
             "a metadata-only update with no pre-rotation must not rotate the update key"
         );
+        // A replaced key is held for the ttl, so it has a ceiling.
+        let longest = crate::operations::did_webvh::MAX_DOCUMENT_TTL_SECS;
+        for (ttl, allowed) in [(longest, true), (longest + 1, false), (u32::MAX, false)] {
+            let options = UpdateDidWebvhOptions {
+                ttl: Some(ttl),
+                ..Default::default()
+            };
+            let planned = plan_did_webvh_update(&deps, &auth, &scid, options).await;
+            assert_eq!(planned.is_ok(), allowed, "{ttl}");
+        }
         assert!(
             !plan.to_effects().iter().any(|e| e.kind == "keyRotation"),
             "no rotation effect when nothing rotates"

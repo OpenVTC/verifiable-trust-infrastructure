@@ -1045,6 +1045,28 @@ pub(crate) fn check_pre_rotation_count(count: u32) -> Result<(), String> {
     }
 }
 
+/// The longest `ttl` a request may give a DID document, in seconds: 30 days.
+///
+/// A key removed from the document stays readable, and its removal or switch
+/// waits, for as long as somebody may still rely on an old copy
+/// (`vta_key_roles::rotate::horizon_secs`). Without a ceiling one request could
+/// hold a replaced key for 136 years. A longer `ttl` already published is
+/// honoured. An update can shorten it on a single-key identity; on one with key
+/// roles no update changes it yet (`key_roles_update`, VTI-KEY-180).
+pub const MAX_DOCUMENT_TTL_SECS: u32 = 30 * 86_400;
+
+/// Refuse a caller-supplied `ttl` above [`MAX_DOCUMENT_TTL_SECS`].
+pub(crate) fn check_document_ttl(ttl: u32) -> Result<(), String> {
+    if ttl > MAX_DOCUMENT_TTL_SECS {
+        Err(format!(
+            "ttl {ttl} exceeds the maximum of {MAX_DOCUMENT_TTL_SECS} seconds (30 days): a \
+             replaced key is kept until the last cached copy of the document has expired"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) async fn ensure_may_mint(
     acl_ks: Option<&KeyspaceHandle>,
     auth: &AuthClaims,

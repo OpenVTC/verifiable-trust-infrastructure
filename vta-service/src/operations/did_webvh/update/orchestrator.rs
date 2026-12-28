@@ -726,6 +726,10 @@ async fn run_update(
         crate::operations::did_webvh::check_pre_rotation_count(n)
             .map_err(UpdateDidWebvhError::InvalidParameter)?;
     }
+    if let Some(ttl) = opts.ttl {
+        crate::operations::did_webvh::check_document_ttl(ttl)
+            .map_err(UpdateDidWebvhError::InvalidParameter)?;
+    }
     // 1. Resolve SCID → record. Snapshot the version-vector fields
     //    immediately. The snapshot is consulted just before the
     //    final store (step 11) to catch any concurrent record

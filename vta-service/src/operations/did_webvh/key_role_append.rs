@@ -1259,6 +1259,7 @@ pub async fn apply_for(
                     deps.acl_ks,
                     did,
                     head.ttl,
+                    &head.document,
                 )
                 .await?;
                 crate::operations::dids::role_keys::snapshot_holders(

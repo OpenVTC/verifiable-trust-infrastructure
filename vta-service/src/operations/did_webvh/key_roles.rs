@@ -447,6 +447,9 @@ impl WebvhCreateParameters {
                 .and_then(Value::as_u64)
                 .map(|t| u32::try_from(t).unwrap_or(u32::MAX)),
         };
+        if let Some(ttl) = out.ttl_seconds {
+            super::check_document_ttl(ttl).map_err(AppError::Validation)?;
+        }
         match (&out.server_id, &out.url) {
             (Some(_), Some(_)) => Err(AppError::Validation(
                 "methodParameters names both `serverId` and `url`: publish through a hosting \
