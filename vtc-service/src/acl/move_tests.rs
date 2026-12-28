@@ -7,8 +7,10 @@ use serde_json::json;
 use vti_common::error::AppError;
 use vti_rooms_dtg::test_support::Party;
 
-use crate::acl::{AdminAuthority, VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
+use crate::acl::delegation::{self, DelegationReview};
+use crate::acl::{AdminAuthority, AdminRole, VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
 use crate::ceremony::EffectPlan;
+use crate::groups::bindings;
 use crate::members::{Member, get_member, store_member};
 use crate::server::AppState;
 use crate::test_support::{TEST_VTC_DID, TestVtc};
@@ -190,4 +192,111 @@ async fn a_did_with_a_member_record_takes_no_entry() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Put `subject`'s grant from `granter` under review.
+async fn under_review(state: &AppState, subject: &str, granter: &str) {
+    let mut entry = get_acl_entry(&state.acl_ks, subject)
+        .await
+        .unwrap()
+        .unwrap();
+    entry.delegated_by = Some(granter.into());
+    store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+    let review = DelegationReview {
+        subject: subject.into(),
+        granter: granter.into(),
+        raised_at: 1,
+        deadline: u64::MAX,
+    };
+    state
+        .admin_actions_ks
+        .insert(format!("delegation-review:{subject}"), &review)
+        .await
+        .unwrap();
+}
+
+/// An approver whose authority was withdrawn before the grant is written
+/// re-affirms nothing.
+#[tokio::test]
+async fn an_approver_demoted_meanwhile_reaffirms_nothing() {
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let _other = member(state, AdminAuthority::community_admin()).await;
+    let approver = member(state, AdminAuthority::community_admin()).await;
+    let subject = member(state, AdminAuthority::for_role(AdminRole::Moderator)).await;
+    let granter = "did:key:zGone";
+    under_review(state, &subject.did, granter).await;
+
+    let entry_lock = crate::acl::storage::lock_acl_entry(&subject.did).await;
+    let subjects = [subject.did.clone()];
+    let approvers = [approver.did.clone()];
+    let reaffirming = delegation::reaffirm(state, granter, &subjects, &approvers);
+    let demoting = async {
+        // The review waits for the entry it is about.
+        tokio::time::sleep(SETTLE).await;
+        let mut entry = get_acl_entry(&state.acl_ks, &approver.did)
+            .await
+            .unwrap()
+            .unwrap();
+        entry.admin = AdminAuthority::none();
+        store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+        drop(entry_lock);
+    };
+    let (out, ()) = tokio::join!(reaffirming, demoting);
+
+    assert_eq!(out.unwrap()["notCovered"], json!([subject.did]));
+    let entry = get_acl_entry(&state.acl_ks, &subject.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.delegated_by.as_deref(), Some(granter));
+}
+
+/// What a rotation re-points is written back only as it is stored: a review
+/// closed or a binding deleted while it runs does not come back.
+#[tokio::test]
+async fn what_ends_during_a_rotation_does_not_come_back() {
+    const N: usize = 200;
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let dir = state.directory.ks();
+    let (old, new) = ("did:key:zOldGranter", "did:key:zNewGranter");
+    for n in 0..N {
+        let review = DelegationReview {
+            subject: format!("did:key:zS{n:03}"),
+            granter: old.into(),
+            raised_at: 1,
+            deadline: u64::MAX,
+        };
+        state
+            .admin_actions_ks
+            .insert(format!("delegation-review:{}", review.subject), &review)
+            .await
+            .unwrap();
+        let binding = bindings::Binding {
+            binding_id: format!("gb_{n:03}"),
+            group_id: "g".into(),
+            binding: json!({}),
+            state: bindings::Binding::ACTIVE.into(),
+            created_at: chrono::Utc::now(),
+            created_by: old.into(),
+            reason: String::new(),
+            delegated_by: None,
+        };
+        bindings::put(dir, &binding).await.unwrap();
+    }
+    let ending = async {
+        for n in (0..N).rev() {
+            delegation::clear(state, &format!("did:key:zS{n:03}"))
+                .await
+                .unwrap();
+            bindings::delete(dir, "g", &format!("gb_{n:03}"))
+                .await
+                .unwrap();
+        }
+    };
+    let (repointed, ()) = tokio::join!(delegation::repoint(state, old, new), ending);
+    repointed.unwrap();
+    assert_eq!(delegation::list(state).await.unwrap(), []);
+    assert_eq!(bindings::all(dir).await.unwrap(), []);
 }
