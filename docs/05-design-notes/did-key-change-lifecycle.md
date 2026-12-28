@@ -410,8 +410,12 @@ An operator lists and corrects the record offline, with the VTA stopped:
   --reason <text>`: record a hand-over. While another party owns the DID this
   VTA refuses to write its log (`vta/dids:notOwner`). Refused while a change is
   being applied, for this VTA's own identity, and with this VTA's own DID as
-  the other party (use `--this-vta`). A restore from a backup made before the hand-over forgets it:
-  record it again before starting the VTA, or two parties can write one log.
+  the other party (use `--this-vta`). A restore from a backup made before the
+  hand-over forgets it: record it again before starting the VTA, or two parties
+  can write one log. That works for a did:webvh this VTA has no log of as well
+  (created and handed over after the backup): name it as the host lists it.
+  `--this-vta` for a DID whose log is not here warns: this VTA cannot sign for
+  it, and its slot counts as an orphan again.
 
 A DID deactivated here is not handed over: the deactivation may still be waiting
 to be published. The record stays when the DID's log is deleted here, so a

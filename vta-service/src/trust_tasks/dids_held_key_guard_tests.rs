@@ -1137,18 +1137,29 @@ mod holder_records {
         }
     }
 
-    /// A hand-over names a DID, for an identity held here.
+    /// A hand-over names a DID, for a did:webvh by the name it has here, or by
+    /// the one a host lists it under where it is not held here.
     #[tokio::test]
-    async fn a_hand_over_needs_a_did_and_an_identity_held_here() {
+    async fn a_hand_over_needs_a_did_and_a_name_that_is_found_again() {
         let h = H::new().await;
         let did = h.level_one().await;
+        let vta = || Owner::Vta("did:web:vta.example".into());
+        let moved = format!(
+            "did:webvh:{}:elsewhere.example",
+            vta_sdk::did_scid::scid_of(&did).unwrap()
+        );
         for (d, owner) in [
             (did.as_str(), Owner::Vta("the other VTA".into())),
             (did.as_str(), Owner::Service(format!("{did}#key-0"))),
-            (
-                "did:webvh:QmNobody:nobody.example",
-                Owner::Vta("did:web:vta.example".into()),
-            ),
+            ("did:web:nobody.example", vta()),
+            ("did:scid:vh:1:QmNobody", vta()),
+            ("did:webvh:QmNobody", vta()),
+            ("did:webvh:QmNobody:nobody.example#key-0", vta()),
+            ("did:webvh:QmNobody:nobody.example ", vta()),
+            // Held here, under its own address.
+            (moved.as_str(), vta()),
+            // Nothing to take back.
+            ("did:webvh:QmNobody:nobody.example", Owner::ThisVta),
         ] {
             assert!(
                 holder_record::set_owner(stores(&h), None, d, owner, by_operator("x"))
@@ -1157,12 +1168,13 @@ mod holder_records {
                 "{d}"
             );
         }
-        assert_eq!(
-            holder_record::other_owner(&h.state.webvh_ks, &did)
+        assert!(
+            holder_record::other_owners(&h.state.webvh_ks)
                 .await
-                .unwrap(),
-            None
+                .unwrap()
+                .is_empty()
         );
+        assert!(!h.audit_text().await.contains(holder_record::OWNER_ACTION));
     }
 
     /// The list joins the ACL's holders of record to the stored row, and
