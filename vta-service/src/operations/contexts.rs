@@ -1490,9 +1490,15 @@ async fn purge_context_resources(
         crate::acl::delete_acl_entry(ks.acl, did).await?;
     }
     for did in &preview.acl_entries_updated {
-        if let Some(mut entry) = crate::acl::get_acl_entry(ks.acl, did).await? {
+        let mut attempts = super::acl_move::Attempts::new();
+        while let Some((mut entry, raw)) =
+            vti_common::acl::get_acl_entry_with_bytes(ks.acl, did).await?
+        {
             entry.allowed_contexts.retain(|c| c != context_id);
-            crate::acl::store_acl_entry(ks.acl, &entry).await?;
+            if super::acl_move::replace_entry(ks.acl, raw, &entry).await? {
+                break;
+            }
+            attempts.again(did)?;
         }
     }
     crate::did_templates::delete_all_context_templates(ks.did_templates, context_id).await?;

@@ -1,4 +1,5 @@
 pub mod acl;
+pub mod acl_move;
 pub(crate) mod acl_subject;
 pub mod acl_v0_3;
 /// Versioned, namespaced application state. Backs the

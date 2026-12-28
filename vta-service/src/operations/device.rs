@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::acl::{
     AclEntry, Capability, CompanionFormFactor, ConsumerKind, DeviceBinding, ServiceKind,
-    WakeChannel, effective_capabilities, get_acl_entry, is_acl_entry_visible, list_acl_entries,
-    store_acl_entry, validate_role_assignment,
+    WakeChannel, effective_capabilities, get_acl_entry, get_acl_entry_with_bytes,
+    is_acl_entry_visible, list_acl_entries, validate_role_assignment,
 };
 
 /// Whether `auth` may manage the device bound to `entry`: it can see the entry
@@ -46,6 +46,7 @@ use vta_sdk::protocols::device_management::{
 };
 use vti_common::acl::UvKey;
 
+use super::acl_move;
 use super::uv_pin::{self, PinRefusal, PinStatus};
 
 /// The UV key a `device/register` or `device/heartbeat` payload's `ext`
@@ -129,12 +130,14 @@ pub async fn register_device(
 
     // The device must already hold an ACL entry (its long-term key, swapped in
     // at enrolment). No entry → no pending enrolment.
-    let mut entry = get_acl_entry(acl_ks, &did).await?.ok_or_else(|| {
-        AppError::NotFound(format!(
-            "device/register:noPendingEnrolment — DID {did} is not in the ACL; \
+    let (mut entry, expected) = get_acl_entry_with_bytes(acl_ks, &did)
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "device/register:noPendingEnrolment — DID {did} is not in the ACL; \
              complete provision-integration + acl/swap-key first"
-        ))
-    })?;
+            ))
+        })?;
 
     // Re-registration is intentionally not idempotent (spec): rotate keys + retry.
     if entry.device.is_some() {
@@ -164,7 +167,9 @@ pub async fn register_device(
     entry.kind = consumer_kind;
     entry.device = Some(binding);
     entry.version = entry.version.saturating_add(1);
-    store_acl_entry(acl_ks, &entry).await?;
+    if !acl_move::replace_entry(acl_ks, expected, &entry).await? {
+        return Err(acl_move::changed_meanwhile(&did));
+    }
 
     info!(channel, did = %did, uv_key = uv_detail.is_some(), "device registered");
     audit::record_best_effort(
@@ -303,11 +308,13 @@ pub async fn heartbeat_device_checked(
             .map(str::to_string)
     });
     let did = auth.did.clone();
-    let mut entry = get_acl_entry(acl_ks, &did).await?.ok_or_else(|| {
-        AppError::NotFound(format!(
-            "device/heartbeat:notRegistered — no DeviceBinding for {did}"
-        ))
-    })?;
+    let (mut entry, expected) = get_acl_entry_with_bytes(acl_ks, &did)
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "device/heartbeat:notRegistered — no DeviceBinding for {did}"
+            ))
+        })?;
     let binding = entry.device.as_mut().ok_or_else(|| {
         AppError::NotFound(format!(
             "device/heartbeat:notRegistered — no DeviceBinding for {did}"
@@ -374,7 +381,11 @@ pub async fn heartbeat_device_checked(
         )),
         None => None,
     };
-    store_acl_entry(acl_ks, &entry).await?;
+    #[cfg(test)]
+    super::acl::write_hook::run().await;
+    if !acl_move::replace_entry(acl_ks, expected, &entry).await? {
+        return Err(acl_move::changed_meanwhile(&did).into());
+    }
     if let Some((replaced, detail)) = uv_detail {
         info!(did = %did, replaced, "device enrolled a UV key");
         crate::audit::record_with_detail_best_effort(
@@ -829,13 +840,30 @@ async fn find_manageable_device(
     auth: &AuthClaims,
     device_id: &str,
     op: &str,
-) -> Result<AclEntry, AppError> {
-    list_acl_entries(acl_ks)
-        .await?
-        .into_iter()
-        .find(|e| e.device.as_ref().map(|b| b.device_id.as_str()) == Some(device_id))
-        .filter(|e| device_manageable_by(auth, e))
-        .ok_or_else(|| AppError::NotFound(format!("{op} — no device with id {device_id}")))
+) -> Result<(AclEntry, Vec<u8>), AppError> {
+    let is_device =
+        |e: &AclEntry| e.device.as_ref().map(|b| b.device_id.as_str()) == Some(device_id);
+    let not_found = || AppError::NotFound(format!("{op} — no device with id {device_id}"));
+    // Its entry can move between the list and the read of its row: look again.
+    let mut attempts = acl_move::Attempts::new();
+    loop {
+        let did = list_acl_entries(acl_ks)
+            .await?
+            .into_iter()
+            .find(is_device)
+            .map(|e| e.did)
+            .ok_or_else(not_found)?;
+        if let Some((entry, raw)) = get_acl_entry_with_bytes(acl_ks, &did).await?
+            && is_device(&entry)
+        {
+            return if device_manageable_by(auth, &entry) {
+                Ok((entry, raw))
+            } else {
+                Err(not_found())
+            };
+        }
+        attempts.again(&did)?;
+    }
 }
 
 /// Disable a device by its `deviceId`: set `disabledAt` (idempotent — a
@@ -854,18 +882,29 @@ pub async fn disable_device(
 ) -> Result<Value, AppError> {
     auth.require_manage()?;
 
-    let mut entry = find_manageable_device(acl_ks, auth, device_id, "device/disable").await?;
+    // Found by its `deviceId` and written only over the row it was found in;
+    // found again when that row changed or the entry moved meanwhile.
+    let mut attempts = acl_move::Attempts::new();
+    let (did, disabled_at) = loop {
+        let (mut entry, expected) =
+            find_manageable_device(acl_ks, auth, device_id, "device/disable").await?;
 
-    let binding = entry.device.as_mut().expect("matched entry has a binding");
-    if binding.disabled_at.is_none() {
-        binding.disabled_at = Some(chrono::Utc::now().to_rfc3339());
-    }
-    let disabled_at = binding.disabled_at.clone().expect("disabled_at set above");
-    // Disabling changes authorization-relevant state — bump the version so a
-    // concurrent ACL edit guarded by If-Match conflicts rather than racing.
-    entry.version = entry.version.saturating_add(1);
-    let did = entry.did.clone();
-    store_acl_entry(acl_ks, &entry).await?;
+        let binding = entry.device.as_mut().expect("matched entry has a binding");
+        if binding.disabled_at.is_none() {
+            binding.disabled_at = Some(chrono::Utc::now().to_rfc3339());
+        }
+        let disabled_at = binding.disabled_at.clone().expect("disabled_at set above");
+        // Disabling changes authorization-relevant state — bump the version so a
+        // concurrent ACL edit guarded by If-Match conflicts rather than racing.
+        entry.version = entry.version.saturating_add(1);
+        let did = entry.did.clone();
+        #[cfg(test)]
+        super::acl::write_hook::run().await;
+        if acl_move::replace_entry(acl_ks, expected, &entry).await? {
+            break (did, disabled_at);
+        }
+        attempts.again(&did)?;
+    };
 
     info!(did = %did, device_id, "device disabled");
     audit::record_best_effort(
@@ -900,23 +939,34 @@ pub async fn wipe_device(
 ) -> Result<Value, AppError> {
     auth.require_manage()?;
 
-    let mut entry = find_manageable_device(acl_ks, auth, device_id, "device/wipe").await?;
+    // Found by its `deviceId` and written only over the row it was found in;
+    // found again when that row changed or the entry moved meanwhile.
+    let mut attempts = acl_move::Attempts::new();
+    let (did, wiped_at) = loop {
+        let (mut entry, expected) =
+            find_manageable_device(acl_ks, auth, device_id, "device/wipe").await?;
 
-    let now = chrono::Utc::now().to_rfc3339();
-    let binding = entry.device.as_mut().expect("matched entry has a binding");
-    if binding.wiped_at.is_none() {
-        binding.wiped_at = Some(now.clone());
-    }
-    // A wiped device must not authenticate — disable it too.
-    if binding.disabled_at.is_none() {
-        binding.disabled_at = Some(now.clone());
-    }
-    let wiped_at = binding.wiped_at.clone().expect("wiped_at set above");
-    // Wiping changes authorization-relevant state — bump the version so a
-    // concurrent ACL edit guarded by If-Match conflicts rather than racing.
-    entry.version = entry.version.saturating_add(1);
-    let did = entry.did.clone();
-    store_acl_entry(acl_ks, &entry).await?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let binding = entry.device.as_mut().expect("matched entry has a binding");
+        if binding.wiped_at.is_none() {
+            binding.wiped_at = Some(now.clone());
+        }
+        // A wiped device must not authenticate — disable it too.
+        if binding.disabled_at.is_none() {
+            binding.disabled_at = Some(now.clone());
+        }
+        let wiped_at = binding.wiped_at.clone().expect("wiped_at set above");
+        // Wiping changes authorization-relevant state — bump the version so a
+        // concurrent ACL edit guarded by If-Match conflicts rather than racing.
+        entry.version = entry.version.saturating_add(1);
+        let did = entry.did.clone();
+        #[cfg(test)]
+        super::acl::write_hook::run().await;
+        if acl_move::replace_entry(acl_ks, expected, &entry).await? {
+            break (did, wiped_at);
+        }
+        attempts.again(&did)?;
+    };
 
     info!(did = %did, device_id, reason, scope, "device wiped");
     audit::record_best_effort(
@@ -962,11 +1012,13 @@ pub async fn set_wake_device(
     vta_did: Option<String>,
 ) -> Result<Value, AppError> {
     let did = auth.did.clone();
-    let mut entry = get_acl_entry(acl_ks, &did).await?.ok_or_else(|| {
-        AppError::NotFound(format!(
-            "device/set-wake:notRegistered — no DeviceBinding for {did}"
-        ))
-    })?;
+    let (mut entry, expected) = get_acl_entry_with_bytes(acl_ks, &did)
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "device/set-wake:notRegistered — no DeviceBinding for {did}"
+            ))
+        })?;
     if entry.device.is_none() {
         return Err(AppError::NotFound(format!(
             "device/set-wake:notRegistered — no DeviceBinding for {did}"
@@ -976,7 +1028,9 @@ pub async fn set_wake_device(
     let Some((gateway, handle)) = wake else {
         // Clear: the device is no longer wakeable.
         entry.device.as_mut().unwrap().wake = None;
-        store_acl_entry(acl_ks, &entry).await?;
+        if !acl_move::replace_entry(acl_ks, expected, &entry).await? {
+            return Err(acl_move::changed_meanwhile(&did));
+        }
         audit::record_best_effort(
             audit,
             "device.set_wake.clear",
@@ -1009,7 +1063,9 @@ pub async fn set_wake_device(
         allowed_triggers: allowed.clone(),
     });
     let push_capable = binding.push_capable();
-    store_acl_entry(acl_ks, &entry).await?;
+    if !acl_move::replace_entry(acl_ks, expected, &entry).await? {
+        return Err(acl_move::changed_meanwhile(&did));
+    }
 
     info!(did = %did, triggers = allowed.len(), "device wake channel set");
     audit::record_best_effort(
@@ -1296,7 +1352,7 @@ fn split_capabilities(entry: &AclEntry) -> (Vec<Value>, Vec<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acl::Role;
+    use crate::acl::{Role, store_acl_entry};
 
     fn entry_with_binding() -> AclEntry {
         let mut e = AclEntry::new("did:key:zDevice", Role::Application, "did:key:zSetup");

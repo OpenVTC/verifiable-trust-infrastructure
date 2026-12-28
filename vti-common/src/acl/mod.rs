@@ -1218,6 +1218,12 @@ fn acl_key(did: &str) -> String {
     format!("acl:{did}")
 }
 
+/// The row that says when the entry under `did` last moved to that DID. The
+/// services write it with the move; it goes when the entry does.
+fn moved_at_key(did: &str) -> String {
+    format!("moved-at:{did}")
+}
+
 /// Retrieve an ACL entry by DID.
 pub async fn get_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<Option<AclEntry>, AppError> {
     acl.get(acl_key(did)).await
@@ -1371,6 +1377,7 @@ pub async fn delete_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<(), App
     // racing this delete either lands first (and is deleted) or finds no row.
     let mut batch = Batch::new();
     batch.remove(acl_key(did));
+    batch.remove(moved_at_key(did));
     acl.apply_batch(batch).await?;
     // Re-seal so the deletion is reflected in the manifest (P0.2a). No-op
     // outside a TEE.

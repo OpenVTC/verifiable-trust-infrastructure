@@ -225,9 +225,10 @@ pub async fn run_acl_get(
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
-    let entry = get_acl_entry(&acl_ks, &did)
-        .await?
-        .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    let Some(entry) = get_acl_entry(&acl_ks, &did).await? else {
+        let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
+        return Err(format!("no ACL entry found for {named}").into());
+    };
 
     print_entry_details(&entry);
     Ok(())
@@ -285,9 +286,10 @@ pub async fn run_acl_update(
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
-    let mut entry = get_acl_entry(&acl_ks, &did)
-        .await?
-        .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    let Some(mut entry) = get_acl_entry(&acl_ks, &did).await? else {
+        let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
+        return Err(format!("no ACL entry found for {named}").into());
+    };
     let before = entry.clone();
 
     if let Some(role) = new_role {
@@ -350,9 +352,10 @@ pub async fn run_acl_delete(
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
-    let entry = get_acl_entry(&acl_ks, &did)
-        .await?
-        .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    let Some(entry) = get_acl_entry(&acl_ks, &did).await? else {
+        let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
+        return Err(format!("no ACL entry found for {named}").into());
+    };
 
     eprintln!("About to delete:\n");
     print_entry_details(&entry);
