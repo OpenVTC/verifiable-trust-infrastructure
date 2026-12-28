@@ -12192,6 +12192,7 @@ dependencies = [
  "vti-specs",
  "vti-specs-rooms",
  "vti-specs-vta",
+ "vti-specs-vtc",
  "windows-native-keyring-store",
  "wiremock",
  "x509-parser 0.18.1",
