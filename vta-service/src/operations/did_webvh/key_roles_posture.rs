@@ -414,6 +414,9 @@ async fn set(
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
+    // Another owner's change to make (VTI-KEY-226): at the preview and again
+    // at the apply.
+    holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri).await?;
     let opts = PlanOptions::new(
         request.attestation_key_type,
         !head.next_key_hashes.is_empty(),

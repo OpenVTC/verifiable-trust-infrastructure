@@ -233,6 +233,9 @@ pub async fn cmd_webvh_did_register_server(
     println!("  DID:        {}", result.did);
     println!("  Server:     {}", result.server_id);
     println!("  Log entries: {}", result.log_entry_count);
+    for warning in result.warnings() {
+        println!("  Warning: {warning}");
+    }
     println!();
     println!(
         "Future `pnm services …` mutations will auto-publish to `{}`.",

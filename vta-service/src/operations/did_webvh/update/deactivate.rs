@@ -105,6 +105,18 @@ async fn signing_handle(
     if last.validated_parameters.deactivated == Some(true) {
         return Ok(None);
     }
+    match crate::operations::dids::holder_record::refuse_other_owner(deps.webvh_ks, &record.did)
+        .await
+    {
+        Ok(()) => {}
+        Err(crate::error::AppError::Conflict(why)) => return Err(DeactivateFailure::Refused(why)),
+        Err(e) => {
+            return Err(DeactivateFailure::Store(format!(
+                "read the holder record of {}: {e}",
+                record.did
+            )));
+        }
+    }
     if !vta_key_roles::is_single_key_identity(last.log_entry.get_state()) {
         return Err(DeactivateFailure::Refused(format!(
             "{} is an identity with key roles; its history is written only by the key-role \
@@ -332,6 +344,9 @@ pub async fn publish_deactivation(
     if record.server_id == super::super::SERVERLESS_SERVER_ID {
         return Ok(());
     }
+    // Handed over since it was signed: publishing it would end the identifier
+    // for its new owner.
+    crate::operations::dids::holder_record::refuse_other_owner(deps.webvh_ks, &record.did).await?;
     let log = webvh_store::get_did_log(deps.webvh_ks, did)
         .await?
         .ok_or_else(|| AppError::Internal(format!("this VTA holds no log of {did}")))?;
