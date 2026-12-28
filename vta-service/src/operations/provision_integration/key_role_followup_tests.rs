@@ -448,8 +448,9 @@ async fn reconcile(deps: &ProvisionIntegrationDeps) -> Vec<(String, Reconciled)>
         acl_ks: &deps.acl_ks,
         webvh_ks: &deps.webvh_ks,
         plans_ks: &deps.dids_plans_ks,
-        // The reconciler never runs the held-key guard, which alone reads
-        // these two; these deps carry neither keyspace.
+        // The reconciler sets no posture and never runs the held-key guard,
+        // which alone read these three; these deps carry none of them.
+        vault_ks: &deps.webvh_ks,
         collection_ks: &deps.webvh_ks,
         audit_ks: &deps.webvh_ks,
         audit: &deps.audit,

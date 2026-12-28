@@ -156,6 +156,9 @@ pub struct AppendDeps<'a> {
     pub acl_ks: &'a KeyspaceHandle,
     pub webvh_ks: &'a KeyspaceHandle,
     pub plans_ks: &'a KeyspaceHandle,
+    /// The entries that sign as an identity, which a `pq` posture is refused
+    /// for (`vault::pq_principal`).
+    pub vault_ks: &'a KeyspaceHandle,
     /// The `provisioned:` markers and the audit trail: what the held-key
     /// guard reads (`holder_guard`, VTI-KEY-227).
     pub collection_ks: &'a KeyspaceHandle,
@@ -202,6 +205,7 @@ impl<'a> AppendDeps<'a> {
             acl_ks: &s.acl_ks,
             webvh_ks: &s.webvh_ks,
             plans_ks: &s.dids_plans_ks,
+            vault_ks: &s.vault_ks,
             collection_ks: &s.collection_ks,
             audit_ks: &s.audit_ks,
             audit: &s.audit_sink,

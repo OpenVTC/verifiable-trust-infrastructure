@@ -244,6 +244,13 @@ pnm did-mgmt dids upgrade --did <did>          # level 2, previous keys kept
 pnm did-mgmt dids posture --did <did> hybrid   # then the posture
 ```
 
+An identity that signs through the vault (an active entry of kind
+`did-self-issued` or `didcomm-peer` names it) is not moved to `pq`:
+`vault/sign-trust-task` attaches one classical proof, which every recipient
+refuses from a `pq` signer. The VTA answers `vta/dids:postureUnsupported` and
+names the entries. `hybrid` is allowed. An entry added after the identity became
+`pq` signs nothing: the request is refused with `policyDeny`.
+
 **A DID a service holds the keys of** (a mediator, a community node, a
 registry, the did-hosting service) is not raised to `hybrid` or `pq` by
 default: the document would list keys the service does not have, so messages

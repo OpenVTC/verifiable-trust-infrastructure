@@ -527,6 +527,9 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/operations/calendar.rs",
             "vta-service/src/operations/credential_exchange.rs",
+            // Handed to `operations::vault`, which says whether an entry signs
+            // as an identity being moved to `pq`.
+            "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/notifications.rs",
             "vta-service/src/operations/room_oracle.rs",
