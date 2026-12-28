@@ -64,6 +64,7 @@ pub(super) struct LiveSession {
 
 /// The session the browser's cookie names, if it is live and admission still
 /// admits its person (asked at every use; a removed DID's session is deleted).
+/// A source that cannot answer gives no session but keeps the row.
 pub(super) async fn live_session(
     st: &OpState,
     headers: &HeaderMap,
@@ -78,16 +79,17 @@ pub(super) async fn live_session(
     let Some(record) = st.store().live_session(&cookie, now).await? else {
         return Ok(None);
     };
-    match st.admit(&record.did).await {
-        Some((_, subject_key)) => Ok(Some(LiveSession {
+    match st.try_admit(&record.did).await {
+        Ok(Some((_, subject_key))) => Ok(Some(LiveSession {
             cookie,
             record,
             subject_key,
         })),
-        None => {
+        Ok(None) => {
             st.store().delete_session(&cookie).await?;
             Ok(None)
         }
+        Err(_) => Ok(None),
     }
 }
 

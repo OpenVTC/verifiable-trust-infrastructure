@@ -183,21 +183,30 @@ impl OpState {
     }
 
     /// Ask admission about `did`. `None` is a refusal, whether the DID is no
-    /// longer admitted or admission could not answer (fail closed).
+    /// longer admitted or admission could not answer (fail closed). Use
+    /// [`Self::try_admit`] where a refusal also destroys something.
     pub async fn admit(&self, did: &str) -> Option<(Vec<String>, String)> {
+        self.try_admit(did).await.ok().flatten()
+    }
+
+    /// Ask admission about `did`, keeping the two refusals apart: `Ok(None)`
+    /// is the source's answer that the DID is not admitted, `Err` that it could
+    /// not answer. Both admit nobody (VTI-SES-021); only the first may revoke
+    /// or delete anything, since an outage says nothing about the person.
+    pub async fn try_admit(&self, did: &str) -> Result<Option<(Vec<String>, String)>, Unavailable> {
         match self.admission.decide(did).await {
             Ok(Decision::Admit {
                 groups,
                 subject_key,
-            }) => Some((groups, subject_key)),
+            }) => Ok(Some((groups, subject_key))),
             Ok(Decision::Refuse) => {
                 self.metrics.sign_in_refused(Refusal::NotAllowed);
-                None
+                Ok(None)
             }
-            Err(Unavailable(why)) => {
+            Err(unavailable) => {
                 self.metrics.sign_in_refused(Refusal::AdmissionUnavailable);
-                tracing::warn!(%why, "admission unavailable; refusing");
-                None
+                tracing::warn!(why = %unavailable.0, "admission unavailable; refusing");
+                Err(unavailable)
             }
         }
     }
@@ -240,7 +249,7 @@ impl OpState {
     /// The ID-token claims for `person` at `now`. `nonce` only when the
     /// authorization request carried one (never on a refreshed token);
     /// `auth_time` is always sent (OIDC Core §2). `email_verified` is never
-    /// sent.
+    /// sent. `exp` is never past `not_after`, the end of the wallet's grant.
     pub fn id_token_claims(
         &self,
         client: &ClientConfig,
@@ -248,12 +257,13 @@ impl OpState {
         auth_time: u64,
         nonce: Option<&str>,
         now: u64,
+        not_after: u64,
     ) -> Value {
         let mut claims = json!({
             "iss": self.settings.issuer,
             "sub": person.sub,
             "aud": client.client_id,
-            "exp": now + self.settings.tokens.id_token_ttl_secs,
+            "exp": now.saturating_add(self.settings.tokens.id_token_ttl_secs).min(not_after),
             "iat": now,
             "auth_time": auth_time,
         });

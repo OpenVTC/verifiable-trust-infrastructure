@@ -322,3 +322,15 @@ async fn the_keyring_is_kept_in_the_secret_store() {
         ring.subject_secret().as_bytes()
     );
 }
+
+#[test]
+fn drop_now_with_the_same_keys_drops_the_retired_ones() {
+    let mut ring = ProviderKeyring::new(bundle(10)).unwrap();
+    ring.import(bundle(50), 1_000, RetirePolicy::KeepFor(300))
+        .unwrap();
+    let report = ring
+        .import(bundle(50), 1_001, RetirePolicy::DropNow)
+        .unwrap();
+    assert!(matches!(report, ImportReport::RetiredDropped(ids) if ids.len() == 2));
+    assert!(ring.retired().is_empty());
+}

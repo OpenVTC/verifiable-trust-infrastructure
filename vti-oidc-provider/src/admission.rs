@@ -18,15 +18,16 @@
 //! DID listed only in `previous_dids` is not admitted. The file is re-read when
 //! its modification time (or length) changes. A file that does not parse leaves
 //! the provider refusing every sign-in ([`Unavailable`]) until a valid one is
-//! in place. A file that is absent, or holds no entry, admits nobody.
+//! in place. A file that is absent, or holds no entry, admits nobody; for a
+//! configured file that is absent, [`Admission::decide`] says [`Unavailable`]
+//! rather than "not admitted", so that nothing is revoked while it is replaced.
 //!
 //! *Standing* is stricter than admission. Only a file that was read and does
 //! not name the DID is a withdrawal ([`Standing::Withdrawn`]). A configured
 //! file that is absent (briefly, while it is replaced) or cannot be checked
 //! (a permission or mount error) cannot say who is on the list: its standing is
 //! [`Standing::Unknown`], which the logout sweeper never acts on, while
-//! [`Admission::known`] and [`Admission::decide`] keep refusing sign-ins. An
-//! unreadable path is an [`Unavailable`] error; an absent one is a plain refusal.
+//! [`Admission::known`] and [`Admission::decide`] keep refusing sign-ins.
 //!
 //! # Fit with `OobHost::gate`
 //!
@@ -372,6 +373,10 @@ impl Admission for AllowList {
         // A stat, and a read of a small file only when it changed: cheaper than
         // moving it to another thread on every call.
         self.refresh();
+        // As `standing`: an absent file cannot say that anyone left it.
+        if self.read_state().absent {
+            return Err(Unavailable("the allow list file is absent".to_string()));
+        }
         match self.lookup(did)? {
             Some(entry) => Ok(Decision::Admit {
                 subject_key: entry.subject_key().to_string(),

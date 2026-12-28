@@ -845,3 +845,19 @@ async fn the_operator_override_cannot_move_a_did_to_another_members_key() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn a_refresh_after_the_vtc_recovers_turns_readiness_back_on() {
+    // Behind a load balancer a provider that is not ready gets no sign-in, so
+    // only the refresh loop can bring it back.
+    let fake = Fake::with(&[(ALICE, "member")]);
+    let a = admission(&fake);
+    a.refresh().await;
+    fake.set(|s| s.show_error = Some(SourceError::Failed("connection refused".into())));
+    for _ in 0..5 {
+        assert!(a.decide(ALICE).await.is_err());
+    }
+    assert!(a.ready().is_err());
+    assert!(a.refresh().await);
+    assert!(a.ready().is_ok());
+}

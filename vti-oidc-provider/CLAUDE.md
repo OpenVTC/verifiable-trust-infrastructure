@@ -116,7 +116,10 @@ vti-oidc-provider-conformance`, which must find nothing.
   `node --test "vti-oidc-provider/web/*.test.js"` (Node 22; a directory argument is read as a module path there).
 
 - **Admission at every step**: resume, every use of the provider session, `/token` (code and refresh) and `/userinfo` call
-  `OpState::admit`; `None` (removed or unavailable) refuses. A refused refresh also revokes its family.
+  `OpState::admit` or `try_admit`; removed or unavailable both refuse (VTI-SES-021). **Only a definite "no" revokes or
+  deletes** (a refresh revokes its family, `/authorize` deletes the session): when admission cannot answer (`Err` from
+  `try_admit`), `/token` answers 503 `temporarily_unavailable` and spends neither the code nor the refresh token. An
+  absent configured allow file is "cannot answer".
 - **Claims are one-shot marker rows** (`op/rows.rs`): a code's use, a refresh token's use, an authorization's resume. A
   spent code presented again, or a spent refresh token presented after the 2 s race window, revokes the family (write
   `fam:<id>` first, then delete the rows; a writer re-checks the marker after inserting). Access and refresh rows carry

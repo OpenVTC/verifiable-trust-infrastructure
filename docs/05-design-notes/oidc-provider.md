@@ -434,6 +434,10 @@ The subject secret is backed up; losing it re-identifies every person as new.
   authority." VTI-SES-022: "A node MUST NOT rely on authority captured at authentication when performing an operation
   later in the session, where this specification requires the authority to be current", which is why a refresh asks
   admission again rather than trusting the sign-in. The provider holds itself to both for its own sessions and tokens.
+- A source that cannot answer (`Unavailable`) refuses the step and nothing else: no session is deleted and no
+  refresh-token family revoked, and `/token` answers 503 `temporarily_unavailable` without spending the code or the
+  refresh token. Only an answer that the DID is not admitted does either. An outage says nothing about the person.
+- No ID token, access token, refresh token or session ends later than the grant's `not_after`.
 - What this does not reach: a session the app made from an earlier ID token. Plan step 5 ends it for apps that accept a
   logout token (§1).
 

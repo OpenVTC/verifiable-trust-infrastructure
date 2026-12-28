@@ -10,7 +10,8 @@
 //!    The digest is printed there; carry it here separately from the bundle.
 //! 3. `keys import --bundle bundle.armor --digest <hex>` opens the bundle and
 //!    replaces the keys, keeping the old ID-token public keys until the longest
-//!    token signed with them has expired (`--drop-old-keys` drops them at once).
+//!    token signed with them has expired (`--drop-old-keys` drops them at once,
+//!    also when run again after an import without it).
 //!
 //! Run `import` on a stopped provider: it loads its keys at start.
 
@@ -91,6 +92,22 @@ pub async fn run_import(
 ) -> anyhow::Result<()> {
     let config = ProviderConfig::load(config_path)?;
     let (store, mut ring) = open_keyring(&config).await?;
+    // Run again after a plain import: the request is spent, so no bundle can
+    // be opened, but the replaced keys can still be taken out of publication.
+    if drop_old_keys && !ring.has_pending_request() && !ring.retired().is_empty() {
+        let dropped = ring.drop_retired();
+        ring.save(&*store).await?;
+        println!(
+            "{}: no `keys request` is pending, so the bundle was not read. Dropped the retired \
+             public keys:",
+            ring.did()
+        );
+        for id in &dropped {
+            println!("  {id}");
+        }
+        println!("Start the provider to stop publishing them.");
+        return Ok(());
+    }
     let armored = std::fs::read_to_string(bundle_path)
         .map_err(|e| anyhow::anyhow!("read {}: {e}", bundle_path.display()))?;
     let secrets = ring.open_sealed(&armored, digest)?;
@@ -108,6 +125,13 @@ pub async fn run_import(
     match report {
         ImportReport::Unchanged => {
             println!("{did}: the stored keys are the ones in the bundle; nothing to do.");
+        }
+        ImportReport::RetiredDropped(dropped) => {
+            println!("{did}: the stored keys are the ones in the bundle.");
+            for id in &dropped {
+                println!("  dropped the retired public key of {id}");
+            }
+            println!("Start the provider to stop publishing them.");
         }
         ImportReport::Replaced {
             retired,
@@ -133,3 +157,6 @@ pub async fn run_import(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

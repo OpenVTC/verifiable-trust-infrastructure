@@ -34,7 +34,6 @@ async fn an_empty_allow_list_admits_nobody() {
     std::fs::write(&empty, "# nobody yet\n").unwrap();
     for list in [
         AllowList::new(None),
-        AllowList::new(Some(dir.path().join("absent.toml"))),
         AllowList::new(Some(empty)),
         AllowList::from_entries(Vec::new()),
     ] {
@@ -43,6 +42,12 @@ async fn an_empty_allow_list_admits_nobody() {
         assert!(!list.known(ALICE));
         assert_eq!(list.decide(ALICE).await, Ok(Decision::Refuse));
     }
+    // A configured file that does not exist admits nobody either, but it cannot
+    // say that anyone was removed.
+    let absent = AllowList::new(Some(dir.path().join("absent.toml")));
+    assert!(absent.is_empty());
+    assert!(!absent.known(ALICE));
+    assert!(absent.decide(ALICE).await.is_err());
 }
 
 #[tokio::test]
@@ -192,7 +197,7 @@ async fn vti_ses_021_a_did_removed_from_the_file_is_refused_at_the_next_decide()
 
     // Deleting the file admits nobody.
     std::fs::remove_file(&path).unwrap();
-    assert_eq!(list.decide(ALICE).await, Ok(Decision::Refuse));
+    assert!(list.decide(ALICE).await.is_err());
 }
 
 #[tokio::test]
@@ -289,7 +294,7 @@ async fn a_configured_file_that_is_absent_or_cannot_be_checked_never_withdraws_a
     let absent = AllowList::new(Some(dir.path().join("absent.toml")));
     assert_eq!(absent.standing(ALICE), Standing::Unknown);
     assert!(!absent.known(ALICE));
-    assert_eq!(absent.decide(ALICE).await, Ok(Decision::Refuse));
+    assert!(absent.decide(ALICE).await.is_err());
     // No file configured at all is still a definite "nobody".
     assert_eq!(AllowList::new(None).standing(ALICE), Standing::Withdrawn);
 
@@ -303,7 +308,7 @@ async fn a_configured_file_that_is_absent_or_cannot_be_checked_never_withdraws_a
     assert_eq!(list.standing(ALICE), Standing::Unknown);
     assert_eq!(list.standing(BOB), Standing::Unknown);
     assert!(!list.known(ALICE));
-    assert_eq!(list.decide(ALICE).await, Ok(Decision::Refuse));
+    assert!(list.decide(ALICE).await.is_err());
     write_at(&path, LIST, 2_000);
     assert_eq!(list.standing(ALICE), Standing::Admitted);
     assert!(matches!(

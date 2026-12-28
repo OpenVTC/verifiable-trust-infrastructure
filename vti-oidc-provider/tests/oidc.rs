@@ -3567,3 +3567,82 @@ async fn the_pages_say_your_vta_and_explain_the_wallet_app_once() {
         .text();
     assert!(!js.contains("your wallet"), "signin.js says 'wallet'");
 }
+
+/// A refresh by the confidential app.
+async fn refresh(op: &Op, token_value: &str) -> Resp {
+    call_on(op, basic(APP, SECRET), token_value).await
+}
+
+#[tokio::test]
+async fn a_refresh_while_admission_cannot_answer_revokes_nothing() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let held = t["refresh_token"].as_str().unwrap();
+
+    op.h.admission.set_down(true);
+    let r = refresh(&op, held).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.json()["error"], "temporarily_unavailable");
+    assert!(r.json().get("access_token").is_none());
+
+    // The same token works once admission answers again.
+    op.h.admission.set_down(false);
+    let r = refresh(&op, held).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.json()["refresh_token"].is_string());
+}
+
+#[tokio::test]
+async fn a_code_exchange_while_admission_cannot_answer_keeps_the_code() {
+    let op = op();
+    let code = code_for(&op, &[]).await;
+    op.h.admission.set_down(true);
+    let r = exchange(&op, &code).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.json()["error"], "temporarily_unavailable");
+    op.h.admission.set_down(false);
+    assert_eq!(exchange(&op, &code).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn vti_ses_021_an_outage_gives_no_session_but_does_not_delete_it() {
+    let op = op();
+    let mut br = Browser::default();
+    let _ = tokens(&op, &mut br).await;
+    let cookie = br.jar[SESSION_COOKIE].clone();
+
+    op.h.admission.set_down(true);
+    let r = br.authorize(&op, &q(&[("prompt", "none")])).await;
+    assert_eq!(r.param("error").as_deref(), Some("login_required"));
+    assert!(
+        op.h.store
+            .live_session(&cookie, now_epoch())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn the_id_token_never_outlives_the_grant() {
+    let op = op();
+    let alice = op.h.alice.clone();
+    let not_after = in_secs(100);
+    let mut br = Browser::default();
+    br.sign_in_as(&op, &q(&[]), &alice, not_after).await;
+    let code = br.resume_post(&op, "continue").await.param("code").unwrap();
+    let t = exchange(&op, &code).await.json();
+    let exp = claims_of(t["id_token"].as_str().unwrap())["exp"]
+        .as_u64()
+        .unwrap();
+    assert!(exp <= not_after, "exp {exp} is past {not_after}");
+
+    // Nor does a refreshed one.
+    let t = refresh(&op, t["refresh_token"].as_str().unwrap())
+        .await
+        .json();
+    let exp = claims_of(t["id_token"].as_str().unwrap())["exp"]
+        .as_u64()
+        .unwrap();
+    assert!(exp <= not_after, "exp {exp} is past {not_after}");
+}
