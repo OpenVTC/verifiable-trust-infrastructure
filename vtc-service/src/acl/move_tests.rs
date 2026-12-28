@@ -1,0 +1,165 @@
+//! Moving a member to a new key (`acl/swap-key`, `vtc/members/rotate`) while
+//! something else acts on them.
+
+use std::time::Duration;
+
+use serde_json::json;
+use vti_common::error::AppError;
+use vti_rooms_dtg::test_support::Party;
+
+use crate::acl::{AdminAuthority, VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
+use crate::ceremony::EffectPlan;
+use crate::members::{Member, get_member, store_member};
+use crate::server::AppState;
+use crate::test_support::{TEST_VTC_DID, TestVtc};
+
+/// Long enough for a task to run until it waits for a lock the test holds.
+const SETTLE: Duration = Duration::from_millis(700);
+
+async fn vtc() -> TestVtc {
+    TestVtc::builder()
+        .vtc_did(TEST_VTC_DID)
+        .with_public_url("https://vtc.example.com")
+        .with_audit(true)
+        .with_signers(true)
+        .build()
+        .await
+}
+
+/// A member with an entry of `authority` and a member record.
+async fn member(state: &AppState, authority: AdminAuthority) -> Party {
+    let p = Party::new();
+    let role = VtcRole::implied_by(authority.admin_role.as_ref());
+    let entry = VtcAclEntry::new(&p.did, role, authority, "did:key:vtc-install");
+    store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+    store_member(&state.members_ks, &Member::fresh(&p.did))
+        .await
+        .unwrap();
+    p
+}
+
+fn signing_key(p: &Party) -> ed25519_dalek::SigningKey {
+    let (_, bytes) = multibase::decode(&p.secret_multibase).unwrap();
+    ed25519_dalek::SigningKey::from_bytes(&bytes[..32].try_into().unwrap())
+}
+
+/// `from` moves its own entry to `to` with `acl/swap-key`.
+async fn swap(state: &AppState, from: &Party, to: &Party) -> Result<(), String> {
+    let proof = vta_sdk::protocols::acl_management::swap::build_swap_presentation(
+        &signing_key(to),
+        &to.did,
+        TEST_VTC_DID,
+        crate::auth::session::now_epoch(),
+        300,
+        None,
+    );
+    crate::acl::ops::swap_key(
+        state,
+        &from.did,
+        &from.did,
+        &to.did,
+        Some(&json!(proof)),
+        None,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| format!("{e:?}"))
+}
+
+/// `from` moves to `to` with `vtc/members/rotate`.
+async fn rotate(state: &AppState, from: &Party, to: &Party) -> Result<(), String> {
+    use crate::members::ops::rotate::{canonical_signing_bytes, challenge_inner, rotate_inner};
+    use ed25519_dalek::Signer as _;
+    let challenge = challenge_inner(state, &from.did, None)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let payload = canonical_signing_bytes(
+        challenge.rotation_id,
+        &from.did,
+        &to.did,
+        crate::clock::unix_secs(challenge.expires_at),
+    )
+    .unwrap();
+    let sig = |p: &Party| hex::encode(signing_key(p).sign(&payload).to_bytes());
+    let body = serde_json::from_value(json!({
+        "rotationId": challenge.rotation_id.to_string(),
+        "oldDid": from.did,
+        "newDid": to.did,
+        "oldSignature": sig(from),
+        "newSignature": sig(to),
+    }))
+    .unwrap();
+    rotate_inner(state, &from.did, &body)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
+}
+
+async fn move_by(swapped: bool, state: &AppState, from: &Party, to: &Party) {
+    let moved = if swapped {
+        swap(state, from, to).await
+    } else {
+        rotate(state, from, to).await
+    };
+    moved.unwrap();
+}
+
+/// A removal decided on the DID a member is just leaving finds nobody under it:
+/// it is refused as such, never carried out in part and reported as a removal.
+///
+/// The removal waits for the admin set while the entry moves, so it runs as
+/// soon as the move lets go of it.
+#[tokio::test]
+async fn a_removal_during_a_move_finds_the_member_under_one_did() {
+    for swapped in [true, false] {
+        let vtc = vtc().await;
+        let state = &vtc.state;
+        let _other = member(state, AdminAuthority::community_admin()).await;
+        let m = member(state, AdminAuthority::none()).await;
+        let new = Party::new();
+
+        let issuance = state.elections.hold_issuance().await;
+        let moving = async { move_by(swapped, state, &m, &new).await };
+        let removing = async {
+            tokio::time::sleep(SETTLE).await;
+            // The move has made its first checks and waits for `issuance`.
+            let admin_set = crate::ceremony::lock_admin_set().await;
+            drop(issuance);
+            tokio::time::sleep(SETTLE).await;
+            // The move now waits for the admin set, first in line.
+            let plan = EffectPlan::Depart {
+                subject: m.did.clone(),
+                disposition: Some("tombstone".into()),
+            };
+            let removal = crate::ceremony::apply(state, plan, "did:key:zRemover");
+            let release = async {
+                tokio::time::sleep(SETTLE).await;
+                drop(admin_set);
+            };
+            tokio::join!(removal, release).0
+        };
+        let ((), removal) = tokio::join!(moving, removing);
+
+        assert!(
+            matches!(removal, Err(AppError::NotFound(_))),
+            "swapped {swapped}: {removal:?}"
+        );
+        assert!(
+            get_acl_entry(&state.acl_ks, &new.did)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let now = get_member(&state.members_ks, &new.did)
+            .await
+            .unwrap()
+            .expect("the member record followed");
+        assert!(!now.is_removed(), "swapped {swapped}");
+        assert!(
+            get_member(&state.members_ks, &m.did)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

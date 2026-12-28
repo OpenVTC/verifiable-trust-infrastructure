@@ -515,6 +515,8 @@ pub async fn move_acl_entry(
     batch.require_absent(suspension_key(&successor.did));
     // Check 4: no reduction of the entry is cooling off.
     batch.require_absent(suspension_key(old_did));
+    // The entry's last moves are still those checked against the interval.
+    super::moves::move_into_batch(ks, &mut batch, old_did, &successor.did).await?;
     batch.insert(new_key, successor)?;
     batch.remove(old_key);
     batch.remove(authority_key(old_did));
@@ -571,16 +573,20 @@ fn renamed_form(entry: &VtcAclEntry) -> Result<serde_json::Value, AppError> {
 /// store is for a writer that owns the row outright (a restore, test
 /// fixtures).
 pub async fn store_acl_entry(ks: &KeyspaceHandle, entry: &VtcAclEntry) -> Result<(), AppError> {
-    let prior = ks
-        .get_raw(acl_key(&entry.did).as_bytes())
-        .await?
-        .as_deref()
-        .and_then(decoded);
+    let prior = ks.get_raw(acl_key(&entry.did).as_bytes()).await?;
+    let exists = prior.is_some();
+    let prior = prior.as_deref().and_then(decoded);
     let entry = &stamp(ks, entry, prior.as_ref()).await?;
     let mut batch = Batch::new();
+    super::moves::entry_into_batch(ks, &mut batch, &entry.did, exists).await?;
     batch.insert(acl_key(&entry.did), entry)?;
     index_rows(&mut batch, entry);
-    ks.apply_batch(batch).await?;
+    if !ks.apply_batch(batch).await?.is_applied() {
+        return Err(AppError::Conflict(format!(
+            "{}'s entry moved to a new key meanwhile; nothing was written",
+            entry.did
+        )));
+    }
     // Authority moved: open console streams re-check their callers' readable
     // topics before their next byte (`crate::admin_events`).
     crate::admin_events::notify_authority();
@@ -664,6 +670,7 @@ pub async fn create_acl_entry_if_absent(
     if let Some((did, bytes)) = granter {
         batch.require_unchanged(acl_key(did), bytes);
     }
+    super::moves::entry_into_batch(ks, &mut batch, &entry.did, false).await?;
     batch.insert(acl_key(&entry.did), entry)?;
     index_rows(&mut batch, entry);
     match ks.apply_batch(batch).await? {
@@ -905,6 +912,7 @@ async fn try_delete(
                 kept.extend(grants);
                 batch.insert(departed_key.clone(), &kept)?;
             }
+            super::moves::removal_into_batch(ks, &mut batch, did).await?;
             batch.remove(key.clone());
         }
         // The expected row went meanwhile: nothing of it is left to remove.
@@ -953,6 +961,7 @@ pub(crate) async fn removal_into_batch(
         kept.extend(grants);
         batch.insert(departed_key, &kept)?;
     }
+    super::moves::removal_into_batch(ks, batch, did).await?;
     batch.remove(acl_key(did));
     batch.remove(super::resource_grant::holder_key(did));
     batch.remove(authority_key(did));

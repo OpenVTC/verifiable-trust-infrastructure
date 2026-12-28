@@ -1346,18 +1346,21 @@ pub(crate) fn role_string(e: &VtcAclEntry) -> String {
 /// The existing entry `acl/update` amends, or its declared `notFound`.
 async fn existing_for_update(
     state: &AppState,
+    actor_did: &str,
     subject: &str,
     not_found_code: &'static str,
 ) -> Result<VtcAclEntry, TaskError> {
-    get_acl_entry(&state.acl_ks, subject).await?.ok_or_else(|| {
-        TaskError::declared(
-            not_found_code,
-            AppError::NotFound(format!(
-                "ACL entry not found for DID: {subject} — acl/update amends an existing entry; \
-                 use acl/grant to create one"
-            )),
-        )
-    })
+    if let Some(entry) = get_acl_entry(&state.acl_ks, subject).await? {
+        return Ok(entry);
+    }
+    let mut note = moved_note(state, actor_did, subject).await?;
+    if note.is_empty() {
+        note = " — acl/update amends an existing entry; use acl/grant to create one".into();
+    }
+    Err(TaskError::declared(
+        not_found_code,
+        AppError::NotFound(format!("ACL entry not found for DID: {subject}{note}")),
+    ))
 }
 
 /// `acl/update/0.2`: the existing entry with the payload's replacements.
@@ -1371,7 +1374,7 @@ pub(crate) async fn plan_update_v0_2(
     use vti_specs::acl::update::v0_2::error_codes;
     let subject = payload["subject"].as_str().unwrap_or_default().to_string();
     // A subject's own entry is decided by `plan_write` (VTI-ACL-052).
-    let existing = existing_for_update(state, &subject, error_codes::NOT_FOUND.code)
+    let existing = existing_for_update(state, actor_did, &subject, error_codes::NOT_FOUND.code)
         .await
         .map_err(|e| UpdateV03Error::Write(e.into()))?;
     let mut next = existing.clone();
@@ -1621,13 +1624,12 @@ pub(crate) async fn plan_change_role_v0_2(
     from: &str,
     to: Option<AdminRole>,
 ) -> Result<GrantPlan, ChangeRoleV03Error> {
-    let existing = get_acl_entry(&state.acl_ks, subject)
-        .await?
-        .ok_or_else(|| {
-            ChangeRoleV03Error::Write(
-                AppError::NotFound(format!("ACL entry not found for DID: {subject}")).into(),
-            )
-        })?;
+    let Some(existing) = get_acl_entry(&state.acl_ks, subject).await? else {
+        let note = moved_note(state, actor_did, subject).await?;
+        return Err(
+            AppError::NotFound(format!("ACL entry not found for DID: {subject}{note}")).into(),
+        );
+    };
     let current = role_string(&existing);
     if current != from {
         return Err(ChangeRoleV03Error::StateMismatch(current));
@@ -1683,14 +1685,15 @@ pub(crate) async fn remove_entry(
         return Err(AppError::Conflict("cannot delete your own ACL entry".into()).into());
     }
     let acl = state.acl_ks.clone();
-    let not_present = || {
+    let not_present = |note: &str| {
         TaskError::declared(
             not_present_code,
-            AppError::NotFound(format!("ACL entry not found for DID: {did}")),
+            AppError::NotFound(format!("ACL entry not found for DID: {did}{note}")),
         )
     };
     let Some(entry) = get_acl_entry(&acl, &did).await? else {
-        return Err(not_present());
+        let note = moved_note(state, actor_did, &did).await?;
+        return Err(not_present(&note));
     };
     let actor = actor_entry(state, actor_did).await?;
     if !granting::covers_entry(&actor, &entry, now_epoch()) {
@@ -2012,6 +2015,9 @@ pub(crate) struct MoveHold {
 /// undecided ([`crate::admin_actions::hold_for_move`]), and while the entry is
 /// suspended, by a cooling-off or by its writer's departure (VTI-ACL-075).
 ///
+/// Refused also while the entry has moved too often to move again
+/// ([`crate::acl::moves`]).
+///
 /// Every caller of [`crate::acl::move_acl_entry`] takes this, then reads the
 /// entry and moves it. A move also calls it once, and drops it, before it looks
 /// the new DID up, so a refusal costs no look-up.
@@ -2029,10 +2035,30 @@ pub(crate) async fn hold_for_move(state: &AppState, did: &str) -> Result<MoveHol
     {
         return Err(AppError::Forbidden(s.message(did)));
     }
+    crate::acl::moves::check_interval(&state.acl_ks, did).await?;
     Ok(MoveHold {
         _actions: actions,
         _git: git,
         _admin_set: admin_set,
+    })
+}
+
+/// What a "not found" about `did` adds when its entry has moved to a new key:
+/// the DID it has now, for a caller who may read entries; nothing for others.
+pub(crate) async fn moved_note(
+    state: &AppState,
+    caller_did: &str,
+    did: &str,
+) -> Result<String, AppError> {
+    let Some(now) = crate::acl::moves::moved_to(&state.acl_ks, did).await? else {
+        return Ok(String::new());
+    };
+    Ok(match reader_entry(state, caller_did).await {
+        Ok(_) => format!(
+            " — that entry has moved to a new key and is now {now}; send the request again for \
+             that DID"
+        ),
+        Err(_) => String::new(),
     })
 }
 
@@ -2140,6 +2166,7 @@ pub(crate) async fn swap_key(
             "{new} gained an ACL entry or a membership concurrently"
         )));
     }
+    crate::acl::moves::check_target(&state.acl_ks, current, new).await?;
     // The look-up may have taken long: the time and the entry are read now.
     let now = now_epoch();
     let (entry, expected) = live_entry_to_roll(state, current, now).await?;
@@ -2197,7 +2224,6 @@ pub(crate) async fn swap_key(
             )));
         }
     }
-    drop(hold);
 
     // The membership row follows the entry, as a member's own rotation moves it.
     if let Some(mut m) = get_member(&state.members_ks, current).await? {
@@ -2218,6 +2244,8 @@ pub(crate) async fn swap_key(
             );
         }
     }
+    // Held until here, so nobody is removed under one DID and kept under the other.
+    drop(hold);
     let repointed = delegation::repoint(state, current, new).await?;
     // VTI-CLT-031: the previous key has no standing.
     let revoked = crate::routes::auth::revoke_sessions_for_did(&state.sessions_ks, current).await?;

@@ -406,6 +406,7 @@ pub(crate) async fn rotate_inner(
         ))
         .into());
     }
+    crate::acl::moves::check_target(&state.acl_ks, &old_did, &new_did).await?;
     // The member's election tickets follow them (VTI-VOT-022), before anything
     // moves — and only once nothing is left that could refuse the move, so a
     // refused one leaves none with the new DID.
@@ -443,8 +444,6 @@ pub(crate) async fn rotate_inner(
         }
     }
 
-    drop(hold);
-
     // 8. Move the Member row. Same swap discipline. Skipped when no
     // member row exists (member-less rotation is rare but legal).
     if let Some(mut m) = get_member(&state.members_ks, &old_did).await? {
@@ -465,6 +464,9 @@ pub(crate) async fn rotate_inner(
             .into());
         }
     }
+
+    // Held until here, so nobody is removed under one DID and kept under the other.
+    drop(hold);
 
     // 8a. The directory card follows, keeping its entry identifier: everything
     // that refers to the entry is unaffected (VTI-DIR-122).
