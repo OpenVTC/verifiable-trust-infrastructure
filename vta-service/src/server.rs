@@ -1303,6 +1303,9 @@ pub async fn build_app_state(
         state
             .didcomm_bridge
             .set_live_document_signer(resolver.clone(), state.own_keys.clone());
+        state
+            .didcomm_bridge
+            .set_proof_set_peers(state.service_state_ks.clone());
     }
     Ok(state)
 }

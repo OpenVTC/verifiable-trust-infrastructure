@@ -79,6 +79,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/helpers.rs",
             "vta-service/src/trust_tasks/keys.rs",
             "vta-service/src/trust_tasks/memory.rs",
+            // Whether a caller whose proof set is remembered has an entry.
+            "vta-service/src/trust_tasks/mod.rs",
             "vta-service/src/trust_tasks/persona.rs",
             "vta-service/src/trust_tasks/policy_gate.rs",
             "vta-service/src/trust_tasks/provision_integration.rs",
@@ -477,8 +479,16 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/hosting_account.rs",
             "vta-service/src/messaging/router.rs",
+            // Which identities accept a proof set
+            // (`operations::proof_set_peers`): read to sign a request, learned
+            // from a reply or a caller's request.
+            "vta-service/src/operations/outbound.rs",
             "vta-service/src/operations/protocol/mod.rs",
+            "vta-service/src/server.rs",
+            "vta-service/src/trust_tasks/device.rs",
             "vta-service/src/trust_tasks/hosting_account.rs",
+            "vta-service/src/trust_tasks/mod.rs",
+            "vta-service/src/trust_tasks/step_up.rs",
         ],
     ),
     (
@@ -534,6 +544,9 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/operations/calendar.rs",
             "vta-service/src/operations/credential_exchange.rs",
+            // Handed to `operations::vault`, which says whether an entry signs
+            // as an identity being moved to `pq`.
+            "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/notifications.rs",
             "vta-service/src/operations/room_oracle.rs",

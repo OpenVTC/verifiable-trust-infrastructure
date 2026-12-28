@@ -362,19 +362,9 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
     ),
     // ── This VTA's own requests and responses ───────────────────────────────
     (
-        "src/trust_tasks/consent_request.rs",
-        "mint_signed_requests",
-        "this VTA's own consent/approve-request, as its own DID",
-    ),
-    (
-        "src/trust_tasks/consent.rs",
-        "maybe_wake_consent_approver",
-        "this VTA's own prompt to an approver, as its own DID",
-    ),
-    (
         "src/trust_tasks/mod.rs",
         "attach_proof_in_place_with",
-        "this VTA's own responses and requests, as its own DID",
+        "this VTA's own responses, requests and approval prompts, as its own DID",
     ),
     (
         "src/operations/room_issuance.rs",
@@ -384,13 +374,8 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
     ),
     (
         "src/trust_tasks/mod.rs",
-        "sign_as_authentication_with",
-        "this VTA's own responses, as its own DID",
-    ),
-    (
-        "src/trust_tasks/step_up.rs",
-        "mint_pending_step_up",
-        "this VTA's own auth/step-up/approve-request, as its own DID",
+        "attach_proof_set",
+        "this VTA's own responses, requests and approval prompts, as its own DID",
     ),
 ];
 

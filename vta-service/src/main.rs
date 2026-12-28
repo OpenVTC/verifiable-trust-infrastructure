@@ -46,6 +46,7 @@ mod import_did;
 #[cfg(feature = "webvh")]
 mod key_roles_cli;
 mod keys_cli;
+mod proof_sets_cli;
 mod services_cli;
 #[cfg(feature = "setup")]
 mod setup_wizard;
@@ -427,6 +428,31 @@ enum Commands {
     TspRelationships {
         #[command(subcommand)]
         command: TspRelationshipCommands,
+    },
+    /// Which identities this VTA knows accept a proof set (a classical and an
+    /// ML-DSA proof on one document), offline.
+    ///
+    /// A `hybrid` service is sent sets once it signed one itself. After it is
+    /// moved back to a release from before proof sets, it refuses what this VTA
+    /// sends: `forget` it, and it is sent one proof until it signs a set again.
+    /// Daemon must be stopped; `forget` is refused when sealed.
+    ProofSets {
+        #[command(subcommand)]
+        command: ProofSetsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProofSetsCommands {
+    /// List the identities known to accept proof sets, with when it was learned.
+    List,
+    /// Forget that an identity accepts proof sets (audited).
+    Forget {
+        /// The identity's DID (`vta proof-sets list`).
+        did: String,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -2707,6 +2733,20 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Some(Commands::ProofSets { command }) => {
+            let result = match command {
+                ProofSetsCommands::List => proof_sets_cli::run_list(cli.config).await,
+                ProofSetsCommands::Forget { did, reason } => {
+                    // SEALED CHECK: it changes what the VTA signs.
+                    check_seal(&cli.config).await;
+                    proof_sets_cli::run_forget(cli.config, did, reason).await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
         #[cfg(feature = "webvh")]
         #[cfg(feature = "tsp")]
         Some(Commands::TspRelationships { command }) => {
@@ -3675,6 +3715,20 @@ mod removal_verb_tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["vta", "key-roles", "marks", "lift", "did:x#k"]).is_err());
+    }
+
+    #[test]
+    fn proof_sets_forget_needs_a_reason() {
+        let forget = ["vta", "proof-sets", "forget", "did:web:host.example"];
+        assert!(Cli::try_parse_from(forget).is_err());
+        let cli = Cli::try_parse_from(forget.into_iter().chain(["--reason", "rolled back"]));
+        assert!(matches!(
+            cli.unwrap().command,
+            Some(Commands::ProofSets {
+                command: ProofSetsCommands::Forget { did, reason }
+            }) if did == "did:web:host.example" && reason == "rolled back"
+        ));
+        assert!(Cli::try_parse_from(["vta", "proof-sets", "list"]).is_ok());
     }
 
     /// `delete-all` is the name; `disable` stays reachable (hidden) and

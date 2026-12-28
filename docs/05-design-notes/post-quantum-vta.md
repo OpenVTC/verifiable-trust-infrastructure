@@ -810,10 +810,49 @@ the follow-on once the operational ML-DSA-65 key exists.
 | Artefact | Today | After |
 |---|---|---|
 | Credentials / authorization VCs / bootstrap VCs | Ed25519 | attestation proof set (Ed25519 + ML-DSA-44) |
-| Trust Task request and response proofs | Ed25519 | operational proof set (Ed25519 + ML-DSA-65) |
+| Trust Task response proofs | Ed25519 | operational proof set (Ed25519 + ML-DSA-65) |
+| Trust Task request proofs, signed as the VTA itself | Ed25519 | operational proof set where the VTA or the recipient is `pq`, or the recipient is `hybrid` and known to accept one; otherwise one Ed25519 proof (see below) |
 | Audit checkpoints | Ed25519 | operational proof set |
 | Sealed-transfer producer assertion | Ed25519 | operational proof set, v2 domain tag |
 | DID log entries | Ed25519 | Ed25519 + pre-rotation |
+
+A `hybrid` posture says that an identity publishes post-quantum keys, not that
+its software reads a `proof` that is an array. Services released before proof
+sets refuse one: they cannot parse the array, or they parse it and do not
+verify it. So a set goes to a `hybrid` recipient only after the VTA verified a
+set that recipient signed itself, a reply or a request
+(`operations::proof_set_peers`). Until then the recipient is sent one proof. A
+`hybrid` recipient that insists on a set refuses it; if that refusal is itself
+signed with a set, the VTA has learned what it needs, and the error says that
+trying again may work. Nothing is sent again by itself.
+
+This covers the requests the VTA signs as itself. A request it signs as a member
+or persona (`rooms/keys/act`, `rooms/keys/seal`, room hosts, calendar and poll
+answers) still carries one proof.
+
+What is known is one record per DID log, removed when the recipient's posture
+becomes `classical`. A service moved back to a release from before proof sets
+refuses the VTA's sets: `vta proof-sets forget <did> --reason <text>`, with the
+VTA stopped, removes the record (`vta proof-sets list` shows them). It is not
+available in a TEE deployment, as no offline command is; there, bring the
+service forward again.
+
+These refuse a proof set, from the lock files of their releases (December 2026):
+
+| Receiver | Refuses a set |
+|---|---|
+| DID hosting service, push gateway, browser plugin | every release so far |
+| Trust Registry | up to v0.32.0, and `VTI-Fig` |
+| Mediator | releases with trust-tasks-rs older than 0.48, `VTI-Fig` included |
+| OpenVTC | `VTI-Fig` and v0.9.0, for framework documents |
+| Message bridge | chat messages |
+
+**Order of updates.** Update the DID hosting service, the push gateway and the
+browser plugin to releases that verify proof sets before raising any of them,
+or the VTA to `pq`, whose requests always carry a set. A VTA can be raised to
+`hybrid` at any time: until it has seen a set from a service, it sends that
+service one proof, which a service that verifies the VTA by its published
+algorithms may refuse.
 
 All signing goes through `vta-signing` (`prepare_*` / `sign_payload_recorded` /
 `finish_*`); the ML-DSA suites are added there, not in operations.
