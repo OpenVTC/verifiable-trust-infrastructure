@@ -104,6 +104,60 @@ pub struct ReconcileWebvhServerDidsResultBody {
     /// 14, all matched" rather than an empty screen that could equally mean the
     /// listing failed.
     pub in_both: u32,
+    /// Extension members (SPEC.md §4.5.1), [`OTHER_OWNER_EXT`] among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext: Option<serde_json::Value>,
+}
+
+/// The `ext` member of a reconcile report naming the `hostOnly` slots that are
+/// not orphans: their DID's key changes belong to another party (VTI-KEY-226),
+/// so this VTA may have no record of it while its owner still uses it. An array
+/// of [`OtherOwnerSlot`]; `servers/retire-orphan` refuses each of them.
+pub const OTHER_OWNER_EXT: &str = "org.openvtc.other-owner";
+
+/// One entry of [`OTHER_OWNER_EXT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct OtherOwnerSlot {
+    /// The slot, as its `hostOnly` entry names it.
+    pub slot_id: String,
+    /// The DID that belongs to the other party.
+    pub did: String,
+    /// Who that is, in words.
+    pub owner: String,
+    /// Whether the host names this DID at the slot. `false`: the host names
+    /// none there and does not list this DID anywhere else, so it may be it.
+    pub named_by_host: bool,
+}
+
+impl OtherOwnerSlot {
+    pub fn new(
+        slot_id: impl Into<String>,
+        did: impl Into<String>,
+        owner: impl Into<String>,
+        named_by_host: bool,
+    ) -> Self {
+        Self {
+            slot_id: slot_id.into(),
+            did: did.into(),
+            owner: owner.into(),
+            named_by_host,
+        }
+    }
+}
+
+impl ReconcileWebvhServerDidsResultBody {
+    /// The `hostOnly` slots that belong to another party ([`OTHER_OWNER_EXT`]).
+    /// An `ext` this build cannot read names none; the VTA refuses to retire
+    /// them all the same.
+    pub fn other_owner_slots(&self) -> Vec<OtherOwnerSlot> {
+        self.ext
+            .as_ref()
+            .and_then(|e| e.get(OTHER_OWNER_EXT))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
 }
 
 /// A DID the host serves that this VTA has no record of.

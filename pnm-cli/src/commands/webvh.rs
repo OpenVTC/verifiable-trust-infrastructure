@@ -269,12 +269,31 @@ async fn cmd_reconcile(
         return Ok(());
     }
 
-    if !report.host_only.is_empty() {
+    let theirs = report.other_owner_slots();
+    let (kept, orphans): (Vec<_>, Vec<_>) = report
+        .host_only
+        .iter()
+        .partition(|e| theirs.iter().any(|t| t.slot_id == e.slot_id));
+    if !kept.is_empty() {
+        println!(
+            "On the host and another party's — {}, not orphans:",
+            kept.len()
+        );
+        for t in &theirs {
+            let how = if t.named_by_host { "" } else { "may be " };
+            println!("  {:<20} {how}{}  (owned by {})", t.slot_id, t.did, t.owner);
+        }
+        println!("\n  Leave them: removing one would take the DID away from its owner.");
+        if !orphans.is_empty() {
+            println!();
+        }
+    }
+    if !orphans.is_empty() {
         println!(
             "On the host but NOT in this VTA — {} orphan(s):",
-            report.host_only.len()
+            orphans.len()
         );
-        for e in &report.host_only {
+        for e in &orphans {
             let did = e.did.as_deref().unwrap_or("(slot never published)");
             let domain = e
                 .domain

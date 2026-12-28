@@ -11,10 +11,12 @@ use tracing::info;
 
 use crate::auth::AuthClaims;
 use crate::error::AppError;
+use crate::operations::dids::holder_record::{self, Owner};
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 use vta_sdk::protocols::did_management::servers::{
-    ListWebvhServersResultBody, RegisterWebvhServerResultBody, RemoveWebvhServerResultBody,
+    HostOnlyDid, ListWebvhServersResultBody, OTHER_OWNER_EXT, OtherOwnerSlot,
+    RegisterWebvhServerResultBody, RemoveWebvhServerResultBody,
 };
 use vta_sdk::webvh::WebvhServerRecord;
 
@@ -208,7 +210,16 @@ pub async fn reconcile_webvh_server_dids(
         crate::operations::did_webvh::list_dids_on_server(deps, vta_did_value, &server).await?;
 
     let all_local = held_slots(deps).await?;
-    let report = diff_host_against_local(&hosted, &all_local, &server.id, server_id);
+    let mut report = diff_host_against_local(&hosted, &all_local, &server.id, server_id);
+    let handed_over = holder_record::other_owners(deps.webvh_ks).await?;
+    let theirs: Vec<OtherOwnerSlot> = report
+        .host_only
+        .iter()
+        .filter_map(|slot| other_owners_slot(&hosted, slot, &handed_over))
+        .collect();
+    if !theirs.is_empty() {
+        report.ext = Some(serde_json::json!({ OTHER_OWNER_EXT: theirs }));
+    }
 
     info!(
         caller = %auth.did,
@@ -248,7 +259,7 @@ fn diff_host_against_local(
     server_label: &str,
 ) -> vta_sdk::protocols::did_management::servers::ReconcileWebvhServerDidsResultBody {
     use vta_sdk::protocols::did_management::servers::{
-        AgentOnlyDid, HostOnlyDid, ReconcileWebvhServerDidsResultBody,
+        AgentOnlyDid, ReconcileWebvhServerDidsResultBody,
     };
 
     // Only records that claim to live on *this* server. `serverless` records
@@ -297,6 +308,61 @@ fn diff_host_against_local(
         host_only,
         agent_only,
         in_both,
+        ext: None,
+    }
+}
+
+/// The DID of another party that `slot` holds, or may hold (VTI-KEY-226), out
+/// of `handed_over`. A DID handed over is another party's whether or not this
+/// VTA still has a record of it: a local-only deletion, a context deletion that
+/// leaves host copies and a restore each leave its slot looking orphaned.
+///
+/// Where the host names no DID at the slot, it may hold any handed-over DID of
+/// that domain which the host does not name elsewhere, and counts as such: a
+/// host may leave out the DID of a published slot, and removing a log cannot be
+/// undone, while a slot never published to can be removed at the host.
+fn other_owners_slot(
+    hosted: &[crate::webvh_host::HostedDidEntry],
+    slot: &HostOnlyDid,
+    handed_over: &[(String, Owner)],
+) -> Option<OtherOwnerSlot> {
+    let same_log = |a: &str, b: &str| {
+        super::holder_guard::same_identity(a, b)
+            || matches!(
+                (vta_sdk::did_scid::scid_of(a), vta_sdk::did_scid::scid_of(b)),
+                (Some(a), Some(b)) if a == b
+            )
+    };
+    let named_by_host = slot.did.is_some();
+    let (did, owner) = handed_over.iter().find(|(theirs, _)| match &slot.did {
+        Some(did) => same_log(did, theirs),
+        None => {
+            on_domain(theirs, slot.domain.as_deref())
+                && !hosted
+                    .iter()
+                    .filter_map(|e| e.did_id.as_deref())
+                    .any(|named| same_log(named, theirs))
+        }
+    })?;
+    Some(OtherOwnerSlot::new(
+        &slot.slot_id,
+        did,
+        owner.to_string(),
+        named_by_host,
+    ))
+}
+
+/// Whether `did` can be hosted on `domain`: not where both name a host and the
+/// hosts differ, ports aside.
+fn on_domain(did: &str, domain: Option<&str>) -> bool {
+    let of_did = did
+        .strip_prefix("did:webvh:")
+        .and_then(|rest| rest.split(':').nth(1))
+        .and_then(|host| host.split('%').next());
+    let of_slot = domain.and_then(|d| d.split(':').next());
+    match (of_did, of_slot) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => true,
     }
 }
 
@@ -455,6 +521,51 @@ mod reconcile_tests {
         assert_eq!(report.in_both, 0);
     }
 
+    /// VTI-KEY-226: a slot of a DID handed over is another party's, under
+    /// either name of its log; one that names no DID may be, unless the host
+    /// lists that DID elsewhere or it lives on another host.
+    #[test]
+    fn a_handed_over_dids_slot_is_its_owners() {
+        const THEIRS: &str = "did:webvh:QmTheirs:webvh.example%3A8443:theirs";
+        let handed = [(
+            THEIRS.to_string(),
+            Owner::Vta("did:web:other.example".into()),
+        )];
+        let ours = hosted("ours", Some("did:webvh:QmOurs:webvh.example:ours"));
+        let find = |listing: &[HostedDidEntry], slot: &str| {
+            let report = diff_host_against_local(listing, &[], "prod", "prod");
+            let slot = report.host_only.iter().find(|h| h.slot_id == slot).unwrap();
+            other_owners_slot(listing, slot, &handed).map(|s| (s.did, s.named_by_host))
+        };
+        for name in [THEIRS, "did:scid:vh:1:QmTheirs"] {
+            assert_eq!(
+                find(&[hosted("s", Some(name))], "s"),
+                Some((THEIRS.to_string(), true))
+            );
+        }
+        let unnamed = hosted("s", None);
+        assert_eq!(find(&[unnamed.clone(), ours.clone()], "ours"), None);
+        assert_eq!(
+            find(&[unnamed.clone(), ours], "s"),
+            Some((THEIRS.to_string(), false))
+        );
+        assert_eq!(
+            find(&[unnamed.clone(), hosted("theirs", Some(THEIRS))], "s"),
+            None,
+            "the host lists it elsewhere"
+        );
+        let elsewhere = HostedDidEntry {
+            domain: Some("other-host.example".into()),
+            ..unnamed.clone()
+        };
+        assert_eq!(find(&[elsewhere], "s"), None);
+        let no_domain = HostedDidEntry {
+            domain: None,
+            ..unnamed
+        };
+        assert!(find(&[no_domain], "s").is_some());
+    }
+
     #[test]
     fn output_order_is_stable_regardless_of_listing_order() {
         let report = diff_host_against_local(
@@ -500,6 +611,10 @@ pub enum RetireOrphanRefusal {
         expected: String,
         actual: Option<String>,
     },
+    /// The slot holds, or may hold, a DID whose key changes another party owns
+    /// (VTI-KEY-226): that this VTA has no record of it says nothing about
+    /// whether it is still in use.
+    OtherOwner(OtherOwnerSlot),
     /// Orphanhood could not be confirmed, so the VTA will not act on the
     /// caller's word for it.
     ListingUnavailable { server_id: String, detail: String },
@@ -509,7 +624,9 @@ impl RetireOrphanRefusal {
     /// The specification's extended code, for `details.reason`.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::NotOrphaned { .. } => "vta/webvh/servers/retire-orphan:notOrphaned",
+            Self::NotOrphaned { .. } | Self::OtherOwner(_) => {
+                "vta/webvh/servers/retire-orphan:notOrphaned"
+            }
             Self::DidMismatch { .. } => "vta/webvh/servers/retire-orphan:didMismatch",
             Self::ListingUnavailable { .. } => "vta/webvh/servers/retire-orphan:listingUnavailable",
         }
@@ -539,6 +656,18 @@ impl RetireOrphanRefusal {
                 "slot `{slot_id}` is not in this server's listing, so there is nothing \
                  to retire. Re-run reconcile: the report naming it was for another \
                  server, or the slot has since been released."
+            ),
+            Self::OtherOwner(s) if s.named_by_host => format!(
+                "slot `{}` serves {}, whose key changes belong to {} (VTI-KEY-226): it is not \
+                 an orphan, and only its owner may end it. If it was handed back, record that \
+                 offline with `vta holders set-owner`.",
+                s.slot_id, s.did, s.owner
+            ),
+            Self::OtherOwner(s) => format!(
+                "the server names no DID at slot `{}`, and does not list {}, whose key changes \
+                 belong to {} (VTI-KEY-226): the slot may be its. Check at the server, and \
+                 remove the slot there if it is empty.",
+                s.slot_id, s.did, s.owner
             ),
             Self::DidMismatch {
                 slot_id, actual, ..
@@ -675,6 +804,12 @@ pub async fn retire_orphan_slot(
         Ok(t) => t,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    if let Some(slot) = report.host_only.iter().find(|h| h.slot_id == body.slot_id) {
+        let handed_over = holder_record::other_owners(deps.webvh_ks).await?;
+        if let Some(theirs) = other_owners_slot(&hosted, slot, &handed_over) {
+            return Ok(Err(RetireOrphanRefusal::OtherOwner(theirs)));
+        }
+    }
     client
         .delete_did(&body.slot_id, domain.as_deref())
         .await

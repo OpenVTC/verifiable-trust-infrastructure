@@ -403,7 +403,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::webvh::servers::remove::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::servers::retire_orphan::v0_1::error_codes::DID_MISMATCH,
         s::vta::webvh::servers::retire_orphan::v0_1::error_codes::LISTING_UNAVAILABLE,
-        s::vta::webvh::servers::retire_orphan::v0_1::error_codes::NOT_ORPHANED,
         s::vta::witness::open::v0_2::error_codes::WITNESS_UNRESOLVABLE,
         s::vta::witness::present::v0_2::error_codes::NOT_FOUND,
         // Dispatched only when a workspace build unifies features in; a
@@ -461,7 +460,8 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 /// the PR that serves those versions.
 ///
 /// 353: `notOwner` is emitted and witnessed (`dids::holder_record`).
-const UNWITNESSED_CEILING: usize = 353;
+/// 352: `retire-orphan:notOrphaned` is witnessed (a slot another party owns).
+const UNWITNESSED_CEILING: usize = 352;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.
 fn declared_in_scope() -> BTreeMap<&'static str, (&'static str, DeclaredErrorCode)> {

@@ -146,6 +146,7 @@ use super::key_roles_retire::{self, KeyRoleRetire, KeyRoleRetireError};
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::dids::DidStores;
+use crate::operations::dids::holder_record::other_owner;
 use crate::operations::dids::plans::PlanStore;
 use crate::operations::dids::role_keys::{SCHEDULE_PREFIX, schedule};
 use crate::server::AppState;
@@ -214,6 +215,14 @@ pub async fn auto_retire_due(
     }
     let mut out = Vec::with_capacity(due.len());
     for s in due {
+        // Handed over: the rotation is its owner's to finish, and nothing here
+        // is refused or worth an alert. Due again if it is handed back. A store
+        // error is met, and reported, by the attempt.
+        if let Ok(Some(owner)) = other_owner(deps.webvh_ks, &s.did).await {
+            tracing::debug!(did = %s.did, key_id = %s.key_id, %owner,
+                "a scheduled retirement is left to the DID's owner");
+            continue;
+        }
         let judged = auto_retire_one(state, deps, stores, &s).await;
         report(deps, &s, &judged.outcome, judged.class).await;
         out.push((s.key_id.clone(), judged.outcome));

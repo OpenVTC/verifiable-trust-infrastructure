@@ -413,11 +413,20 @@ An operator lists and corrects the record offline, with the VTA stopped:
   the other party (use `--this-vta`). A restore from a backup made before the hand-over forgets it:
   record it again before starting the VTA, or two parties can write one log.
 
-While another party owns a DID, its published log is that party's too: this VTA
-does not delete it from the host (`vta/webvh/dids/delete`,
-`vta/contexts/delete`; only `vta did-mgmt dids delete --local-only` forgets the
-local record) and does not push the log it holds
-(`vta/webvh/dids/register-with-server`, what an operator runs after a restore).
+A DID deactivated here is not handed over: the deactivation may still be waiting
+to be published. The record stays when the DID's log is deleted here, so a
+hand-back can still be recorded.
+
+While another party owns a DID, its published log is that party's too. This VTA
+does not delete it from the host. `vta did-mgmt dids delete --local-only`, and
+`vta/contexts/delete` with `abandonHostCopies`, forget the local log and leave
+the host's. Its slot then looks like an orphan, and so it does after a restore:
+`vta/webvh/servers/reconcile` names it in
+`ext["org.openvtc.other-owner"]`, and `servers/retire-orphan` refuses it
+(`notOrphaned`). Where the host names no DID at a slot and the DID is not listed
+elsewhere on that domain, the slot counts as its. This VTA does not push the log
+it holds either (`vta/webvh/dids/register-with-server`, what an operator runs
+after a restore), publish a deactivation, or retire a key on schedule.
 A did:webs identity has no holder record yet.
 
 ### The phases

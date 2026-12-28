@@ -1036,6 +1036,33 @@ async fn auto_retire_false_is_left_for_a_request() {
     assert!(!in_force(&h, &old).await, "retired in the gate");
 }
 
+/// VTI-KEY-226: a rotation of a DID handed over is its owner's to finish: the
+/// pass leaves it alone and reports nothing, and takes it up when it is handed
+/// back.
+#[tokio::test]
+async fn auto_retire_leaves_a_did_owned_elsewhere_alone() {
+    use crate::operations::dids::holder_record::{HOLDER_PREFIX, Owner, Row};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    let key = format!("{HOLDER_PREFIX}{did}");
+    let row = Row {
+        owner: Owner::Vta("did:web:other.example".into()),
+        ..Default::default()
+    };
+    h.state.webvh_ks.insert(key.clone(), &row).await.unwrap();
+    assert!(auto_retire_pass(&h).await.is_empty());
+    assert!(auto_retire_rows(&h, &old).await.is_empty());
+    h.state.webvh_ks.remove(key).await.unwrap();
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(done.as_slice(), [(_, AutoRetired::Applied { .. })]),
+        "{done:?}"
+    );
+}
+
 /// CONVENTIONS §7, §12: the VTA retires on the initiator's authority and no
 /// other. With the initiator's ACL entry gone, narrowed below the role's cell
 /// (as a rotation applied under a consent grant's delegated authority always
