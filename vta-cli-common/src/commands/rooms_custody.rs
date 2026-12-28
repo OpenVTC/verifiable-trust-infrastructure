@@ -21,7 +21,11 @@ use std::path::Path;
 use std::time::SystemTime;
 use vta_sdk::client::{RoomAction, RoomRegistration, VtaClient};
 
-use super::rooms::RoomTarget;
+use super::rooms::{RoomTarget, inert, inert_line};
+// What a host, a community or another member wrote is in much of what these commands print,
+// so all of it is printed without what would drive the terminal. JSON goes out through
+// `render::print_json`.
+use crate::{terminal_eprintln as eprintln, terminal_println as println};
 
 type CmdResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1013,19 +1017,6 @@ pub async fn cmd_rooms_keys_mark_read(
 }
 
 // ─── The room's own profile ──────────────────────────────────────────────
-
-/// Text another member wrote, made safe to print: control characters (terminal escapes
-/// among them) removed, newlines and tabs kept.
-fn inert(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-        .collect()
-}
-
-/// [`inert`], on one line.
-fn inert_line(text: &str) -> String {
-    inert(text).replace(['\n', '\t'], " ")
-}
 
 /// One field of `rooms profile set`: keep what the room has, replace it, or drop it.
 #[derive(Debug, Clone, PartialEq, Eq)]

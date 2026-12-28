@@ -1191,6 +1191,18 @@ pub const ROOM_GROUPS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"room-tier/",
             segments: &[Segment::hidden_rest()],
         },
+        // `room-sealed/<room id>`: that a room is of a sealed tier, kept past its keys.
+        Family {
+            name: "sealed",
+            head: b"room-sealed/",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `room-sealed-for/<room id>/<persona DID>`: the same, for that member alone.
+        Family {
+            name: "sealed_for",
+            head: b"room-sealed-for/",
+            segments: &[Segment::hidden(b'/'), Segment::hidden_rest()],
+        },
         // `room-retired/<room id>`: a room's retirement record (`rooms/owner/retire/0.1`).
         Family {
             name: "retired",

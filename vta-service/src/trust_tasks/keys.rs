@@ -1202,6 +1202,11 @@ pub(super) async fn handle_sign_document(
             },
         );
     };
+    if let Err(e) =
+        operations::room_act::refuse_cleartext_for_sealed_room(state, &document, None).await
+    {
+        return app_error_to_reject(&doc, e);
+    }
     let text = |k: &str| doc.payload.get(k).and_then(Value::as_str);
     // 0.4 defines the W3C ML-DSA-44 / -65 suites; 0.1 – 0.3 do not, and a
     // key of either type is refused `keyTypeUnsupported` there. 0.5 extends
@@ -1389,6 +1394,11 @@ pub(super) async fn handle_derive_and_sign_document(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if let Err(e) =
+        operations::room_act::refuse_cleartext_for_sealed_room(state, &req.document, None).await
+    {
+        return app_error_to_reject(&doc, e);
+    }
     match operations::keys::derive_and_sign_document(
         &state.keys_ks,
         &state.acl_ks,

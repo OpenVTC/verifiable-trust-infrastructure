@@ -2272,6 +2272,16 @@ async fn sign_trust_task(
         return reject;
     }
 
+    if let Err(e) = crate::operations::room_act::refuse_cleartext_for_sealed_room(
+        state,
+        &req.unsigned_envelope,
+        None,
+    )
+    .await
+    {
+        return app_error_to_reject(&doc, e);
+    }
+
     // A step-up applies here only where the operator's policy rules ask for
     // one (the PDP gate, before dispatch); no floor applies by default.
 

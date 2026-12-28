@@ -1715,6 +1715,32 @@ async fn browse_at(
             listing.record_count,
             listing.head_version,
         );
+        // What is in a record is named only in an open room's listing. One this agent
+        // knows to be sealed has none, so the names are the host's own and are not passed on.
+        let named = listing.records.iter().any(|r| {
+            ["title", "description", "kind", "cleartext"]
+                .iter()
+                .any(|m| r.get(m).is_some_and(|v| !v.is_null()))
+        });
+        if named {
+            let refused = match crate::operations::room_act::is_known_sealed(
+                state,
+                &req.room_id,
+                Some(presenting.member.persona()),
+            )
+            .await
+            {
+                Ok(false) => None,
+                Ok(true) => Some(vti_common::error::AppError::Validation(format!(
+                    "room host `{}` answered in the clear for a sealed room",
+                    req.host
+                ))),
+                Err(e) => Some(e),
+            };
+            if let Some(e) = refused {
+                return app_error_to_reject(&doc, e);
+            }
+        }
         records.extend(listing.records);
 
         match listing.cursor {

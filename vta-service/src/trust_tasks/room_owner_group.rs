@@ -83,7 +83,7 @@ pub(super) async fn handle_create(
 
     // Item 1: control of the room's signing key, the gate issuing its credentials uses —
     // checked without signing anything, since founding produces no signature.
-    if let Err(e) = crate::operations::keys::require_key_nameable(
+    let key = match crate::operations::keys::require_key_nameable(
         &state.keys_ks,
         &state.acl_ks,
         auth,
@@ -91,15 +91,37 @@ pub(super) async fn handle_create(
     )
     .await
     {
-        return reject_with_code(
-            &doc,
-            declared(codes::NO_SIGNING_KEY),
-            format!(
-                "this agent will not found room `{room_id}`'s group on key `{}`: {e}",
-                req.signing_key_id.as_str()
-            ),
-            None,
-        );
+        Ok(key) => key,
+        Err(e) => {
+            return reject_with_code(
+                &doc,
+                declared(codes::NO_SIGNING_KEY),
+                format!(
+                    "this agent will not found room `{room_id}`'s group on key `{}`: {e}",
+                    req.signing_key_id.as_str()
+                ),
+                None,
+            );
+        }
+    };
+    // And that it is the room's: a caller holds keys of their own, and a group is kept as
+    // the room's own state for every member this agent serves.
+    match is_rooms_signing_key(state, room_id, &key).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return reject_with_code(
+                &doc,
+                declared(codes::NO_SIGNING_KEY),
+                format!(
+                    "key `{}` is not one room `{room_id}`'s DID document lists under \
+                     `assertionMethod` now, so this agent will not found the room's group on it. \
+                     Name the room's current signing key",
+                    req.signing_key_id.as_str()
+                ),
+                None,
+            );
+        }
+        Err(e) => return app_error_to_reject(&doc, e),
     }
 
     // Item 3: the leaf identifies the owner's **persona** — the subject of their membership
@@ -603,6 +625,51 @@ pub(super) fn no_authority(
         ),
         None,
     )
+}
+
+/// Whether `key` is one of the room's own signing keys: one the room's DID document lists
+/// under `assertionMethod`, compared by key material, never by id or name.
+///
+/// The document is the one this agent holds, which is current the moment it rotates a key;
+/// a room whose document is kept elsewhere is resolved. One that cannot be read is an error,
+/// never a match.
+async fn is_rooms_signing_key(
+    state: &AppState,
+    room_id: &str,
+    key: &crate::keys::KeyRecord,
+) -> Result<bool, AppError> {
+    use vta_signing::did_methods::{did_key_methods, signer_methods};
+    let Ok(public_key) = vta_signing::PublicKey::from_did_key(&key.public_key) else {
+        return Ok(false);
+    };
+    let stores = crate::operations::persona::PersonaStores::from_state(state);
+    let methods = if room_id.starts_with("did:key:") {
+        did_key_methods(room_id).unwrap_or_default()
+    } else if let Some(document) = crate::operations::persona::own_document(stores, room_id).await?
+    {
+        signer_methods(room_id, &document)
+    } else {
+        let unread = |why: String| {
+            AppError::Validation(format!(
+                "this agent holds no DID document for room `{room_id}` and could not resolve \
+                 it, so it cannot tell whether the key named is the room's: {why}"
+            ))
+        };
+        let resolver = state
+            .did_resolver
+            .as_ref()
+            .ok_or_else(|| unread("it has no DID resolver".into()))?;
+        let resolved = resolver
+            .resolve(room_id)
+            .await
+            .map_err(|e| unread(e.to_string()))?;
+        let document = serde_json::to_value(&resolved.doc)
+            .map_err(|e| AppError::Internal(format!("read the document of `{room_id}`: {e}")))?;
+        signer_methods(room_id, &document)
+    };
+    Ok(methods
+        .iter()
+        .any(|m| m.purposes.contains(&"assertionMethod") && m.key == public_key))
 }
 
 /// The DID `create`'s one leaf identifies.
@@ -2238,6 +2305,26 @@ mod tests {
         (p.did, p.document)
     }
 
+    /// `did`, whose key the VTA holds at `path`, as a party the test signs as too.
+    async fn held_party(state: &AppState, path: &str, did: &str) -> Party {
+        use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
+        let seed_store = state.key_engine.instance_seed_store();
+        let seed = seed_store.get().await.unwrap().expect("a seed");
+        let key = ExtendedSigningKey::from_seed(&seed)
+            .unwrap()
+            .derive(&path.parse::<DerivationPath>().unwrap())
+            .unwrap()
+            .signing_key
+            .to_bytes();
+        Party {
+            did: did.to_string(),
+            secret_multibase: multibase::encode(multibase::Base::Base58Btc, key),
+            secret: vta_sdk::did_key::secrets_from_did_key(did, &key)
+                .unwrap()
+                .signing,
+        }
+    }
+
     async fn owner_as(shape: OwnerPersona) -> Owner {
         let (mut state, dir) = crate::test_support::build_signing_test_app_state().await;
         let (member, member_document) = match shape {
@@ -2256,7 +2343,7 @@ mod tests {
             "{room_signing}#{}",
             room_signing.strip_prefix("did:key:").unwrap()
         );
-        let room = Party::new();
+        let room = held_party(&state, ROOM_KEY_PATH, &room_signing).await;
 
         let now = crate::clock::now();
         let mut vac = DTGCredential::new_vac(
@@ -2575,6 +2662,289 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// A caller founds no group for a room on a key that is not the room's, so nobody can
+    /// make another's open room count as sealed: bob, an administrator of his own context,
+    /// naming his own key and persona for alice's room, is refused and leaves nothing.
+    #[tokio::test]
+    async fn create_refuses_a_key_that_is_not_the_rooms() {
+        let o = owner().await;
+        let state = &o.state;
+        crate::contexts::create_context(&state.contexts_ks, "bob", "Bob")
+            .await
+            .unwrap();
+        let bob = crate::operations::persona::test_fixture::did_key_persona(
+            &state.keys_ks,
+            &state.internal_ks,
+            &state.contexts_ks,
+            &state.acl_ks,
+            &state.key_engine,
+            &state.audit_sink,
+            "bob",
+            "bob-persona",
+        )
+        .await;
+        let known = async || {
+            crate::operations::room_act::is_known_sealed(state, &o.room.did, Some(&o.member))
+                .await
+                .unwrap()
+        };
+        for caller in [
+            crate::test_support::admin_claims_for_context("bob"),
+            crate::test_support::super_admin_claims(),
+        ] {
+            crate::test_support::give_key_to(state, &bob.key_id, &caller.did).await;
+            let out = body(
+                handle_create(
+                    state,
+                    &caller,
+                    request(
+                        vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_1,
+                        serde_json::json!({
+                            "roomId": o.room.did, "signingKeyId": bob.key_id, "member": bob.did,
+                        }),
+                    ),
+                )
+                .await,
+            );
+            assert_eq!(
+                out["payload"]["code"], "rooms/owner/group/create:noSigningKey",
+                "{out}"
+            );
+            assert!(out.to_string().contains("assertionMethod"), "{out}");
+            let theirs = Member::new(&o.room.did, &bob.did).unwrap();
+            let held = room_groups::load(&state.room_groups_ks, &theirs).await;
+            assert!(held.unwrap().is_none());
+            assert!(!known().await);
+        }
+        // The owner founds it, and then it is known to be sealed.
+        let ok = create(&o, &o.room_key).await;
+        assert_eq!(ok["payload"]["epoch"], 1, "{ok}");
+        assert!(known().await);
+        // For everybody, and still when the owner's keys are gone.
+        room_groups::forget(&state.room_groups_ks, &om(&o))
+            .await
+            .unwrap();
+        for who in [Some(bob.did.as_str()), Some(o.member.as_str()), None] {
+            let known = crate::operations::room_act::is_known_sealed(state, &o.room.did, who);
+            assert!(known.await.unwrap(), "{who:?}");
+        }
+    }
+
+    /// Registering a room at a host says its tier for everybody only from a caller who holds
+    /// the room's key; from another, a sealed tier binds the owner they named. And `open`
+    /// takes back nothing.
+    #[tokio::test]
+    async fn a_registration_says_the_tier_for_everybody_only_from_the_rooms_key_holder() {
+        use crate::operations::room_revocation::{known_tier, record_tier};
+        let o = owner().await;
+        let groups = &o.state.room_groups_ks;
+        let sealed = async |room: &str, who: &str| {
+            crate::operations::room_act::is_known_sealed(&o.state, room, Some(who))
+                .await
+                .unwrap()
+        };
+        let register = async |room: &str, tier: &str| {
+            let out = body(
+                super::super::room_owner::handle_register_v0_2(
+                    &o.state,
+                    &crate::test_support::super_admin_claims(),
+                    request(
+                        vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REGISTER_0_2,
+                        serde_json::json!({
+                            "roomId": room, "host": o.host.did,
+                            "visibility": tier, "ownerDid": o.member,
+                        }),
+                    ),
+                )
+                .await,
+            );
+            assert_eq!(out["payload"]["epoch"], 1, "{out}");
+        };
+        let alice = "did:key:zAlice";
+        // A room whose key this agent does not hold.
+        let other = Party::new().did;
+        register(&other, "open").await;
+        assert!(!sealed(&other, &o.member).await);
+        register(&other, "private").await;
+        assert_eq!(known_tier(groups, &other).await.unwrap(), None);
+        assert!(sealed(&other, &o.member).await);
+        assert!(!sealed(&other, alice).await);
+        record_tier(groups, &other, "private").await.unwrap();
+        register(&other, "open").await;
+        assert!(sealed(&other, alice).await, "open takes nothing back");
+        // The owner's own room.
+        register(&o.room.did, "private").await;
+        assert!(sealed(&o.room.did, alice).await);
+        register(&o.room.did, "open").await;
+        assert!(sealed(&o.room.did, alice).await, "a tier does not change");
+    }
+
+    /// The room's own key founds its group whichever DID the room goes by: a `did:webvh`
+    /// this agent holds the log of, the same as a `did:scid`, the key it was just rotated to
+    /// and no longer the one before, or a DID whose document is kept elsewhere, resolved.
+    /// And so for a delegate of the owner, who reaches the room's context and nothing more.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn the_rooms_own_key_founds_its_group_whatever_its_did() {
+        use crate::operations::did_webvh as webvh;
+        use crate::operations::persona;
+        let mut o = owner().await;
+        crate::contexts::create_context(&o.state.contexts_ks, "rooms", "Rooms")
+            .await
+            .unwrap();
+        // The owner's persona is in the room's context, as a delegate's reach is a context's.
+        let member = persona::test_fixture::did_key_persona(
+            &o.state.keys_ks,
+            &o.state.internal_ks,
+            &o.state.contexts_ks,
+            &o.state.acl_ks,
+            &o.state.key_engine,
+            &o.state.audit_sink,
+            "rooms",
+            "owner-persona",
+        )
+        .await
+        .did;
+        let resolver = o.state.did_resolver.clone().unwrap();
+        let admin = crate::test_support::super_admin_claims();
+        let room = {
+            let config = o.state.config.read().await.clone();
+            let deps = webvh::CreateDidWebvhDeps::from_app_state(&o.state, &config, &resolver);
+            webvh::create_did_webvh(
+                &deps,
+                &admin,
+                webvh::CreateDidWebvhParams {
+                    context_id: "rooms".into(),
+                    server_id: None,
+                    url: Some("https://example.com/rooms/northwind/did.jsonl".into()),
+                    path_mode: Default::default(),
+                    domain: None,
+                    label: Some("room".into()),
+                    portable: false,
+                    add_mediator_service: false,
+                    add_tsp_service: Some(false),
+                    additional_services: None,
+                    pre_rotation_count: 0,
+                    did_document: None,
+                    did_log: None,
+                    set_primary: false,
+                    pre_derived: None,
+                    signing_key_id: None,
+                    ka_key_id: None,
+                    template: None,
+                    template_context: None,
+                    template_vars: Default::default(),
+                    is_vta_identity: false,
+                    did_method: None,
+                    scid_also_known_as: None,
+                },
+                "test",
+            )
+            .await
+            .expect("mint the room's did:webvh")
+        };
+        let record = async |state: &AppState, id: &str| -> crate::keys::KeyRecord {
+            let held = state.keys_ks.get(crate::keys::store_key(id)).await;
+            held.unwrap().expect("the key's record")
+        };
+        let first = record(&o.state, &room.signing_key_id).await;
+        let scid = format!(
+            "did:scid:vh:1:{}",
+            vta_sdk::did_scid::scid_of(&room.did).unwrap()
+        );
+        for did in [&room.did, &scid] {
+            assert!(
+                is_rooms_signing_key(&o.state, did, &first).await.unwrap(),
+                "{did}"
+            );
+        }
+
+        // As the owner's delegate, whose entry reaches the context and no other.
+        let delegate = crate::test_support::admin_claims_for_context("rooms");
+        let found = async |state: &AppState, room: &str, key: &str| {
+            body(
+                handle_create(
+                    state,
+                    &delegate,
+                    request(
+                        vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_1,
+                        serde_json::json!({
+                            "roomId": room, "signingKeyId": key, "member": member,
+                        }),
+                    ),
+                )
+                .await,
+            )
+        };
+        let out = found(&o.state, &scid, &room.signing_key_id).await;
+        assert_eq!(out["payload"]["epoch"], 1, "{out}");
+
+        // Webvh entries are a second apart.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        webvh::rotate_did_webvh_keys(
+            &webvh::WebvhDeps::from_app_state(&o.state, &resolver),
+            &admin,
+            &room.did,
+            webvh::RotateDidWebvhKeysOptions::default(),
+            None,
+            None,
+            "test",
+        )
+        .await
+        .expect("rotate the room's keys");
+        let stores = persona::PersonaStores::from_state(&o.state);
+        let now = persona::persona_signing_key(stores, &delegate, &room.did)
+            .await
+            .unwrap()
+            .expect("the room's new key");
+        let current = record(&o.state, &now.key_id).await;
+        assert_ne!(current.public_key, first.public_key, "rotated");
+        assert!(
+            !is_rooms_signing_key(&o.state, &room.did, &first)
+                .await
+                .unwrap()
+        );
+        assert!(
+            is_rooms_signing_key(&o.state, &scid, &current)
+                .await
+                .unwrap()
+        );
+        let out = found(&o.state, &room.did, &now.key_id).await;
+        assert_eq!(out["payload"]["epoch"], 1, "{out}");
+
+        // A document this agent does not keep is resolved; the key it lists for another
+        // purpose alone is not the room's to found with.
+        let elsewhere = "did:web:rooms.example:deal";
+        let document = |purpose: &str| {
+            serde_json::from_value(serde_json::json!({
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": elsewhere,
+                "verificationMethod": [{
+                    "id": format!("{elsewhere}#key-1"), "type": "Multikey",
+                    "controller": elsewhere, "publicKeyMultibase": current.public_key,
+                }],
+                purpose: [format!("{elsewhere}#key-1")],
+            }))
+            .unwrap()
+        };
+        let mut serving = resolver.clone();
+        for (purpose, its) in [("authentication", false), ("assertionMethod", true)] {
+            serving.add_did_document(elsewhere, document(purpose)).await;
+            o.state.did_resolver = Some(serving.clone());
+            let ours = is_rooms_signing_key(&o.state, elsewhere, &current).await;
+            assert_eq!(ours.unwrap(), its, "{purpose}");
+        }
+        // One that cannot be read founds nothing.
+        o.state.did_resolver = None;
+        let unread = is_rooms_signing_key(&o.state, "did:web:gone.example", &current).await;
+        assert!(
+            unread
+                .unwrap_err()
+                .to_string()
+                .contains("could not resolve")
         );
     }
 

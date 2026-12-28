@@ -1323,6 +1323,128 @@ mod tests {
         .expect("found the group");
     }
 
+    /// How this VTA comes to know that a room is sealed, for every member.
+    const SEALED_BY: &[&str] = &[
+        "group founded",
+        "founded group discarded",
+        "registration",
+        "group of the old layout",
+    ];
+
+    /// How it comes to know it for one member, and for no other.
+    const SEALED_FOR_ONE_BY: &[&str] = &[
+        "pending key package",
+        "expired key package",
+        "key package discarded at expiry",
+        "key package of the old layout",
+        "group joined",
+        "joined group discarded",
+    ];
+
+    /// `member` joins from a Welcome somebody made from a group of their own, for the
+    /// KeyPackage this VTA minted.
+    async fn join_group(f: &Fx, member: &Member) {
+        use base64::Engine as _;
+        let kp = minted(f, member.room_id(), member.persona(), 3600, unix_now()).await;
+        let kp = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(kp)
+            .unwrap();
+        let mut group = vti_rooms::mls::RoomGroup::create("did:key:zAnybody").unwrap();
+        let welcome = group.add_member_from_bytes(&kp).unwrap().welcome.unwrap();
+        room_groups::join(&f.state.room_groups_ks, member, &welcome, unix_now())
+            .await
+            .expect("join from the Welcome");
+    }
+
+    /// Give the VTA `how` ([`SEALED_BY`], [`SEALED_FOR_ONE_BY`]) for the fixture's room, for `persona`.
+    async fn known_sealed_by(f: &Fx, how: &str, persona: &str) {
+        let groups = &f.state.room_groups_ks;
+        let member = Member::new(&f.room.did, persona).unwrap();
+        match how {
+            "group founded" => found_group(f, persona).await,
+            "group joined" => join_group(f, &member).await,
+            "joined group discarded" => {
+                join_group(f, &member).await;
+                room_groups::forget(groups, &member).await.unwrap();
+                assert!(room_groups::load(groups, &member).await.unwrap().is_none());
+            }
+            // Asked for its KeyPackage, and the Welcome has not come: the host passes it on.
+            "pending key package" => {
+                minted(f, &f.room.did, persona, 3600, unix_now()).await;
+            }
+            "expired key package" => {
+                minted(f, &f.room.did, persona, 1, 0).await;
+            }
+            "key package of the old layout" => {
+                let elsewhere = Member::new("did:key:zElsewhere", persona).unwrap();
+                let pending = room_groups::mint_key_package(groups, &elsewhere, 1, 0)
+                    .await
+                    .unwrap();
+                room_groups::legacy_for_test::store_key_package(groups, &f.room.did, &pending)
+                    .await;
+            }
+            "group of the old layout" => {
+                let elsewhere = Member::new("did:key:zElsewhere", persona).unwrap();
+                room_groups::create_group(groups, &elsewhere, 0)
+                    .await
+                    .unwrap();
+                let record = room_groups::load(groups, &elsewhere).await.unwrap();
+                room_groups::legacy_for_test::store_group(groups, &f.room.did, &record.unwrap())
+                    .await;
+            }
+            "key package discarded at expiry" => {
+                minted(f, &f.room.did, persona, 1, 0).await;
+                assert!(matches!(
+                    room_groups::join(groups, &member, b"late", unix_now()).await,
+                    Err(room_groups::JoinError::KeyPackageExpired)
+                ));
+                assert!(
+                    room_groups::join(groups, &member, b"late", unix_now())
+                        .await
+                        .is_err()
+                );
+            }
+            "founded group discarded" => {
+                found_group(f, persona).await;
+                room_groups::forget(groups, &member).await.unwrap();
+                assert!(room_groups::load(groups, &member).await.unwrap().is_none());
+            }
+            "registration" => {
+                crate::operations::room_revocation::record_tier(groups, &f.room.did, "private")
+                    .await
+                    .unwrap();
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    /// Every way of [`SEALED_BY`] and [`SEALED_FOR_ONE_BY`], and `None` for a room the VTA has nothing of.
+    fn sealed_or_not() -> impl Iterator<Item = Option<&'static str>> {
+        let ways = SEALED_BY.iter().chain(SEALED_FOR_ONE_BY);
+        std::iter::once(None).chain(ways.copied().map(Some))
+    }
+
+    /// An open room stays one: registered so, or joined with no KeyPackage, whatever else
+    /// this VTA holds of it or of other rooms.
+    #[tokio::test]
+    async fn an_open_room_is_not_taken_for_a_sealed_one() {
+        let f = fixture(&["read", "write"]).await;
+        let groups = &f.state.room_groups_ks;
+        let known = || room_act::is_known_sealed(&f.state, &f.room.did, Some(&f.alice.did));
+        assert!(!known().await.unwrap());
+        crate::operations::room_revocation::record_tier(groups, &f.room.did, "open")
+            .await
+            .unwrap();
+        let other = format!("{}:more", f.room.did);
+        minted(&f, &other, &f.alice.did, 3600, unix_now()).await;
+        let member = Member::new(&f.room.did, &f.alice.did).unwrap();
+        room_groups::forget(groups, &member).await.unwrap();
+        assert!(!known().await.unwrap());
+        // A registration that says `open` is no evidence against a group.
+        found_group(&f, &f.bob.did).await;
+        assert!(known().await.unwrap());
+    }
+
     /// An unsigned host-bound room request, as a member's client builds one.
     fn unsigned(type_uri: &str, host: &str, payload: Value) -> Value {
         json!({
@@ -3701,7 +3823,8 @@ mod tests {
     }
 
     /// [`recording_host`], answering `rooms/records/get` with `content` (`cleartext` or
-    /// `sealed`) for the requested key at version 1.
+    /// `sealed`) for the requested key at version 1, and `rooms/records/list` with its
+    /// `listed` rows.
     async fn recording_host_serving(content: Value) -> (Party, Value, Arc<Mutex<Vec<Value>>>) {
         let party = Party::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -3727,11 +3850,19 @@ mod tests {
                             "updatedAt": "2026-01-01T00:00:00Z",
                         });
                         for (k, v) in content.as_object().unwrap() {
+                            if k == "listed" {
+                                continue;
+                            }
                             record[k] = v.clone();
                         }
                         record
-                    } else if task == vti_rooms::wire::ROOMS_RECORDS_LIST_V5_TYPE {
-                        json!({ "records": [] })
+                    } else if [
+                        vti_rooms::wire::ROOMS_RECORDS_LIST_V5_TYPE,
+                        vti_rooms::wire::ROOMS_RECORDS_LIST_V6_TYPE,
+                    ]
+                    .contains(&task.as_str())
+                    {
+                        json!({ "records": content.get("listed").cloned().unwrap_or(json!([])) })
                     } else {
                         json!({ "roomId": room_id, "links": [] })
                     };
@@ -3782,7 +3913,7 @@ mod tests {
     async fn read_browse_and_backfill_act_as_the_principal_for_a_context_scoped_caller() {
         let mut f = fixture(&["read", "write"]).await;
         found_group(&f, &f.alice.did).await;
-        let (host, host_doc, seen) = recording_host().await;
+        let (host, host_doc, seen) = recording_host_serving(json!({ "status": "retracted" })).await;
         let mut resolver = affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
             affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
         )
@@ -3872,6 +4003,587 @@ mod tests {
                 leaf["credentialSubject"]["authority"]["actions"],
                 json!(["read"])
             );
+        }
+    }
+
+    /// A room this VTA holds a group for is sealed: a record its host answers in the clear
+    /// is refused, not passed on as an open room's. With no group it is an open room's.
+    #[tokio::test]
+    async fn read_refuses_cleartext_for_a_room_known_to_be_sealed() {
+        for how in sealed_or_not() {
+            let held = how.is_some();
+            let mut f = fixture(&["read", "write"]).await;
+            if let Some(how) = how {
+                known_sealed_by(&f, how, &f.alice.did).await;
+            }
+            let (host, host_doc, _seen) = recording_host().await;
+            f.state.did_resolver = Some(resolver_with(&host.did, host_doc).await);
+            let read = body(
+                super::super::room_group::handle_read(
+                    &f.state,
+                    &alice_client(),
+                    request(
+                        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_0_1,
+                        json!({ "roomId": f.room.did, "key": KEY, "host": host.did }),
+                    ),
+                )
+                .await,
+            );
+            let shown = &read["payload"]["cleartext"];
+            // Said only by an agent that looked, so a client can tell one that did not.
+            assert_eq!(
+                read["payload"]["ext"]["org.openvtc.rooms"]["notKnownSealed"] == true,
+                !held,
+                "{how:?}: {read}"
+            );
+            if held {
+                assert!(shown.is_null(), "{how:?}: {read}");
+                assert!(read.to_string().contains("sealed"), "{read}");
+            } else {
+                assert_eq!(shown["title"], "t", "{read}");
+            }
+        }
+    }
+
+    /// `rooms/keys/act` at any version this VTA serves.
+    async fn act_at(version: &str, state: &AppState, auth: &AuthClaims, document: Value) -> Value {
+        use vta_sdk::trust_tasks::*;
+        let doc = request(version, json!({ "document": document }));
+        body(match version {
+            TASK_ROOMS_KEYS_ACT_0_8 => handle_act_v0_8(state, auth, doc).await,
+            TASK_ROOMS_KEYS_ACT_0_9 => handle_act_v0_9(state, auth, doc).await,
+            TASK_ROOMS_KEYS_ACT_0_10 => handle_act_v0_10(state, auth, doc).await,
+            TASK_ROOMS_KEYS_ACT_0_11 => handle_act_v0_11(state, auth, doc).await,
+            TASK_ROOMS_KEYS_ACT_0_12 => handle_act_v0_12(state, auth, doc).await,
+            TASK_ROOMS_KEYS_ACT_0_13 => handle_act_v0_13(state, auth, doc).await,
+            other => panic!("not served: {other}"),
+        })
+    }
+
+    #[allow(deprecated)] // the versions still served
+    const ACT_VERSIONS: &[&str] = &[
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_8,
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_9,
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_10,
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_11,
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_12,
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_13,
+    ];
+
+    /// An open room's record at each `rooms/records/put` version, and from 0.4 one naming a
+    /// file, whose key the record carries: `(type, payload)`.
+    #[allow(deprecated)] // the table names the superseded versions
+    fn cleartext_puts(room: &str) -> Vec<(&'static str, Value)> {
+        use trust_tasks_rs::Payload as _;
+        use vti_rooms::files;
+        use vti_specs::rooms::records::put;
+        let put = |cleartext: Value| json!({ "roomId": room, "key": KEY, "expectedVersion": 0, "cleartext": cleartext });
+        let key = files::new_file_key();
+        let mut sealed = files::seal_file(
+            &key,
+            files::FileBinding {
+                room_id: room.to_string(),
+                file_id: files::new_file_id(),
+                epoch: 1,
+                segment_size: files::DEFAULT_SEGMENT_SIZE,
+            },
+            "terms.txt",
+            None,
+            b"for the members only",
+            files::Padding::None,
+        )
+        .unwrap();
+        sealed.file.file_key = Some(files::encode_file_key(&key));
+        let file = || {
+            let mut p = put(json!({ "body": "", "file": sealed.file }));
+            p["blobs"] = json!([sealed.file.blob_ref]);
+            p
+        };
+        let text = || put(json!({ "title": "Terms", "body": "for the members only" }));
+        vec![
+            (put::v0_1::Payload::TYPE_URI, text()),
+            (put::v0_2::Payload::TYPE_URI, text()),
+            (put::v0_3::Payload::TYPE_URI, text()),
+            (put::v0_4::Payload::TYPE_URI, text()),
+            (put::v0_4::Payload::TYPE_URI, file()),
+            (put::v0_5::Payload::TYPE_URI, text()),
+            (put::v0_5::Payload::TYPE_URI, file()),
+        ]
+    }
+
+    /// A record in the clear, or a file whose key the record carries, is completed for no
+    /// room this VTA knows to be sealed for the member, however it knows it, at any version
+    /// of the request or of the write, whatever the client was told the room is. The host
+    /// then gets nothing: a client has only the completed document to send. With no group, or
+    /// where only another member's KeyPackage or group is held, each is an open room's.
+    #[tokio::test]
+    async fn act_completes_no_cleartext_write_for_a_room_known_to_be_sealed() {
+        let alices = SEALED_FOR_ONE_BY.iter().map(|how| (Some(*how), "alice"));
+        let cases = sealed_or_not().map(|how| (how, "bob")).chain(alices);
+        for holder in cases {
+            let f = fixture(&["read", "write"]).await;
+            let (how, whose) = holder;
+            let sealed = how.filter(|h| whose == "alice" || SEALED_BY.contains(h));
+            if let Some(how) = how {
+                let persona = if whose == "alice" {
+                    &f.alice.did
+                } else {
+                    &f.bob.did
+                };
+                known_sealed_by(&f, how, persona).await;
+            }
+            let mut completed = 0;
+            for version in ACT_VERSIONS {
+                for (put, payload) in cleartext_puts(&f.room.did) {
+                    let case = format!("{version} {put} held by {holder:?}");
+                    let document = unsigned(put, "did:key:zHost", payload);
+                    let out = act_at(version, &f.state, &alice_client(), document).await;
+                    if code(&out) == "rooms/keys/act:typeNotActable" {
+                        continue;
+                    }
+                    let document = &out["payload"]["document"];
+                    if sealed.is_some() {
+                        assert!(document.is_null(), "{case}: {out}");
+                        assert!(out.to_string().contains("is sealed"), "{case}: {out}");
+                        assert!(!out.to_string().contains("members only"), "{case}: {out}");
+                    } else {
+                        assert!(document["proof"].is_object(), "{case}: {out}");
+                        completed += 1;
+                    }
+                }
+            }
+            if sealed.is_none() {
+                assert!(completed > 20, "only {completed} were completed");
+            }
+            // What a member writes in a sealed room is completed as before.
+            let sealed = unsigned(
+                vti_rooms::wire::ROOMS_RECORDS_PUT_V3_TYPE,
+                "did:key:zHost",
+                json!({ "roomId": f.room.did, "key": KEY, "expectedVersion": 0,
+                        "sealed": { "ciphertext": "AAAA", "nonce": "AAAAAAAAAAAAAAAA", "epoch": 1 } }),
+            );
+            let out = act(&f.state, &alice_client(), sealed).await;
+            assert!(out["payload"]["document"]["proof"].is_object(), "{out}");
+        }
+    }
+
+    /// The general signing doors sign no cleartext write for such a room either. What is known
+    /// for another member alone counts only where the document names nobody it is from.
+    #[tokio::test]
+    async fn no_signing_door_signs_a_cleartext_write_for_a_room_known_to_be_sealed() {
+        use vti_common::vault::{
+            SecretKind, SiteTarget, StoredVaultEntry, VaultEntry, VaultSecret, VaultStatus,
+            put_stored_vault_entry,
+        };
+        for how in sealed_or_not() {
+            let everybodys = how.is_some_and(|h| SEALED_BY.contains(&h));
+            let f = fixture(&["read", "write"]).await;
+            if let Some(how) = how {
+                known_sealed_by(&f, how, &f.bob.did).await;
+            }
+            let caller = crate::test_support::super_admin_claims();
+            crate::test_support::give_key_to(&f.state, &f.alice.key_id, &caller.did).await;
+            // The vault signs with no internal key, which the fixture's personas have.
+            let created = body(
+                super::super::keys::handle_create(
+                    &f.state,
+                    &caller,
+                    request(
+                        "https://trusttasks.org/spec/keys/create/0.1",
+                        json!({ "keyType": "ed25519", "derivationPath": "", "label": "persona",
+                                "contextId": "alice" }),
+                    ),
+                )
+                .await,
+            );
+            let key = &created["payload"]["key"];
+            let principal = format!("did:key:{}", key["publicKey"].as_str().unwrap());
+            // Kept as stored: the name answered resolves in the creator's namespace.
+            let handle = vta_keys::owner::handle_of(&f.state.keys_ks, &caller.did, None)
+                .await
+                .unwrap();
+            let key_id = vta_keys::owner::resolve(
+                &f.state.keys_ks,
+                handle.as_deref(),
+                key["keyId"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            let stamp = "2026-01-01T00:00:00Z".to_string();
+            put_stored_vault_entry(
+                &f.state.vault_ks,
+                &StoredVaultEntry {
+                    entry: VaultEntry {
+                        id: "persona-1".into(),
+                        context_id: "alice".into(),
+                        targets: vec![SiteTarget::WebOrigin {
+                            origin: "https://rp.example".into(),
+                        }],
+                        label: "Persona".into(),
+                        secret_kind: SecretKind::DidSelfIssued,
+                        tags: Vec::new(),
+                        notes: None,
+                        favicon: None,
+                        selectors: Vec::new(),
+                        custom_field_names: Vec::new(),
+                        attachments: Vec::new(),
+                        expires_at: None,
+                        breached_at: None,
+                        password_changed_at: None,
+                        created_at: stamp.clone(),
+                        created_by: None,
+                        updated_at: stamp,
+                        updated_by: None,
+                        last_used_at: None,
+                        version: 1,
+                        principal_did: Some(principal.clone()),
+                        status: VaultStatus::Active,
+                        archived_at: None,
+                        deleted_at: None,
+                        grace_until: None,
+                    },
+                    secret: VaultSecret::DidSelfIssued {
+                        did: principal.clone(),
+                        signing_key_id: key_id,
+                        secure_notes: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            for (put, payload) in cleartext_puts(&f.room.did) {
+                let mut document = unsigned(put, "did:key:zHost", payload);
+                document["issuer"] = json!(f.alice.did);
+                let signed = body(
+                    super::super::keys::handle_sign_document(
+                        &f.state,
+                        &caller,
+                        request(
+                            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1,
+                            json!({ "keyId": f.alice.key_id, "document": document,
+                                    "proofPurpose": "authentication" }),
+                        ),
+                    )
+                    .await,
+                );
+                document["issuer"] = json!(principal);
+                let vault = body(
+                    super::super::vault::handle_sign_trust_task(
+                        &f.state,
+                        &caller,
+                        request(
+                            vta_sdk::trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_2,
+                            json!({ "entryId": "persona-1", "unsignedEnvelope": document }),
+                        ),
+                    )
+                    .await,
+                );
+                document.as_object_mut().unwrap().remove("issuer");
+                let derived = body(
+                    super::super::keys::handle_derive_and_sign_document(
+                        &f.state,
+                        &caller,
+                        request(
+                            vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1,
+                            json!({ "keyType": "ed25519", "derivationPath": "m/26'/9'/0'",
+                                    "document": document }),
+                        ),
+                    )
+                    .await,
+                );
+                for (door, out) in [("sign", signed), ("vault", vault), ("derive", derived)] {
+                    let held = everybodys || (door == "derive" && how.is_some());
+                    let proven = out.to_string().contains("proofValue");
+                    assert_eq!(proven, !held, "{door} {put} {how:?}: {out}");
+                    assert_eq!(
+                        out.to_string().contains("is sealed"),
+                        held,
+                        "{door} {how:?}: {out}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The host reads the room id it is sent as it likes, so no signing door signs a cleartext
+    /// write under another spelling of a sealed room's id, or another DID of its log.
+    #[tokio::test]
+    async fn another_spelling_of_a_sealed_rooms_id_is_signed_nowhere() {
+        const REAL: &str = "did:webvh:QmRoomScid1234567890:rooms.example%3A8443:deal";
+        let spellings = [
+            REAL,
+            "did:webvh:QmRoomScid1234567890:rooms.example%3a8443:deal",
+            "did:webvh:QmRoomScid1234567890:ROOMS.example%3A8443:deal",
+            "did:webvh:QmRoomScid1234567890:rooms%2Eexample%3A8443:deal",
+            "did:webvh:QmRoomScid1234567890:rooms.example%3A8443:deal#x",
+            " did:webvh:QmRoomScid1234567890:rooms.example%3A8443:deal",
+            "did:webvh:QmRoomScid1234567890:elsewhere.example:deal",
+            "did:scid:vh:1:QmRoomScid1234567890?src=rooms.example%3A8443/deal",
+            "did:scid:vh:1:QmRoomScid1234567890",
+        ];
+        for how in sealed_or_not() {
+            let mut f = fixture(&["read", "write"]).await;
+            f.room.did = REAL.into();
+            if let Some(how) = how {
+                known_sealed_by(&f, how, &f.alice.did).await;
+            }
+            let caller = crate::test_support::super_admin_claims();
+            crate::test_support::give_key_to(&f.state, &f.alice.key_id, &caller.did).await;
+            for id in spellings {
+                let mut document = unsigned(
+                    vti_rooms::wire::ROOMS_RECORDS_PUT_V3_TYPE,
+                    "did:key:zHost",
+                    json!({ "roomId": id, "key": KEY, "expectedVersion": 0,
+                            "cleartext": { "body": "b" } }),
+                );
+                let acted = act(&f.state, &alice_client(), document.clone()).await;
+                assert!(!acted.to_string().contains("proofValue"), "{id:?}: {acted}");
+                let derived = body(
+                    super::super::keys::handle_derive_and_sign_document(
+                        &f.state,
+                        &caller,
+                        request(
+                            vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1,
+                            json!({ "keyType": "ed25519", "derivationPath": "m/26'/9'/0'",
+                                    "document": document }),
+                        ),
+                    )
+                    .await,
+                );
+                document["issuer"] = json!(f.alice.did);
+                let signed = body(
+                    super::super::keys::handle_sign_document(
+                        &f.state,
+                        &caller,
+                        request(
+                            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1,
+                            json!({ "keyId": f.alice.key_id, "document": document,
+                                    "proofPurpose": "authentication" }),
+                        ),
+                    )
+                    .await,
+                );
+                // An open room under its own id, and one of another log, is written as before.
+                let plain = !id.contains(['#', '?', ' '])
+                    && !id.contains("ROOMS")
+                    && !id.contains("%3a")
+                    && !id.contains("%2E");
+                for (door, out) in [("derive", derived), ("sign", signed)] {
+                    assert_eq!(
+                        out.to_string().contains("proofValue"),
+                        how.is_none() && plain,
+                        "{door} {id:?} {how:?}: {out}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What a caller who does not hold the room's key said of it binds the persona they named
+    /// and nobody else: alice writes to her open room as before.
+    #[tokio::test]
+    async fn a_tier_registered_without_the_rooms_key_binds_its_own_member_alone() {
+        let f = fixture(&["read", "write"]).await;
+        let groups = &f.state.room_groups_ks;
+        let bob = Member::new(&f.room.did, &f.bob.did).unwrap();
+        room_groups::remember_sealed_for(groups, &bob)
+            .await
+            .unwrap();
+        for (who, sealed) in [
+            // Asked for nobody in particular, any member's counts.
+            (None, true),
+            (Some(f.alice.did.as_str()), false),
+            (Some(f.bob.did.as_str()), true),
+        ] {
+            let known = room_act::is_known_sealed(&f.state, &f.room.did, who).await;
+            assert_eq!(known.unwrap(), sealed, "{who:?}");
+        }
+        let put = || {
+            unsigned(
+                vti_rooms::wire::ROOMS_RECORDS_PUT_V3_TYPE,
+                "did:key:zHost",
+                json!({ "roomId": f.room.did, "key": KEY, "expectedVersion": 0,
+                        "cleartext": { "body": "b" } }),
+            )
+        };
+        let acted = act(&f.state, &alice_client(), put()).await;
+        assert!(acted.to_string().contains("proofValue"), "{acted}");
+        // The door is told who signs before the document says so.
+        let doc = put();
+        let refused =
+            room_act::refuse_cleartext_for_sealed_room(&f.state, &doc, Some(&f.bob.did)).await;
+        assert!(refused.is_err());
+        // Discarding bob's state takes nothing from alice's room, nor makes it sealed.
+        room_groups::forget(groups, &bob).await.unwrap();
+        let known = room_act::is_known_sealed(&f.state, &f.room.did, Some(&f.alice.did)).await;
+        assert!(!known.unwrap());
+    }
+
+    /// A member the room invited can ask for a KeyPackage though the room is open, by mistake
+    /// or to spite, and join from a Welcome of their own making. It counts for them, before
+    /// the Welcome, after it and once it is all discarded, and changes nothing for alice.
+    #[tokio::test]
+    async fn one_members_key_package_or_welcome_seals_the_room_for_them_alone() {
+        for how in SEALED_FOR_ONE_BY {
+            let f = fixture(&["read", "write"]).await;
+            let groups = &f.state.room_groups_ks;
+            known_sealed_by(&f, how, &f.bob.did).await;
+            for stage in ["then", "discarded"] {
+                for (who, sealed) in [
+                    (Some(f.bob.did.as_str()), true),
+                    (Some(f.alice.did.as_str()), false),
+                    (None, true),
+                ] {
+                    let known = room_act::is_known_sealed(&f.state, &f.room.did, who).await;
+                    assert_eq!(known.unwrap(), sealed, "{how}, {stage}: {who:?}");
+                }
+                let put = unsigned(
+                    vti_rooms::wire::ROOMS_RECORDS_PUT_V3_TYPE,
+                    "did:key:zHost",
+                    json!({ "roomId": f.room.did, "key": KEY, "expectedVersion": 0,
+                            "cleartext": { "body": "b" } }),
+                );
+                let refused =
+                    room_act::refuse_cleartext_for_sealed_room(&f.state, &put, Some(&f.bob.did));
+                assert!(refused.await.is_err(), "{how}, {stage}");
+                let acted = act(&f.state, &alice_client(), put).await;
+                assert!(acted.to_string().contains("proofValue"), "{how}: {acted}");
+                for who in [&f.alice.did, &f.bob.did] {
+                    let member = Member::new(&f.room.did, who).unwrap();
+                    room_groups::forget(groups, &member).await.unwrap();
+                }
+            }
+        }
+    }
+
+    /// What is held for a member counts for them under every form of their DID, whichever of
+    /// them it was kept under: its `did:scid`, with or without a source, and the `did:webvh`
+    /// after a move. Another DID is another member, on the same host too. A persona that
+    /// cannot be told counts as the member's.
+    #[tokio::test]
+    async fn what_is_held_for_a_member_counts_under_every_form_of_their_did() {
+        const FORMS: [&str; 3] = [
+            "did:webvh:QmBob:old.example:bob",
+            "did:webvh:QmBob:new.example%3A8443",
+            "did:scid:vh:1:QmBob",
+        ];
+        const ASKED_AS: [&str; 5] = [
+            "did:webvh:QmBob:new.example%3A8443#key-1",
+            "did:scid:vh:1:QmBob?src=new.example/bob",
+            "did:scid:vh:1:QmBob?src=new.example/bob#key-1",
+            "did:webvh:QmBob:NEW.example",
+            "did:webvh:QmBob:new.example%3a8443",
+        ];
+        const OTHERS: [&str; 6] = [
+            "did:webvh:QmCarol:old.example:bob",
+            "did:scid:vh:1:QmCarol",
+            "did:scid:vh:1:qmbob",
+            "did:web:old.example:bob",
+            "did:key:zQmBob",
+            "did:scid:ke:1:QmBob",
+        ];
+        const UNCLEAR: [&str; 9] = [
+            "",
+            "bob",
+            "did:key",
+            "did:key:",
+            "did:webvh:QmBob",
+            "did:scid:vh:1:",
+            "did:webvh:Qm%42ob:old.example",
+            "DID:key:zBob",
+            "did:key:zBob ",
+        ];
+        for how in SEALED_FOR_ONE_BY {
+            for kept_as in FORMS {
+                let f = fixture(&["read", "write"]).await;
+                let room = &f.room.did;
+                known_sealed_by(&f, how, kept_as).await;
+                let put = json!({ "payload": { "roomId": room, "cleartext": { "body": "b" } } });
+                for (asked, sealed) in FORMS
+                    .iter()
+                    .chain(&ASKED_AS)
+                    .chain(&UNCLEAR)
+                    .map(|p| (*p, true))
+                    .chain(OTHERS.map(|p| (p, false)))
+                    .chain([(f.alice.did.as_str(), false)])
+                {
+                    let case = format!("{how}, kept as {kept_as}, asked as {asked:?}");
+                    let known = room_act::is_known_sealed(&f.state, room, Some(asked)).await;
+                    assert_eq!(known.unwrap(), sealed, "{case}");
+                    let mut signed_by = put.clone();
+                    signed_by["issuer"] = json!(asked);
+                    let out =
+                        room_act::refuse_cleartext_for_sealed_room(&f.state, &signed_by, None);
+                    assert_eq!(out.await.is_err(), sealed, "{case}");
+                }
+            }
+        }
+        // Kept for nobody that can be told: it counts for everybody.
+        let f = fixture(&["read", "write"]).await;
+        let unclear = Member::new(&f.room.did, "did:webvh:QmBob").unwrap();
+        room_groups::remember_sealed_for(&f.state.room_groups_ks, &unclear)
+            .await
+            .unwrap();
+        for asked in FORMS.iter().chain(&OTHERS) {
+            let known = room_act::is_known_sealed(&f.state, &f.room.did, Some(asked)).await;
+            assert!(known.unwrap(), "{asked}");
+        }
+        // The discard keeps it under the form it is asked for, and it counts under the rest.
+        let f = fixture(&["read", "write"]).await;
+        let groups = &f.state.room_groups_ks;
+        known_sealed_by(&f, "group joined", FORMS[0]).await;
+        for form in [FORMS[2], FORMS[0]] {
+            let member = Member::new(&f.room.did, form).unwrap();
+            room_groups::forget(groups, &member).await.unwrap();
+        }
+        for (asked, sealed) in [(FORMS[1], true), (OTHERS[0], false)] {
+            let known = room_act::is_known_sealed(&f.state, &f.room.did, Some(asked)).await;
+            assert_eq!(known.unwrap(), sealed, "{asked}");
+        }
+    }
+
+    /// A listing that names what is in a record is an open room's: refused for a room whose
+    /// group is held, rather than passed on as what a member wrote.
+    #[tokio::test]
+    async fn browse_refuses_named_contents_for_a_room_known_to_be_sealed() {
+        for how in sealed_or_not() {
+            let held = how.is_some();
+            for named in ["title", "description", "kind"] {
+                let mut f = fixture(&["read", "write"]).await;
+                if let Some(how) = how {
+                    known_sealed_by(&f, how, &f.alice.did).await;
+                }
+                let mut row = json!({ "key": KEY, "version": 1, "status": "active",
+                                      "updatedAt": "2026-01-01T00:00:00Z" });
+                row[named] = json!("terms");
+                let list_version = if named == "kind" {
+                    // `kind` is list/0.6's.
+                    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_4
+                } else {
+                    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_3
+                };
+                let (host, host_doc, _seen) =
+                    recording_host_serving(json!({ "listed": [row] })).await;
+                f.state.did_resolver = Some(resolver_with(&host.did, host_doc).await);
+                let doc = request(
+                    list_version,
+                    json!({ "roomId": f.room.did, "host": host.did }),
+                );
+                let caller = alice_client();
+                let out = if named == "kind" {
+                    super::super::room_group::handle_browse_v0_4(&f.state, &caller, doc).await
+                } else {
+                    super::super::room_group::handle_browse_v0_3(&f.state, &caller, doc).await
+                };
+                let out = body(out);
+                let rows = &out["payload"]["records"];
+                if held {
+                    assert!(rows.is_null(), "{named}: {out}");
+                    assert!(out.to_string().contains("sealed"), "{named}: {out}");
+                } else {
+                    assert_eq!(rows[0][named], "terms", "{named}: {out}");
+                }
+            }
         }
     }
 

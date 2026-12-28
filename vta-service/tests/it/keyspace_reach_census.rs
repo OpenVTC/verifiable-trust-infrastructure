@@ -455,6 +455,8 @@ const REACH: &[(&str, &[&str])] = &[
     (
         "room_groups_ks",
         &[
+            // Whether a room is sealed: no cleartext write to one is signed.
+            "vta-service/src/operations/room_act.rs",
             "vta-service/src/operations/room_member.rs",
             "vta-service/src/trust_tasks/room_act.rs",
             "vta-service/src/trust_tasks/room_catch_up.rs",
