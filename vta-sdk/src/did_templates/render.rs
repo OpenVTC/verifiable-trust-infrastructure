@@ -104,6 +104,8 @@ pub(super) fn render(tpl: &DidTemplate, vars: &TemplateVars) -> Result<Value, Te
         return Err(TemplateError::MissingVars(missing.join(", ")));
     }
 
+    refuse_unused_witnesses(tpl, &effective)?;
+
     // Substitute.
     let rendered = substitute_value(&tpl.document, &effective);
 
@@ -130,6 +132,36 @@ pub(super) fn render(tpl: &DidTemplate, vars: &TemplateVars) -> Result<Value, Te
     }
 
     Ok(rendered)
+}
+
+/// Refuse a `WITNESSES` value the document does not use. The `room` and
+/// `vtc-group` built-ins declared it, and copies stored from them still do, but
+/// nothing reads it: no DID is created with witnesses yet. Ignoring it would
+/// leave the caller believing its log is witnessed.
+fn refuse_unused_witnesses(
+    tpl: &DidTemplate,
+    vars: &HashMap<String, Value>,
+) -> Result<(), TemplateError> {
+    let names_none = match vars.get(super::WITNESSES_VAR) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::Object(o)) => o.is_empty(),
+        Some(Value::String(s)) => matches!(s.trim(), "" | "[]" | "{}"),
+        Some(_) => false,
+    };
+    if names_none {
+        return Ok(());
+    }
+    let mut used = HashSet::new();
+    walk_placeholders(&tpl.document, &mut used);
+    if used.contains(super::WITNESSES_VAR) {
+        return Ok(());
+    }
+    Err(TemplateError::Invalid(format!(
+        "it does not use the variable '{}': witnesses aren't supported yet, and the DID would be \
+         created without them. Leave the variable out",
+        super::WITNESSES_VAR
+    )))
 }
 
 fn substitute_value(value: &Value, vars: &HashMap<String, Value>) -> Value {

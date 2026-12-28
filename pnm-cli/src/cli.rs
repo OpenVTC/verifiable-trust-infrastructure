@@ -3071,9 +3071,8 @@ pub(crate) enum WebvhCommands {
     ///
     /// **Non-interactive:** supply `--document <file>` (and
     /// optionally per-field flags) or `--options-file <file>` for
-    /// scripted updates. Witness changes need `--options-file`
-    /// because the multibase-id wire shape is awkward to express
-    /// on the command line.
+    /// scripted updates. Witnesses aren't supported yet: an options
+    /// file naming some is refused.
     ///
     /// The DID's top-level `id` is treated as a permanent
     /// commitment from the first LogEntry — changing it in the
@@ -3497,9 +3496,8 @@ pub(crate) enum DidMgmtDidCommands {
     ///
     /// **Non-interactive:** supply `--document <file>` (and
     /// optionally per-field flags) or `--options-file <file>` for
-    /// scripted updates. Witness changes need `--options-file`
-    /// because the multibase-id wire shape is awkward to express
-    /// on the command line.
+    /// scripted updates. Witnesses aren't supported yet: an options
+    /// file naming some is refused.
     Edit {
         /// The DID to edit.
         #[arg(long)]

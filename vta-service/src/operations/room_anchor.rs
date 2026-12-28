@@ -152,8 +152,8 @@ pub async fn publish(
             "room `{room_id}` is configured with no witnesses, so an entry in its log would be \
              its controller's own word. An anchor nobody co-signed looks like an anchor and \
              carries none of the property, which is worse than not having one — a member \
-             checking it would believe they had checked something. Configure witnesses for \
-             this room's DID; retrying will not help."
+             checking it would believe they had checked something. This VTA does not support \
+             witnesses yet, so it can anchor no room; retrying will not help."
         )));
     }
 

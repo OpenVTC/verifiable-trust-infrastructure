@@ -3416,3 +3416,119 @@ mod key_slot_plan_tests {
         );
     }
 }
+
+/// A template's `WITNESSES` value that its document does not use creates no DID.
+#[cfg(test)]
+mod template_witnesses_tests {
+    use std::sync::Arc;
+
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    use serde_json::json;
+
+    use super::*;
+    use crate::didcomm_bridge::DIDCommBridge;
+    use crate::keys::seed_store::PlaintextSeedStore;
+    use crate::test_support::{open_test_store, test_app_config};
+
+    const CTX: &str = "witnesses";
+
+    /// The built-ins that once took `WITNESSES` and dropped it refuse it: no
+    /// DID is created without the witnesses its caller asked for.
+    #[tokio::test]
+    async fn a_template_witnesses_value_is_refused_and_creates_no_did() {
+        let ts = open_test_store().await;
+        let seed_store = PlaintextSeedStore::new(&ts.data_dir);
+        crate::keys::seed_store::SeedStore::set(&seed_store, &[0x5Au8; 64])
+            .await
+            .unwrap();
+        crate::keys::seeds::save_seed_record(
+            &ts.keys_ks,
+            &crate::keys::seeds::SeedRecord {
+                id: 0,
+                seed_hex: None,
+                seed_enc: None,
+                created_at: Utc::now(),
+                retired_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        crate::keys::seeds::set_active_seed_id(&ts.keys_ks, 0)
+            .await
+            .unwrap();
+        crate::contexts::create_context(&ts.contexts_ks, CTX, "witnesses")
+            .await
+            .unwrap();
+        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let bridge = Arc::new(DIDCommBridge::placeholder());
+        let config = test_app_config(ts.data_dir.clone());
+        let deps = CreateDidWebvhDeps {
+            keys_ks: &ts.keys_ks,
+            imported_ks: &ts.imported_ks,
+            contexts_ks: &ts.contexts_ks,
+            webvh_ks: &ts.webvh_ks,
+            did_templates_ks: &ts.did_templates_ks,
+            audit: &ts.audit,
+            seed_store: &seed_store,
+            config: &config,
+            did_resolver: &resolver,
+            didcomm_bridge: &bridge,
+            acl_ks: None,
+            #[cfg(feature = "tsp")]
+            tsp: None,
+        };
+        for (witnesses, refused) in [(json!(["did:key:z6MkWitness"]), true), (json!([]), false)] {
+            for name in ["room", "vtc-group"] {
+                let created = create_did_webvh(
+                    &deps,
+                    &crate::test_support::admin_claims_for_context(CTX),
+                    CreateDidWebvhParams {
+                        context_id: CTX.into(),
+                        server_id: None,
+                        url: Some(format!("https://node.example.com/{name}")),
+                        path_mode: Default::default(),
+                        domain: None,
+                        label: Some("node".into()),
+                        portable: true,
+                        add_mediator_service: false,
+                        add_tsp_service: Some(false),
+                        additional_services: None,
+                        pre_rotation_count: 0,
+                        did_document: None,
+                        did_log: None,
+                        set_primary: false,
+                        pre_derived: None,
+                        signing_key_id: None,
+                        ka_key_id: None,
+                        template: Some(name.into()),
+                        template_context: None,
+                        template_vars: [
+                            ("WEBVH_SERVER".to_string(), json!("host-1")),
+                            ("MEDIATOR_DID".to_string(), json!("did:example:mediator")),
+                            ("WITNESSES".to_string(), witnesses.clone()),
+                        ]
+                        .into(),
+                        is_vta_identity: false,
+                        did_method: None,
+                        scid_also_known_as: Some(false),
+                    },
+                    "test",
+                )
+                .await;
+                let dids = webvh_store::list_dids(&ts.webvh_ks).await.unwrap().len();
+                if refused {
+                    let err = created.expect_err("WITNESSES is refused");
+                    assert!(
+                        matches!(&err, AppError::Validation(m) if m.contains("aren't supported yet")),
+                        "{name}: {err}"
+                    );
+                    assert_eq!(dids, 0, "{name}: a refused request records no DID");
+                } else {
+                    created.unwrap_or_else(|e| panic!("{name}: names no witness: {e}"));
+                }
+            }
+        }
+    }
+}
