@@ -387,6 +387,9 @@ fn render_did_deletion_plan(
     plan: &operations::did_webvh::DidDeletionPlan,
     local_only: bool,
 ) {
+    if let Some(owner) = &plan.other_owner {
+        println!("The key changes of {did} belong to {owner}, not to this VTA.");
+    }
     println!("Deleting {did} would:");
     if plan.has_acl_entry {
         println!("  - remove its ACL entry (its authorization at this VTA)");
@@ -942,6 +945,9 @@ pub async fn run_register_did(
     eprintln!("  DID:         {}", result.did);
     eprintln!("  Server:      {}", result.server_id);
     eprintln!("  Log entries: {}", result.log_entry_count);
+    for warning in &result.warnings {
+        eprintln!("  Warning: {warning}");
+    }
     eprintln!();
     eprintln!(
         "Future `pnm services …` mutations will auto-publish to `{}`.",

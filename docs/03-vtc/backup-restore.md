@@ -94,6 +94,14 @@ Under the hood this is the `backup/*` chunked upload over the same session:
 `finalize-import` carries the password, with `confirm: false` for the preview
 and `confirm: true` to apply.
 
+A restore replaces the whole ACL, so the VTC asks for a step-up bound to this
+upload. `cnm` prints the link where you confirm with your passkey (a console
+passkey, or a step-up passkey an administrator invited you to enrol), takes the
+answer code the page shows, and applies the backup it already uploaded. Confirm
+within five minutes. Where the community has other administrators who can
+restore, it then waits for their approval, and runs by itself once they have
+given it: `cnm` prints the action to follow.
+
 After a successful import, **restart the daemon** so it serves the restored
 identity.
 

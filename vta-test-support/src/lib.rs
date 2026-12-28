@@ -73,6 +73,9 @@ pub struct StubWebvhHost {
     /// The log each slot serves at its `didUrl` (`/logs/<slot>/did.jsonl`),
     /// as resolvers would read it.
     logs: StubHeads,
+    /// The slots `did/list` answers, each with the DID it names, if any
+    /// ([`StubWebvhHost::list_slot`]).
+    listed: StubListing,
     /// When set, replies are signed by a key that is not the host's, while
     /// still naming the host's verification method — a forged answer.
     forge_replies: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -139,6 +142,7 @@ impl StubWebvhHost {
         let deletes = Arc::new(AtomicUsize::new(0));
         let heads = StubHeads::default();
         let logs = StubHeads::default();
+        let listed = StubListing::default();
 
         // Bound first, so `did/info` can name the URL this host serves its
         // logs at.
@@ -162,6 +166,7 @@ impl StubWebvhHost {
                     let deletes = deletes.clone();
                     let heads = heads.clone();
                     let logs = logs.clone();
+                    let listed = listed.clone();
                     let base_url = base_url.clone();
                     let forge_replies = forge_replies.clone();
                     move |axum::Json(doc): axum::Json<serde_json::Value>| {
@@ -170,6 +175,7 @@ impl StubWebvhHost {
                         let deletes = deletes.clone();
                         let heads = heads.clone();
                         let logs = logs.clone();
+                        let listed = listed.clone();
                         let base_url = base_url.clone();
                         let forge = forge_replies.load(std::sync::atomic::Ordering::SeqCst);
                         async move {
@@ -181,6 +187,7 @@ impl StubWebvhHost {
                                     &deletes,
                                     &heads,
                                     &logs,
+                                    &listed,
                                     &base_url,
                                     forge,
                                 )
@@ -222,6 +229,7 @@ impl StubWebvhHost {
             deletes,
             heads,
             logs,
+            listed,
             forge_replies,
             shutdown: Some(tx),
             handle: Some(handle),
@@ -251,6 +259,14 @@ impl StubWebvhHost {
     /// The `versionId` the host serves for `slot`, as `did/info` reports it.
     pub fn served_version(&self, slot: &str) -> Option<String> {
         self.heads.lock().unwrap().get(slot).cloned()
+    }
+
+    /// Answer `did/list` with `slot` and the DID it names from now on, beside
+    /// any added before, instead of the one default slot.
+    pub fn list_slot(&self, slot: &str, did: Option<&str>) {
+        let mut listed = self.listed.lock().unwrap();
+        listed.retain(|(s, _)| s != slot);
+        listed.push((slot.to_string(), did.map(str::to_string)));
     }
 
     /// Serve `version_id` for `slot` from now on, as though a publish had
@@ -301,6 +317,7 @@ impl StubWebvhHost {
 }
 
 /// The `versionId` of the last log each slot was published with.
+type StubListing = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
 type StubHeads = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
 
 /// The document `did` has at the head of a log this host serves, if it serves
@@ -432,6 +449,7 @@ async fn stub_host_answer(
     deletes: &std::sync::atomic::AtomicUsize,
     heads: &StubHeads,
     logs: &StubHeads,
+    listed: &StubListing,
     base_url: &str,
     forge: bool,
 ) -> serde_json::Value {
@@ -683,20 +701,31 @@ async fn stub_host_answer(
         // has **no** record of, so a reconcile against it reports both arms
         // (the slot is host-only; the DID a test mints is agent-only), and
         // `servers/retire-orphan` has something retireable.
-        "did/list/0.2" => (
-            conforms::<dm::did::list::v0_2::Payload>(&payload),
-            json!({
-                "records": [{
-                    "mnemonic": "cov-orphan-slot",
-                    "owner": requester,
-                    "domain": "webvh-host.test",
-                    "disabled": false,
-                    "createdAt": CREATED,
-                    "updatedAt": CREATED,
-                    "versionCount": 0,
-                }],
-            }),
-        ),
+        "did/list/0.2" => (conforms::<dm::did::list::v0_2::Payload>(&payload), {
+            let mut slots = listed.lock().unwrap().clone();
+            if slots.is_empty() {
+                slots.push(("cov-orphan-slot".into(), None));
+            }
+            let records: Vec<_> = slots
+                .into_iter()
+                .map(|(slot, did)| {
+                    let mut record = json!({
+                        "mnemonic": slot,
+                        "owner": requester,
+                        "domain": "webvh-host.test",
+                        "disabled": false,
+                        "createdAt": CREATED,
+                        "updatedAt": CREATED,
+                        "versionCount": 0,
+                    });
+                    if let Some(did) = did {
+                        record["didId"] = json!(did);
+                    }
+                    record
+                })
+                .collect();
+            json!({ "records": records })
+        }),
         "me/domains/0.1" => (
             conforms::<dm::me::domains::v0_1::Payload>(&payload),
             json!({

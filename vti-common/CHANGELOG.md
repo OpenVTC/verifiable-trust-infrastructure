@@ -2,6 +2,12 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.97.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.96.0...vti-common-v0.97.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
 ## [0.96.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.95.0...vti-common-v0.96.0) — 2026-12-27
 
 

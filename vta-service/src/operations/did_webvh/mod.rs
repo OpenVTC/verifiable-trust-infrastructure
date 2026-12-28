@@ -103,6 +103,7 @@ use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::keys::seeds::get_active_seed_id;
 use crate::keys::{self, KeyType as SdkKeyType, encode_private_multibase};
+use crate::operations::dids::holder_record::{self, Owner, other_owner};
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
@@ -1045,6 +1046,28 @@ pub(crate) fn check_pre_rotation_count(count: u32) -> Result<(), String> {
     }
 }
 
+/// The longest `ttl` a request may give a DID document, in seconds: 30 days.
+///
+/// A key removed from the document stays readable, and its removal or switch
+/// waits, for as long as somebody may still rely on an old copy
+/// (`vta_key_roles::rotate::horizon_secs`). Without a ceiling one request could
+/// hold a replaced key for 136 years. A longer `ttl` already published is
+/// honoured. An update can shorten it on a single-key identity; on one with key
+/// roles no update changes it yet (`key_roles_update`, VTI-KEY-180).
+pub const MAX_DOCUMENT_TTL_SECS: u32 = 30 * 86_400;
+
+/// Refuse a caller-supplied `ttl` above [`MAX_DOCUMENT_TTL_SECS`].
+pub(crate) fn check_document_ttl(ttl: u32) -> Result<(), String> {
+    if ttl > MAX_DOCUMENT_TTL_SECS {
+        Err(format!(
+            "ttl {ttl} exceeds the maximum of {MAX_DOCUMENT_TTL_SECS} seconds (30 days): a \
+             replaced key is kept until the last cached copy of the document has expired"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) async fn ensure_may_mint(
     acl_ks: Option<&KeyspaceHandle>,
     auth: &AuthClaims,
@@ -1368,6 +1391,10 @@ pub async fn create_did_webvh(
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, did_log).await?;
+        // Setup importing this VTA's own identity: nobody else can own it.
+        if !params.is_vta_identity {
+            holder_record::record_imported(webvh_ks, &final_did).await?;
+        }
         record_scid_identity(webvh_ks, &final_did, applied).await?;
         refresh_resolver_doc_from_log(did_resolver, &final_did, did_log, channel).await;
 
@@ -2416,9 +2443,10 @@ async fn record_scid_identity(
 #[non_exhaustive]
 pub struct DeleteDidOptions<'a> {
     /// Delete the local record even though its hosting server is no longer
-    /// registered, leaving the published log on that host. Refused for a DID
-    /// whose server *is* registered (the host copy can be deleted there) and
-    /// for a serverless DID (there is no host copy).
+    /// registered, or another party owns the DID's key changes (VTI-KEY-226),
+    /// leaving the published log on that host. Refused for any other DID whose
+    /// server *is* registered (the host copy can be deleted there) and for a
+    /// serverless DID (there is no host copy).
     pub local_only: bool,
     /// Contexts going away in the same operation as this DID.
     ///
@@ -2446,7 +2474,7 @@ pub struct DeleteDidOptions<'a> {
 
 impl<'a> DeleteDidOptions<'a> {
     /// Opt in to deleting only the local record of a DID whose hosting server
-    /// is no longer registered. See [`DeleteDidOptions::local_only`].
+    /// is no longer registered, or whose log another party owns. See [`DeleteDidOptions::local_only`].
     #[must_use]
     pub fn local_only() -> Self {
         Self {
@@ -2495,8 +2523,9 @@ pub enum HostCopy {
 /// Remove `did`'s published log from its hosting server, and say what
 /// happened rather than failing.
 ///
-/// Every way the host copy can fail to go — the server no longer registered
-/// here, no VTA DID to authenticate as, the host refusing or not answering —
+/// Every way the host copy can fail to go — another party owning it (then the
+/// host is not contacted: the log is not this VTA's to end), the server no
+/// longer registered here, no VTA DID to authenticate as, the host refusing or not answering —
 /// is [`HostCopy::Unconfirmed`], because the caller decides what an orphan
 /// means; an `Err` is reserved for this VTA's own store failing. A host that
 /// answers `notFound` or `alreadyDeleted` has, for this purpose, removed it:
@@ -2518,6 +2547,9 @@ pub async fn remove_host_copy(
         server: Some(record.server_id.clone()),
         reason,
     };
+    if let Some(owner) = other_owner(deps.webvh_ks, &record.did).await? {
+        return Ok(unconfirmed(left_with_owner(&owner)));
+    }
     let Some(server) = webvh_store::get_server(deps.webvh_ks, &record.server_id).await? else {
         return Ok(unconfirmed(format!(
             "hosting server `{}` is no longer registered here, so the log could not be \
@@ -2653,7 +2685,16 @@ pub async fn delete_did_webvh_with(
     // failure on the result body.)
     let mut daemon_cleanup_error: Option<String> = None;
     // Already removed (or knowingly left) by the caller, who reports it.
+    let owner = other_owner(deps.webvh_ks, &record.did).await?;
     let server = if record.server_id == SERVERLESS_SERVER_ID || options.host_copy_settled {
+        None
+    } else if let Some(owner) = owner {
+        // Only ever reached with `local_only`: the pre-flight check refuses
+        // every other deletion of it. Never the host's copy, whatever the
+        // options say.
+        let msg = format!("deleted locally only: {}", left_with_owner(&owner));
+        tracing::warn!(did = %did, server_id = %record.server_id, "{msg}");
+        daemon_cleanup_error = Some(msg);
         None
     } else {
         match webvh_store::get_server(deps.webvh_ks, &record.server_id).await? {
@@ -2843,6 +2884,9 @@ pub struct DidDeletionPlan {
     pub sessions_to_revoke: usize,
     /// Whether an ACL entry names this DID, and would go with it.
     pub has_acl_entry: bool,
+    /// The other party that owns the DID's key changes, if one does
+    /// (VTI-KEY-226). Its published log is then never deleted from here.
+    pub other_owner: Option<Owner>,
 }
 
 impl DidDeletionPlan {
@@ -2878,12 +2922,14 @@ pub async fn plan_did_deletion_with(
     options: DeleteDidOptions<'_>,
 ) -> Result<DidDeletionPlan, AppError> {
     let blockers = delete_blockers(deps, auth, did, vta_did, options).await?;
+    let other_owner = other_owner(deps.webvh_ks, did).await?;
 
     // Without the cascade keyspaces there is nothing further to report — and
     // the deletion itself will refuse for the same reason.
     let Some(cascade) = deps.delete_cascade.as_ref() else {
         return Ok(DidDeletionPlan {
             blockers,
+            other_owner,
             ..Default::default()
         });
     };
@@ -2907,6 +2953,7 @@ pub async fn plan_did_deletion_with(
         unreadable_credential_rows,
         sessions_to_revoke,
         has_acl_entry,
+        other_owner,
     })
 }
 
@@ -2967,17 +3014,33 @@ async fn delete_blockers(
             || webvh_store::get_server(deps.webvh_ks, &record.server_id)
                 .await?
                 .is_some();
-        match (registered, options.local_only) {
-            (false, false) => blockers.push(unregistered_server_refusal(did, &record.server_id)),
-            (false, true) | (true, false) => {}
-            // `local_only` exists for the unregistered case alone. Honoured
+        let owner = if serverless {
+            None
+        } else {
+            other_owner(deps.webvh_ks, &record.did).await?
+        };
+        match (&owner, registered, options.local_only) {
+            // Its published log is another party's to end, whether or not the
+            // host would still take this VTA's word for it.
+            (Some(owner), _, false) => blockers.push(format!(
+                "its key changes, and so its published log, belong to {owner} (VTI-KEY-226): \
+                 deleting it here would take the DID away from its owner. To forget only the \
+                 record here, leaving the published log, use \
+                 `vta did-mgmt dids delete {did} --local-only` (offline, VTA stopped)"
+            )),
+            (Some(_), _, true) => {}
+            (None, false, false) => {
+                blockers.push(unregistered_server_refusal(did, &record.server_id))
+            }
+            (None, false, true) | (None, true, false) => {}
+            // `local_only` exists for those two cases alone. Honoured
             // anywhere else it would orphan a host copy that can be deleted,
             // so it is refused rather than quietly ignored.
-            (true, true) if serverless => blockers.push(format!(
+            (None, true, true) if serverless => blockers.push(format!(
                 "--local-only was given, but {did} is serverless: there is no host copy to \
                  leave behind. Delete it without --local-only"
             )),
-            (true, true) => blockers.push(format!(
+            (None, true, true) => blockers.push(format!(
                 "--local-only was given, but hosting server `{}` is still registered, so the \
                  published log can be deleted there. Delete {did} without --local-only",
                 record.server_id
@@ -3021,6 +3084,12 @@ async fn delete_blockers(
 
 /// The `server_id` a DID record stores when no hosting server publishes it.
 pub(crate) const SERVERLESS_SERVER_ID: &str = "serverless";
+
+/// What is said of the published log of a DID `owner` owns, when the DID is
+/// deleted here.
+fn left_with_owner(owner: &Owner) -> String {
+    format!("the published log belongs to {owner} (VTI-KEY-226) and was left in place")
+}
 
 /// The refusal for a DID whose hosting server is no longer registered, naming
 /// the commands that get the operator unstuck.
@@ -4068,6 +4137,37 @@ mod reserved_template_vars_tests {
         assert!(
             fx.held_keys().await.is_empty(),
             "a refused request mints no key"
+        );
+    }
+
+    /// The built-ins that once took `WITNESSES` and dropped it refuse it: no
+    /// DID is created without the witnesses its caller asked for.
+    #[tokio::test]
+    async fn a_template_witnesses_value_is_refused_and_creates_no_did() {
+        let fx = Fx::new().await;
+        for name in ["room", "vtc-group", "vtc-event"] {
+            let err = fx
+                .create_from(
+                    name,
+                    vars(&[
+                        ("WEBVH_SERVER", json!("host-1")),
+                        ("MEDIATOR_DID", json!("did:example:mediator")),
+                        ("WITNESSES", json!(["did:key:z6MkWitness"])),
+                    ]),
+                )
+                .await
+                .expect_err("WITNESSES is refused");
+            assert!(
+                matches!(&err, AppError::Validation(m) if m.contains("aren't supported yet")),
+                "{name}: {err}"
+            );
+        }
+        assert!(
+            webvh_store::list_dids(&fx.ts.webvh_ks)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a refused request records no DID"
         );
     }
 

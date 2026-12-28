@@ -264,10 +264,11 @@ fn secrets_exported_key(did: &str) -> String {
 /// Record that the private keys of `did` were released to a party outside
 /// this VTA — a `vta/contexts/secrets` fetch, a sealed export or a
 /// reprovision — naming the channel of the first release. Written before the
-/// keys leave and never removed: the holder may keep them for the life of
+/// keys leave, and never removed: the holder may keep them for the life of
 /// the identity, so from then on a change that removes or replaces one of
 /// them strands a holder (VTI-KEY-227, VTI-KEY-233). Only the first release
-/// is kept; a later one changes nothing.
+/// is kept; a later one changes nothing. An operator's correction is kept
+/// beside it, in the holder record (`vta holders clear`).
 pub async fn mark_secrets_exported(
     ks: &KeyspaceHandle,
     did: &str,

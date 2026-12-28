@@ -285,7 +285,20 @@ pub async fn build_did_secrets_bundle(
     // audit row does: the guard is only as good as its evidence.
     #[cfg(feature = "webvh")]
     if !secrets.is_empty() {
-        crate::webvh_store::mark_secrets_exported(deps.webvh_ks, &did, channel).await?;
+        // Who took them, where the release knows: an offline one runs as the
+        // local authority and is sealed to a one-time key.
+        let credential = match export_channel {
+            ExportChannel::Local(_) => None,
+            _ => Some(auth.did.as_str()),
+        };
+        super::dids::holder_record::record_exported(
+            deps.webvh_ks,
+            deps.acl_ks,
+            &did,
+            credential,
+            channel,
+        )
+        .await?;
     }
     let mut bundle = DidSecretsBundle { did, secrets };
     restrict_to_webs_document(deps, &mut bundle).await;

@@ -40,6 +40,8 @@ mod did_key;
 mod did_peer;
 #[cfg(feature = "setup")]
 mod did_webvh;
+#[cfg(feature = "webvh")]
+mod holders_cli;
 mod import_did;
 #[cfg(feature = "webvh")]
 mod key_roles_cli;
@@ -185,6 +187,17 @@ enum Commands {
     KeyRoles {
         #[command(subcommand)]
         command: KeyRolesCommands,
+    },
+    /// Who outside this VTA holds a DID's keys, and who owns its key changes
+    /// (offline; not for TEE deployments).
+    ///
+    /// A key change waits for, or is refused because of, the holders recorded
+    /// here. The list shows what each last proved it loaded; the other two
+    /// correct the record, audited.
+    #[cfg(feature = "webvh")]
+    Holders {
+        #[command(subcommand)]
+        command: HoldersCommands,
     },
     /// Inspect and remove stored policy modules (offline break-glass).
     ///
@@ -1056,8 +1069,10 @@ enum WebvhCommands {
         did: String,
         /// Delete only the local record of a DID whose hosting server is no
         /// longer registered, leaving its published log on that host.
-        /// Without it such a delete is refused. Refused for a DID whose
-        /// server is registered, or that is serverless.
+        /// Without it such a delete is refused. Also for a DID whose key
+        /// changes another party owns (`vta holders`): its published log is
+        /// that party's and is never deleted from here. Refused for any other
+        /// DID whose server is registered, or that is serverless.
         #[arg(long)]
         local_only: bool,
         /// Skip the confirmation prompt. Skips the *prompt* only — a DID
@@ -1303,8 +1318,10 @@ enum DidMgmtDidCommands {
         did: String,
         /// Delete only the local record of a DID whose hosting server is no
         /// longer registered, leaving its published log on that host.
-        /// Without it such a delete is refused. Refused for a DID whose
-        /// server is registered, or that is serverless.
+        /// Without it such a delete is refused. Also for a DID whose key
+        /// changes another party owns (`vta holders`): its published log is
+        /// that party's and is never deleted from here. Refused for any other
+        /// DID whose server is registered, or that is serverless.
         #[arg(long)]
         local_only: bool,
         /// Skip the confirmation prompt. Skips the *prompt* only — a DID
@@ -1434,6 +1451,49 @@ enum ConfigCommands {
         /// Print the diff and write nothing.
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum HoldersCommands {
+    /// Every DID held outside this VTA, owned by another party, or imported
+    /// and not yet given an owner; or one DID.
+    List {
+        /// Only this DID, held or not.
+        did: Option<String>,
+    },
+    /// Forget who took a DID's keys: for a holder that is gone, or never kept
+    /// them. The next key change no longer allows for it, so a holder still
+    /// running is cut off by that change. Holders by ACL entry are not cleared
+    /// here: remove the entry's capability.
+    Clear {
+        did: String,
+        /// Only this credential (`vta holders list`), not everything recorded.
+        #[arg(long)]
+        credential: Option<String>,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Record who owns a DID's key changes. While another party does, this VTA
+    /// refuses to change the DID. Records the hand-over only: moving the
+    /// update key is done separately.
+    #[command(group(clap::ArgGroup::new("owner").required(true)))]
+    SetOwner {
+        did: String,
+        /// Another VTA, by its DID.
+        #[arg(long, group = "owner", value_name = "DID")]
+        vta: Option<String>,
+        /// A service that rotates its own keys, by its DID.
+        #[arg(long, group = "owner", value_name = "DID")]
+        service: Option<String>,
+        /// Take it back.
+        #[arg(long, group = "owner")]
+        this_vta: bool,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -2096,6 +2156,40 @@ async fn main() {
                          deletes every rule and approver set. The old name still works."
                     );
                     approvals_cli::run_delete_all(cli.config).await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webvh")]
+        Some(Commands::Holders { command }) => {
+            if !matches!(command, HoldersCommands::List { .. }) {
+                check_seal(&cli.config).await;
+            }
+            let result = match command {
+                HoldersCommands::List { did } => holders_cli::run_list(cli.config, did).await,
+                HoldersCommands::Clear {
+                    did,
+                    credential,
+                    reason,
+                } => holders_cli::run_clear(cli.config, did, credential, reason).await,
+                HoldersCommands::SetOwner {
+                    did,
+                    vta,
+                    service,
+                    this_vta: _,
+                    reason,
+                } => {
+                    use operations::dids::holder_record::Owner;
+                    // The argument group requires exactly one of the three.
+                    let owner = match (vta, service) {
+                        (Some(v), _) => Owner::Vta(v),
+                        (_, Some(s)) => Owner::Service(s),
+                        _ => Owner::ThisVta,
+                    };
+                    holders_cli::run_set_owner(cli.config, did, owner, reason).await
                 }
             };
             if let Err(e) = result {

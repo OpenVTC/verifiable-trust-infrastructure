@@ -36,6 +36,7 @@ mod embedded_vta;
 mod entry_step_up;
 mod first_boot_minter_census;
 mod hcp_demo;
+mod holders_cli;
 mod hosting_account_get;
 mod idempotency_trust_task;
 mod key_custody_census;
