@@ -4071,6 +4071,37 @@ mod reserved_template_vars_tests {
         );
     }
 
+    /// The built-ins that once took `WITNESSES` and dropped it refuse it: no
+    /// DID is created without the witnesses its caller asked for.
+    #[tokio::test]
+    async fn a_template_witnesses_value_is_refused_and_creates_no_did() {
+        let fx = Fx::new().await;
+        for name in ["room", "vtc-group", "vtc-event"] {
+            let err = fx
+                .create_from(
+                    name,
+                    vars(&[
+                        ("WEBVH_SERVER", json!("host-1")),
+                        ("MEDIATOR_DID", json!("did:example:mediator")),
+                        ("WITNESSES", json!(["did:key:z6MkWitness"])),
+                    ]),
+                )
+                .await
+                .expect_err("WITNESSES is refused");
+            assert!(
+                matches!(&err, AppError::Validation(m) if m.contains("aren't supported yet")),
+                "{name}: {err}"
+            );
+        }
+        assert!(
+            webvh_store::list_dids(&fx.ts.webvh_ks)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a refused request records no DID"
+        );
+    }
+
     /// A community minted from the built-in `vtc-host` publishes its X25519
     /// key as its one key-agreement key — no sealing key and no X-Wing key:
     /// the VTA seals its storage credentials v3 to a key the community names
