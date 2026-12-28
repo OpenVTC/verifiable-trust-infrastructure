@@ -25,7 +25,7 @@
 //! holders`), audited before they are made, and logged `security_alert`:
 //! a holder wrongly cleared is a service the next key change cuts off.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use vti_common::acl::SecretsHolder;
@@ -42,7 +42,22 @@ pub const CLEARED_ACTION: &str = "did.holder.cleared";
 pub const OWNER_ACTION: &str = "did.holder.owner_set";
 
 /// How often the row is read again when another writer changed it.
-const WRITE_ATTEMPTS: usize = 8;
+const WRITE_ATTEMPTS: u32 = 12;
+/// The longest wait before the first of those attempts to be repeated; it
+/// doubles with each, up to [`MAX_RETRY_WAIT_MS`].
+const RETRY_WAIT_MS: u64 = 2;
+const MAX_RETRY_WAIT_MS: u64 = 100;
+
+/// Wait a random moment before attempt `n + 1`, so writers that collided do
+/// not all come back at once.
+async fn wait_before_retry(n: u32) {
+    use rand::RngExt as _;
+    let most = RETRY_WAIT_MS
+        .saturating_mul(1 << n.min(16))
+        .min(MAX_RETRY_WAIT_MS);
+    let wait = rand::rng().random_range(0..=most * 1000);
+    tokio::time::sleep(std::time::Duration::from_micros(wait)).await;
+}
 
 fn row_key(log_did: &str) -> String {
     format!("{HOLDER_PREFIX}{log_did}")
@@ -88,8 +103,15 @@ impl std::fmt::Display for Owner {
 pub struct Taken {
     /// The credential, when the release knew one (an offline export does not:
     /// it is sealed to a one-time key).
+    ///
+    /// As it was at the last release; [`read`] answers what the entry's
+    /// credential is now, since a holder may replace it (VTI-ACL-052).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// The `entry_id` of the credential's ACL entry, which stays the same
+    /// when the credential is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// What the holder is (`mediator`, `did-host`, …), where provisioning
     /// said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,6 +121,15 @@ pub struct Taken {
     /// The first and the last release to it, in epoch seconds.
     pub first_at: u64,
     pub last_at: u64,
+}
+
+impl Taken {
+    /// Whether this row is of the holder `entry` / `credential` names: by its
+    /// ACL entry where both are known, else by the credential.
+    fn is_of(&self, entry: Option<&str>, credential: Option<&str>) -> bool {
+        (self.entry.is_some() && self.entry.as_deref() == entry)
+            || self.credential.as_deref() == credential
+    }
 }
 
 /// The stored part of a DID's holder record.
@@ -112,17 +143,24 @@ pub struct Row {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub taken: Vec<Taken>,
     /// When an operator last said nobody holds the keys released until then,
-    /// in epoch seconds: the `provisioned:` marker and audited exports up to
-    /// it no longer count.
+    /// in epoch seconds: the `provisioned:` and `secrets_exported:` markers
+    /// and the audited exports up to it no longer count. The markers stay, as
+    /// history; a release after it is in [`Self::taken`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cleared_at: Option<u64>,
+    /// When the DID's log was imported, signed elsewhere, in epoch seconds:
+    /// that this VTA owns its key changes is then assumed, until an operator
+    /// names the owner ([`set_owner`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported_at: Option<u64>,
 }
 
 impl Row {
-    /// Whether the `provisioned:` marker still says the keys are held: until
-    /// an operator clears it, and again once a credential took them since.
-    pub fn counts_provisioned(&self) -> bool {
-        self.cleared_at.is_none() || !self.taken.is_empty()
+    /// Whether the `provisioned:` and `secrets_exported:` markers still say
+    /// the keys are held: until an operator clears them. A release since then
+    /// is in [`Self::taken`], which counts by itself.
+    pub fn markers_count(&self) -> bool {
+        self.cleared_at.is_none()
     }
 }
 
@@ -139,7 +177,7 @@ where
     F: FnMut(&mut Row) -> Option<Batch>,
 {
     let key = row_key(log_did);
-    for _ in 0..WRITE_ATTEMPTS {
+    for attempt in 0..WRITE_ATTEMPTS {
         let raw = webvh_ks.get_raw(key.clone()).await?;
         let mut row: Row = match &raw {
             Some(bytes) => serde_json::from_slice(bytes)?,
@@ -156,6 +194,7 @@ where
         if webvh_ks.apply_batch(batch).await?.is_applied() {
             return Ok(true);
         }
+        wait_before_retry(attempt).await;
     }
     Err(AppError::Conflict(format!(
         "the holder record of {log_did} kept changing; try again"
@@ -167,6 +206,7 @@ where
 /// refuses the release. `did` may be a `did:scid`: the row is its log's.
 pub async fn record_taken(
     webvh_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
     did: &str,
     credential: Option<&str>,
     kind: Option<&str>,
@@ -174,13 +214,21 @@ pub async fn record_taken(
 ) -> Result<(), AppError> {
     let log_did = log_did(webvh_ks, did).await?;
     let now = crate::clock::now_secs_u64();
+    let entry = match credential {
+        Some(c) => vti_common::acl::get_acl_entry(acl_ks, c)
+            .await?
+            .and_then(|e| e.entry_id),
+        None => None,
+    };
     edit(webvh_ks, &log_did, |row| {
         match row
             .taken
             .iter_mut()
-            .find(|t| t.credential.as_deref() == credential)
+            .find(|t| t.is_of(entry.as_deref(), credential))
         {
             Some(t) => {
+                t.credential = credential.map(str::to_owned);
+                t.entry = entry.clone();
                 t.last_at = now;
                 t.through = through.to_string();
                 if kind.is_some() {
@@ -189,6 +237,7 @@ pub async fn record_taken(
             }
             None => row.taken.push(Taken {
                 credential: credential.map(str::to_owned),
+                entry: entry.clone(),
                 kind: kind.map(str::to_owned),
                 through: through.to_string(),
                 first_at: now,
@@ -199,6 +248,93 @@ pub async fn record_taken(
     })
     .await?;
     Ok(())
+}
+
+/// Record an export of `did`'s private keys to `credential`, over `channel`:
+/// the DID's marker and the credential that took them, always together. The
+/// marker alone stops counting once an operator cleared it.
+pub async fn record_exported(
+    webvh_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    did: &str,
+    credential: Option<&str>,
+    channel: &str,
+) -> Result<(), AppError> {
+    crate::webvh_store::mark_secrets_exported(webvh_ks, did, channel).await?;
+    record_taken(webvh_ks, acl_ks, did, credential, None, channel).await
+}
+
+/// Record that `log_did`'s log was imported, signed elsewhere: this VTA has no
+/// way to know that it is the party that publishes the DID's changes, and says
+/// so until an operator names the owner.
+pub async fn record_imported(webvh_ks: &KeyspaceHandle, log_did: &str) -> Result<(), AppError> {
+    let now = crate::clock::now_secs_u64();
+    edit(webvh_ks, log_did, |row| {
+        if row.owner.other().is_some() {
+            return None;
+        }
+        row.imported_at = Some(now);
+        Some(Batch::new())
+    })
+    .await?;
+    tracing::warn!(
+        did = log_did,
+        "imported a log signed elsewhere; this VTA counts as the owner of the DID's key changes \
+         until an operator records who is (`vta holders set-owner`)"
+    );
+    Ok(())
+}
+
+/// Every name a release may have recorded `did`'s keys under: `did`, its log
+/// DID, and the `did:scid` of that log, bare and with its `src` (a context
+/// records it so).
+pub(crate) async fn names(webvh_ks: &KeyspaceHandle, did: &str) -> Result<Vec<String>, AppError> {
+    let log_did = log_did(webvh_ks, did).await?;
+    let mut names = vec![did.to_string()];
+    let mut add = |name: String| {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    if let Some(identity) = crate::webvh_store::get_scid_identity(webvh_ks, &log_did).await? {
+        add(identity.scid_did);
+        if let Some((_, with_src)) = vta_sdk::did_scid::scid_forms(&log_did) {
+            add(with_src);
+        }
+    }
+    add(log_did);
+    Ok(names)
+}
+
+/// What the markers, and the DID being this VTA's mediator, say of a DID known
+/// by `names`.
+pub(crate) async fn marker_evidence(
+    stores: GuardStores<'_>,
+    names: &[String],
+    row: &Row,
+) -> Result<Vec<Evidence>, AppError> {
+    let mut evidence = Vec::new();
+    if let Some(mediator) = stores.mediator_did
+        && names.iter().any(|n| same_identity(n, mediator))
+    {
+        evidence.push(Evidence::Transport);
+    }
+    if !row.markers_count() {
+        return Ok(evidence);
+    }
+    for n in names {
+        if crate::operations::collection::is_provisioned(stores.collection_ks, n).await? {
+            evidence.push(Evidence::Provisioned);
+            break;
+        }
+    }
+    for n in names {
+        if let Some(channel) = crate::webvh_store::secrets_exported(stores.webvh_ks, n).await? {
+            evidence.push(Evidence::SecretsExported(channel));
+            break;
+        }
+    }
+    Ok(evidence)
 }
 
 /// The log DID `did` names, or `did` itself where this VTA holds no log.
@@ -242,6 +378,7 @@ pub struct HolderRecord {
     pub did: String,
     /// The holders of record under `context-secrets-release`, by ACL entry.
     pub entries: Vec<SecretsHolder>,
+    /// The stored row, each credential as it is now ([`Taken::credential`]).
     pub row: Row,
     /// Why the DID counts as held, naming nobody.
     pub evidence: Vec<Evidence>,
@@ -257,7 +394,23 @@ impl HolderRecord {
 pub async fn read(stores: GuardStores<'_>, did: &str) -> Result<HolderRecord, AppError> {
     let exports = Exports::load(stores.audit_ks).await?;
     let entries = vti_common::acl::list_secrets_holders(stores.acl_ks).await?;
-    read_with(stores, did, &exports, &entries).await
+    let credentials = Credentials::load(stores.acl_ks).await?;
+    read_with(stores, did, &exports, &entries, &credentials).await
+}
+
+/// The subject of each ACL entry, by its `entry_id`.
+struct Credentials(BTreeMap<String, String>);
+
+impl Credentials {
+    async fn load(acl_ks: &KeyspaceHandle) -> Result<Self, AppError> {
+        Ok(Self(
+            vti_common::acl::list_acl_entries(acl_ks)
+                .await?
+                .into_iter()
+                .filter_map(|e| Some((e.entry_id?, e.did)))
+                .collect(),
+        ))
+    }
 }
 
 async fn read_with(
@@ -265,37 +418,24 @@ async fn read_with(
     did: &str,
     exports: &Exports,
     entries: &[SecretsHolder],
+    credentials: &Credentials,
 ) -> Result<HolderRecord, AppError> {
     let log_did = log_did(stores.webvh_ks, did).await?;
-    let forms = [did, log_did.as_str()];
-    let row = row(stores.webvh_ks, &log_did).await?;
-    let mut evidence = Vec::new();
-    if let Some(mediator) = stores.mediator_did
-        && forms.iter().any(|f| same_identity(f, mediator))
-    {
-        evidence.push(Evidence::Transport);
-    }
-    if row.counts_provisioned() {
-        for f in forms {
-            if crate::operations::collection::is_provisioned(stores.collection_ks, f).await? {
-                evidence.push(Evidence::Provisioned);
-                break;
-            }
+    let names = names(stores.webvh_ks, did).await?;
+    let mut row = row(stores.webvh_ks, &log_did).await?;
+    for t in &mut row.taken {
+        if let Some(now) = t.entry.as_ref().and_then(|e| credentials.0.get(e)) {
+            t.credential = Some(now.clone());
         }
     }
-    for f in forms {
-        if let Some(channel) = crate::webvh_store::secrets_exported(stores.webvh_ks, f).await? {
-            evidence.push(Evidence::SecretsExported(channel));
-            break;
-        }
-    }
-    if exports.any(&forms, row.cleared_at) {
+    let mut evidence = marker_evidence(stores, &names, &row).await?;
+    if exports.any(&names, row.cleared_at) {
         evidence.push(Evidence::AuditedExport);
     }
     Ok(HolderRecord {
         entries: entries
             .iter()
-            .filter(|h| forms.iter().any(|f| same_identity(f, &h.did)))
+            .filter(|h| names.iter().any(|n| same_identity(n, &h.did)))
             .cloned()
             .collect(),
         did: log_did,
@@ -304,11 +444,12 @@ async fn read_with(
     })
 }
 
-/// The holder record of every DID that is held outside this VTA, or owned by
-/// another party, in DID order.
+/// The holder record of every DID that is held outside this VTA, owned by
+/// another party, or imported and not yet given an owner, in DID order.
 pub async fn list(stores: GuardStores<'_>) -> Result<Vec<HolderRecord>, AppError> {
     let exports = Exports::load(stores.audit_ks).await?;
     let entries = vti_common::acl::list_secrets_holders(stores.acl_ks).await?;
+    let credentials = Credentials::load(stores.acl_ks).await?;
     let mut dids: BTreeSet<String> = BTreeSet::new();
     for record in crate::webvh_store::list_dids(stores.webvh_ks).await? {
         dids.insert(record.did);
@@ -328,8 +469,10 @@ pub async fn list(stores: GuardStores<'_>) -> Result<Vec<HolderRecord>, AppError
 
     let mut out: Vec<HolderRecord> = Vec::new();
     for did in dids {
-        let record = read_with(stores, &did, &exports, &entries).await?;
-        if (record.is_held() || record.row.owner.other().is_some())
+        let record = read_with(stores, &did, &exports, &entries, &credentials).await?;
+        if (record.is_held()
+            || record.row.owner.other().is_some()
+            || record.row.imported_at.is_some())
             && !out.iter().any(|r| r.did == record.did)
         {
             out.push(record);
@@ -368,11 +511,11 @@ impl Exports {
         ))
     }
 
-    /// Whether one of `forms`' keys was exported, after `cleared_at` where the
+    /// Whether one of the keys of the DID known by `names` was exported, after `cleared_at` where the
     /// operator cleared it.
-    pub(crate) fn any(&self, forms: &[&str], cleared_at: Option<u64>) -> bool {
+    pub(crate) fn any(&self, names: &[String], cleared_at: Option<u64>) -> bool {
         self.0.iter().any(|(did, at)| {
-            cleared_at.is_none_or(|c| *at > c) && forms.iter().any(|f| same_identity(f, did))
+            cleared_at.is_none_or(|c| *at > c) && names.iter().any(|n| same_identity(n, did))
         })
     }
 }
@@ -389,8 +532,9 @@ pub struct Correction<'a> {
 /// operator who knows the holder is gone, or that it never kept them.
 ///
 /// Holders under `context-secrets-release` are not cleared here: they go with
-/// their entry's capability. Nor is this VTA's own mediator. The next release
-/// records its holder again.
+/// their entry's capability. Nor is this VTA's own mediator. The markers stay,
+/// as history: `cleared_at` ends what they say. The next release records its
+/// holder again.
 pub async fn clear(
     stores: GuardStores<'_>,
     did: &str,
@@ -437,29 +581,34 @@ pub async fn clear(
     correct(stores, CLEARED_ACTION, &record.did, &what, &by).await?;
     let now = crate::clock::now_secs_u64();
     edit(stores.webvh_ks, &record.did, |row| {
-        let mut batch = Batch::new();
         match credential {
-            Some(c) => row.taken.retain(|t| t.credential.as_deref() != Some(c)),
+            Some(c) => {
+                let gone = record
+                    .row
+                    .taken
+                    .iter()
+                    .find(|t| t.credential.as_deref() == Some(c))
+                    .and_then(|t| t.entry.as_deref());
+                row.taken.retain(|t| !t.is_of(gone, Some(c)));
+            }
             None => {
                 row.taken.clear();
                 row.cleared_at = Some(now);
-                crate::webvh_store::clear_exported_in_batch(&mut batch, &record.did);
-                if did != record.did {
-                    crate::webvh_store::clear_exported_in_batch(&mut batch, did);
-                }
             }
         }
-        Some(batch)
+        Some(Batch::new())
     })
     .await?;
     read(stores, did).await
 }
 
 /// Hand `did`'s key changes over to `owner`, or back to this VTA. The caller
-/// has checked that no change to it is being applied, and that it is not this
-/// VTA's own identity.
+/// has checked that no change to it is being applied. Refused for this VTA's
+/// own identity (`vta_did`), and for an `owner` that is this VTA under its DID:
+/// recorded as another party, it would lock the DID against its own owner.
 pub async fn set_owner(
     stores: GuardStores<'_>,
+    vta_did: Option<&str>,
     did: &str,
     owner: Owner,
     by: Correction<'_>,
@@ -470,6 +619,20 @@ pub async fn set_owner(
         return Err(AppError::Validation(format!("`{other}` is not a DID")));
     }
     let log_did = log_did(stores.webvh_ks, did).await?;
+    if let (Some(other), Some(vta_did)) = (owner.other(), vta_did) {
+        let own = names(stores.webvh_ks, vta_did).await?;
+        let is_own = |d: &str| own.iter().any(|n| same_identity(n, d));
+        if is_own(did) || is_own(&log_did) {
+            return Err(AppError::Validation(
+                "this VTA's own identity is always its own to change".into(),
+            ));
+        }
+        if is_own(other) {
+            return Err(AppError::Validation(format!(
+                "`{other}` is this VTA: to take the DID's key changes back, use `--this-vta`"
+            )));
+        }
+    }
     if crate::webvh_store::get_did(stores.webvh_ks, &log_did)
         .await?
         .is_none()
@@ -478,12 +641,18 @@ pub async fn set_owner(
             "{did} is not a did:webvh identity held here"
         )));
     }
-    let from = row(stores.webvh_ks, &log_did).await?.owner;
-    if from != owner {
-        let what = format!("from={from}; to={owner}");
+    let before = row(stores.webvh_ks, &log_did).await?;
+    if before.owner != owner || before.imported_at.is_some() {
+        let assumed = if before.imported_at.is_some() {
+            " (assumed at import)"
+        } else {
+            ""
+        };
+        let what = format!("from={}{assumed}; to={owner}", before.owner);
         correct(stores, OWNER_ACTION, &log_did, &what, &by).await?;
         edit(stores.webvh_ks, &log_did, |row| {
             row.owner = owner.clone();
+            row.imported_at = None;
             Some(Batch::new())
         })
         .await?;

@@ -728,8 +728,8 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         // `secrets_exported:<DID>`: the DID's private keys were released to
         // a holder outside this VTA (`vta/contexts/secrets`, an offline
         // reprovision), first over the channel stored. Evidence for the
-        // held-key guard (VTI-KEY-227, VTI-KEY-233); removed only by the
-        // operator's offline correction (`holder:`).
+        // held-key guard (VTI-KEY-227, VTI-KEY-233). Never removed; an
+        // operator's offline correction is kept in `holder:`.
         Family {
             name: "secrets_exported",
             head: b"secrets_exported:",

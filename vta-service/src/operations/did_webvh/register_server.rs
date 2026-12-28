@@ -103,6 +103,10 @@ pub enum RegisterDidWithServerError {
     /// is what made the real cause unreachable.
     #[error("publish to server failed: {0}")]
     Publish(AppError),
+    /// Another party owns the DID's key changes (VTI-KEY-226): the log held
+    /// here may be behind the one it publishes, and is not pushed.
+    #[error("{0}")]
+    NotOwner(String),
     #[error("storage error: {0}")]
     Storage(String),
     #[error("could not derive URL from DID `{did}`: {reason}")]
@@ -157,6 +161,17 @@ pub async fn register_did_with_server(
         .await?
         .ok_or_else(|| RegisterDidWithServerError::DidNotFound(params.did.clone()))?;
     let snapshot = RecordSnapshot::capture(&record);
+
+    // A restore detaches every hosted DID, so this is what an operator runs
+    // next: for a DID handed over since the backup, it would put the older log
+    // over the new owner's.
+    if let Some(owner) =
+        crate::operations::dids::holder_record::other_owner(deps.webvh_ks, &record.did).await?
+    {
+        return Err(RegisterDidWithServerError::NotOwner(
+            crate::operations::dids::holder_record::not_owner(&record.did, &owner),
+        ));
+    }
 
     if record.server_id != SERVERLESS_MARKER {
         return Err(RegisterDidWithServerError::AlreadyServerManaged {

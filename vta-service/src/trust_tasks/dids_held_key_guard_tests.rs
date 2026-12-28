@@ -112,6 +112,9 @@ async fn call_as(h: &H, caller: &Caller, type_uri: &str, payload: Value) -> Valu
         WEBVH_UPDATE | WEBVH_UPDATE_1_5 => {
             crate::trust_tasks::webvh::handle_dids_update(&h.state, &caller.auth, doc).await
         }
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0 => {
+            crate::trust_tasks::webvh::handle_dids_delete(&h.state, &caller.auth, doc).await
+        }
         other => panic!("{other}"),
     };
     body(&out)
@@ -657,6 +660,7 @@ mod holder_records {
                 .unwrap();
             holder_record::record_taken(
                 &h.state.webvh_ks,
+                &h.state.acl_ks,
                 did,
                 Some(credential),
                 Some("trust-registry"),
@@ -699,21 +703,159 @@ mod holder_records {
         assert!(audit.contains(holder_record::CLEARED_ACTION));
         assert!(audit.contains("all retired"));
 
-        // Taken again, by either writer: held again.
-        holder_record::record_taken(&h.state.webvh_ks, did, Some(second), None, "trust-task")
-            .await
-            .unwrap();
+        // The markers stay, as history; what they say ended.
         assert!(
-            is_held(&h, did).await,
-            "the provisioned marker counts again"
+            vta_webvh::webvh_store::secrets_exported(&h.state.webvh_ks, did)
+                .await
+                .unwrap()
+                .is_some()
         );
-        holder_record::clear(stores(&h), did, None, by_operator("gone"))
+
+        // Taken again: held again, by the new release alone.
+        for round in ["gone", "gone again"] {
+            holder_record::record_exported(
+                &h.state.webvh_ks,
+                &h.state.acl_ks,
+                did,
+                Some(second),
+                "offline",
+            )
             .await
             .unwrap();
-        vta_webvh::webvh_store::mark_secrets_exported(&h.state.webvh_ks, did, "offline")
+            assert_eq!(
+                holder_guard::holding(stores(&h), did, did)
+                    .await
+                    .unwrap()
+                    .evidence,
+                [Evidence::SecretsExported("offline".into())]
+            );
+            holder_record::clear(stores(&h), did, None, by_operator(round))
+                .await
+                .unwrap();
+            assert!(!is_held(&h, did).await);
+        }
+    }
+
+    /// The guard and the record agree for a DID presented as its did:scid,
+    /// whichever name a release or an operator used.
+    #[tokio::test]
+    async fn a_release_under_the_scid_name_holds_the_log() {
+        let h = H::new().await;
+        let did = h.level_one().await;
+        let id = vta_webvh::webvh_store::ScidIdentity::of(&did, true, true).unwrap();
+        vta_webvh::webvh_store::store_scid_identity(&h.state.webvh_ks, &id)
             .await
             .unwrap();
-        assert!(is_held(&h, did).await);
+        let with_src = vta_sdk::did_scid::scid_forms(&did).unwrap().1;
+        for name in [&id.scid_did, &with_src, &did] {
+            holder_record::record_exported(
+                &h.state.webvh_ks,
+                &h.state.acl_ks,
+                name,
+                Some("did:key:z6MkFirst"),
+                "trust-task",
+            )
+            .await
+            .unwrap();
+            for asked in [&did, &id.scid_did] {
+                assert!(
+                    holder_guard::holding(stores(&h), asked, &did)
+                        .await
+                        .unwrap()
+                        .is_held(),
+                    "released to {name}, asked by {asked}"
+                );
+                let r = holder_record::read(stores(&h), asked).await.unwrap();
+                assert!(r.is_held() && r.did == did, "{r:?}");
+            }
+            holder_record::clear(stores(&h), &did, None, by_operator("gone"))
+                .await
+                .unwrap();
+            for asked in [&did, &id.scid_did] {
+                assert!(
+                    !holder_guard::holding(stores(&h), asked, &did)
+                        .await
+                        .unwrap()
+                        .is_held(),
+                    "cleared, asked by {asked}"
+                );
+            }
+        }
+    }
+
+    /// Releases at once all land: each lost race waits a moment and reads
+    /// again.
+    #[tokio::test]
+    async fn releases_at_once_are_all_recorded() {
+        let h = H::new().await;
+        let did = "did:webvh:QmMany:many.example";
+        let (webvh, acl) = (&h.state.webvh_ks, &h.state.acl_ks);
+        let all = futures_util::future::join_all((0..40).map(|i| async move {
+            let credential = format!("did:key:z6Mk{i}");
+            holder_record::record_taken(webvh, acl, did, Some(&credential), None, "x").await
+        }))
+        .await;
+        for done in all {
+            done.unwrap();
+        }
+        let row = holder_record::row(webvh, did).await.unwrap();
+        assert_eq!(row.taken.len(), 40);
+    }
+
+    /// A credential its holder replaced (VTI-ACL-052) is read as it is now,
+    /// is cleared by that name, and stays one holder when it takes the keys
+    /// again.
+    #[tokio::test]
+    async fn a_replaced_credential_is_followed() {
+        let h = H::new().await;
+        let did = "did:webvh:QmHeld:held.example";
+        let acl = &h.state.acl_ks;
+        let (old, new) = ("did:key:z6MkProvisioned", "did:key:z6MkReplaced");
+        let entry =
+            vti_common::acl::AclEntry::new(old, vti_common::acl::Role::Admin, "did:key:z6MkRoot")
+                .with_contexts(vec!["ctx".into()]);
+        vti_common::acl::store_acl_entry(acl, &entry).await.unwrap();
+        let take = |credential: &'static str| {
+            holder_record::record_taken(
+                &h.state.webvh_ks,
+                acl,
+                did,
+                Some(credential),
+                None,
+                "provision-integration",
+            )
+        };
+        take(old).await.unwrap();
+
+        let (stored, bytes) = vti_common::acl::get_acl_entry_with_bytes(acl, old)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut moved = stored;
+        moved.did = new.into();
+        assert!(matches!(
+            vti_common::acl::move_acl_entry_if_unchanged(acl, old, bytes, &moved)
+                .await
+                .unwrap(),
+            vti_common::store::MoveOutcome::Moved
+        ));
+        let credentials = || async {
+            holder_record::read(stores(&h), did)
+                .await
+                .unwrap()
+                .row
+                .taken
+                .into_iter()
+                .map(|t| t.credential.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(credentials().await, [new]);
+        take(new).await.unwrap();
+        assert_eq!(credentials().await, [new]);
+        holder_record::clear(stores(&h), did, Some(new), by_operator("gone"))
+            .await
+            .unwrap();
+        assert!(credentials().await.is_empty());
     }
 
     /// This VTA's own mediator is a holder no correction ends.
@@ -770,6 +912,7 @@ mod holder_records {
         for d in [&did, &level_one] {
             holder_record::set_owner(
                 stores(&h),
+                None,
                 d,
                 Owner::Vta(other.into()),
                 by_operator("moved to the other site"),
@@ -791,11 +934,207 @@ mod holder_records {
         assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
         assert!(message(&b).contains(other), "{b}");
 
-        holder_record::set_owner(stores(&h), &did, Owner::ThisVta, by_operator("back"))
+        holder_record::set_owner(stores(&h), None, &did, Owner::ThisVta, by_operator("back"))
             .await
             .unwrap();
         let b = call_as(&h, &sa, RETIRE_1_5, dry(retire)).await;
         assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+    }
+
+    /// VTI-KEY-226: a DID another party owns is not deleted online, whether
+    /// its host is still registered here or not: that would end the owner's
+    /// log. Offline, its local record alone can go, and no host is contacted.
+    #[tokio::test]
+    async fn vti_key_226_only_the_owner_deletes_a_published_log() {
+        use crate::operations::did_webvh as ops;
+        use vta_webvh::webvh_store;
+
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let did = h.level_one().await;
+        let webvh = &h.state.webvh_ks;
+        let mut record = webvh_store::get_did(webvh, &did).await.unwrap().unwrap();
+        record.server_id = "host".into();
+        webvh_store::store_did(webvh, &record).await.unwrap();
+        let other = "did:web:other.example";
+        holder_record::set_owner(
+            stores(&h),
+            None,
+            &did,
+            Owner::Vta(other.into()),
+            by_operator("moved"),
+        )
+        .await
+        .unwrap();
+        let delete = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0;
+        let b = call_as(&h, &sa, delete, json!({ "did": did })).await;
+        assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+        assert!(message(&b).contains(other), "{b}");
+        assert!(message(&b).contains("--local-only"), "{b}");
+
+        let resolver = h.state.did_resolver.as_ref().unwrap();
+        let deps = ops::WebvhDeps::from_app_state(&h.state, resolver);
+        assert!(matches!(
+            ops::remove_host_copy(&deps, &did, Some("did:web:this-vta.example"))
+                .await
+                .unwrap(),
+            ops::HostCopy::Unconfirmed { reason, .. } if reason.contains(other)
+        ));
+        assert!(webvh_store::get_did(webvh, &did).await.unwrap().is_some());
+
+        // The server is registered: only the ownership allows it.
+        let now = affinidi_time::now();
+        webvh_store::store_server(
+            webvh,
+            &vta_sdk::webvh::WebvhServerRecord {
+                id: "host".into(),
+                did: "did:web:host.invalid".into(),
+                label: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        let options = ops::DeleteDidOptions::local_only();
+        let plan = ops::plan_did_deletion_with(&deps, &sa.auth, &did, None, options)
+            .await
+            .unwrap();
+        assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+        assert_eq!(plan.other_owner, Some(Owner::Vta(other.into())));
+        let done = ops::delete_did_webvh_with(
+            &deps,
+            &sa.auth,
+            &did,
+            Some("did:web:this-vta.example"),
+            "test",
+            options,
+        )
+        .await
+        .unwrap();
+        let left = done.daemon_cleanup_error.unwrap();
+        assert!(
+            left.contains(other) && left.contains("left in place"),
+            "{left}"
+        );
+        assert!(webvh_store::get_did(webvh, &did).await.unwrap().is_none());
+    }
+
+    /// VTI-KEY-226: what a restore leaves (a detached DID handed over since)
+    /// is not pushed over the owner's log.
+    #[tokio::test]
+    async fn vti_key_226_a_did_owned_elsewhere_is_not_registered() {
+        use crate::operations::did_webvh as ops;
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let did = h.level_one().await;
+        let resolver = h.state.did_resolver.as_ref().unwrap();
+        let deps = ops::WebvhDeps::from_app_state(&h.state, resolver);
+        let register = || {
+            let params = ops::RegisterDidWithServerParams {
+                did: did.clone(),
+                server_id: "host".into(),
+                force: true,
+                domain: None,
+                admission: None,
+                referral: None,
+            };
+            ops::register_did_with_server(&deps, &sa.auth, params, None, "test")
+        };
+        let other = Owner::Vta("did:web:other.example".into());
+        holder_record::set_owner(stores(&h), None, &did, other, by_operator("moved"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            register().await,
+            Err(ops::RegisterDidWithServerError::NotOwner(m)) if m.contains("other.example")
+        ));
+        holder_record::set_owner(stores(&h), None, &did, Owner::ThisVta, by_operator("back"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            register().await,
+            Err(ops::RegisterDidWithServerError::ServerNotFound(_))
+        ));
+    }
+
+    /// The owner is asked before the holders: no acknowledgement is asked for,
+    /// or audited, for a change that is refused anyway.
+    #[tokio::test]
+    async fn the_owner_is_checked_before_the_holders() {
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let did = h.level_one().await;
+        provisioned(&h, &did).await;
+        let other = "did:web:other.example";
+        holder_record::set_owner(
+            stores(&h),
+            None,
+            &did,
+            Owner::Vta(other.into()),
+            by_operator("moved"),
+        )
+        .await
+        .unwrap();
+        let rotate = json!({ "did": did });
+        for request in [rotate.clone(), typed(rotate)] {
+            let b = call_as(&h, &sa, ROTATE_KEYS_1_1, request).await;
+            assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+            assert!(message(&b).contains(other), "{b}");
+        }
+        assert_eq!(holder_breaks(&h).await, 0);
+    }
+
+    /// An imported log says that its owner is assumed, until an operator names
+    /// one.
+    #[tokio::test]
+    async fn an_imported_logs_owner_is_assumed_until_it_is_named() {
+        let h = H::new().await;
+        let did = h.level_one().await;
+        holder_record::record_imported(&h.state.webvh_ks, &did)
+            .await
+            .unwrap();
+        let listed = holder_record::list(stores(&h)).await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].row.imported_at.is_some());
+        let r = holder_record::set_owner(
+            stores(&h),
+            None,
+            &did,
+            Owner::ThisVta,
+            by_operator("it is ours"),
+        )
+        .await
+        .unwrap();
+        assert_eq!((r.row.owner, r.row.imported_at), (Owner::ThisVta, None));
+        assert!(h.audit_text().await.contains("assumed at import"));
+        assert!(holder_record::list(stores(&h)).await.unwrap().is_empty());
+    }
+
+    /// This VTA is never recorded as another party, under any of its names,
+    /// and its own identity is never handed over.
+    #[tokio::test]
+    async fn this_vta_is_not_another_party() {
+        let h = H::new().await;
+        let (own, did) = (h.level_one().await, h.level_one().await);
+        let id = vta_webvh::webvh_store::ScidIdentity::of(&own, true, true).unwrap();
+        vta_webvh::webvh_store::store_scid_identity(&h.state.webvh_ks, &id)
+            .await
+            .unwrap();
+        let other = "did:web:other.example".to_string();
+        for (d, owner) in [
+            (&did, Owner::Vta(own.clone())),
+            (&did, Owner::Service(id.scid_did.clone())),
+            (&own, Owner::Vta(other.clone())),
+            (&id.scid_did, Owner::Vta(other)),
+        ] {
+            assert!(
+                holder_record::set_owner(stores(&h), Some(&own), d, owner, by_operator("typo"))
+                    .await
+                    .is_err(),
+                "{d}"
+            );
+        }
     }
 
     /// A hand-over names a DID, for an identity held here.
@@ -812,7 +1151,7 @@ mod holder_records {
             ),
         ] {
             assert!(
-                holder_record::set_owner(stores(&h), d, owner, by_operator("x"))
+                holder_record::set_owner(stores(&h), None, d, owner, by_operator("x"))
                     .await
                     .is_err(),
                 "{d}"

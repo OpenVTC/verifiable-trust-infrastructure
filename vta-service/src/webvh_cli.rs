@@ -382,6 +382,9 @@ fn render_did_deletion_plan(
     plan: &operations::did_webvh::DidDeletionPlan,
     local_only: bool,
 ) {
+    if let Some(owner) = &plan.other_owner {
+        println!("The key changes of {did} belong to {owner}, not to this VTA.");
+    }
     println!("Deleting {did} would:");
     if plan.has_acl_entry {
         println!("  - remove its ACL entry (its authorization at this VTA)");

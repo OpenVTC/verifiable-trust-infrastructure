@@ -235,42 +235,24 @@ pub fn same_identity(a: &str, b: &str) -> bool {
     vta_sdk::notifications::identity(a) == vta_sdk::notifications::identity(b)
 }
 
-/// What says `did` (and its log DID, when the two differ) is held outside
-/// this VTA. The audit trail is read only when neither durable marker is set:
+/// What says `did`, or its log under any of its names, is held outside this
+/// VTA. The audit trail is read only when neither durable marker is set:
 /// it covers releases made before the markers existed.
 pub async fn holding(
     stores: GuardStores<'_>,
     did: &str,
     log_did: &str,
 ) -> Result<Holding, AppError> {
-    let forms: Vec<&str> = if did == log_did {
-        vec![did]
-    } else {
-        vec![did, log_did]
-    };
-    let mut evidence = Vec::new();
-    if let Some(mediator) = stores.mediator_did
-        && forms.iter().any(|f| same_identity(f, mediator))
-    {
-        evidence.push(Evidence::Transport);
+    use crate::operations::dids::holder_record;
+
+    let mut names = holder_record::names(stores.webvh_ks, log_did).await?;
+    if !names.iter().any(|n| n == did) {
+        names.insert(0, did.to_string());
     }
     // The operator's corrections (`holder_record::clear`): what was recorded
     // until then no longer says the keys are held. An unreadable row refuses.
-    let record = crate::operations::dids::holder_record::row(stores.webvh_ks, log_did).await?;
-    if record.counts_provisioned() {
-        for f in &forms {
-            if crate::operations::collection::is_provisioned(stores.collection_ks, f).await? {
-                evidence.push(Evidence::Provisioned);
-                break;
-            }
-        }
-    }
-    for f in &forms {
-        if let Some(channel) = crate::webvh_store::secrets_exported(stores.webvh_ks, f).await? {
-            evidence.push(Evidence::SecretsExported(channel));
-            break;
-        }
-    }
+    let record = holder_record::row(stores.webvh_ks, log_did).await?;
+    let mut evidence = holder_record::marker_evidence(stores, &names, &record).await?;
     // A holder of record a release under `context-secrets-release` recorded,
     // by its entry (VTI-CTX-035). Removed with the entry or the capability
     // (VTI-CTX-032), so a change never waits on a holder that is gone.
@@ -278,8 +260,8 @@ pub async fn holding(
         .iter()
         .any(|e| matches!(e, Evidence::SecretsExported(_)))
     {
-        for f in &forms {
-            if let Some(h) = vti_common::acl::secrets_holders(stores.acl_ks, f)
+        for n in &names {
+            if let Some(h) = vti_common::acl::secrets_holders(stores.acl_ks, n)
                 .await?
                 .into_iter()
                 .next()
@@ -293,12 +275,21 @@ pub async fn holding(
             }
         }
     }
-    if !evidence
-        .iter()
-        .any(|e| matches!(e, Evidence::Provisioned | Evidence::SecretsExported(_)))
-        && crate::operations::dids::holder_record::Exports::load(stores.audit_ks)
+    let named = |evidence: &[Evidence]| {
+        evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Provisioned | Evidence::SecretsExported(_)))
+    };
+    // A credential that took the keys since the markers were cleared.
+    if !named(&evidence)
+        && let Some(t) = record.taken.iter().max_by_key(|t| t.last_at)
+    {
+        evidence.push(Evidence::SecretsExported(t.through.clone()));
+    }
+    if !named(&evidence)
+        && holder_record::Exports::load(stores.audit_ks)
             .await?
-            .any(&forms, record.cleared_at)
+            .any(&names, record.cleared_at)
     {
         evidence.push(Evidence::AuditedExport);
     }

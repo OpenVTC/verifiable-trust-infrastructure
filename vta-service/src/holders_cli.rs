@@ -19,7 +19,7 @@ use vta_key_roles::plan::PlanSubject;
 
 use crate::cli_store::{BREAK_GLASS_ACTOR, BREAK_GLASS_CHANNEL, CliStore};
 use crate::config::AppConfig;
-use crate::operations::did_webvh::holder_guard::{self, Evidence, GuardStores, same_identity};
+use crate::operations::did_webvh::holder_guard::{self, Evidence, GuardStores};
 use crate::operations::dids::holder_record::{self, Correction, HolderRecord, Owner};
 use crate::operations::dids::plans::PlanStore;
 use crate::store::KeyspaceHandle;
@@ -69,6 +69,13 @@ fn when(at: u64) -> String {
 /// One record, as `list` prints it.
 fn describe(r: &HolderRecord) -> String {
     let mut out = format!("{}\n  owner:      {}", r.did, r.row.owner);
+    if let Some(at) = r.row.imported_at {
+        out += &format!(
+            " (assumed: its log was imported, signed elsewhere, at {}; record who owns it with \
+             `vta holders set-owner`)",
+            when(at)
+        );
+    }
     for h in &r.entries {
         out += &format!(
             "\n  holder:     {} (ACL entry {}, context-secrets-release)",
@@ -162,7 +169,7 @@ pub async fn run_clear(
 }
 
 /// `vta holders set-owner <did> … --reason <text>`. Refused for this VTA's
-/// own identity, and while a change to the DID is being applied: its entry may
+/// own identity or with this VTA as the other party, and while a change to the DID is being applied: its entry may
 /// be published already, and only this VTA can finish it.
 pub async fn run_set_owner(
     config_path: Option<PathBuf>,
@@ -177,16 +184,6 @@ pub async fn run_set_owner(
         .await?
         .unwrap_or_else(|| did.clone());
     if owner.other().is_some() {
-        let own = match config.vta_did.as_deref() {
-            Some(v) => {
-                let log = crate::webvh_store::log_did_for(&stores.webvh, v).await?;
-                same_identity(v, &did) || log.is_some_and(|l| same_identity(&l, &log_did))
-            }
-            None => false,
-        };
-        if own {
-            return Err("this VTA's own identity is always its own to change".into());
-        }
         let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
         let plans = PlanStore::new(&plans_ks);
         let subject = PlanSubject::Identity {
@@ -203,6 +200,7 @@ pub async fn run_set_owner(
     }
     let result = holder_record::set_owner(
         stores.guard(&config),
+        config.vta_did.as_deref(),
         &did,
         owner,
         Correction {

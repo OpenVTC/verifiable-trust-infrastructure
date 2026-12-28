@@ -1126,8 +1126,8 @@ When adding a flow, add it here and a line to the root index.
   `attestation` or `update` key (never exported), never for an apply resuming
   its own signed entry.
 - **Held** = the `provisioned:` marker (collection), the
-  `secrets_exported:` marker (`webvh`, written by `build_did_secrets_bundle`
-  for every release), a `key.secret_export` audit row naming one of its keys
+  `secrets_exported:` marker (`webvh`, written by `record_exported`
+  for every release), under any name of the log, a `key.secret_export` audit row naming one of its keys
   (releases before the marker), or the configured mediator DID; less what an
   operator cleared (`vta holders clear`), until the next release.
 - **Holder record** (`dids::holder_record`, `webvh ▸ holder:<log DID>`): the
@@ -1136,7 +1136,12 @@ When adding a flow, add it here and a line to the root index.
   read with the ACL's holder rows, which carry what each last proved
   (`confirm_secrets_holder`). `check_owner` runs after every `read_head` that
   leads to a change, and `refuse_other_owner` on the single-key and
-  deactivation paths: a new path that writes a log entry must call one.
+  deactivation paths: a new path that writes a log entry, **deletes a
+  published log or pushes one to a host** must call one (`delete_blockers` and
+  `remove_host_copy`; `register_did_with_server`), before anything that asks
+  for or audits an acknowledgement. Every key release records its marker and
+  its credential together (`record_exported`); the markers are never deleted,
+  `cleared_at` ends what they say. did:webs has no holder record yet.
   Corrections are offline only, audited before they are made.
 - **Invariants to preserve**: `heldElsewhere` is overridable only by an
   explicit acknowledgement — `ext["org.openvtc.holder-break"].acknowledge` on

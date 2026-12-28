@@ -716,6 +716,7 @@ pub async fn run_provision_integration(
         #[cfg(feature = "webvh")]
         crate::operations::dids::holder_record::record_taken(
             &state.webvh_ks,
+            &state.acl_ks,
             did,
             Some(&output.summary.admin_did),
             output.summary.template_kind.as_deref(),

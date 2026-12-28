@@ -2520,12 +2520,11 @@ async fn record_exported(
     auth: &AuthClaims,
     plan: &ReleasePlan,
 ) -> Result<(), AppError> {
-    crate::webvh_store::mark_secrets_exported(deps.webvh_ks, &plan.did, &plan.binding).await?;
-    super::dids::holder_record::record_taken(
+    super::dids::holder_record::record_exported(
         deps.webvh_ks,
+        deps.acl_ks,
         &plan.did,
         Some(&auth.did),
-        None,
         &plan.binding,
     )
     .await

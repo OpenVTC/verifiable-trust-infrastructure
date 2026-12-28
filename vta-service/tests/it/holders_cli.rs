@@ -112,8 +112,10 @@ async fn seeded(dir: &Path) -> PathBuf {
     webvh_store::mark_secrets_exported(&webvh, REGISTRY, "trust-task")
         .await
         .unwrap();
+    let acl = store.keyspace(vta_keyspaces::ACL).unwrap();
     holder_record::record_taken(
         &webvh,
+        &acl,
         REGISTRY,
         Some(CREDENTIAL),
         Some("trust-registry"),
@@ -188,6 +190,8 @@ async fn an_operator_lists_and_corrects_the_holder_record() {
     refused(&config, &set("did:webvh:QmNobody:nobody.example", OTHER));
     let out = refused(&config, &set(OWN, OTHER));
     assert!(out.contains("own identity"), "{out}");
+    let out = refused(&config, &set(REGISTRY, OWN));
+    assert!(out.contains("--this-vta"), "{out}");
     refused(
         &config,
         &["holders", "set-owner", REGISTRY, "--reason", "x"],

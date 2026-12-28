@@ -1043,8 +1043,10 @@ enum WebvhCommands {
         did: String,
         /// Delete only the local record of a DID whose hosting server is no
         /// longer registered, leaving its published log on that host.
-        /// Without it such a delete is refused. Refused for a DID whose
-        /// server is registered, or that is serverless.
+        /// Without it such a delete is refused. Also for a DID whose key
+        /// changes another party owns (`vta holders`): its published log is
+        /// that party's and is never deleted from here. Refused for any other
+        /// DID whose server is registered, or that is serverless.
         #[arg(long)]
         local_only: bool,
         /// Skip the confirmation prompt. Skips the *prompt* only — a DID
@@ -1290,8 +1292,10 @@ enum DidMgmtDidCommands {
         did: String,
         /// Delete only the local record of a DID whose hosting server is no
         /// longer registered, leaving its published log on that host.
-        /// Without it such a delete is refused. Refused for a DID whose
-        /// server is registered, or that is serverless.
+        /// Without it such a delete is refused. Also for a DID whose key
+        /// changes another party owns (`vta holders`): its published log is
+        /// that party's and is never deleted from here. Refused for any other
+        /// DID whose server is registered, or that is serverless.
         #[arg(long)]
         local_only: bool,
         /// Skip the confirmation prompt. Skips the *prompt* only — a DID
@@ -1427,7 +1431,8 @@ enum ConfigCommands {
 #[cfg(feature = "webvh")]
 #[derive(Subcommand)]
 enum HoldersCommands {
-    /// Every DID held outside this VTA or owned by another party, or one DID.
+    /// Every DID held outside this VTA, owned by another party, or imported
+    /// and not yet given an owner; or one DID.
     List {
         /// Only this DID, held or not.
         did: Option<String>,

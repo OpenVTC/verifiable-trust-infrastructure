@@ -369,9 +369,11 @@ webvh ▸ holder:<log DID> → {
   owner,          // this VTA | another VTA | a service   (who drives rotation)
   taken: [ {      // credentials that took the keys outside context-secrets-release
     credential,   // absent for an offline export, sealed to a one-time key
+    entry,        // its ACL entry's id, which survives a credential change
     kind,         // the template's kind, where provisioning said it
     through, firstAt, lastAt } ],
   clearedAt,      // an operator said nobody holds what was released until then
+  importedAt,     // the log was imported, signed elsewhere: the owner is assumed
 }
 acl ▸ acl-secrets-holder:<entryId>\0<DID> → {   // context-secrets-release
   entry, subject, did, firstReleasedAt,
@@ -391,6 +393,12 @@ prove anything, because its row goes with its entry (VTI-CTX-032).
 - on the first `vta/contexts/secrets` fetch by a credential, since fetching is
   evidence that the credential operates the DID.
 
+A holder may replace its credential, so `credential` is read through `entry`:
+the record answers the credential the entry has now. The `provisioned:` and
+`secrets_exported:` markers are never deleted. `clearedAt` ends what they say
+for key changes, and a release after it is in `taken`. The guard and the record
+read them under every name of the log (its did:webvh DID and its did:scid).
+
 An operator lists and corrects the record offline, with the VTA stopped:
 
 - `vta holders list [<did>]`: owner, holders, what each last proved, and the
@@ -401,8 +409,16 @@ An operator lists and corrects the record offline, with the VTA stopped:
 - `vta holders set-owner <did> --vta <did> | --service <did> | --this-vta
   --reason <text>`: record a hand-over. While another party owns the DID this
   VTA refuses to write its log (`vta/dids:notOwner`). Refused while a change is
-  being applied. A restore from a backup made before the hand-over forgets it:
+  being applied, for this VTA's own identity, and with this VTA's own DID as
+  the other party (use `--this-vta`). A restore from a backup made before the hand-over forgets it:
   record it again before starting the VTA, or two parties can write one log.
+
+While another party owns a DID, its published log is that party's too: this VTA
+does not delete it from the host (`vta/webvh/dids/delete`,
+`vta/contexts/delete`; only `vta did-mgmt dids delete --local-only` forgets the
+local record) and does not push the log it holds
+(`vta/webvh/dids/register-with-server`, what an operator runs after a restore).
+A did:webs identity has no holder record yet.
 
 ### The phases
 

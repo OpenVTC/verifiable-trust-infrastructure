@@ -214,6 +214,7 @@ pub(super) async fn handle_request(
         #[cfg(feature = "webvh")]
         if let Err(e) = crate::operations::dids::holder_record::record_taken(
             &state.webvh_ks,
+            &state.acl_ks,
             did,
             Some(&output.summary.admin_did),
             output.summary.template_kind.as_deref(),
