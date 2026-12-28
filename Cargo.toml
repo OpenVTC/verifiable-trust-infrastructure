@@ -444,7 +444,7 @@ dtg-credentials = "0.19"
 # computation and no I/O. `tls-aws-lc-rs` goes with `resolve-http` — it exists
 # only to fetch over HTTPS.
 # 0.66: the version `trust-tasks-rs` 0.47 validates with, so the graph keeps one.
-jsonschema = { version = "0.66", default-features = false, features = ["idna"] }
+jsonschema = { version = "0.67", default-features = false, features = ["idna"] }
 
 # Async runtime. 1.49 stabilised `runtime::Id`, which
 # `vta_sdk::resolver::shared_did_resolver` keys on.
