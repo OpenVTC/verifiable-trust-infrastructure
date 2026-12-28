@@ -139,10 +139,10 @@ mod entry_step_up;
 #[cfg(test)]
 mod error_code_census;
 mod external;
+/// The `hcp/*` tasks (feature `hcp`, docs/05-design-notes/hcp.md).
 #[cfg(feature = "hcp")]
 pub(crate) mod hcp;
 mod health;
-/// The `hcp/*` tasks (feature `hcp`, docs/05-design-notes/hcp.md).
 #[cfg(feature = "webvh")]
 pub(crate) mod held_changes;
 mod helpers;
