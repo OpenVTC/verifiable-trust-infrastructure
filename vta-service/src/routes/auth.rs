@@ -462,4 +462,114 @@ mod tests {
         }
         assert_eq!(seen[0], seen[1]);
     }
+
+    /// Only a key the subject lists under `authentication`, and does not mark
+    /// as revoked or expired, signs it in.
+    #[tokio::test]
+    async fn passkey_login_takes_only_a_standing_authentication_key() {
+        const RP_ID: &str = "vta.test";
+        const ORIGIN: &str = "https://vta.test";
+        let authenticator = SoftAuthenticator::new(0x75);
+        let key = authenticator
+            .register(RP_ID, ORIGIN, "unused")
+            .public_key_multibase;
+        let (did, _) = did_for_seed(45);
+        let vm = format!("{did}#key-3");
+
+        let past = "2026-01-01T00:00:00Z";
+        let later = "9999-01-01T00:00:00Z";
+        let mut seen = Vec::new();
+        let mut wrong = 0;
+        for (case, listed_in, marks, accepted) in [
+            ("standing", "authentication", json!({}), true),
+            (
+                "expires later",
+                "authentication",
+                json!({ "expires": later }),
+                true,
+            ),
+            ("listed elsewhere", "assertionMethod", json!({}), false),
+            ("listed nowhere", "", json!({}), false),
+            (
+                "revoked, listed nowhere",
+                "",
+                json!({ "revoked": past }),
+                false,
+            ),
+            (
+                "revoked, still listed",
+                "authentication",
+                json!({ "revoked": past }),
+                false,
+            ),
+            (
+                "expired, still listed",
+                "authentication",
+                json!({ "expires": past }),
+                false,
+            ),
+            ("removed", "", json!(null), false),
+        ] {
+            // An app of its own: the sign-in routes are rate limited.
+            let (app, ctx) = build_test_app().await;
+            {
+                let mut cfg = ctx.state.config.write().await;
+                cfg.services.webauthn = true;
+                cfg.public_url = Some(ORIGIN.into());
+            }
+            crate::test_support::seed_acl_entry(&ctx.acl_ks, &did, crate::acl::Role::Admin, vec![])
+                .await;
+            let mut resolver = ctx.state.did_resolver.clone().expect("resolver configured");
+            let mut doc = json!({
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": did,
+                "verificationMethod": [],
+            });
+            if let Some(marks) = marks.as_object() {
+                let mut method = json!({
+                    "id": vm, "type": "Multikey", "controller": did, "publicKeyMultibase": key,
+                });
+                method.as_object_mut().unwrap().extend(marks.clone());
+                doc["verificationMethod"] = json!([method]);
+            }
+            if !listed_in.is_empty() {
+                doc[listed_in] = json!([vm]);
+            }
+            resolver
+                .add_did_document(&did, serde_json::from_value(doc).unwrap())
+                .await;
+
+            let (status, started) =
+                post(&app, "/auth/passkey-login/start", json!({ "subject": did })).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {started}");
+            let challenge = started["challenge"].as_str().unwrap();
+            let a = authenticator.assert(RP_ID, ORIGIN, &URL_SAFE_NO_PAD.encode(challenge), true);
+            let (status, body) = post(
+                &app,
+                "/auth/passkey-login/finish",
+                json!({
+                    "sessionId": started["sessionId"],
+                    "credentialId": a.credential_id,
+                    "authenticatorData": a.authenticator_data,
+                    "clientDataJSON": a.client_data_json,
+                    "signature": a.signature,
+                    "verificationMethod": vm,
+                }),
+            )
+            .await;
+            let expected = if accepted {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            wrong += usize::from(status != expected);
+            seen.push(format!("{case}: {status}"));
+            assert_eq!(
+                body["tokens"].is_object(),
+                status == StatusCode::OK,
+                "{case}: {body}"
+            );
+        }
+        assert_eq!(wrong, 0, "{seen:#?}");
+    }
 }
