@@ -643,6 +643,10 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
     "upgrade",
     "change-owner",
     "abort",
+    // `vta/dids/changes/advance`: an administrator's word that a service has the new
+    // keys of a change, or uses them. The change then goes on, and where the word
+    // was wrong the service stops working.
+    "advance",
     "initiate-import",
     "finalize-import",
     "reload-services",
