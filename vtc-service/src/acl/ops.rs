@@ -2039,23 +2039,14 @@ pub(crate) async fn swap_key(
     }
 
     // The membership row follows the entry, as a member's own rotation moves it.
-    if let Some(mut m) = get_member(&state.members_ks, current).await? {
-        m.did = new.to_string();
-        if !state
-            .members_ks
-            .swap(
-                format!("members:{current}").into_bytes(),
-                format!("members:{new}").into_bytes(),
-                &m,
-            )
-            .await?
-        {
-            tracing::warn!(
-                current,
-                new,
-                "the member row could not follow the rotated entry"
-            );
-        }
+    if crate::members::storage::move_member(&state.members_ks, current, new).await?
+        == crate::members::storage::MemberMove::TargetExists
+    {
+        tracing::warn!(
+            current,
+            new,
+            "the member row could not follow the rotated entry"
+        );
     }
     // Held until here, so nobody is removed under one DID and kept under the other.
     drop(hold);
