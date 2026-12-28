@@ -1965,14 +1965,25 @@ pub(super) async fn require_post_quantum_signer(
 }
 
 /// The absolute ids of the ML-DSA methods `document` lists under
-/// `authentication`, embedded or referenced.
+/// `authentication`, embedded or referenced. A key is read as the proof
+/// verifier reads it: `publicKeyMultibase`, or without one `publicKeyJwk`.
 fn ml_dsa_authentication_methods(document: &Value, did: &str) -> Vec<String> {
+    use affinidi_crypto::KeyType as JwkKeyType;
     use vta_sdk::keys::KeyType;
-    let is_ml_dsa = |vm: &Value| {
-        vm.get("publicKeyMultibase")
-            .and_then(Value::as_str)
-            .and_then(KeyType::from_public_multibase)
-            .is_some_and(|k| matches!(k, KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87))
+    let is_ml_dsa = |vm: &Value| match vm.get("publicKeyMultibase").and_then(Value::as_str) {
+        Some(multibase) => matches!(
+            KeyType::from_public_multibase(multibase),
+            Some(KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87)
+        ),
+        None => vm
+            .get("publicKeyJwk")
+            .and_then(|jwk| serde_json::from_value::<affinidi_crypto::JWK>(jwk.clone()).ok())
+            .is_some_and(|jwk| {
+                matches!(
+                    jwk.key_type(),
+                    JwkKeyType::MlDsa44 | JwkKeyType::MlDsa65 | JwkKeyType::MlDsa87
+                )
+            }),
     };
     let methods = document
         .get("verificationMethod")
@@ -2571,6 +2582,37 @@ mod tests {
             ml_dsa_authentication_methods(&embedded, did),
             vec![format!("{did}#pq")]
         );
+    }
+
+    /// An ML-DSA key published as a `publicKeyJwk` (RFC 9964) counts as one
+    /// published as a Multikey does; a classical JWK does not.
+    #[test]
+    fn ml_dsa_authentication_methods_are_read_from_a_jwk() {
+        use affinidi_crypto::ml_dsa::{ParameterSet, public_jwk};
+        let did = "did:web:issuer.example";
+        let listed = |jwk: Value| {
+            let vm = json!({
+                "id": format!("{did}#pq"), "type": "JsonWebKey", "controller": did,
+                "publicKeyJwk": jwk,
+            });
+            let doc = json!({
+                "id": did,
+                "verificationMethod": [vm],
+                "authentication": ["#pq"],
+            });
+            ml_dsa_authentication_methods(&doc, did)
+        };
+        for set in [
+            ParameterSet::MlDsa44,
+            ParameterSet::MlDsa65,
+            ParameterSet::MlDsa87,
+        ] {
+            let key = set.generate(Some(&[0x5a; 32]));
+            let jwk = serde_json::to_value(public_jwk(set, &key.public_bytes).unwrap()).unwrap();
+            assert_eq!(listed(jwk), vec![format!("{did}#pq")], "{set}");
+        }
+        let x = "Xx4_L89E6RsyvDTzN9wuN3cDwgifPkXMgFJv_HMIxdk";
+        assert!(listed(json!({ "kty": "OKP", "crv": "Ed25519", "x": x })).is_empty());
     }
 
     /// A `did:key` caller is one key, the one that signed: item 0's signer
