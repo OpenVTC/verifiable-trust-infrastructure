@@ -211,6 +211,10 @@ pub struct Confirmation {
     pub by: ConfirmedBy,
     /// Epoch seconds.
     pub at: i64,
+    /// Whether it speaks for the `messaging` keys alone, because the holder
+    /// was given no others when it answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub messaging_only: bool,
 }
 
 /// What an answer to one challenge must be.
@@ -260,6 +264,10 @@ pub struct ChangeHolder {
     /// waited for; what it had not answered by then, nobody has confirmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_at: Option<i64>,
+    /// When it was found to be given the `messaging` keys alone, having had the
+    /// others before (epoch seconds). For those it counts as one that left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_down_at: Option<i64>,
     #[serde(default)]
     pub confirmations: Vec<Confirmation>,
     #[serde(default)]
@@ -267,16 +275,37 @@ pub struct ChangeHolder {
 }
 
 impl ChangeHolder {
-    /// Whether `gate` is met for it, on anyone's word.
+    /// Whether `gate` is met for it, for every key it is given now, on
+    /// anyone's word.
     pub fn has_met(&self, gate: Gate) -> bool {
-        self.confirmations.iter().any(|c| c.gate == gate)
+        self.has_met_for(gate, self.messaging_only)
     }
 
-    /// Its own answer at `gate`.
-    fn own(&self, gate: Gate) -> Option<&Confirmation> {
+    /// Whether `gate` is met for it, for its `messaging` keys or its others.
+    fn has_met_for(&self, gate: Gate, messaging: bool) -> bool {
         self.confirmations
             .iter()
-            .find(|c| c.gate == gate && matches!(c.by, ConfirmedBy::Holder { .. }))
+            .any(|c| c.gate == gate && (messaging || !c.messaging_only))
+    }
+
+    /// Its own answer at `gate`, for every key it is given now.
+    fn own(&self, gate: Gate) -> Option<&Confirmation> {
+        self.confirmations.iter().find(|c| {
+            c.gate == gate
+                && (self.messaging_only || !c.messaging_only)
+                && matches!(c.by, ConfirmedBy::Holder { .. })
+        })
+    }
+
+    /// Whether it had, at some time during the change, the `messaging` keys or
+    /// the others.
+    fn has_had(&self, messaging: bool) -> bool {
+        messaging || !self.messaging_only || self.cut_down_at.is_some()
+    }
+
+    /// Whether it can still answer for them.
+    fn can_answer_for(&self, messaging: bool) -> bool {
+        self.left_at.is_none() && self.is_told_of(messaging)
     }
 
     fn is_told_of(&self, messaging: bool) -> bool {
@@ -339,20 +368,41 @@ impl HeldChange {
         h.left_at.is_none() && self.concerns(h, self.phase) && !h.has_met(self.phase.gate())
     }
 
-    /// Whether every holder has met the gate of the current phase.
+    /// The keys `phase` asks about: whether it has `messaging` keys, and
+    /// whether it has others.
+    fn kinds(&self, phase: Phase) -> impl Iterator<Item = bool> + '_ {
+        [true, false].into_iter().filter(move |m| match phase {
+            Phase::Deliver | Phase::Switch => self.add.iter().any(|k| k.messaging == *m),
+            Phase::Retire | Phase::Revoke => self.remove.iter().any(|k| k.messaging == *m),
+        })
+    }
+
+    /// Whether the gate of the current phase is met.
     ///
-    /// One that left does not count, unless all have: then nobody can say that
-    /// the new keys are in use, and a planned change moves on only where the
-    /// gate was met for each of them, by its own answer before it left or by an
-    /// administrator. Once the old keys are out of the document there is
-    /// nothing left to hold back.
+    /// It is met for the `messaging` keys and for the others separately, when
+    /// everybody who holds them now has answered. If nobody does any more,
+    /// nobody can say that the new ones are in use: a planned change then moves
+    /// on only where the gate was met for each that had them, by its own answer
+    /// or by an administrator. Once the old keys are out of the document there
+    /// is nothing left to hold back.
     fn gate_met(&self) -> bool {
         let gate = self.phase.gate();
-        let nobody = self.holders.iter().all(|h| h.left_at.is_some());
-        if nobody && matches!(self.phase, Phase::Deliver | Phase::Switch) {
-            return self.holders.iter().all(|h| h.has_met(gate));
-        }
-        !self.holders.iter().any(|h| self.waits_for(h))
+        let planned = matches!(self.phase, Phase::Deliver | Phase::Switch);
+        self.kinds(self.phase).all(|m| {
+            let mut now = self
+                .holders
+                .iter()
+                .filter(|h| h.can_answer_for(m))
+                .peekable();
+            if planned && now.peek().is_none() {
+                self.holders
+                    .iter()
+                    .filter(|h| h.has_had(m))
+                    .all(|h| h.has_met_for(gate, m))
+            } else {
+                now.all(|h| h.has_met_for(gate, m))
+            }
+        })
     }
 
     /// Move on if nobody is waited for any more.
@@ -364,16 +414,15 @@ impl HeldChange {
             Phase::Deliver | Phase::Switch => self.state = State::WaitingForTime,
             Phase::Retire | Phase::Revoke => {
                 let gate = self.phase.gate();
-                let left = self
-                    .holders
-                    .iter()
-                    .filter(|h| {
-                        h.left_at.is_some() && self.concerns(h, self.phase) && !h.has_met(gate)
-                    })
-                    .count();
+                let silent = |h: &&ChangeHolder| {
+                    self.kinds(self.phase)
+                        .any(|m| h.has_had(m) && !h.has_met_for(gate, m))
+                };
+                let left = self.holders.iter().filter(silent).count();
                 let why = (left > 0).then(|| {
                     format!(
-                        "holders that left without answering `{}`: {left}",
+                        "holders that left, or were given fewer keys, without answering `{}`: \
+                         {left}",
                         gate.as_str()
                     )
                 });
@@ -382,44 +431,50 @@ impl HeldChange {
         }
     }
 
-    /// Which of the keys the holder `entry` is asked about, by what it holds
-    /// now. `false` when it can be asked no longer.
-    fn fit(&mut self, entry: &str, held: &Held) -> bool {
-        let Some(messaging_only) = held.may_be_asked(entry, !self.is_revocation()) else {
-            return false;
-        };
-        let gate = self.phase.gate();
-        let Some(h) = self.holders.iter_mut().find(|h| h.entry == entry) else {
-            return false;
-        };
-        if h.messaging_only && !messaging_only {
-            // It holds more keys now: what it answered was not about them.
-            h.confirmations.retain(|c| c.gate != gate);
-        }
+    /// The holder `entry` as it is now, with the keys it is given now. `None`
+    /// when it can be asked no longer.
+    fn holder_now(&self, entry: &str, held: &Held) -> Option<ChangeHolder> {
+        let messaging_only = held.may_be_asked(entry, !self.is_revocation())?;
+        let mut h = self.holders.iter().find(|h| h.entry == entry)?.clone();
         h.messaging_only = messaging_only;
         h.left_at = None;
-        true
+        Some(h)
     }
 
     /// Bring its holders up to date with who holds the keys now. Returns the
-    /// entries found to have left.
-    fn apply(&mut self, held: &Held, now: i64) -> Vec<String> {
-        let mut left = Vec::new();
+    /// entries found to have left, or to have lost keys of the change, each
+    /// with whether it left.
+    fn apply(&mut self, held: &Held, now: i64) -> Vec<(String, bool)> {
+        let mut lost = Vec::new();
         if !self.state.is_open() {
-            return left;
+            return lost;
         }
+        let others = self
+            .add
+            .iter()
+            .map(|k| k.messaging)
+            .chain(self.remove.iter().map(|k| k.messaging))
+            .any(|m| !m);
         for i in 0..self.holders.len() {
-            let entry = self.holders[i].entry.clone();
-            if self.fit(&entry, held) {
+            let before = &self.holders[i];
+            let entry = before.entry.clone();
+            let Some(mut h) = self.holder_now(&entry, held) else {
+                if before.left_at.is_none() {
+                    lost.push((entry, true));
+                    let h = &mut self.holders[i];
+                    h.left_at = Some(now);
+                    // It answers nothing more.
+                    h.notices.iter_mut().for_each(|n| n.challenges.clear());
+                }
                 continue;
+            };
+            if !h.messaging_only {
+                h.cut_down_at = None;
+            } else if !before.messaging_only && others {
+                h.cut_down_at = Some(now);
+                lost.push((entry, false));
             }
-            let h = &mut self.holders[i];
-            if h.left_at.is_none() {
-                h.left_at = Some(now);
-                // It answers nothing more.
-                h.notices.iter_mut().for_each(|n| n.challenges.clear());
-                left.push(entry);
-            }
+            self.holders[i] = h;
         }
         if matches!(self.phase, Phase::Deliver | Phase::Switch)
             && self.state == State::WaitingForTime
@@ -428,7 +483,7 @@ impl HeldChange {
             self.state = State::WaitingForHolder;
         }
         self.settle(now);
-        left
+        lost
     }
 
     /// End it: nothing more is asked or accepted, so its challenges go.
@@ -669,6 +724,7 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
             entry: id.clone(),
             messaging_only,
             left_at: None,
+            cut_down_at: None,
             confirmations: Vec::new(),
             notices: Vec::new(),
         };
@@ -742,6 +798,12 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
                 }
             }
         }
+        if revocation {
+            // Again, in the write that adds it: a planned change may have been
+            // opened since.
+            let ids: Vec<&str> = change.remove.iter().map(|k| k.key_id.as_str()).collect();
+            forget(row, &ids, &change.change_id, now);
+        }
         row.changes.push(change.clone());
         Ok(change.clone())
     })
@@ -768,24 +830,28 @@ pub async fn forget_revoked(
     by: &str,
 ) -> Result<(), AppError> {
     let log_did = holder_record::log_did(webvh_ks, did).await?;
-    let revoked = |id: &str| key_ids.iter().any(|r| same_key(r, id));
     let now = crate::clock::now_secs();
     edit(webvh_ks, &log_did, |row| {
-        for open in row.changes.iter_mut().filter(|c| c.state.is_open()) {
-            if open.is_revocation() {
-                open.add.retain(|k| !revoked(&k.key_id));
-            } else if open.add.iter().any(|k| revoked(&k.key_id)) {
-                let why = format!("a key it adds was revoked ({by})");
-                open.end(State::Superseded, Some(why), now);
-            } else {
-                // A revoked key is destroyed, never kept to decrypt.
-                open.remove.retain(|k| !revoked(&k.key_id));
-                open.settle(now);
-            }
-        }
+        forget(row, key_ids, by, now);
         Ok(())
     })
     .await
+}
+
+fn forget(row: &mut Row, key_ids: &[&str], by: &str, now: i64) {
+    let revoked = |id: &str| key_ids.iter().any(|r| same_key(r, id));
+    for open in row.changes.iter_mut().filter(|c| c.state.is_open()) {
+        if open.is_revocation() {
+            open.add.retain(|k| !revoked(&k.key_id));
+        } else if open.add.iter().any(|k| revoked(&k.key_id)) {
+            let why = format!("a key it adds was revoked ({by})");
+            open.end(State::Superseded, Some(why), now);
+        } else {
+            // A revoked key is destroyed, never kept to decrypt.
+            open.remove.retain(|k| !revoked(&k.key_id));
+            open.settle(now);
+        }
+    }
 }
 
 /// Ask the holders for the next step of a planned change, after every one has
@@ -919,18 +985,34 @@ enum HeldAs {
 /// together.
 struct Standing {
     entries: Vec<AclEntry>,
+    /// The first ACL row that could not be read.
+    unreadable: Option<String>,
     holders: Vec<SecretsHolder>,
 }
 
 impl Standing {
     async fn load(stores: Stores<'_>) -> Result<Self, AppError> {
+        let mut entries = Vec::new();
+        let mut unreadable = None;
+        for (key, raw) in stores.acl_ks.prefix_iter_raw("acl:").await? {
+            match serde_json::from_slice(&raw) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => {
+                    unreadable.get_or_insert(String::from_utf8_lossy(&key).into_owned());
+                }
+            }
+        }
         Ok(Self {
-            entries: vti_common::acl::list_acl_entries(stores.acl_ks).await?,
+            entries,
+            unreadable,
             holders: vti_common::acl::list_secrets_holders(stores.acl_ks).await?,
         })
     }
 
     /// Who holds the keys of `log_did` now, which its changes call `dids`.
+    ///
+    /// An error where an ACL row cannot be read and a holder's entry is not
+    /// found: that row may be it, and it must not count as one that left.
     async fn of<'a>(
         &self,
         stores: Stores<'_>,
@@ -940,6 +1022,25 @@ impl Standing {
         let mut names = holder_record::names(stores.webvh_ks, log_did).await?;
         names.extend(dids.map(str::to_owned));
         let taken = holder_record::row(stores.webvh_ks, log_did).await?.taken;
+        if let Some(row) = &self.unreadable {
+            let recorded = self
+                .holders
+                .iter()
+                .filter(|h| names.contains(&h.did))
+                .map(|h| h.entry.as_str())
+                .chain(taken.iter().filter_map(|t| t.entry.as_deref()));
+            let found = |id: &str| {
+                self.entries
+                    .iter()
+                    .any(|e| e.entry_id.as_deref() == Some(id))
+            };
+            if let Some(missing) = recorded.into_iter().find(|id| !found(id)) {
+                return Err(AppError::Internal(format!(
+                    "the access entry {row} cannot be read, and {missing}, which holds the keys \
+                     of {log_did}, is not found: who holds them is not known"
+                )));
+            }
+        }
         let now = u64::try_from(crate::clock::now_secs()).unwrap_or_default();
         let mut held = BTreeMap::new();
         for e in &self.entries {
@@ -991,13 +1092,17 @@ impl Held {
     }
 }
 
-/// A holder found to hold a DID's keys no longer, while a change waited for it.
+/// A holder found to hold a DID's keys, or some of them, no longer, while a
+/// change was open.
 #[derive(Debug, Clone)]
 pub struct Left {
     pub did: String,
     pub context_id: String,
     pub change_id: String,
     pub entry: String,
+    /// Whether it has none of the DID's keys any more; else it is given the
+    /// `messaging` keys alone.
+    pub entirely: bool,
 }
 
 /// Every DID with an open change, its holders brought up to date with who
@@ -1038,12 +1143,17 @@ async fn refresh_one(
     let apply = |changes: &mut [HeldChange]| {
         let mut left = Vec::new();
         for c in changes {
-            left.extend(c.apply(&held, now).into_iter().map(|entry| Left {
-                did: c.did.clone(),
-                context_id: c.context_id.clone(),
-                change_id: c.change_id.clone(),
-                entry,
-            }));
+            left.extend(
+                c.apply(&held, now)
+                    .into_iter()
+                    .map(|(entry, entirely)| Left {
+                        did: c.did.clone(),
+                        context_id: c.context_id.clone(),
+                        change_id: c.change_id.clone(),
+                        entry,
+                        entirely,
+                    }),
+            );
         }
         left
     };
@@ -1217,14 +1327,9 @@ pub struct Outgoing {
     pub payload: serde_json::Value,
 }
 
-/// Whether `entry` still owes the answer the notice of `phase` asked for.
-fn owes(change: &HeldChange, entry: &str, phase: Phase) -> bool {
-    change.state == State::WaitingForHolder
-        && change.phase == phase
-        && change
-            .holders
-            .iter()
-            .any(|h| h.entry == entry && change.waits_for(h))
+/// Whether `holder` still owes the answer the notice of `phase` asked for.
+fn owes(change: &HeldChange, holder: &ChangeHolder, phase: Phase) -> bool {
+    change.state == State::WaitingForHolder && change.phase == phase && change.waits_for(holder)
 }
 
 /// Whether the notice of `thread` is still to be sent to `recipient`: its
@@ -1237,7 +1342,7 @@ pub async fn still_owed(
     recipient: &str,
 ) -> Result<Option<bool>, AppError> {
     let log_did = holder_record::log_did(stores.webvh_ks, did).await?;
-    for mut change in changes(stores.webvh_ks, &log_did).await? {
+    for change in changes(stores.webvh_ks, &log_did).await? {
         let of = |n: &Notice| n.thread == thread;
         let Some((entry, phase)) = change.holders.iter().find_map(|h| {
             let n = h.notices.iter().find(|n| of(n))?;
@@ -1250,8 +1355,9 @@ pub async fn still_owed(
             .of(stores, &log_did, std::iter::once(did))
             .await?;
         return Ok(Some(
-            change.fit(&entry, &held)
-                && owes(&change, &entry, phase)
+            change
+                .holder_now(&entry, &held)
+                .is_some_and(|h| owes(&change, &h, phase))
                 && held.credential(&entry) == Some(recipient),
         ));
     }
@@ -1268,7 +1374,7 @@ pub fn due(
     let mut out = Vec::new();
     for c in changes {
         for h in &c.holders {
-            if !owes(c, &h.entry, c.phase) {
+            if !owes(c, h, c.phase) {
                 continue;
             }
             let wait = h.notice(c.phase).is_some_and(|n| {
@@ -1304,15 +1410,14 @@ pub async fn make_notice(
         let Some(recipient) = held.credential(entry) else {
             return Ok(None);
         };
-        if !change.fit(entry, &held) || !owes(change, entry, change.phase) {
-            return Ok(None);
-        }
         let phase = change.phase;
-        let holder = change
-            .holders
-            .iter()
-            .find(|h| h.entry == entry)
-            .expect("a holder that owes an answer is one of the change's");
+        let Some(holder) = change
+            .holder_now(entry, &held)
+            .filter(|h| owes(change, h, phase))
+        else {
+            return Ok(None);
+        };
+        let holder = &holder;
         let (issued, wire) = if phase == Phase::Deliver {
             challenge(change, holder)?
         } else {
@@ -1332,7 +1437,7 @@ pub async fn make_notice(
             .holders
             .iter_mut()
             .find(|h| h.entry == entry)
-            .expect("found above");
+            .expect("`holder_now` found it");
         if holder.notice(phase).is_none() {
             holder.notices.push(Notice {
                 phase,
@@ -1653,24 +1758,22 @@ pub async fn answer(
         .await?
         .unwrap_or_default();
     let judge = |changes: &[HeldChange]| {
-        let mut change = changes
+        let change = changes
             .iter()
             .find(|c| c.change_id == a.change_id && c.did == a.did && c.state.is_open())
             .cloned()
             .ok_or(Refusal::UnknownChange)?;
-        if change.holders.iter().any(|h| h.entry == entry) && !change.fit(&entry, &held) {
-            return Err(Refusal::NotHolderOfRecord);
+        if change.holders.iter().all(|h| h.entry != entry) {
+            return Err(Refusal::UnknownChange);
         }
         let holder = change
-            .holders
-            .iter()
-            .find(|h| h.entry == entry)
-            .ok_or(Refusal::UnknownChange)?;
-        let repeat = decide(&change, holder, a, &bundles)?;
-        Ok((change, repeat))
+            .holder_now(&entry, &held)
+            .ok_or(Refusal::NotHolderOfRecord)?;
+        let repeat = decide(&change, &holder, a, &bundles)?;
+        Ok((change, holder.messaging_only, repeat))
     };
 
-    let (change, repeat) = judge(&changes(stores.webvh_ks, &log_did).await?)?;
+    let (change, _, repeat) = judge(&changes(stores.webvh_ks, &log_did).await?)?;
     if let Some(at) = repeat {
         return Ok(Recorded {
             at,
@@ -1707,9 +1810,8 @@ pub async fn answer(
     let recorded: Result<Recorded, Refusal> = edit(stores.webvh_ks, &log_did, |row| {
         // On the row as it is now: a revocation, or the holder's own repeat,
         // may have come between.
-        let (_, repeat) = judge(&row.changes)?;
+        let (_, messaging_only, repeat) = judge(&row.changes)?;
         let change = find(row, &a.change_id)?;
-        change.fit(&entry, &held);
         if let Some(at) = repeat {
             return Ok(Recorded {
                 at,
@@ -1724,6 +1826,7 @@ pub async fn answer(
                     bundle_digest: a.bundle_digest.clone(),
                 },
                 at: now,
+                messaging_only,
             });
         }
         change.settle(now);

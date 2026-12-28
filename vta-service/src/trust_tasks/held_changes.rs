@@ -288,7 +288,8 @@ async fn record_left(state: &AppState, left: &held_change::Left) {
         did = %left.did,
         change = %left.change_id,
         entry = %left.entry,
-        "a holder of a DID's keys left during a key change; it is not waited for"
+        entirely = left.entirely,
+        "a holder lost a DID's keys during a key change; it is not waited for"
     );
     let actor = state.config.read().await.vta_did.clone();
     if let Err(e) = vta_audit::record_with_detail(
@@ -299,7 +300,16 @@ async fn record_left(state: &AppState, left: &held_change::Left) {
         "success",
         None,
         Some(&left.context_id),
-        Some(&format!("change={}; entry={}", left.change_id, left.entry)),
+        Some(&format!(
+            "change={}; entry={}; lost={}",
+            left.change_id,
+            left.entry,
+            if left.entirely {
+                "all"
+            } else {
+                "all but messaging"
+            }
+        )),
     )
     .await
     {

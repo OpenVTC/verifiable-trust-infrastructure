@@ -1381,3 +1381,125 @@ async fn a_holder_reached_through_the_changing_did_is_found_at_opening() {
         .unwrap();
     assert_eq!(r.state, State::WaitingForHolder);
 }
+
+/// A phase with messaging and other keys needs somebody to answer for each: a
+/// holder of the messaging keys alone does not stand in for the one that held
+/// the signing key and left.
+#[tokio::test]
+async fn nobody_answers_for_a_key_only_another_held() {
+    let held = Held::new().await;
+    let other = held.second_holder().await;
+    let subject = did_key(&SigningKey::from_bytes(&[0x63; 32])).0;
+    let acl = &held.h.state.acl_ks;
+    let mut e = vti_common::acl::get_acl_entry(acl, &subject)
+        .await
+        .unwrap()
+        .unwrap();
+    e.capabilities = vec![Capability::ContextMessagingRelease];
+    acl.insert(format!("acl:{subject}"), &e).await.unwrap();
+    let new = NewChange {
+        add: vec![held.added("key-8", false).await],
+        remove: vec![held.removed("key-0", false), held.removed("key-1", true)],
+        holders: vec![held.entry().await, other],
+        ..held.rotation().await
+    };
+    let c = held_change::open(stores(&held.h), new).await.unwrap();
+    held.withdrawn().await;
+    held.sweep().await;
+    assert_eq!(
+        held.change(&c.change_id).await.state,
+        State::WaitingForHolder
+    );
+    let ks = &held.h.state.webvh_ks;
+    let next = held_change::next_phase(ks, &held.did, &c.change_id, Phase::Deliver, None).await;
+    assert!(next.is_err(), "nobody proved the new signing key");
+}
+
+/// A holder cut down to the messaging keys had the others: for them it counts
+/// as one that left. A revocation says that it never answered, and what it
+/// answers now does not prove a new signing key.
+#[tokio::test]
+async fn a_holder_cut_down_to_messaging_keys_had_the_others() {
+    let held = Held::new().await;
+    let r = held_change::open(stores(&held.h), held.revocation("key-0", false, 1).await)
+        .await
+        .unwrap();
+    held.capabilities(vec![Capability::ContextMessagingRelease])
+        .await;
+    held.sweep().await;
+    assert_eq!(held.left().await, 1);
+    let r = held.change(&r.change_id).await;
+    assert_eq!(r.state, State::Completed);
+    assert!(r.holders[0].cut_down_at.is_some());
+    assert!(r.reason.unwrap().contains("without answering `revoked`"));
+
+    let held = Held::new().await;
+    let c = held.open().await;
+    let bundle = {
+        held.notice().await;
+        held.fetch().await
+    };
+    held.capabilities(vec![Capability::ContextMessagingRelease])
+        .await;
+    let entry = held.entry().await;
+    let notice = held_change::make_notice(stores(&held.h), &held.did, &c.change_id, &entry)
+        .await
+        .unwrap()
+        .unwrap()
+        .payload;
+    assert_eq!(notice["add"], json!([held.id("key-9")]));
+    let proofs = held.proofs(&json!({ "payload": notice }), &bundle);
+    let b = held
+        .send(held.loaded(&c.change_id, &bundle.digest, proofs))
+        .await;
+    assert_eq!(code(&b), "", "{b}");
+    held.sweep().await;
+    let c = held.change(&c.change_id).await;
+    assert_eq!(c.holders[0].confirmations.len(), 1);
+    assert!(c.holders[0].confirmations[0].messaging_only);
+    assert_eq!(c.state, State::WaitingForHolder, "key-8 is not proved");
+}
+
+/// An access entry that cannot be read could be the holder's: it does not
+/// count as one that left. A change of another DID is not held up by it.
+#[tokio::test]
+async fn an_unreadable_entry_is_not_a_holder_that_left() {
+    let held = Held::new().await;
+    let r = held_change::open(stores(&held.h), held.revocation("key-0", false, 1).await)
+        .await
+        .unwrap();
+    let acl = &held.h.state.acl_ks;
+    acl.insert_raw("acl:did:key:zSomebodyElse", b"{not json".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(held.sweep().await.len(), 1, "its own entry can be read");
+
+    let key = format!("acl:{}", held.auth.did);
+    acl.insert_raw(key, b"{not json".to_vec()).await.unwrap();
+    held.sweep().await;
+    let now = held.change(&r.change_id).await;
+    assert_eq!(now.state, State::WaitingForHolder);
+    assert!(now.holders[0].left_at.is_none());
+}
+
+/// A planned change opened while a key it adds is being revoked does not stay
+/// open, whichever is written first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planned_change_does_not_slip_past_a_revocation() {
+    for _ in 0..20 {
+        let held = std::sync::Arc::new(Held::new().await);
+        let (planned, revoke) = (
+            held.rotation().await,
+            held.revocation("key-8", false, 2).await,
+        );
+        let (a, b) = (held.clone(), held.clone());
+        let open = tokio::spawn(async move { held_change::open(stores(&a.h), planned).await });
+        let revoked = tokio::spawn(async move { held_change::open(stores(&b.h), revoke).await });
+        let _ = open.await.unwrap();
+        revoked.await.unwrap().unwrap();
+        let all = held_change::changes(&held.h.state.webvh_ks, &held.did)
+            .await
+            .unwrap();
+        assert!(all.iter().all(|c| c.is_revocation() || !c.state.is_open()));
+    }
+}

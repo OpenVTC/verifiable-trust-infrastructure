@@ -467,9 +467,10 @@ is in a backup. An ended change is kept 31 days.
   capability withdrawn) is told nothing more and not waited for. What an entry
   holds is read again for each notice and answer. The change records when it
   left and which answers are missing, and it is audited
-  (`did.held_change.holder_left`): it had the old keys. If every holder leaves,
-  a planned change waits for an administrator before it publishes or removes
-  anything.
+  (`did.held_change.holder_left`): it had the old keys. One cut down to
+  `context-messaging-release` counts as having left for the other keys. If
+  nobody is left who holds the keys a step is about, a planned change waits for
+  an administrator before it publishes or removes anything.
 - **A repeat** of the last answer is told what was recorded. An earlier answer
   is `phaseOutOfOrder`, and one for a change that ended is `unknownChange`: the
   holder fetches its keys and follows their states.
