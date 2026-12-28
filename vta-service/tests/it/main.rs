@@ -15,6 +15,7 @@
 //! examples.
 
 mod accepted_ids_record;
+mod access_withdrawn_during_request;
 mod access_withdrawn_mid_session;
 mod another_subjects_keys;
 mod api_integration;

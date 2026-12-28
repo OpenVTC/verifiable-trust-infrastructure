@@ -35,6 +35,8 @@ const REACH: &[(&str, &[&str])] = &[
         "acl_ks",
         &[
             "vta-service/src/auth/backend.rs",
+            // The caller as it stands when its request acts (VTI-ACL-001).
+            "vta-service/src/auth/standing.rs",
             "vta-service/src/bootstrap_cli.rs",
             "vta-service/src/messaging/auth.rs",
             // A notice is sent only while its holder still owes the answer (VTI-KEY-228).
@@ -511,6 +513,8 @@ const REACH: &[(&str, &[&str])] = &[
         "sessions_ks",
         &[
             "vta-service/src/auth/backend.rs",
+            // The caller as it stands when its request acts (VTI-ACL-001).
+            "vta-service/src/auth/standing.rs",
             "vta-service/src/messaging/auth.rs",
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/did_webvh/mod.rs",

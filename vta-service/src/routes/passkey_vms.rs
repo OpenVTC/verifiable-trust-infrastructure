@@ -32,7 +32,8 @@ use vta_sdk::protocols::did_management::passkey_vms::{
     EnrollPasskeySubmitResponse, ListPasskeyVmsResponse,
 };
 
-use crate::auth::AdminAuth;
+use crate::auth::standing::{self, ClaimsSource};
+use crate::auth::{AdminAuth, AuthClaims};
 use crate::error::AppError;
 use crate::operations;
 use crate::server::AppState;
@@ -53,6 +54,14 @@ async fn ensure_webauthn_enabled(state: &AppState) -> Result<(), AppError> {
         ));
     }
     Ok(())
+}
+
+/// The administrator as it stands once the whole request is in: the extractor
+/// judged it on the headers, before the body arrived.
+async fn admin_now(state: &AppState, auth: AdminAuth) -> Result<AuthClaims, AppError> {
+    let auth = standing::reread(state, ClaimsSource::Bearer, &auth.0).await?;
+    auth.require_admin()?;
+    Ok(auth)
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
@@ -77,7 +86,8 @@ pub async fn enroll_challenge_handler(
     State(state): State<AppState>,
     Json(body): Json<EnrollPasskeyChallengeBody>,
 ) -> Result<Json<EnrollPasskeyChallengeResponse>, AppError> {
-    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth.0).await?;
+    let auth = admin_now(&state, auth).await?;
+    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth).await?;
     ensure_webauthn_enabled(&state).await?;
     let config = state.config.read().await;
     let result = operations::passkey_vms::start_enrollment(
@@ -86,7 +96,7 @@ pub async fn enroll_challenge_handler(
         operations::subject_authority::Subjects::from_state(&state),
         &state.audit_sink,
         &config,
-        &auth.0,
+        &auth,
         &body.did,
         body.label,
         "rest",
@@ -111,7 +121,8 @@ pub async fn enroll_submit_handler(
     State(state): State<AppState>,
     Json(body): Json<EnrollPasskeySubmitBody>,
 ) -> Result<Json<EnrollPasskeySubmitResponse>, AppError> {
-    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth.0).await?;
+    let auth = admin_now(&state, auth).await?;
+    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth).await?;
     ensure_webauthn_enabled(&state).await?;
     let did_resolver = state
         .did_resolver
@@ -124,7 +135,7 @@ pub async fn enroll_submit_handler(
         &deps,
         &state.passkey_vms_ks,
         &state.sessions_ks,
-        &auth.0,
+        &auth,
         body,
         vta_did.as_deref(),
         &config,
@@ -151,11 +162,12 @@ pub async fn list_passkeys_handler(
     State(state): State<AppState>,
     Query(q): Query<PasskeyVmDidQuery>,
 ) -> Result<Json<ListPasskeyVmsResponse>, AppError> {
-    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth.0).await?;
+    let auth = admin_now(&state, auth).await?;
+    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth).await?;
     let result = operations::passkey_vms::list_passkeys(
         &state.webvh_ks,
         &state.passkey_vms_ks,
-        &auth.0,
+        &auth,
         &q.did,
     )
     .await?;
@@ -183,7 +195,8 @@ pub async fn revoke_passkey_handler(
     Path(fragment): Path<String>,
     Query(q): Query<PasskeyVmDidQuery>,
 ) -> Result<StatusCode, AppError> {
-    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth.0).await?;
+    let auth = admin_now(&state, auth).await?;
+    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth).await?;
     let did_resolver = state
         .did_resolver
         .as_ref()
@@ -193,7 +206,7 @@ pub async fn revoke_passkey_handler(
     operations::passkey_vms::revoke_passkey(
         &deps,
         &state.passkey_vms_ks,
-        &auth.0,
+        &auth,
         &q.did,
         &fragment,
         vta_did.as_deref(),

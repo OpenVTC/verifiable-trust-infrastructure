@@ -1349,6 +1349,76 @@ pub async fn build_provisionable_test_app() -> (axum::Router, TestAppContext) {
 #[derive(Clone)]
 struct PreseededDidResolver {
     docs: Arc<std::collections::HashMap<String, affinidi_tdk::did_common::Document>>,
+    hold: Option<Arc<ResolutionHold>>,
+}
+
+/// Holds the first resolution of one pre-seeded DID that misses the cache
+/// ([`build_test_app_holding`]). It blocks the resolving
+/// thread, so a test that uses it needs a multi-thread runtime.
+#[derive(Debug)]
+pub struct ResolutionHold {
+    did: String,
+    stage: std::sync::Mutex<HoldStage>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HoldStage {
+    Waiting,
+    Reached,
+    Released,
+}
+
+impl ResolutionHold {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    pub fn new(did: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            did: did.into(),
+            stage: std::sync::Mutex::new(HoldStage::Waiting),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Returns once the DID is being resolved.
+    pub async fn reached(self: &Arc<Self>) {
+        let hold = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let stage = hold.stage.lock().expect("hold lock");
+            let (stage, _) = hold
+                .changed
+                .wait_timeout_while(stage, Self::LIMIT, |s| *s == HoldStage::Waiting)
+                .expect("hold lock");
+            assert_ne!(*stage, HoldStage::Waiting, "{} was not resolved", hold.did);
+        })
+        .await
+        .expect("the resolution is reached");
+    }
+
+    /// Let the resolution go on, and every later one pass.
+    pub fn release(&self) {
+        *self.stage.lock().expect("hold lock") = HoldStage::Released;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self, did: &str) {
+        if did != self.did {
+            return;
+        }
+        let mut stage = self.stage.lock().expect("hold lock");
+        if *stage != HoldStage::Waiting {
+            return;
+        }
+        *stage = HoldStage::Reached;
+        self.changed.notify_all();
+        tokio::task::block_in_place(|| {
+            drop(
+                self.changed
+                    .wait_timeout_while(stage, Self::LIMIT, |s| *s != HoldStage::Released)
+                    .expect("hold lock"),
+            );
+        });
+    }
 }
 
 impl affinidi_did_resolver_cache_sdk::Resolver for PreseededDidResolver {
@@ -1360,6 +1430,9 @@ impl affinidi_did_resolver_cache_sdk::Resolver for PreseededDidResolver {
         &self,
         did: &affinidi_tdk::did_common::DID,
     ) -> affinidi_did_resolver_cache_sdk::Resolution {
+        if let Some(hold) = &self.hold {
+            hold.pass(&did.to_string());
+        }
         self.docs.get(&did.to_string()).cloned().map(Ok)
     }
 }
@@ -1379,7 +1452,16 @@ impl Drop for RemoveDirOnDrop {
 pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestAppContext) {
     // Boxed: the builder's future is large, and a wrapper awaiting it inline
     // would carry it on the caller's stack a second time.
-    Box::pin(build_test_app_sealed_with(opts, None)).await
+    Box::pin(build_test_app_sealed_with(opts, None, None)).await
+}
+
+/// [`build_test_app_with`], where the resolution of one pre-seeded DID waits for
+/// the test.
+pub async fn build_test_app_holding(
+    opts: TestAppOptions,
+    hold: Arc<ResolutionHold>,
+) -> (axum::Router, TestAppContext) {
+    Box::pin(build_test_app_sealed_with(opts, None, Some(hold))).await
 }
 
 /// [`build_test_app`] over a store sealed under `storage_key` before any
@@ -1389,6 +1471,7 @@ pub async fn build_sealed_test_app(storage_key: [u8; 32]) -> (axum::Router, Test
     Box::pin(build_test_app_sealed_with(
         TestAppOptions::default(),
         Some(storage_key),
+        None,
     ))
     .await
 }
@@ -1396,6 +1479,7 @@ pub async fn build_sealed_test_app(storage_key: [u8; 32]) -> (axum::Router, Test
 async fn build_test_app_sealed_with(
     opts: TestAppOptions,
     storage_key: Option<[u8; 32]>,
+    hold: Option<Arc<ResolutionHold>>,
 ) -> (axum::Router, TestAppContext) {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
@@ -1602,6 +1686,7 @@ async fn build_test_app_sealed_with(
                             method,
                             Box::new(PreseededDidResolver {
                                 docs: preseeded_docs.clone(),
+                                hold: hold.clone(),
                             }),
                         )
                         .expect("prepend the preseeded-doc resolver for a fresh test method");

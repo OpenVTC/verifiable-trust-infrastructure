@@ -1748,6 +1748,24 @@ fn v2_doc(caller: &str, context: &str, sealing_key: &str) -> TrustTask<Value> {
 /// The 2.0 handler on `doc`, carried end to end over DIDComm (or over HTTPS
 /// when `e2e` is false), on a node whose configured DID is set.
 async fn serve_v2(h: &H, auth: &AuthClaims, doc: TrustTask<Value>, e2e: bool) -> Value {
+    serve_v2_from(
+        h,
+        auth,
+        crate::auth::standing::ClaimsSource::Unbacked,
+        doc,
+        e2e,
+    )
+    .await
+}
+
+/// [`serve_v2`], for claims that rest on what `source` names.
+async fn serve_v2_from(
+    h: &H,
+    auth: &AuthClaims,
+    source: crate::auth::standing::ClaimsSource,
+    doc: TrustTask<Value>,
+    e2e: bool,
+) -> Value {
     {
         let mut config = h.state.config.write().await;
         if config.vta_did.is_none() {
@@ -1769,7 +1787,13 @@ async fn serve_v2(h: &H, auth: &AuthClaims, doc: TrustTask<Value>, e2e: bool) ->
         level,
         crate::trust_tasks::transport::with_binding(
             binding,
-            crate::trust_tasks::context_secrets_v2::handle_secrets(&h.state, auth, doc),
+            crate::auth::standing::with_dispatch(
+                source,
+                Vec::new(),
+                Box::pin(crate::trust_tasks::context_secrets_v2::handle_secrets(
+                    &h.state, auth, doc,
+                )),
+            ),
         ),
     )
     .await;
@@ -3365,6 +3389,45 @@ async fn vti_ctx_035_the_sdk_client_opens_what_the_handler_seals() {
         sdk_release(&h, &holder, "did:webvh:QmOther:other.example")
             .await
             .is_err()
+    );
+}
+
+/// Checking the signer resolves its DID; the release is decided by the entry as
+/// it stands afterwards.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+#[tokio::test]
+async fn a_release_follows_the_entry_as_it_stands_once_its_signer_is_checked() {
+    use crate::auth::standing::ClaimsSource;
+    let h = H::new().await;
+    let did = Box::pin(level1_created(&h, 1)).await.did;
+    holder_of(&h, &did).await;
+    let auth = crate::messaging::auth::auth_from_did(HOLDER, &h.state.acl_ks, &h.state.sessions_ks)
+        .await
+        .unwrap();
+    let ask = async || {
+        let request = sdk_tasks(&sdk_party())
+            .context_secrets_sealed_request(CONTEXT)
+            .await
+            .unwrap();
+        let doc = v2_doc(HOLDER, CONTEXT, request.sealing_key());
+        Box::pin(serve_v2_from(&h, &auth, ClaimsSource::Sender, doc, true)).await
+    };
+    let b = ask().await;
+    assert_eq!(code(&b), "", "{b}");
+
+    let mut now = vti_common::acl::get_acl_entry(&h.state.acl_ks, HOLDER)
+        .await
+        .unwrap()
+        .unwrap();
+    now.allowed_contexts = vec!["another".into()];
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &now)
+        .await
+        .unwrap();
+    let b = ask().await;
+    assert_eq!(code(&b), "permissionDenied", "{b}");
+    assert!(
+        b.to_string().contains("while this request was under way"),
+        "{b}"
     );
 }
 

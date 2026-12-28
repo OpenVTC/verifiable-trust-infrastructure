@@ -398,13 +398,24 @@ async fn caller_entry_with_bytes(
         {
             Err(vti_common::acl::writer_gone(&auth.did))
         }
-        Some((entry, bytes)) => Ok((entry, Some(bytes))),
+        Some((entry, bytes)) => {
+            crate::auth::standing::require_unchanged(auth, &entry)?;
+            Ok((entry, Some(bytes)))
+        }
         None => Err(AppError::Forbidden(format!(
             "{} has no ACL entry of its own, so there is no authority to bound this change by \
              (VTI-ACL-001, VTI-ACL-053)",
             auth.did
         ))),
     }
+}
+
+/// Refuse a caller whose own entry no longer says what its claims do.
+pub(crate) async fn require_caller_unchanged(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+) -> Result<(), AppError> {
+    caller_entry_with_bytes(acl_ks, auth).await.map(|_| ())
 }
 
 /// Refuse a change to the caller's own entry (VTI-ACL-052).
@@ -1030,6 +1041,7 @@ async fn prepare_claim_rotation(
             auth.did
         )));
     }
+    crate::auth::standing::require_unchanged(auth, &me)?;
     if successor.did == auth.did {
         return Err(AppError::Validation(
             "a claim rotation's successor must be a different subject".into(),

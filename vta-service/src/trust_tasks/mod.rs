@@ -75,6 +75,7 @@ use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 
 use crate::auth::AuthClaims;
+use crate::auth::standing::{self, ClaimsSource};
 use crate::clock;
 use crate::error::AppError;
 use crate::server::AppState;
@@ -713,7 +714,7 @@ pub async fn dispatch_trust_task(
     // the extractor, and a bad one is refused there — never downgraded to
     // anonymous. The route sits behind the unauthenticated limiter for exactly
     // the requests this lets through anonymously (`rate_limit::apply_trust_tasks`).
-    let auth = match auth {
+    let (auth, source) = match auth {
         Some(auth) => {
             // Charged once the caller is authenticated and before any work, to
             // its own share and the appliance budget (VTI-TRN-029,
@@ -729,7 +730,7 @@ pub async fn dispatch_trust_task(
                     refused.retry_after_secs(),
                 ));
             }
-            auth
+            (auth, ClaimsSource::Bearer)
         }
         None => {
             let type_uri = ceremony::peek_type_uri(&body);
@@ -740,7 +741,7 @@ pub async fn dispatch_trust_task(
                             "an anonymous request is limited to {PUBLIC_TASK_BODY_LIMIT} bytes"
                         )));
                     }
-                    anonymous_claims()
+                    (anonymous_claims(), ClaimsSource::Unbacked)
                 }
                 _ => {
                     return Err(AppError::Unauthorized(
@@ -754,10 +755,11 @@ pub async fn dispatch_trust_task(
     // operator put in front of this process, and the plaintext exists there.
     let outcome = transport::with_binding(
         "https",
-        dispatch_trust_task_core(
+        dispatch_spine(
             &state,
             &auth,
-            &body,
+            source,
+            SpineInput::Bytes(&body),
             transport::TransportConfidentiality::HopByHop,
         ),
     )
@@ -2167,6 +2169,10 @@ async fn accept_proven(
                 // standing to the unauthenticated budget, so a stranger cannot
                 // spend what clients need.
                 Ok((auth, standing)) => {
+                    let source = match standing {
+                        Standing::Acl => ClaimsSource::Sender,
+                        Standing::ZeroAuthority => ClaimsSource::Unbacked,
+                    };
                     let type_uri = verified.doc().type_uri.to_string();
                     let charged = match standing {
                         Standing::Acl => state
@@ -2191,7 +2197,13 @@ async fn accept_proven(
                         // and in every transport's future above it.
                         Ok(()) => {
                             boxed_task(|| {
-                                dispatch_verified_core(state, &auth, verified, confidentiality)
+                                dispatch_verified_core(
+                                    state,
+                                    &auth,
+                                    source,
+                                    verified,
+                                    confidentiality,
+                                )
                             })
                             .await
                         }
@@ -2397,13 +2409,24 @@ enum SpineInput<'a> {
     Verified(Box<received::VerifiedDocument>),
 }
 
+/// The dispatch over claims used as given, for tests that state their caller's
+/// claims without storing an entry. Every production entry point names where
+/// its claims came from ([`ClaimsSource`]).
+#[cfg(test)]
 pub(crate) async fn dispatch_trust_task_core(
     state: &AppState,
     auth: &AuthClaims,
     body: &[u8],
     confidentiality: transport::TransportConfidentiality,
 ) -> TrustTaskOutcome {
-    dispatch_spine(state, auth, SpineInput::Bytes(body), confidentiality).await
+    dispatch_spine(
+        state,
+        auth,
+        ClaimsSource::Unbacked,
+        SpineInput::Bytes(body),
+        confidentiality,
+    )
+    .await
 }
 
 /// [`dispatch_trust_task_core`] for a document [`bind_document_to_sender`]
@@ -2412,12 +2435,14 @@ pub(crate) async fn dispatch_trust_task_core(
 pub(crate) async fn dispatch_verified_core(
     state: &AppState,
     auth: &AuthClaims,
+    source: ClaimsSource,
     verified: received::VerifiedDocument,
     confidentiality: transport::TransportConfidentiality,
 ) -> TrustTaskOutcome {
     dispatch_spine(
         state,
         auth,
+        source,
         SpineInput::Verified(Box::new(verified)),
         confidentiality,
     )
@@ -2427,11 +2452,12 @@ pub(crate) async fn dispatch_verified_core(
 async fn dispatch_spine(
     state: &AppState,
     auth: &AuthClaims,
+    source: ClaimsSource,
     input: SpineInput<'_>,
     confidentiality: transport::TransportConfidentiality,
 ) -> TrustTaskOutcome {
     let outcome = transport::with_confidentiality(confidentiality, async move {
-        dispatch_trust_task_inner(state, auth, input).await
+        dispatch_trust_task_inner(state, auth, source, input).await
     })
     .await;
     // Before the conformance observation below, so what that layer sees is what
@@ -2521,6 +2547,7 @@ pub(crate) async fn dispatch_auth_family(state: &AppState, body: &[u8]) -> Trust
 async fn dispatch_trust_task_inner(
     state: &AppState,
     auth: &AuthClaims,
+    source: ClaimsSource,
     input: SpineInput<'_>,
 ) -> TrustTaskOutcome {
     // 1. Parse the envelope — once (#2624). The JSON is kept verbatim: every
@@ -2642,7 +2669,7 @@ async fn dispatch_trust_task_inner(
             received,
             Some(doc.clone()),
             proof,
-            dispatch_trust_task_validated(state, auth, doc),
+            dispatch_trust_task_validated(state, auth, source, doc),
         )
     })
     .await;
@@ -2869,6 +2896,7 @@ pub(crate) async fn admit_carried_document(
 async fn dispatch_trust_task_validated(
     state: &AppState,
     auth: &AuthClaims,
+    source: ClaimsSource,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     // 2. Framework §7.2 items 4 + 5 — expiry + recipient
@@ -2958,7 +2986,7 @@ async fn dispatch_trust_task_validated(
             prior_response: None,
             in_flight: false,
         }) if reissued_on_redelivery(&doc.type_uri.for_routing().to_string()) => {
-            return boxed_task(move || dispatch_claimed(state, auth, doc)).await;
+            return boxed_task(move || dispatch_claimed(state, auth, source, doc)).await;
         }
         Ok(Acceptance::Duplicate {
             prior_response,
@@ -3029,7 +3057,7 @@ async fn dispatch_trust_task_validated(
     let type_uri = doc.type_uri.for_routing().to_string();
     // On the heap (VTI-08), as at the re-delivery above: the policy gate and
     // the handler's dispatch make this the largest future on the spine.
-    let outcome = boxed_task(move || dispatch_claimed(state, auth, doc)).await;
+    let outcome = boxed_task(move || dispatch_claimed(state, auth, source, doc)).await;
 
     // Close out the claim, on **every** path out of `dispatch_claimed` — the
     // reason it is a function of its own. Before it was, a document refused
@@ -3069,6 +3097,7 @@ async fn dispatch_trust_task_validated(
 async fn dispatch_claimed(
     state: &AppState,
     auth: &AuthClaims,
+    source: ClaimsSource,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     // 3. Session-pubkey binding pre-check.
@@ -3268,6 +3297,14 @@ async fn dispatch_claimed(
         learn_from_request(state, &auth.did, &received::document_as_received(&doc)).await;
     }
 
+    // The caller as it stands now that the request is whole and its proof
+    // verified. What follows (the recorded
+    // answer, the policy gate) is decided on it.
+    let auth = &match standing::reread(state, source, auth).await {
+        Ok(auth) => auth,
+        Err(e) => return no_longer_admitted(&doc, e),
+    };
+
     // A client's acknowledgement of an HCP revocation notice: a `#response`,
     // so not a dispatch-table entry (discovery would list it), and the answer
     // to the VTA's own notice, so not gated by policy (hcp.md §8).
@@ -3317,19 +3354,25 @@ async fn dispatch_claimed(
     .await;
     let outcome = match gate {
         Some(reject_outcome) => reject_outcome,
-        None => {
-            let delegated_auth = (!delegated_contexts.is_empty())
-                .then(|| auth.with_delegated_authority(&delegated_contexts));
-            let auth = delegated_auth.as_ref().unwrap_or(auth);
-            if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
-                let mut doc = doc;
-                wire_v0_2::downconvert_request(&mut doc.payload, spec);
-                let outcome = dispatch_typed(state, auth, doc).await;
-                wire_v0_2::upconvert_response(outcome, spec)
-            } else {
-                dispatch_typed(state, auth, doc).await
+        // Read once more: the gate may have planned the task, and the handler
+        // decides on these claims.
+        None => match standing::reread(state, source, auth).await {
+            Err(e) => no_longer_admitted(&doc, e),
+            Ok(now) => {
+                let auth = &now.with_delegated_authority(&delegated_contexts);
+                standing::with_dispatch(source, delegated_contexts, async {
+                    if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
+                        let mut doc = doc;
+                        wire_v0_2::downconvert_request(&mut doc.payload, spec);
+                        let outcome = dispatch_typed(state, auth, doc).await;
+                        wire_v0_2::upconvert_response(outcome, spec)
+                    } else {
+                        dispatch_typed(state, auth, doc).await
+                    }
+                })
+                .await
             }
-        }
+        },
     };
 
     // Record what happened, so a retry carrying the same key converges on it.
@@ -3340,6 +3383,18 @@ async fn dispatch_claimed(
         idempotency::record_outcome(&state.idempotency_ks, &auth.did, &key, safety, &outcome).await;
     }
 
+    outcome
+}
+
+/// The answer to a caller that lost its access while its request was under way.
+/// A bearer's is 401, as for a request that starts now, so that its client signs
+/// in again; the document says `permissionDenied` on every transport.
+fn no_longer_admitted(doc: &TrustTask<Value>, e: AppError) -> TrustTaskOutcome {
+    let signs_in_again = matches!(e, AppError::Unauthorized(_));
+    let mut outcome = helpers::app_error_to_reject(doc, e);
+    if signs_in_again {
+        outcome.status = axum::http::StatusCode::UNAUTHORIZED;
+    }
     outcome
 }
 

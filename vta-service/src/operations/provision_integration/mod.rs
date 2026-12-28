@@ -1878,6 +1878,9 @@ async fn register_admin(
     if rolling_over_itself {
         refuse_unmarked_expiring_rollover(state, client_did, context).await?;
     }
+    // Also where the row below turns out to exist, and nothing is written: what
+    // follows seals the integration's keys.
+    super::acl::require_caller_unchanged(&state.acl_ks, auth).await?;
     // The admin is granted the writer's own purposes: within them by construction
     // (VTI-ACL-107), where `any` — the default — would be refused to a writer whose
     // entry lists purposes, leaving it unable to provision at all.
