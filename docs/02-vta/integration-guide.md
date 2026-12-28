@@ -463,7 +463,9 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > by a plain `https` address without routing keys cannot be told from the
 > service itself and gets **no** wait, so name mediators by DID. The cache
 > horizon is at least 24 hours and otherwise the document's `ttl`, which may be
-> at most 30 days. Until that `holdUntil` the key is reported
+> set to at most 30 days. A longer one already published still counts in full:
+> `vta/webvh/dids/update` can shorten it on a single-key DID, but nothing can yet
+> on one with key roles. Until that `holdUntil` the key is reported
 > `retiring` (by `vta/dids/keys/retire/1.5` and `keys/list`) and goes only to
 > a holder named there; never after it, never to an
 > entry that became a holder later, and never under `key-export`. A key

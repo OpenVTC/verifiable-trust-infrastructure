@@ -1051,7 +1051,8 @@ pub(crate) fn check_pre_rotation_count(count: u32) -> Result<(), String> {
 /// waits, for as long as somebody may still rely on an old copy
 /// (`vta_key_roles::rotate::horizon_secs`). Without a ceiling one request could
 /// hold a replaced key for 136 years. A longer `ttl` already published is
-/// honoured until an update shortens it.
+/// honoured. An update can shorten it on a single-key identity; on one with key
+/// roles no update changes it yet (`key_roles_update`, VTI-KEY-180).
 pub const MAX_DOCUMENT_TTL_SECS: u32 = 30 * 86_400;
 
 /// Refuse a caller-supplied `ttl` above [`MAX_DOCUMENT_TTL_SECS`].
