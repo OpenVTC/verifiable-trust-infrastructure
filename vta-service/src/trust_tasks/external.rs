@@ -1970,7 +1970,8 @@ pub(super) async fn require_post_quantum_signer(
 }
 
 /// The absolute ids of the ML-DSA methods `document` lists under
-/// `authentication`, embedded or referenced.
+/// `authentication`, embedded or referenced. One it marks as revoked or expired
+/// is left out: a proof by it is refused, so no caller can be asked for one.
 fn ml_dsa_authentication_methods(document: &Value, did: &str) -> Vec<String> {
     use vta_sdk::keys::KeyType;
     let is_ml_dsa = |vm: &Value| {
@@ -1978,6 +1979,10 @@ fn ml_dsa_authentication_methods(document: &Value, did: &str) -> Vec<String> {
             .and_then(Value::as_str)
             .and_then(KeyType::from_public_multibase)
             .is_some_and(|k| matches!(k, KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87))
+    };
+    let has_ended = |vm: &Value| {
+        serde_json::from_value(vm.clone())
+            .is_ok_and(|vm| vta_sdk::trust_task_proof::purpose::has_ended(&vm))
     };
     let methods = document
         .get("verificationMethod")
@@ -2010,7 +2015,11 @@ fn ml_dsa_authentication_methods(document: &Value, did: &str) -> Vec<String> {
             },
             _ => continue,
         };
-        if vm.as_ref().is_some_and(is_ml_dsa) && !out.contains(&id) {
+        if vm
+            .as_ref()
+            .is_some_and(|vm| is_ml_dsa(vm) && !has_ended(vm))
+            && !out.contains(&id)
+        {
             out.push(id);
         }
     }
@@ -2587,6 +2596,19 @@ mod tests {
             ml_dsa_authentication_methods(&embedded, did),
             vec![format!("{did}#pq")]
         );
+        for (member, at, counts) in [
+            ("revoked", "2026-01-01T00:00:00Z", 0),
+            ("expires", "2026-01-01T00:00:00Z", 0),
+            ("expires", "9999-01-01T00:00:00Z", 1),
+        ] {
+            let mut marked = doc.clone();
+            marked["verificationMethod"][1][member] = json!(at);
+            assert_eq!(
+                ml_dsa_authentication_methods(&marked, did).len(),
+                counts,
+                "{member} {at}"
+            );
+        }
     }
 
     /// A `did:key` caller is one key, the one that signed: item 0's signer
