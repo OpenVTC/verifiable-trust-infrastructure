@@ -458,7 +458,12 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > the key's `holdUntil` — its publication time plus its own cache horizon and
 > the delivery wait — and the holders of record at publication. The delivery
 > wait covers messages still queued at a mediator: 7 days where the DID's
-> document names one for DIDComm or TSP, none where it does not. Until that `holdUntil` the key is reported
+> document names one for DIDComm or TSP, none where it does not. A mediator is
+> recognised by its DID as the service endpoint or by routing keys: one named
+> by a plain `https` address without routing keys cannot be told from the
+> service itself and gets **no** wait, so name mediators by DID. The cache
+> horizon is at least 24 hours and otherwise the document's `ttl`, which may be
+> at most 30 days. Until that `holdUntil` the key is reported
 > `retiring` (by `vta/dids/keys/retire/1.5` and `keys/list`) and goes only to
 > a holder named there; never after it, never to an
 > entry that became a holder later, and never under `key-export`. A key

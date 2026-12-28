@@ -551,6 +551,24 @@ async fn create_1_2_an_unsupported_method_parameter_is_refused() {
     assert_eq!(code(&b), "vta/dids:methodParameterUnsupported", "{b}");
 }
 
+/// A `ttlSeconds` past the ceiling is refused: a replaced key is held for it.
+#[tokio::test]
+async fn a_ttl_past_the_ceiling_is_refused() {
+    let h = H::new(106).await;
+    let longest = crate::operations::did_webvh::MAX_DOCUMENT_TTL_SECS;
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    for (ttl, refused) in [(longest, false), (longest + 1, true)] {
+        p["methodParameters"] = json!({ "url": "https://vtc.example/", "ttlSeconds": ttl });
+        let (_, b) = h.send(p.clone()).await;
+        assert_eq!(
+            b.to_string().contains("exceeds the maximum"),
+            refused,
+            "{b}"
+        );
+    }
+}
+
 /// VTI-KEY-223, CONVENTIONS §2.2 and §14 item 2: a built-in key-role template
 /// binds an ML-DSA-44 `attestation` key beside the Ed25519 one. Both are
 /// minted, published under `assertionMethod` and `keyRoles.attestation`, held
