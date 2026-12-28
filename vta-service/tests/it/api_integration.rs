@@ -1076,6 +1076,49 @@ const TASK_UPDATE: &str = "https://trusttasks.org/spec/vta/webvh/dids/update/1.0
 #[cfg(feature = "webvh")]
 const TASK_ROTATE: &str = "https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.0";
 
+/// `vta/webvh/dids/update` declares no code for witnesses, so a request naming
+/// some is the framework's `malformedRequest`, with the reason, and the DID
+/// takes its next update as before.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn webvh_dids_update_refuses_witnesses_and_changes_nothing() {
+    let (app, ctx) = TestApp::new().await;
+    let (_token, _scid, did) = create_test_webvh_did(&app, &ctx, "update-witnesses").await;
+    let witness = vta_service::test_support::did_for_seed(0x51).0;
+    for uri in [
+        TASK_UPDATE,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5,
+    ] {
+        let (status, body) = webvh_task(
+            &app,
+            &ctx,
+            uri,
+            json!({
+                "did": did,
+                "witnesses": { "threshold": 1, "witnesses": [{ "id": witness }] },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["payload"]["code"], "malformedRequest", "{uri}: {body}");
+        assert!(
+            body["payload"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("aren't supported yet")),
+            "{uri}: {body}"
+        );
+    }
+    let (status, body) =
+        webvh_task(&app, &ctx, TASK_UPDATE, json!({ "did": did, "ttl": 60 })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["payload"]["newVersionId"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("2-")),
+        "the refused updates added no entry: {body}"
+    );
+}
+
 #[cfg(feature = "webvh")]
 #[tokio::test]
 async fn webvh_dids_update_metadata_only_succeeds() {

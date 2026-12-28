@@ -254,8 +254,12 @@ and anchoring that is publishing a number already known to be wrong.
 ### 6.2 Publishing needs no new task — and costs a key rotation
 
 `vta/webvh/dids/update/1.0` already exists and takes the new `document` plus a
-witness configuration, so the owner's VTA can publish an anchor today with
-nothing added.
+witness configuration, so no new task is needed.
+
+**Correction (2026-12-27): the owner's VTA cannot publish an anchor yet.** Every
+entry after the one that names witnesses needs their proofs, and a VTA does not
+yet collect them, so it refuses to set witnesses and refuses an anchor on a log
+without any. The task is enough; collecting the proofs is the missing part.
 
 What that task's own description says, and what changes how §5's cadence question
 should be read:

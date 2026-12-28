@@ -31,7 +31,7 @@ because three of them are commonly assumed to be one thing.
 
 | Piece | What it is | Who holds it |
 |---|---|---|
-| **The room** | A DID (`did:webvh`, ideally witnessed). Its identifier **is** the `roomId`. It issues every credential in the room. | Controlled by the **owner** |
+| **The room** | A DID (`did:webvh`). Its identifier **is** the `roomId`. It issues every credential in the room. | Controlled by the **owner** |
 | **The host** | Stores records and answers `rooms/*` Trust Tasks. Holds no member list and could not consult one. | A VTC, or the `room-host` binary |
 | **The member's VTA** | Holds the member's room credentials, their MLS group state, and acts as an oracle for their agents. | Each member, separately |
 | **The credentials** | VIC to enter once, VMC to prove membership, VAC for what you may do. All issued **by the room**. | Each member's VTA |
@@ -97,7 +97,7 @@ knowing which half you are standing on saves an afternoon.
 | **Record kinds, replies and the host's record times** | **On both hosts.** An open room's cleartext may carry `kind`, `inReplyTo`, `writtenAt` and `editedAt` at `rooms/records/put/0.5`, held to their schema and stored as received; a sealed room carries them inside the body. Every put records `bodyStoredAt`, and a record's first version `createdAt` and (on `open` and `attributed`) `createdBy`, kept across edits and curation; `rooms/records/list/0.6` serves them with an open record's `kind`, `rooms/records/get/0.3` serves them uncommitted. A record stored before this carries none and serves none. On an `open` room the host refuses a new version of a `message` or `reaction` from anyone but its original author (`permissionDenied`, put/0.5 Host item 15) — on by default; `room-host --allow-rewrites-by-others` or the VTC's `[rooms] refuse_rewrites_by_others = false` turns it off |
 | **Members' names in a room** | **Writer and reader in `pnm`.** A member writes its own name as a record of kind `memberProfile` with the name in `title` (`rooms/_shared/0.3` `MemberProfileRecord`, trust-tasks-tf #1035) — sealed on `attributed` and `private`, cleartext at `rooms/records/put/0.5` on `open` — only where the room's profile lists `kind` **and** `memberProfile` in `recordMembers`. `pnm rooms name set` / `clear`; `pnm rooms list`, `get` and `read` show a name record as a name, never a note, and a name beside its author's DID. No host, seal or act change: a name is an ordinary record |
 | **Watching a room** | **On both hosts.** `rooms/watch/0.1` (`read`, as a listing) arms one content-free `rooms/changed/0.1` signal to an address the member names, sent once the room moves past the member's watermark — at once if it already has — after a 2–6 s randomised delay, or with no wait of the host's own where the room's **signal delay** is `none` (§10.6), then disarmed (trust-tasks-tf #1036, #1084). `rooms/watch/0.2` adds a **live** watch (`live: true`, trust-tasks-tf #1087) for a conversation on screen: a signal each time the room moves past the version last signalled, coalesced to at most one a second per watch — never a queue per change, never a resend — under a lease of at most 120 s the member renews; only where the signal delay is `none` (`liveNotPermitted` otherwise), and ended at once, silently, when it goes back to `randomised`. Over the host's own messaging, TSP before DIDComm by what the address's DID document advertises; a host with none refuses `addressUnreachable`. `pnm rooms watch [--live]` (§9) |
-| **Witnessed anchoring** | **Works, as an explicit owner task; not yet on every renewal.** `rooms/owner/anchor/0.1` (the owner's VTA) reads the room's head from its host as the owner's persona and publishes a `RoomEpochAnchor` service entry — the epoch, a SHA-256 of the MLS epoch authenticator, `headVersion`, and `dataCommitment` with `recordCount` — as a `did:webvh` update of the room's own DID, replacing the previous one; a room DID with no witnesses is refused. `rooms/keys/read/0.2` and `rooms/keys/browse` compare what a host serves against it (`verification.anchor`: `agrees`, `ahead`, `behind`, `conflict`, `none`, `notChecked`). Not yet: anchoring on renewal (`group-renew` and `rooms/epoch/mint` anchor nothing), a `pnm` command, and refusing writes on a mismatch. See [`epoch anchoring`](../05-design-notes/data-rooms-epoch-anchoring.md) (§10.1) |
+| **Witnessed anchoring** | **Not yet usable: no room DID can have witnesses.** `rooms/owner/anchor/0.1` (the owner's VTA) is served and is meant to publish a `RoomEpochAnchor` service entry — the epoch, a SHA-256 of the MLS epoch authenticator, `headVersion`, and `dataCommitment` with `recordCount` — as a `did:webvh` update of the room's own DID. But an anchor needs a witnessed log, and a VTA does not yet collect witness proofs, so it refuses to set witnesses (on a new DID or an existing one) and every anchor is refused. The reading half works: `rooms/keys/read/0.2` and `rooms/keys/browse` compare what a host serves against an anchor (`verification.anchor`: `agrees`, `ahead`, `behind`, `conflict`, `none`, `notChecked`), which is `none` until one can be published. Also not yet: anchoring on renewal (`group-renew` and `rooms/epoch/mint` anchor nothing), a `pnm` command, and refusing writes on a mismatch. See [`epoch anchoring`](../05-design-notes/data-rooms-epoch-anchoring.md) (§10.1) |
 
 ---
 
@@ -367,9 +367,13 @@ first use, loudly.
 
 `did:webvh` rather than `did:peer` on purpose: a `did:peer` encodes its keys in
 the identifier, so its controller can never change — and transferring a room is
-a controller change. Set `WITNESSES` for any room whose host you do not fully
-trust; witnessing is what makes a host serving a stale log *evident* rather than
-merely possible.
+a controller change.
+
+Witnesses aren't supported yet. A witnessed log is what would make a host serving
+a stale log *evident* rather than merely possible, but a VTA does not yet collect
+witness proofs, so a `WITNESSES` variable is refused, and so is setting
+`witnesses` in a later update of the room's DID. Until then, host the DID with a
+party you trust to serve its log.
 
 `pnm bootstrap provision-request --template room` renders the same template and
 is the shape to reach for when the room's keys must reach *another* party — it
@@ -2339,9 +2343,13 @@ host can see, which is exactly the correlation the tiers exist to deny.
 The design also wants each renewal **anchored in the room's witnessed DID log**
 (the MLS epoch authenticator plus the version watermark), which is what makes a
 host claiming a live room lapsed, a forked group, and a rolled-back mirror all
-detectable. That is the owner's job, not the host's. The owner's VTA does it on
-request — `rooms/owner/anchor/0.1`, not yet on renewal itself, and with no `pnm`
-command yet, so send the task to the VTA directly:
+detectable. That is the owner's job, not the host's.
+
+**It cannot be done yet.** An anchor needs a witnessed log, and a VTA does not
+yet collect witness proofs: it refuses to give a room's DID witnesses, so
+`rooms/owner/anchor/0.1` refuses every room. The task is served, and this is what
+it will do on request once witnesses are supported (not on renewal itself, and
+with no `pnm` command yet):
 
 - It reads the room's head (`headVersion`, `dataCommitment`, `recordCount`) from
   the host named in `host`, presenting the owner persona's `read` grant, and takes
@@ -2352,7 +2360,7 @@ command yet, so send the task to the VTA directly:
   `dataCommitment` only together with `recordCount`. Each anchor replaces the one
   before it, and like every webvh update it rotates the room DID's update key.
 - It refuses a room DID with no witnesses: an entry nobody co-signed is the
-  controller's own word. The answer names the log entry (`versionId`) and says
+  controller's own word. Today that is every room. The answer names the log entry (`versionId`) and says
   whether the head it anchored `reconciled`.
 
 The anchor is public, as the room's DID document is: anyone can read the room's
@@ -2841,7 +2849,7 @@ hosts as the owner:
 | `rooms/owner/group/remove/0.4`, `0.5` | on `attributed`, withdraws the member's credentials at the host, then drops their leaf, host first; on `private`, the leaf alone (`withdrawn: false`). 0.3 is not served | same as `add`, plus control of the room's key when `signingKeyId` names one |
 | `rooms/owner/group/renew/0.2`, `0.3` | renews a sealed room with a commit that changes no membership, host first (§10.1) | same as `add` |
 | `rooms/owner/revoke/0.1`, `0.2` | the room's next revocation list, signed as the room, kept, and delivered to every host named (§6) | `credentialWrite` + control of the room's key + an `admin` grant naming a persona you act as |
-| `rooms/owner/anchor/0.1` | publishes the room's epoch authenticator and head as a `RoomEpochAnchor` entry in its witnessed `did:webvh` log (§10.1); a room DID with no witnesses is refused | `credentialWrite` + the owner persona's `read`, presented at the host + the room's DID managed by this VTA in a context you act in |
+| `rooms/owner/anchor/0.1` | publishes the room's epoch authenticator and head as a `RoomEpochAnchor` entry in its witnessed `did:webvh` log (§10.1); a room DID with no witnesses is refused, which today is every room | `credentialWrite` + the owner persona's `read`, presented at the host + the room's DID managed by this VTA in a context you act in |
 
 **Post-quantum member DIDs** (trust-tasks-tf #1552). The versions above whose
 number rose last — `keys/{act/0.13, browse/0.7, changed/0.2, label/0.2, list/0.4,

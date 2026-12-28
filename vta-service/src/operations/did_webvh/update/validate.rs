@@ -1,12 +1,11 @@
 //! Pure validators for caller-supplied input to the update path:
 //! DID document shape, watcher URLs, witness configuration.
 
-use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+use didwebvh_rs::DIDWebVHState;
 use didwebvh_rs::witness::Witnesses;
 use serde_json::Value;
 
 use super::errors::UpdateDidWebvhError;
-use super::options::WITNESS_RESOLVE_TIMEOUT;
 
 /// Validate a caller-supplied DID document for update.
 ///
@@ -144,57 +143,48 @@ pub(in crate::operations::did_webvh) fn validate_watchers(
     Ok(())
 }
 
-/// Validate a caller-supplied witness configuration.
+/// Refuse a caller's witness configuration: this VTA does not collect witness
+/// proofs yet, and every entry after the one that names witnesses needs them,
+/// the entry that removes the witnesses included. Accepting one would leave a
+/// DID that can never be updated again.
 ///
-/// `Witnesses::Empty {}` is the library's "disable witnesses" instruction
-/// and is always accepted. `Witnesses::Value` requires every witness's
-/// `did:key` to resolve through the cache resolver within
-/// [`WITNESS_RESOLVE_TIMEOUT`]; an empty witness list with a non-zero
-/// threshold is rejected as nonsensical (the underlying library rejects
-/// it too on intake, but failing fast here gives a typed
-/// `InvalidWitness` instead of a `Library`).
-pub(in crate::operations::did_webvh) async fn validate_witnesses(
+/// `Witnesses::Empty {}` names no witness, so it is accepted; on a log that
+/// already names some, [`refuse_witnessed_log`] refuses the entry.
+pub(in crate::operations::did_webvh) fn refuse_witnesses(
     new: &Witnesses,
-    did_resolver: &DIDCacheClient,
 ) -> Result<(), UpdateDidWebvhError> {
-    let (witnesses, threshold) = match new {
-        // Caller is disabling witnesses on this update. No DIDs to
-        // resolve; nothing to validate.
-        Witnesses::Empty {} => return Ok(()),
-        Witnesses::Value {
-            witnesses,
-            threshold,
-        } => (witnesses, *threshold),
-    };
+    match new {
+        Witnesses::Empty {} => Ok(()),
+        Witnesses::Value { .. } => Err(UpdateDidWebvhError::InvalidWitness(
+            "`witnesses`: this VTA does not yet collect witness proofs for a DID it hosts, so it \
+             could publish no entry after this one. Witnesses aren't supported yet; leave the \
+             member out. Nothing was changed."
+                .into(),
+        )),
+    }
+}
 
-    if witnesses.is_empty() {
-        return Err(UpdateDidWebvhError::InvalidWitness(format!(
-            "witness configuration has threshold {threshold} but no witnesses listed"
-        )));
+/// Refuse a new entry on a log whose head names witnesses. The entry needs
+/// proofs by those witnesses, whatever it changes, and this VTA cannot ask for
+/// them yet. Checked before anything is derived, staged or signed.
+pub(in crate::operations::did_webvh) fn refuse_witnessed_log(
+    did: &str,
+    state: &DIDWebVHState,
+) -> Result<(), UpdateDidWebvhError> {
+    // The witnesses in force at the head are the ones the next entry needs.
+    let named = state
+        .log_entries()
+        .last()
+        .and_then(|e| e.validated_parameters.witness.as_ref())
+        .and_then(|w| w.witnesses())
+        .map_or(0, <[_]>::len);
+    if named == 0 {
+        return Ok(());
     }
-    if (witnesses.len() as u32) < threshold {
-        return Err(UpdateDidWebvhError::InvalidWitness(format!(
-            "threshold {threshold} exceeds witness count {}",
-            witnesses.len()
-        )));
-    }
-
-    for w in witnesses {
-        let did = w.as_did();
-        match tokio::time::timeout(WITNESS_RESOLVE_TIMEOUT, did_resolver.resolve(&did)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                return Err(UpdateDidWebvhError::InvalidWitness(format!(
-                    "witness {did} did not resolve: {e}"
-                )));
-            }
-            Err(_) => {
-                return Err(UpdateDidWebvhError::InvalidWitness(format!(
-                    "witness {did} resolution timed out ({}s)",
-                    WITNESS_RESOLVE_TIMEOUT.as_secs()
-                )));
-            }
-        }
-    }
-    Ok(())
+    Err(UpdateDidWebvhError::InvalidWitness(format!(
+        "the log of {did} names witnesses ({named}), so its next entry must carry their proofs, \
+         and this VTA does not yet collect witness proofs. It can add no entry to this log: no \
+         update, key rotation, anchor or deactivation, and not one that removes the witnesses, \
+         which needs their proofs too. Nothing was changed; retrying will not help."
+    )))
 }
