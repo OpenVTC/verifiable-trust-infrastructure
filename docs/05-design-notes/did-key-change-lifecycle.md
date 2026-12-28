@@ -455,15 +455,32 @@ is in a backup. An ended change is kept 31 days.
   a proof for every challenge of one of the last eight notices, and naming a
   bundle this VTA released to that entry with the keys in the right states
   (`webvh ▸ held-bundles:<log DID>\0<entryId>`, the last eight, written by
-  every release). It is audited (`did.held_change.answered`), refused or not.
+  every release). It is audited (`did.held_change.answered`), refused or not:
+  as `pending` before it is recorded, as `success` after.
+- **What an answer proves.** `loaded` proves possession of every new key. That a
+  holder has `switched`, or has `retired` or destroyed the old keys, is its own
+  word: the VTA checks only that it was given a bundle that lets it. A holder
+  that lies, or was taken over, can say so while still using the old keys. What
+  protects against that is the removal of the key from the document, not the
+  answer.
+- **A holder that left** (its entry removed or expired, or its release
+  capability withdrawn) is told nothing more and not waited for. What an entry
+  holds is read again for each notice and answer. The change records when it
+  left and which answers are missing, and it is audited
+  (`did.held_change.holder_left`): it had the old keys. If every holder leaves,
+  a planned change waits for an administrator before it publishes or removes
+  anything.
 - **A repeat** of the last answer is told what was recorded. An earlier answer
   is `phaseOutOfOrder`, and one for a change that ended is `unknownChange`: the
   holder fetches its keys and follows their states.
-- **A revocation** ends an open change that adds a key it revoked, and takes a
-  revoked key off the list of keys to keep. It is closed only by a bundle at or
-  after the `bundleVersion` it raised that no longer has the key.
+- **A revocation** first ends every open change that adds a key it revoked, and
+  takes the key out of every other, even when it can tell nobody. No step
+  publishes a revoked key. It is closed only by a bundle at or after the
+  `bundleVersion` it raised that no longer has the key, whatever became of the
+  replacement. It does not hold up a hand-over to another owner, and ends after
+  90 days without every answer, saying so.
 - **A holder that has only `context-messaging-release`** is told of messaging
-  keys alone.
+  keys alone, and a phase that gives it nothing to do does not wait for it.
 
 Nothing here publishes or removes a key: the operation that runs the change
 does, and asks for the next phase once every holder has answered.

@@ -684,15 +684,16 @@ pub async fn set_owner(
              is nothing to hand over"
         )));
     }
-    // Its holders have been told of a change that only this VTA can finish.
+    // Its holders have been told of a change that only this VTA can finish. A
+    // revocation is published already, and may never be answered.
     if owner.other().is_some()
         && let Some(open) = super::held_change::changes(stores.webvh_ks, &log_did)
             .await?
             .into_iter()
-            .find(|c| c.state.is_open())
+            .find(|c| c.state.is_open() && !c.is_revocation())
     {
         return Err(AppError::Conflict(format!(
-            "the key change {} of {did} is still open: finish or abort it, then hand it over",
+            "the key change {} of {did} is still open: hand the DID over once that has ended",
             open.change_id
         )));
     }

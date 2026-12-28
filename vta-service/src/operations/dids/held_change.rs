@@ -25,17 +25,26 @@
 //!    keys in the states the phase needs
 //!    ([`record_released`], written when a release is made).
 //!
+//! **A holder that left is not waited for.** Whether an entry still holds the
+//! keys, and which, is read again for every notice and every answer, and on
+//! each sweep ([`refresh`]). One that no longer does is told nothing more. It
+//! had the old keys, so the change records that it left and at which gates it
+//! had not answered, and that is audited. A planned change that has lost every
+//! holder waits for an administrator: it never publishes or removes a key on
+//! nobody's word.
+//!
 //! A repeated answer is told what was recorded and changes nothing. Of a
 //! challenge the row keeps the nonce, or a digest of the sealed value, never
 //! the value.
 
 use std::collections::BTreeMap;
 
+use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use vta_sdk::keys::KeyType;
 use vta_sdk::sealed_transfer::possession;
-use vti_common::acl::{Capability, ConfirmedKeys};
+use vti_common::acl::{AclEntry, Capability, ConfirmedKeys, SecretsHolder};
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
 
@@ -66,6 +75,9 @@ pub const NOTICE_GAP_SECS: i64 = 300;
 const KEEP_CHALLENGES: usize = 8;
 /// How many released bundles are kept per entry and DID.
 const KEEP_BUNDLES: usize = 8;
+/// How long a revocation waits for an answer. After it the change is ended,
+/// saying that nobody confirmed it: the keys are refused either way.
+pub const REVOCATION_WAITS_SECS: i64 = 90 * 86_400;
 /// The most keys a change lists (`vta/contexts/secrets/changed`).
 const MAX_KEYS: usize = 64;
 /// How often a row is read again when another writer changed it.
@@ -244,6 +256,10 @@ pub struct ChangeHolder {
     /// (`context-messaging-release`): it is told of no other key.
     #[serde(default)]
     pub messaging_only: bool,
+    /// When it was found to hold the keys no longer (epoch seconds). It is not
+    /// waited for; what it had not answered by then, nobody has confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_at: Option<i64>,
     #[serde(default)]
     pub confirmations: Vec<Confirmation>,
     #[serde(default)]
@@ -309,9 +325,110 @@ impl HeldChange {
         self.phase == Phase::Revoke
     }
 
+    /// Whether `phase` asks anything of `h`: it does not ask a holder of the
+    /// messaging keys alone to load, use or destroy a signing key.
+    fn concerns(&self, h: &ChangeHolder, phase: Phase) -> bool {
+        match phase {
+            Phase::Deliver | Phase::Switch => self.added_for(h).next().is_some(),
+            Phase::Retire | Phase::Revoke => self.removed_for(h).next().is_some(),
+        }
+    }
+
+    /// Whether the current phase still waits for the answer of `h`.
+    fn waits_for(&self, h: &ChangeHolder) -> bool {
+        h.left_at.is_none() && self.concerns(h, self.phase) && !h.has_met(self.phase.gate())
+    }
+
     /// Whether every holder has met the gate of the current phase.
+    ///
+    /// One that left does not count, unless all have: then nobody can say that
+    /// the new keys are in use, and a planned change moves on only where the
+    /// gate was met for each of them, by its own answer before it left or by an
+    /// administrator. Once the old keys are out of the document there is
+    /// nothing left to hold back.
     fn gate_met(&self) -> bool {
-        self.holders.iter().all(|h| h.has_met(self.phase.gate()))
+        let gate = self.phase.gate();
+        let nobody = self.holders.iter().all(|h| h.left_at.is_some());
+        if nobody && matches!(self.phase, Phase::Deliver | Phase::Switch) {
+            return self.holders.iter().all(|h| h.has_met(gate));
+        }
+        !self.holders.iter().any(|h| self.waits_for(h))
+    }
+
+    /// Move on if nobody is waited for any more.
+    fn settle(&mut self, now: i64) {
+        if self.state != State::WaitingForHolder || !self.gate_met() {
+            return;
+        }
+        match self.phase {
+            Phase::Deliver | Phase::Switch => self.state = State::WaitingForTime,
+            Phase::Retire | Phase::Revoke => {
+                let gate = self.phase.gate();
+                let left = self
+                    .holders
+                    .iter()
+                    .filter(|h| {
+                        h.left_at.is_some() && self.concerns(h, self.phase) && !h.has_met(gate)
+                    })
+                    .count();
+                let why = (left > 0).then(|| {
+                    format!(
+                        "holders that left without answering `{}`: {left}",
+                        gate.as_str()
+                    )
+                });
+                self.end(State::Completed, why, now);
+            }
+        }
+    }
+
+    /// Which of the keys the holder `entry` is asked about, by what it holds
+    /// now. `false` when it can be asked no longer.
+    fn fit(&mut self, entry: &str, held: &Held) -> bool {
+        let Some(messaging_only) = held.may_be_asked(entry, !self.is_revocation()) else {
+            return false;
+        };
+        let gate = self.phase.gate();
+        let Some(h) = self.holders.iter_mut().find(|h| h.entry == entry) else {
+            return false;
+        };
+        if h.messaging_only && !messaging_only {
+            // It holds more keys now: what it answered was not about them.
+            h.confirmations.retain(|c| c.gate != gate);
+        }
+        h.messaging_only = messaging_only;
+        h.left_at = None;
+        true
+    }
+
+    /// Bring its holders up to date with who holds the keys now. Returns the
+    /// entries found to have left.
+    fn apply(&mut self, held: &Held, now: i64) -> Vec<String> {
+        let mut left = Vec::new();
+        if !self.state.is_open() {
+            return left;
+        }
+        for i in 0..self.holders.len() {
+            let entry = self.holders[i].entry.clone();
+            if self.fit(&entry, held) {
+                continue;
+            }
+            let h = &mut self.holders[i];
+            if h.left_at.is_none() {
+                h.left_at = Some(now);
+                // It answers nothing more.
+                h.notices.iter_mut().for_each(|n| n.challenges.clear());
+                left.push(entry);
+            }
+        }
+        if matches!(self.phase, Phase::Deliver | Phase::Switch)
+            && self.state == State::WaitingForTime
+            && !self.gate_met()
+        {
+            self.state = State::WaitingForHolder;
+        }
+        self.settle(now);
+        left
     }
 
     /// End it: nothing more is asked or accepted, so its challenges go.
@@ -427,6 +544,8 @@ pub struct Stores<'a> {
     pub acl_ks: &'a KeyspaceHandle,
     /// The mediator this VTA connects through.
     pub mediator_did: Option<&'a str>,
+    /// Finds whether a holder is reached only through the DID that changes.
+    pub resolver: Option<&'a DIDCacheClient>,
 }
 
 /// A change to start.
@@ -449,11 +568,22 @@ pub struct NewChange {
 ///
 /// Refused for the mediator this VTA connects through (VTI-KEY-231), for a DID
 /// another party changes (VTI-KEY-226), for a holder that is not one of
-/// record, and while a planned change touches one of the same keys. A
-/// revocation ends every planned change that adds a key it revoked.
+/// record or cannot be reached without the keys that change, and while a
+/// planned change touches one of the same keys.
+///
+/// A revocation is different, since its keys are revoked already. Whatever
+/// becomes of it here, it first takes them out of every other change
+/// ([`forget_revoked`]). A holder that left is dropped; one that cannot be
+/// reached is kept and waited for, so an operator sees it. With nobody to tell
+/// it is returned as completed, and says so.
 pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppError> {
     let refuse = |why: String| Err(AppError::Validation(why));
     let revocation = new.revoked_at_version.is_some();
+    let change_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    if revocation {
+        let ids: Vec<&str> = new.remove.iter().map(|k| k.key_id.as_str()).collect();
+        forget_revoked(stores.webvh_ks, &new.did, &ids, &change_id).await?;
+    }
     let names = holder_record::names(stores.webvh_ks, &new.did).await?;
     let log_did = holder_record::log_did(stores.webvh_ks, &new.did).await?;
     if let Some(m) = stores.mediator_did
@@ -465,7 +595,7 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
         )));
     }
     holder_record::refuse_other_owner(stores.webvh_ks, &log_did).await?;
-    if new.holders.is_empty() {
+    if new.holders.is_empty() && !revocation {
         return refuse("a change to held keys needs a holder to ask".into());
     }
     if new.add.len() > MAX_KEYS || new.remove.len() > MAX_KEYS {
@@ -474,11 +604,11 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
     if (revocation && new.remove.is_empty()) || (!revocation && new.add.is_empty()) {
         return refuse("a change to held keys names no key it is about".into());
     }
-    let ids: Vec<&str> = new
+    let ids: Vec<String> = new
         .add
         .iter()
-        .map(|k| k.key_id.as_str())
-        .chain(new.remove.iter().map(|k| k.key_id.as_str()))
+        .map(|k| k.key_id.clone())
+        .chain(new.remove.iter().map(|k| k.key_id.clone()))
         .collect();
     for (i, id) in ids.iter().enumerate() {
         if id
@@ -503,43 +633,49 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
     }
 
     let mut holders: Vec<ChangeHolder> = Vec::new();
-    let entries = vti_common::acl::list_acl_entries(stores.acl_ks).await?;
+    let held = Standing::load(stores)
+        .await?
+        .of(stores, &log_did, std::iter::once(new.did.as_str()))
+        .await?;
     for id in &new.holders {
         if holders.iter().any(|h| h.entry == *id) {
             continue;
         }
-        let kind = held_as(stores, &names, &log_did, id).await?;
         // Only a release capability is given a key before it is published.
-        if kind.is_none() || (!revocation && kind == Some(HeldAs::Export)) {
+        let (Some(messaging_only), Some(credential)) =
+            (held.may_be_asked(id, !revocation), held.credential(id))
+        else {
+            if revocation {
+                continue;
+            }
             return refuse(format!(
                 "the entry {id} is not a holder of record that can be given {}'s keys",
                 new.did
             ));
-        }
-        let Some(entry) = entries
-            .iter()
-            .find(|e| e.entry_id.as_deref() == Some(id.as_str()))
-        else {
-            return refuse(format!("the entry {id} is gone"));
         };
-        if names.iter().any(|n| same_identity(n, &entry.did)) {
-            return refuse(format!(
-                "{} cannot be told about its own keys: its credential must be another DID",
-                new.did
-            ));
+        if let Err(why) = check_reach(stores, &names, credential).await {
+            if !revocation {
+                return refuse(why);
+            }
+            tracing::warn!(
+                did = %new.did,
+                change = %change_id,
+                entry = %id,
+                why,
+                "a holder of revoked keys cannot be told of it: have its operator destroy them"
+            );
         }
         let holder = ChangeHolder {
             entry: id.clone(),
-            messaging_only: kind == Some(HeldAs::Released)
-                && !entry
-                    .capabilities
-                    .contains(&Capability::ContextSecretsRelease),
+            messaging_only,
+            left_at: None,
             confirmations: Vec::new(),
             notices: Vec::new(),
         };
         let told = new
             .add
             .iter()
+            .filter(|_| !revocation)
             .map(|k| k.messaging)
             .chain(new.remove.iter().map(|k| k.messaging))
             .any(|m| holder.is_told_of(m));
@@ -547,13 +683,13 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
             holders.push(holder);
         }
     }
-    if holders.is_empty() {
+    if holders.is_empty() && !revocation {
         return refuse("no holder holds a key of this change".into());
     }
 
     let now = crate::clock::now_secs();
-    let change = HeldChange {
-        change_id: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+    let mut change = HeldChange {
+        change_id,
         did: new.did,
         context_id: new.context_id,
         phase: if revocation {
@@ -573,40 +709,81 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
         ended_at: None,
         reason: None,
     };
+    if change.holders.is_empty() {
+        let why = "no holder of record holds a key it revoked: nobody is told";
+        change.end(State::Completed, Some(why.into()), now);
+    }
+    // Nobody may have anything to load, where only signing keys are added and
+    // every holder has the messaging keys alone.
+    change.settle(now);
     edit(stores.webvh_ks, &log_did, |row| {
-        for open in row.changes.iter_mut().filter(|c| c.state.is_open()) {
-            let touches = |id: &str| {
-                open.add.iter().any(|k| same_key(&k.key_id, id))
-                    || open.remove.iter().any(|k| same_key(&k.key_id, id))
-            };
-            if !revocation {
-                if change.add.iter().any(|k| touches(&k.key_id))
-                    || change.remove.iter().any(|k| touches(&k.key_id))
+        if !revocation {
+            if let Some(k) = change.add.iter().find(|k| is_revoked(row, &k.key_id)) {
+                return Err(AppError::Conflict(format!(
+                    "{} was revoked: it is never published again",
+                    k.key_id
+                )));
+            }
+            for other in &row.changes {
+                let theirs = other
+                    .add
+                    .iter()
+                    .map(|k| k.key_id.as_str())
+                    .chain(other.remove.iter().map(|k| k.key_id.as_str()));
+                if other.state.is_open()
+                    && theirs
+                        .clone()
+                        .any(|id| ids.iter().any(|new| same_key(new, id)))
                 {
                     return Err(AppError::Conflict(format!(
                         "the key change {} of {} is still open",
-                        open.change_id, change.did
+                        other.change_id, change.did
                     )));
                 }
-                continue;
-            }
-            if open.is_revocation() {
-                continue;
-            }
-            let revoked = |id: &str| change.remove.iter().any(|r| same_key(&r.key_id, id));
-            if open.add.iter().any(|k| revoked(&k.key_id)) {
-                open.end(
-                    State::Superseded,
-                    Some(format!("a key it adds was revoked ({})", change.change_id)),
-                    now,
-                );
-            } else {
-                // A revoked key is destroyed, never kept to decrypt.
-                open.remove.retain(|k| !revoked(&k.key_id));
             }
         }
         row.changes.push(change.clone());
         Ok(change.clone())
+    })
+    .await
+}
+
+/// Whether a revocation kept in `row` revoked `key_id`.
+fn is_revoked(row: &Row, key_id: &str) -> bool {
+    row.changes
+        .iter()
+        .filter(|c| c.is_revocation())
+        .flat_map(|c| &c.remove)
+        .any(|k| same_key(&k.key_id, key_id))
+}
+
+/// Take keys that were just revoked out of every open change of `did`, by the
+/// revocation `by`: a planned change that adds one ends, whoever holds it and
+/// whether or not anyone is told of the revocation, and no change goes on
+/// naming one as a key to load or to keep.
+pub async fn forget_revoked(
+    webvh_ks: &KeyspaceHandle,
+    did: &str,
+    key_ids: &[&str],
+    by: &str,
+) -> Result<(), AppError> {
+    let log_did = holder_record::log_did(webvh_ks, did).await?;
+    let revoked = |id: &str| key_ids.iter().any(|r| same_key(r, id));
+    let now = crate::clock::now_secs();
+    edit(webvh_ks, &log_did, |row| {
+        for open in row.changes.iter_mut().filter(|c| c.state.is_open()) {
+            if open.is_revocation() {
+                open.add.retain(|k| !revoked(&k.key_id));
+            } else if open.add.iter().any(|k| revoked(&k.key_id)) {
+                let why = format!("a key it adds was revoked ({by})");
+                open.end(State::Superseded, Some(why), now);
+            } else {
+                // A revoked key is destroyed, never kept to decrypt.
+                open.remove.retain(|k| !revoked(&k.key_id));
+                open.settle(now);
+            }
+        }
+        Ok(())
     })
     .await
 }
@@ -634,8 +811,10 @@ pub async fn next_phase(
         }
     };
     edit(webvh_ks, log_did, |row| {
+        let revoked = find(row, change_id)?.add.clone();
+        let revoked = revoked.iter().any(|k| is_revoked(row, &k.key_id));
         let change = find(row, change_id)?;
-        if !change.state.is_open() || change.phase != from || !change.gate_met() {
+        if !change.state.is_open() || change.phase != from || !change.gate_met() || revoked {
             return Err(AppError::Conflict(format!(
                 "the key change {change_id} is not ready for {}",
                 to.as_str()
@@ -645,6 +824,7 @@ pub async fn next_phase(
         change.state = State::WaitingForHolder;
         change.hold_until = hold_until;
         change.next_step_after = None;
+        change.settle(crate::clock::now_secs());
         Ok(change.clone())
     })
     .await
@@ -676,15 +856,29 @@ pub async fn end(
 
 /// Drop what is kept no longer: changes that ended more than
 /// [`KEEP_ENDED_SECS`] ago, everything of a DID this VTA no longer has, and
-/// the bundles recorded for an entry that is gone.
+/// the bundles recorded for an entry that is gone. A revocation nobody
+/// answered within [`REVOCATION_WAITS_SECS`] ends here.
 pub async fn prune(webvh_ks: &KeyspaceHandle, acl_ks: &KeyspaceHandle) -> Result<(), AppError> {
-    let oldest = crate::clock::now_secs() - KEEP_ENDED_SECS;
+    let now = crate::clock::now_secs();
+    let oldest = now - KEEP_ENDED_SECS;
+    let unanswered = |c: &HeldChange| {
+        c.is_revocation() && c.state.is_open() && c.started_at < now - REVOCATION_WAITS_SECS
+    };
     for (did, changes) in all(webvh_ks).await? {
         let gone = crate::webvh_store::get_did(webvh_ks, &did).await?.is_none();
         let stale = |c: &HeldChange| gone || c.ended_at.is_some_and(|at| at < oldest);
-        if changes.iter().any(stale) {
+        if changes.iter().any(|c| stale(c) || unanswered(c)) {
             edit::<_, AppError, _>(webvh_ks, &did, |row| {
                 row.changes.retain(|c| !stale(c));
+                for c in row.changes.iter_mut().filter(|c| unanswered(c)) {
+                    tracing::warn!(
+                        did,
+                        change = %c.change_id,
+                        "no holder confirmed that it destroyed revoked keys; no longer asked"
+                    );
+                    let why = "not every holder confirmed that it destroyed the revoked keys";
+                    c.end(State::Aborted, Some(why.into()), now);
+                }
                 Ok(())
             })
             .await?;
@@ -701,8 +895,9 @@ pub async fn prune(webvh_ks: &KeyspaceHandle, acl_ks: &KeyspaceHandle) -> Result
         entries.extend(entry.entry_id);
     }
     for key in bundles {
-        let entry = key.rsplit(|b| *b == 0).next().unwrap_or_default();
-        if !entries.contains(&*String::from_utf8_lossy(entry)) {
+        let name = String::from_utf8_lossy(&key[BUNDLES_PREFIX.len()..]).into_owned();
+        let (did, entry) = name.rsplit_once('\0').unwrap_or_default();
+        if !entries.contains(entry) || crate::webvh_store::get_did(webvh_ks, did).await?.is_none() {
             webvh_ks.remove(key).await?;
         }
     }
@@ -711,41 +906,198 @@ pub async fn prune(webvh_ks: &KeyspaceHandle, acl_ks: &KeyspaceHandle) -> Result
 
 // ── Holders ─────────────────────────────────────────────────────────────────
 
-/// How an entry came to hold a DID's keys.
+/// How an entry holds a DID's keys now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeldAs {
     /// Under a release capability: it is given staged and retiring keys too.
-    Released,
+    Released { messaging_only: bool },
     /// Any other way: it is given active keys alone.
     Export,
 }
 
-async fn held_as(
-    stores: Stores<'_>,
-    names: &[String],
-    log_did: &str,
-    entry: &str,
-) -> Result<Option<HeldAs>, AppError> {
-    for name in names {
-        if vti_common::acl::is_secrets_holder(stores.acl_ks, name, entry).await? {
-            return Ok(Some(HeldAs::Released));
-        }
-    }
-    Ok(holder_record::row(stores.webvh_ks, log_did)
-        .await?
-        .taken
-        .iter()
-        .any(|t| t.entry.as_deref() == Some(entry))
-        .then_some(HeldAs::Export))
+/// Every ACL entry and holder's row, read once for all the changes decided on
+/// together.
+struct Standing {
+    entries: Vec<AclEntry>,
+    holders: Vec<SecretsHolder>,
 }
 
-/// The current credential of the entry `id`; `None` when it is gone.
-pub async fn credential_of(acl_ks: &KeyspaceHandle, id: &str) -> Result<Option<String>, AppError> {
-    Ok(vti_common::acl::list_acl_entries(acl_ks)
-        .await?
-        .into_iter()
-        .find(|e| e.entry_id.as_deref() == Some(id))
-        .map(|e| e.did))
+impl Standing {
+    async fn load(stores: Stores<'_>) -> Result<Self, AppError> {
+        Ok(Self {
+            entries: vti_common::acl::list_acl_entries(stores.acl_ks).await?,
+            holders: vti_common::acl::list_secrets_holders(stores.acl_ks).await?,
+        })
+    }
+
+    /// Who holds the keys of `log_did` now, which its changes call `dids`.
+    async fn of<'a>(
+        &self,
+        stores: Stores<'_>,
+        log_did: &str,
+        dids: impl Iterator<Item = &'a str>,
+    ) -> Result<Held, AppError> {
+        let mut names = holder_record::names(stores.webvh_ks, log_did).await?;
+        names.extend(dids.map(str::to_owned));
+        let taken = holder_record::row(stores.webvh_ks, log_did).await?.taken;
+        let now = u64::try_from(crate::clock::now_secs()).unwrap_or_default();
+        let mut held = BTreeMap::new();
+        for e in &self.entries {
+            let Some(id) = &e.entry_id else { continue };
+            // An expired credential can neither fetch nor answer.
+            if e.expires_at.is_some_and(|at| at <= now) {
+                continue;
+            }
+            let has = |c| e.capabilities.contains(&c);
+            let recorded = self
+                .holders
+                .iter()
+                .any(|h| h.entry == *id && names.contains(&h.did));
+            let kind = if recorded && has(Capability::ContextSecretsRelease) {
+                HeldAs::Released {
+                    messaging_only: false,
+                }
+            } else if recorded && has(Capability::ContextMessagingRelease) {
+                HeldAs::Released {
+                    messaging_only: true,
+                }
+            } else if taken.iter().any(|t| t.entry.as_deref() == Some(id)) {
+                HeldAs::Export
+            } else {
+                continue;
+            };
+            held.insert(id.clone(), (e.did.clone(), kind));
+        }
+        Ok(Held(held))
+    }
+}
+
+/// Who holds one DID's keys, by `entryId`: its credential, and how.
+struct Held(BTreeMap<String, (String, HeldAs)>);
+
+impl Held {
+    fn credential(&self, entry: &str) -> Option<&str> {
+        self.0.get(entry).map(|(did, _)| did.as_str())
+    }
+
+    /// Whether `entry` can be asked to take part in a change, and if so whether
+    /// it is given the messaging keys alone. Only a release capability is given
+    /// a key before it is published, so a planned change asks no other.
+    fn may_be_asked(&self, entry: &str, planned: bool) -> Option<bool> {
+        match self.0.get(entry)?.1 {
+            HeldAs::Released { messaging_only } => Some(messaging_only),
+            HeldAs::Export => (!planned).then_some(false),
+        }
+    }
+}
+
+/// A holder found to hold a DID's keys no longer, while a change waited for it.
+#[derive(Debug, Clone)]
+pub struct Left {
+    pub did: String,
+    pub context_id: String,
+    pub change_id: String,
+    pub entry: String,
+}
+
+/// Every DID with an open change, its holders brought up to date with who
+/// holds the keys now, and the holders found to have left. A DID that cannot
+/// be read is left out and logged.
+pub async fn refresh(
+    stores: Stores<'_>,
+) -> Result<(Vec<(String, Vec<HeldChange>)>, Vec<Left>), AppError> {
+    let mut kept = all(stores.webvh_ks).await?;
+    kept.retain(|(_, changes)| changes.iter().any(|c| c.state.is_open()));
+    let mut left = Vec::new();
+    if kept.is_empty() {
+        return Ok((kept, left));
+    }
+    let standing = Standing::load(stores).await?;
+    let mut out = Vec::new();
+    for (did, changes) in kept {
+        match refresh_one(stores, &standing, &did, changes).await {
+            Ok((changes, gone)) => {
+                left.extend(gone);
+                out.push((did, changes));
+            }
+            Err(e) => tracing::warn!(did, error = %e, "the holders of a DID were not read"),
+        }
+    }
+    Ok((out, left))
+}
+
+async fn refresh_one(
+    stores: Stores<'_>,
+    standing: &Standing,
+    did: &str,
+    changes: Vec<HeldChange>,
+) -> Result<(Vec<HeldChange>, Vec<Left>), AppError> {
+    let named = changes.iter().map(|c| c.did.as_str());
+    let held = standing.of(stores, did, named).await?;
+    let now = crate::clock::now_secs();
+    let apply = |changes: &mut [HeldChange]| {
+        let mut left = Vec::new();
+        for c in changes {
+            left.extend(c.apply(&held, now).into_iter().map(|entry| Left {
+                did: c.did.clone(),
+                context_id: c.context_id.clone(),
+                change_id: c.change_id.clone(),
+                entry,
+            }));
+        }
+        left
+    };
+    let mut fresh = changes.clone();
+    apply(&mut fresh);
+    if fresh == changes {
+        return Ok((changes, Vec::new()));
+    }
+    edit(stores.webvh_ks, did, |row| {
+        let left = apply(&mut row.changes);
+        Ok((row.changes.clone(), left))
+    })
+    .await
+}
+
+/// Whether `credential` can be told of a change to the keys of the DID known by
+/// `names`: a notice must not depend on the keys it is about. `Err` says why
+/// not. A credential that cannot be resolved now is not refused.
+pub async fn check_reach(
+    stores: Stores<'_>,
+    names: &[String],
+    credential: &str,
+) -> Result<(), String> {
+    let same = |other: &str| names.iter().any(|n| same_identity(n, other));
+    let did = &names[0];
+    if same(credential) {
+        return Err(format!(
+            "{did} cannot be told about its own keys: its holder's credential must be another DID"
+        ));
+    }
+    // A holder that is reached through the DID (its own mediator, say) would
+    // lose the notice with the old keys.
+    if let Some(resolver) = stores.resolver
+        && let Ok(resolved) = resolver.resolve(credential).await
+        && let Ok(document) = serde_json::to_value(&resolved.doc)
+        && document.get("service").is_some_and(|s| mentions(s, &same))
+    {
+        return Err(format!(
+            "{credential} is reached through {did}, whose keys the notice is about; give it \
+             another mediator"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a string in `v` satisfies `is`.
+fn mentions(v: &serde_json::Value, is: &impl Fn(&str) -> bool) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => is(s),
+        Value::Array(a) => a.iter().any(|v| mentions(v, is)),
+        Value::Object(o) => o.values().any(|v| mentions(v, is)),
+        _ => false,
+    }
 }
 
 // ── Released bundles ────────────────────────────────────────────────────────
@@ -845,9 +1197,10 @@ fn bundle_fits(
                     .removed_for(holder)
                     .all(|k| matches!(state(&k.key_id), None | Some("retiring")))
         }
+        // Not whether it has a replacement: that key may be retired or revoked
+        // itself before the holder answers.
         Gate::Revoked => {
             change.bundle_floor.is_none_or(|v| bundle.version >= v)
-                && added(&["active"])
                 && change.remove.iter().all(|k| state(&k.key_id).is_none())
         }
     }
@@ -871,11 +1224,11 @@ fn owes(change: &HeldChange, entry: &str, phase: Phase) -> bool {
         && change
             .holders
             .iter()
-            .any(|h| h.entry == entry && !h.has_met(phase.gate()))
+            .any(|h| h.entry == entry && change.waits_for(h))
 }
 
 /// Whether the notice of `thread` is still to be sent to `recipient`: its
-/// answer is still owed, and `recipient` is still the holder's credential.
+/// answer is still owed, and `recipient` still holds the keys.
 /// `None` when no change kept has such a notice.
 pub async fn still_owed(
     stores: Stores<'_>,
@@ -884,16 +1237,23 @@ pub async fn still_owed(
     recipient: &str,
 ) -> Result<Option<bool>, AppError> {
     let log_did = holder_record::log_did(stores.webvh_ks, did).await?;
-    for change in changes(stores.webvh_ks, &log_did).await? {
-        for h in &change.holders {
-            if let Some(n) = h.notices.iter().find(|n| n.thread == thread) {
-                return Ok(Some(
-                    owes(&change, &h.entry, n.phase)
-                        && credential_of(stores.acl_ks, &h.entry).await?.as_deref()
-                            == Some(recipient),
-                ));
-            }
-        }
+    for mut change in changes(stores.webvh_ks, &log_did).await? {
+        let of = |n: &Notice| n.thread == thread;
+        let Some((entry, phase)) = change.holders.iter().find_map(|h| {
+            let n = h.notices.iter().find(|n| of(n))?;
+            Some((h.entry.clone(), n.phase))
+        }) else {
+            continue;
+        };
+        let held = Standing::load(stores)
+            .await?
+            .of(stores, &log_did, std::iter::once(did))
+            .await?;
+        return Ok(Some(
+            change.fit(&entry, &held)
+                && owes(&change, &entry, phase)
+                && held.credential(&entry) == Some(recipient),
+        ));
     }
     Ok(None)
 }
@@ -924,20 +1284,27 @@ pub fn due(
 
 /// Make the notice of `change_id`'s current phase for `entry`, with fresh
 /// challenges, and record them before it is sent. `None` when the holder owes
-/// no answer, or its entry is gone.
+/// no answer, or no longer holds the keys.
 pub async fn make_notice(
     stores: Stores<'_>,
     log_did: &str,
     change_id: &str,
     entry: &str,
 ) -> Result<Option<Outgoing>, AppError> {
-    let Some(recipient) = credential_of(stores.acl_ks, entry).await? else {
-        return Ok(None);
-    };
+    let kept = changes(stores.webvh_ks, log_did).await?;
+    let held = Standing::load(stores)
+        .await?
+        .of(stores, log_did, kept.iter().map(|c| c.did.as_str()))
+        .await?;
     let now = crate::clock::now_secs();
     edit(stores.webvh_ks, log_did, |row| {
         let change = find(row, change_id)?;
-        if !owes(change, entry, change.phase) {
+        // What it holds now decides what it is told, not what it held when the
+        // change was opened.
+        let Some(recipient) = held.credential(entry) else {
+            return Ok(None);
+        };
+        if !change.fit(entry, &held) || !owes(change, entry, change.phase) {
             return Ok(None);
         }
         let phase = change.phase;
@@ -988,7 +1355,7 @@ pub async fn make_notice(
             notice.challenges.drain(..excess);
         }
         Ok(Some(Outgoing {
-            recipient: recipient.clone(),
+            recipient: recipient.to_string(),
             thread: notice.thread.clone(),
             payload,
         }))
@@ -1191,12 +1558,16 @@ fn decide(
     if change.phase.gate() != a.gate && !holder.has_met(a.gate) {
         return Err(Refusal::PhaseOutOfOrder);
     }
+    // Nothing is asked of a holder that this phase gives nothing to do.
+    if !change.concerns(holder, change.phase) && !holder.has_met(a.gate) {
+        return Err(Refusal::PhaseOutOfOrder);
+    }
     if a.gate == Gate::Loaded {
         let sent = holder.notice(Phase::Deliver).map(|n| &n.challenges);
         if !sent
             .into_iter()
             .flatten()
-            .any(|set| proves(change, set, &a.proofs))
+            .any(|set| proves(change, holder, set, &a.proofs))
         {
             return Err(Refusal::ProofFailed);
         }
@@ -1211,8 +1582,17 @@ fn decide(
 }
 
 /// Whether `proofs` answers every challenge of one notice, and nothing else.
-fn proves(change: &HeldChange, set: &[Challenge], proofs: &[(String, Proof)]) -> bool {
+/// A notice sent while the holder was given fewer keys does not count.
+fn proves(
+    change: &HeldChange,
+    holder: &ChangeHolder,
+    set: &[Challenge],
+    proofs: &[(String, Proof)],
+) -> bool {
     !set.is_empty()
+        && change
+            .added_for(holder)
+            .all(|k| set.iter().any(|c| c.key_id == k.key_id))
         && set.len() == proofs.len()
         && set.iter().all(|c| {
             let mut of_key = proofs.iter().filter(|(id, _)| *id == c.key_id);
@@ -1244,8 +1624,9 @@ fn proves(change: &HeldChange, set: &[Challenge], proofs: &[(String, Proof)]) ->
 }
 
 /// Take a holder's answer. `credential` is the DID its document was proved to
-/// come from. An accepted answer is audited, then recorded; only then may the
-/// change take its next step.
+/// come from. An answer that holds is audited as `pending`, or it is not
+/// taken; then recorded, which lets the change take its next step; then audited
+/// as `success`.
 pub async fn answer(
     stores: Stores<'_>,
     audit: &vta_audit::SharedAuditSink,
@@ -1259,7 +1640,11 @@ pub async fn answer(
         .ok_or(Refusal::NotHolderOfRecord)?;
     let names = holder_record::names(stores.webvh_ks, &a.did).await?;
     let log_did = holder_record::log_did(stores.webvh_ks, &a.did).await?;
-    if held_as(stores, &names, &log_did, &entry).await?.is_none() {
+    let held = Standing::load(stores)
+        .await?
+        .of(stores, &log_did, std::iter::once(a.did.as_str()))
+        .await?;
+    if held.credential(&entry).is_none() {
         return Err(Refusal::NotHolderOfRecord);
     }
     let bundles: Vec<ReleasedBundle> = stores
@@ -1268,16 +1653,21 @@ pub async fn answer(
         .await?
         .unwrap_or_default();
     let judge = |changes: &[HeldChange]| {
-        let change = changes
+        let mut change = changes
             .iter()
             .find(|c| c.change_id == a.change_id && c.did == a.did && c.state.is_open())
+            .cloned()
             .ok_or(Refusal::UnknownChange)?;
+        if change.holders.iter().any(|h| h.entry == entry) && !change.fit(&entry, &held) {
+            return Err(Refusal::NotHolderOfRecord);
+        }
         let holder = change
             .holders
             .iter()
             .find(|h| h.entry == entry)
             .ok_or(Refusal::UnknownChange)?;
-        decide(change, holder, a, &bundles).map(|repeat| (change.clone(), repeat))
+        let repeat = decide(&change, holder, a, &bundles)?;
+        Ok((change, repeat))
     };
 
     let (change, repeat) = judge(&changes(stores.webvh_ks, &log_did).await?)?;
@@ -1288,37 +1678,38 @@ pub async fn answer(
             new: false,
         });
     }
-    vta_audit::record_with_detail(
-        audit,
-        ANSWERED_ACTION,
-        credential,
-        Some(&a.did),
-        "success",
-        Some(channel),
-        Some(&change.context_id),
-        Some(&format!(
-            "change={}; phase={}; entry={entry}; bundleDigest={}; provedKeys={}",
-            a.change_id,
-            a.gate.as_str(),
-            a.bundle_digest,
-            a.proofs
-                .iter()
-                .map(|(id, _)| id.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        )),
-    )
-    .await?;
+    let proved: Vec<&str> = a.proofs.iter().map(|(id, _)| id.as_str()).collect();
+    let detail = format!(
+        "change={}; phase={}; entry={entry}; bundleDigest={}; provedKeys={}",
+        a.change_id,
+        a.gate.as_str(),
+        a.bundle_digest,
+        proved.join(",")
+    );
+    let audited = |outcome: &'static str| {
+        vta_audit::record_with_detail(
+            audit,
+            ANSWERED_ACTION,
+            credential,
+            Some(&a.did),
+            outcome,
+            Some(channel),
+            Some(&change.context_id),
+            Some(&detail),
+        )
+    };
+    audited("pending").await?;
 
     let now = crate::clock::now_secs();
     if a.gate == Gate::Loaded {
         confirm_keys(stores, &names, &entry, a, now).await?;
     }
-    edit(stores.webvh_ks, &log_did, |row| {
+    let recorded: Result<Recorded, Refusal> = edit(stores.webvh_ks, &log_did, |row| {
         // On the row as it is now: a revocation, or the holder's own repeat,
         // may have come between.
         let (_, repeat) = judge(&row.changes)?;
         let change = find(row, &a.change_id)?;
+        change.fit(&entry, &held);
         if let Some(at) = repeat {
             return Ok(Recorded {
                 at,
@@ -1335,21 +1726,28 @@ pub async fn answer(
                 at: now,
             });
         }
-        if change.state == State::WaitingForHolder && change.gate_met() {
-            match change.phase {
-                Phase::Deliver | Phase::Switch => change.state = State::WaitingForTime,
-                Phase::Retire | Phase::Revoke => change.end(State::Completed, None, now),
-            }
-        }
+        change.settle(now);
         Ok(Recorded {
             at: now,
             next_notice_after: change.next_step_after,
             new: true,
         })
     })
-    .await
+    .await;
+    // A refusal is audited by the caller.
+    let outcome = match &recorded {
+        Ok(_) => "success",
+        Err(Refusal::Failed(_)) => "failure",
+        Err(_) => return recorded,
+    };
+    if let Err(e) = audited(outcome).await {
+        tracing::warn!(error = %e, outcome, "what became of a key-change answer was not audited");
+    }
+    recorded
 }
 
+/// The audit action of a holder that left while a change waited for it.
+pub const LEFT_ACTION: &str = "did.held_change.holder_left";
 /// The audit action of an answer.
 pub const ANSWERED_ACTION: &str = "did.held_change.answered";
 

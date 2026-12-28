@@ -39,6 +39,7 @@ fn stores<'a>(state: &'a AppState, mediator_did: Option<&'a str>) -> Stores<'a> 
         webvh_ks: &state.webvh_ks,
         acl_ks: &state.acl_ks,
         mediator_did,
+        resolver: state.did_resolver.as_ref(),
     }
 }
 
@@ -234,14 +235,17 @@ async fn record_refused(
 /// Queue every notice that is owed and that no push carries. Run on the push
 /// engine's sweep, and by the operation that starts a phase.
 pub(crate) async fn send_due(state: &AppState) {
-    let all = match held_change::all(&state.webvh_ks).await {
-        Ok(all) if all.is_empty() => return,
-        Ok(all) => all,
+    let (all, left) = match held_change::refresh(stores(state, None)).await {
+        Ok((all, _)) if all.is_empty() => return,
+        Ok(read) => read,
         Err(e) => {
             tracing::warn!(error = %e, "key changes not read; no notice queued");
             return;
         }
     };
+    for l in &left {
+        record_left(state, l).await;
+    }
     let in_flight =
         match vti_common::trust_task_push::unsettled_threads(&state.trust_task_pushes_ks).await {
             Ok(threads) => threads,
@@ -262,7 +266,7 @@ pub(crate) async fn send_due(state: &AppState) {
                         did,
                         change,
                         entry,
-                        "no key-change notice sent: the holder's entry is gone, or it answered"
+                        "no key-change notice sent: the holder left, or it answered"
                     );
                 }
                 Err(e) => tracing::warn!(
@@ -274,6 +278,32 @@ pub(crate) async fn send_due(state: &AppState) {
                 ),
             }
         }
+    }
+}
+
+/// Whoever had the old keys left without saying that it uses the new ones, or
+/// that it destroyed the old: an operator should know.
+async fn record_left(state: &AppState, left: &held_change::Left) {
+    tracing::warn!(
+        did = %left.did,
+        change = %left.change_id,
+        entry = %left.entry,
+        "a holder of a DID's keys left during a key change; it is not waited for"
+    );
+    let actor = state.config.read().await.vta_did.clone();
+    if let Err(e) = vta_audit::record_with_detail(
+        &state.audit_sink,
+        held_change::LEFT_ACTION,
+        actor.as_deref().unwrap_or("vta"),
+        Some(&left.did),
+        "success",
+        None,
+        Some(&left.context_id),
+        Some(&format!("change={}; entry={}", left.change_id, left.entry)),
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "a holder that left a key change was not audited");
     }
 }
 
@@ -334,36 +364,12 @@ async fn check(
     let payload: changed::Payload = serde_json::from_value(notice.payload.clone())
         .map_err(|e| format!("the notice does not match its schema: {e}"))?;
     let did = payload.did.to_string();
-    let same = |other: &str| holder_guard::same_identity(&did, other);
-    if same(&notice.recipient) || mediator_did.is_some_and(same) {
+    if mediator_did.is_some_and(|m| holder_guard::same_identity(&did, m)) {
         return Err(format!(
             "a notice about {did}'s keys cannot be sent with those keys"
         ));
     }
-    // A holder that is reached through the DID (its own mediator, say) would
-    // lose the notice with the old keys.
-    if let Some(resolver) = &state.did_resolver
-        && let Ok(resolved) = resolver.resolve(&notice.recipient).await
-        && let Ok(document) = serde_json::to_value(&resolved.doc)
-        && document.get("service").is_some_and(|s| names(s, &same))
-    {
-        return Err(format!(
-            "{} is reached through {did}, whose keys the notice is about; give it another \
-             mediator",
-            notice.recipient
-        ));
-    }
-    Ok(())
-}
-
-/// Whether a string in `v` satisfies `is`.
-fn names(v: &Value, is: &impl Fn(&str) -> bool) -> bool {
-    match v {
-        Value::String(s) => is(s),
-        Value::Array(a) => a.iter().any(|v| names(v, is)),
-        Value::Object(o) => o.values().any(|v| names(v, is)),
-        _ => false,
-    }
+    held_change::check_reach(stores(state, mediator_did), &[did], &notice.recipient).await
 }
 
 /// `did`, `threadId` and `recipient` of a pushed notice; `None` for any other

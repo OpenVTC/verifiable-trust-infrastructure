@@ -20,6 +20,7 @@ fn stores(h: &H) -> Stores<'_> {
         webvh_ks: &h.state.webvh_ks,
         acl_ks: &h.state.acl_ks,
         mediator_did: None,
+        resolver: None,
     }
 }
 
@@ -943,4 +944,440 @@ async fn vti_key_226_a_did_with_an_open_change_is_not_handed_over() {
     .await
     .unwrap();
     hand_over().await.unwrap();
+}
+
+// ── Holders that leave, or hold less than the change names ──────────────────
+
+impl Held {
+    async fn capabilities(&self, capabilities: Vec<Capability>) {
+        let acl = &self.h.state.acl_ks;
+        let mut e = vti_common::acl::get_acl_entry(acl, &self.auth.did)
+            .await
+            .unwrap()
+            .unwrap();
+        e.capabilities = capabilities;
+        // Straight into the row: a write through the ACL can end its holding.
+        acl.insert(format!("acl:{}", self.auth.did), &e)
+            .await
+            .unwrap();
+    }
+
+    async fn withdrawn(&self) {
+        let acl = &self.h.state.acl_ks;
+        let mut e = vti_common::acl::get_acl_entry(acl, &self.auth.did)
+            .await
+            .unwrap()
+            .unwrap();
+        e.capabilities.clear();
+        vti_common::acl::store_acl_entry(acl, &e).await.unwrap();
+    }
+
+    /// Another service that holds the same keys; its `entryId`.
+    async fn second_holder(&self) -> String {
+        let subject = did_key(&SigningKey::from_bytes(&[0x63; 32])).0;
+        entry(
+            &self.h,
+            &subject,
+            &[CONTEXT],
+            vec![Capability::ContextSecretsRelease],
+        )
+        .await
+        .unwrap();
+        let acl = &self.h.state.acl_ks;
+        let id = entry_id(&self.h, &subject).await;
+        let (_, bytes) = vti_common::acl::get_acl_entry_with_bytes(acl, &subject)
+            .await
+            .unwrap()
+            .unwrap();
+        let row = vti_common::acl::SecretsHolder::new(&id, &subject, &self.did);
+        assert!(
+            vti_common::acl::mark_secrets_holder(acl, &row, bytes)
+                .await
+                .unwrap()
+        );
+        id
+    }
+
+    /// What the next sweep queues.
+    async fn sweep(&self) -> Vec<Value> {
+        crate::messaging::push::take_pushes(&self.h.state);
+        held_changes::send_due(&self.h.state).await;
+        crate::messaging::push::take_pushes(&self.h.state)
+            .into_iter()
+            .map(|p| p.body)
+            .collect()
+    }
+
+    /// A revocation of `fragment` with no replacement.
+    async fn revocation(&self, fragment: &str, messaging: bool, version: u64) -> NewChange {
+        NewChange {
+            add: Vec::new(),
+            remove: vec![self.removed(fragment, messaging)],
+            revoked_at_version: Some(version),
+            ..self.rotation().await
+        }
+    }
+
+    async fn left(&self) -> usize {
+        self.rows
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|r| r.action == held_change::LEFT_ACTION)
+            .count()
+    }
+}
+
+/// VTI-CTX-032: an entry whose release capability was taken away is told
+/// nothing more, neither by a new notice nor by a repeat of an old one. That it
+/// left is recorded and audited once, and with nobody left to answer, the
+/// change does not move on by itself.
+#[tokio::test]
+async fn a_withdrawn_holder_is_told_nothing_and_publishes_nothing() {
+    let held = Held::new().await;
+    let c = held.open().await;
+    let sent = held.notice().await;
+    held.withdrawn().await;
+
+    let state = &held.h.state;
+    assert_eq!(held_changes::still_owed(state, &sent).await, Some(false));
+    assert!(
+        held_changes::reissue(state, &mut sent.clone())
+            .await
+            .is_err()
+    );
+    let entry = held.entry().await;
+    let new = held_change::make_notice(stores(&held.h), &held.did, &c.change_id, &entry).await;
+    assert!(new.unwrap().is_none(), "before the sweep has seen it, too");
+    assert!(held.sweep().await.is_empty());
+    assert!(held.sweep().await.is_empty());
+    assert_eq!(held.left().await, 1, "audited once");
+
+    let c = held.change(&c.change_id).await;
+    assert!(c.holders[0].left_at.is_some(), "the change says it left");
+    assert!(c.holders[0].confirmations.is_empty());
+    assert_eq!(c.state, State::WaitingForHolder, "nobody's word is no word");
+    let ks = &held.h.state.webvh_ks;
+    let next = held_change::next_phase(ks, &held.did, &c.change_id, Phase::Deliver, None).await;
+    assert!(next.is_err());
+
+    held.capabilities(vec![Capability::ContextSecretsRelease])
+        .await;
+    held.fetch().await;
+    held.sweep().await;
+    let new = held_change::make_notice(stores(&held.h), &held.did, &c.change_id, &entry).await;
+    assert!(new.unwrap().is_some(), "one that is back is told again");
+    assert!(held.change(&c.change_id).await.holders[0].left_at.is_none());
+}
+
+/// Where another holder remains, one that left holds nothing up.
+#[tokio::test]
+async fn a_change_goes_on_with_the_holders_that_remain() {
+    let held = Held::new().await;
+    let other = held.second_holder().await;
+    let new = NewChange {
+        holders: vec![held.entry().await, other.clone()],
+        ..held.rotation().await
+    };
+    let c = held_change::open(stores(&held.h), new).await.unwrap();
+    let sent = held.sweep().await;
+    assert_eq!(sent.len(), 2);
+    let mine = sent
+        .iter()
+        .find(|n| n["recipient"] == json!(held.auth.did))
+        .unwrap();
+    let bundle = held.fetch().await;
+    let proofs = held.proofs(mine, &bundle);
+    let b = held
+        .send(held.loaded(&c.change_id, &bundle.digest, proofs))
+        .await;
+    assert_eq!(code(&b), "", "{b}");
+    assert_eq!(
+        held.change(&c.change_id).await.state,
+        State::WaitingForHolder,
+        "the other has not answered"
+    );
+    let subject = did_key(&SigningKey::from_bytes(&[0x63; 32])).0;
+    vti_common::acl::delete_acl_entry(&held.h.state.acl_ks, &subject)
+        .await
+        .unwrap();
+    assert!(held.sweep().await.is_empty());
+    let c = held.change(&c.change_id).await;
+    assert_eq!(c.state, State::WaitingForTime);
+    let gone = c.holders.iter().find(|h| h.entry == other).unwrap();
+    assert!(gone.left_at.is_some() && gone.confirmations.is_empty());
+}
+
+/// What a holder is told follows what it holds now, not what it held when the
+/// change was opened; and proof of fewer keys is no proof of more.
+#[tokio::test]
+async fn a_holder_is_told_of_the_keys_it_holds_now() {
+    let held = Held::new().await;
+    let c = held.open().await;
+    let entry = held.entry().await;
+    let notice = async || {
+        held_change::make_notice(stores(&held.h), &held.did, &c.change_id, &entry)
+            .await
+            .unwrap()
+            .unwrap()
+            .payload
+    };
+    assert_eq!(notice().await["add"].as_array().unwrap().len(), 2);
+    held.capabilities(vec![Capability::ContextMessagingRelease])
+        .await;
+    let fewer = notice().await;
+    assert_eq!(fewer["add"], json!([held.id("key-9")]));
+
+    held.capabilities(vec![Capability::ContextSecretsRelease])
+        .await;
+    let bundle = held.fetch().await;
+    let proofs = held.proofs(&json!({ "payload": fewer }), &bundle);
+    let b = held
+        .send(held.loaded(&c.change_id, &bundle.digest, proofs))
+        .await;
+    assert_eq!(code(&b), "vta/contexts/secrets/adopted:proofFailed", "{b}");
+    held.assert_waiting(&c.change_id, "key-8 is not proved")
+        .await;
+}
+
+/// A revocation takes its keys out of the other changes whatever becomes of
+/// its own notices: no holder has to be there, or be reachable.
+#[tokio::test]
+async fn a_revoked_key_is_never_published_whoever_is_told() {
+    for case in ["messaging-only", "gone", "nobody", "mediator"] {
+        let held = Held::new().await;
+        if case == "messaging-only" {
+            held.capabilities(vec![Capability::ContextMessagingRelease])
+                .await;
+        }
+        let planned = held.open().await;
+        let mut revoke = held.revocation("key-8", false, 2).await;
+        match case {
+            "gone" => revoke.holders.push("gone-entry".into()),
+            "nobody" => revoke.holders.clear(),
+            _ => {}
+        }
+        let s = Stores {
+            mediator_did: (case == "mediator").then_some(held.did.as_str()),
+            ..stores(&held.h)
+        };
+        let r = held_change::open(s, revoke).await;
+        assert_eq!(
+            held.change(&planned.change_id).await.state,
+            State::Superseded,
+            "{case}"
+        );
+        match case {
+            "mediator" => assert!(r.is_err()),
+            "gone" => {
+                let r = r.unwrap();
+                assert_eq!(r.holders.len(), 1, "the one that is still there");
+                assert_eq!(r.state, State::WaitingForHolder);
+                assert_eq!(held.sweep().await.len(), 1);
+            }
+            _ => {
+                let r = r.unwrap();
+                assert_eq!(r.state, State::Completed, "{case}");
+                assert!(r.reason.is_some(), "it says that nobody was told");
+                assert!(held.sweep().await.is_empty(), "{case}");
+            }
+        }
+        if case != "mediator" {
+            let again = held_change::open(stores(&held.h), held.rotation().await).await;
+            let e = again.unwrap_err().to_string();
+            assert!(e.contains("was revoked"), "{case}: {e}");
+        }
+    }
+}
+
+/// A revocation can be closed whatever became of the key that replaced the
+/// revoked one, and only by a bundle without any revoked key.
+#[tokio::test]
+async fn a_revocation_closes_when_its_replacement_is_gone() {
+    for later in ["revoked", "retired"] {
+        let held = Held::new().await;
+        let first = NewChange {
+            add: vec![held.added("key-8", false).await],
+            ..held.revocation("key-0", false, 1).await
+        };
+        let first = held_change::open(stores(&held.h), first).await.unwrap();
+        if later == "revoked" {
+            let second = held.revocation("key-8", false, 2).await;
+            held_change::open(stores(&held.h), second).await.unwrap();
+            let entry = held.entry().await;
+            let n = held_change::make_notice(stores(&held.h), &held.did, &first.change_id, &entry)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n.payload["revoke"], json!([held.id("key-0")]));
+            assert!(n.payload.get("add").is_none(), "{}", n.payload);
+        }
+        let with_it = held
+            .released('b', 3, &[("key-0", "active"), ("key-1", "active")])
+            .await;
+        let m = held.say(&first.change_id, Gate::Revoked, &with_it).await;
+        assert!(matches!(m, Err(Refusal::BundleMismatch)), "{m:?}");
+        let without = held.released('c', 3, &[("key-1", "active")]).await;
+        assert!(
+            held.say(&first.change_id, Gate::Revoked, &without)
+                .await
+                .unwrap(),
+            "{later}"
+        );
+        assert_eq!(held.change(&first.change_id).await.state, State::Completed);
+    }
+}
+
+/// A holder of the messaging keys alone is not asked to load a signing key,
+/// and is still told when its own key is retired. One that has something to
+/// load cannot answer with nothing.
+#[tokio::test]
+async fn a_holder_with_nothing_to_load_is_not_waited_for() {
+    let held = Held::new().await;
+    let new = NewChange {
+        add: vec![held.added("key-8", false).await],
+        remove: vec![held.removed("key-1", true)],
+        ..held.rotation().await
+    };
+    let c = held_change::open(stores(&held.h), new.clone())
+        .await
+        .unwrap();
+    held.notice().await;
+    let digest = held.released('d', 9, &[("key-8", "staged")]).await;
+    let empty = held.say(&c.change_id, Gate::Loaded, &digest).await;
+    assert!(matches!(empty, Err(Refusal::ProofFailed)), "{empty:?}");
+
+    let held = Held::new().await;
+    held.capabilities(vec![Capability::ContextMessagingRelease])
+        .await;
+    let new = NewChange {
+        add: vec![held.added("key-8", false).await],
+        remove: vec![held.removed("key-1", true)],
+        ..held.rotation().await
+    };
+    let c = held_change::open(stores(&held.h), new).await.unwrap();
+    assert_eq!(c.state, State::WaitingForTime, "nobody has a key to load");
+    assert!(held.sweep().await.is_empty());
+    let (ks, id) = (&held.h.state.webvh_ks, c.change_id.as_str());
+    let c = held_change::next_phase(ks, &held.did, id, Phase::Deliver, None)
+        .await
+        .unwrap();
+    assert_eq!(c.state, State::WaitingForTime, "nor one to switch to");
+    let digest = held.released('d', 9, &[("key-1", "active")]).await;
+    let unasked = held.say(id, Gate::Switched, &digest).await;
+    assert!(
+        matches!(unasked, Err(Refusal::PhaseOutOfOrder)),
+        "{unasked:?}"
+    );
+    held_change::next_phase(ks, &held.did, id, Phase::Switch, Some(9))
+        .await
+        .unwrap();
+    let n = held.notice().await;
+    assert_eq!(n["payload"]["retire"], json!([held.id("key-1")]));
+    let digest = held.released('e', 10, &[("key-1", "retiring")]).await;
+    assert!(held.say(id, Gate::Retired, &digest).await.unwrap());
+    assert_eq!(held.change(id).await.state, State::Completed);
+}
+
+/// A revocation nobody answers does not stay for ever, does not hold up a
+/// hand-over, and ends without claiming that anyone answered. A deleted DID
+/// leaves no released-bundle rows, though its holder's entry stays.
+#[tokio::test]
+async fn an_unanswered_revocation_ends_and_a_deleted_did_leaves_no_rows() {
+    let held = Held::new().await;
+    let r = held_change::open(stores(&held.h), held.revocation("key-0", false, 1).await)
+        .await
+        .unwrap();
+    let (webvh, acl) = (&held.h.state.webvh_ks, &held.h.state.acl_ks);
+    held_change::prune(webvh, acl).await.unwrap();
+    assert!(held.change(&r.change_id).await.state.is_open());
+    holder_record::set_owner(
+        crate::operations::did_webvh::holder_guard::GuardStores::from_app_state(
+            &held.h.state,
+            None,
+        ),
+        None,
+        &held.did,
+        holder_record::Owner::Vta("did:web:other.example".into()),
+        holder_record::Correction {
+            actor: "test-operator",
+            channel: "vta-cli",
+            reason: "moved",
+        },
+    )
+    .await
+    .expect("a revocation is published: it does not hold up a hand-over");
+
+    let key = format!("{}{}", held_change::CHANGES_PREFIX, held.did);
+    let mut row: Value = webvh.get(key.clone()).await.unwrap().unwrap();
+    let old = crate::clock::now_secs() - held_change::REVOCATION_WAITS_SECS - 1;
+    row["changes"][0]["startedAt"] = json!(old);
+    webvh.insert(key, &row).await.unwrap();
+    held_change::prune(webvh, acl).await.unwrap();
+    let r = held.change(&r.change_id).await;
+    assert_eq!(r.state, State::Aborted);
+    assert!(r.reason.unwrap().contains("not every holder"));
+
+    crate::webvh_store::delete_did(webvh, &held.did)
+        .await
+        .unwrap();
+    held_change::prune(webvh, acl).await.unwrap();
+    for prefix in [held_change::BUNDLES_PREFIX, held_change::CHANGES_PREFIX] {
+        assert!(webvh.prefix_keys(prefix).await.unwrap().is_empty());
+    }
+}
+
+/// An answer is on record before it counts, and as accepted only after.
+#[tokio::test]
+async fn an_answer_is_audited_as_accepted_once_it_is_recorded() {
+    let held = Held::new().await;
+    held.loaded_change().await;
+    let outcomes: Vec<String> = held
+        .rows
+        .0
+        .lock()
+        .await
+        .iter()
+        .filter(|r| r.action == held_change::ANSWERED_ACTION)
+        .map(|r| r.outcome.clone())
+        .collect();
+    assert_eq!(outcomes, ["pending", "success"]);
+}
+
+/// A holder that can be reached only through the DID that changes would lose
+/// the notice with the old keys. A planned change says so when it is opened; a
+/// revocation, whose key is revoked already, is opened and waits for it.
+#[tokio::test]
+async fn a_holder_reached_through_the_changing_did_is_found_at_opening() {
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    let held = Held::new().await;
+    let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    let me = held.auth.did.as_str();
+    let doc = json!({
+        "id": me,
+        "verificationMethod": [],
+        "service": [{
+            "id": format!("{me}#didcomm"),
+            "type": "DIDCommMessaging",
+            "serviceEndpoint": [{ "uri": held.did, "accept": ["didcomm/v2"] }],
+        }],
+    });
+    resolver
+        .add_did_document(me, serde_json::from_value(doc).unwrap())
+        .await;
+    let s = Stores {
+        resolver: Some(&resolver),
+        ..stores(&held.h)
+    };
+    let e = held_change::open(s, held.rotation().await)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("is reached through"), "{e}");
+    let r = held_change::open(s, held.revocation("key-0", false, 1).await)
+        .await
+        .unwrap();
+    assert_eq!(r.state, State::WaitingForHolder);
 }
