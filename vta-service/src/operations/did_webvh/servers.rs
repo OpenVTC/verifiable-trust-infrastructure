@@ -789,7 +789,8 @@ impl RetireOrphanRefusal {
                  {}: it would have no record of a DID created since, so the slot is not known \
                  to be an orphan. Find out who uses it. If another party does, record that \
                  offline with `vta holders set-owner`; when every such slot is accounted for, \
-                 end this protection with `vta did-mgmt servers end-restore-protection`.",
+                 end this protection with `vta did-mgmt servers end-restore-protection`. In an \
+                 enclave neither command runs: remove a slot nobody uses at the server.",
                 s.slot_id,
                 s.created_at,
                 s.backup_at.as_deref().unwrap_or("a time it does not say")

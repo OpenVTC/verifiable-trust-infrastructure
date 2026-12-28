@@ -344,7 +344,8 @@ async fn cmd_reconcile(
              may be using it. Record who, on the VTA's host with the VTA stopped:\n  \
              `vta holders set-owner <did> --vta|--service <did> --reason <text>`. When every\n  \
              slot is accounted for, `vta did-mgmt servers end-restore-protection --reason\n  \
-             <text>` lets the rest be removed as orphans."
+             <text>` lets the rest be removed as orphans. In an enclave neither command\n  \
+             runs: remove a slot nobody uses at the server."
         );
         if !orphans.is_empty() {
             println!();
