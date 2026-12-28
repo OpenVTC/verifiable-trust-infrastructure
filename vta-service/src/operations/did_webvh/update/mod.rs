@@ -3740,9 +3740,10 @@ mod pre_rotation_e2e_tests {
         )
         .await
         .expect("active update key");
-        let key = super::keys::derive_secret_for_handle(&ts.keys_ks, &seed_store, &handle)
-            .await
-            .expect("update secret");
+        let key =
+            super::keys::derive_secret_for_handle(&ts.keys_ks, &seed_store, &base_path, &handle)
+                .await
+                .expect("update secret");
         let config = didwebvh_rs::update::UpdateDIDConfig::<Secret, Secret>::builder_generic()
             .state(state)
             .signing_key(key)
