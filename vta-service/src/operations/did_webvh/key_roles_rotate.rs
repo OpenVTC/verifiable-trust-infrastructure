@@ -1059,7 +1059,7 @@ async fn deliver(
         authority: key_role_append::EntryAuthority::RoleKey,
     };
     let claimed = match key_role_append::claim(deps, auth, args).await {
-        Ok(Claim::Claimed(claimed)) => claimed,
+        Ok(Claim::Claimed(claimed)) => *claimed,
         Ok(Claim::AwaitingStepUp(plan)) => {
             let mut named = Vec::new();
             for entry in &holders {

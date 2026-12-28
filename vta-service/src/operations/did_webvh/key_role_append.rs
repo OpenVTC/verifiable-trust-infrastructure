@@ -1596,7 +1596,7 @@ pub(crate) enum Claim {
     /// The plan waits for its bound step-up; nothing was claimed.
     AwaitingStepUp(Box<Plan>),
     /// The plan is this request's alone, to apply, release or complete.
-    Claimed(ClaimedPlan),
+    Claimed(Box<ClaimedPlan>),
 }
 
 /// Hold the plan `args` names for its step-up, or claim it, or resume an
@@ -1676,7 +1676,7 @@ pub(crate) async fn claim(
         plans.release(claimed).await?;
         return Ok(Claim::AwaitingStepUp(Box::new(plan)));
     }
-    Ok(Claim::Claimed(claimed))
+    Ok(Claim::Claimed(Box::new(claimed)))
 }
 
 /// [`claim_and_append`] for a change made for `purpose`
@@ -1694,7 +1694,7 @@ where
     F: FnOnce(&Plan) -> Result<EntryChange, AppError>,
 {
     let claimed = match claim(deps, auth, args).await? {
-        Claim::Claimed(claimed) => claimed,
+        Claim::Claimed(claimed) => *claimed,
         Claim::AwaitingStepUp(plan) => return Ok(ApplyOutcome::AwaitingStepUp(plan)),
     };
     let plans = PlanStore::new(deps.plans_ks);
