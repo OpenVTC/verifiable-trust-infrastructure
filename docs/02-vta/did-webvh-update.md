@@ -256,6 +256,19 @@ pnm did-mgmt dids upgrade --did <did>          # level 2, previous keys kept
 pnm did-mgmt dids posture --did <did> hybrid   # then the posture
 ```
 
+**A DID a service holds the keys of** (a mediator, a community node, a
+registry, the did-hosting service) is not raised to `hybrid` or `pq` by
+default: the document would list keys the service does not have, so messages
+encrypted to them fail and recipients that require the ML-DSA proof refuse what
+it signs. The VTA answers `vta/dids:heldElsewhere` and names the keys. To go
+ahead, confirm that the service's software loads and uses each of them, stop
+the service, run the command again with `--acknowledge-holder-break` (audited),
+re-deliver the keys at once (`vta contexts reprovision`) and start the service.
+The way back is `dids posture … classical --acknowledge-holder-break`, which
+retires the new keys for good. For the mediator the VTA itself connects
+through, the VTA refuses with `vta/dids:wouldStrandTransport` and no
+acknowledgement is accepted.
+
 `--previous-keys` is `keep` (default: the single key stays, bound as the
 `operational` key only, so what it signed keeps verifying), `retire` (removed
 from the document; what it signed stays valid) or `revoke` (it may have been
