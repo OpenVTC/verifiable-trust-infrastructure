@@ -135,8 +135,10 @@ pub struct DecryptionHold {
     pub published_at: i64,
     /// Unix seconds: the end of the hold, the removing entry's cache horizon
     /// (`published_at` plus [`vta_key_roles::rotate::horizon_secs`] of the
-    /// document it published; CONVENTIONS §10.1). From then on the key is
-    /// `retired` and refused for every use, decryption included.
+    /// document it published; CONVENTIONS §10.1) plus the delivery wait, the
+    /// time a message sent at that horizon can still wait at a mediator
+    /// ([`vta_key_roles::rotate::delivery_wait_secs`]; §8). From then on the
+    /// key is `retired` and refused for every use, decryption included.
     pub hold_until: i64,
     /// The `entryId`s of the identity's holders of record when the entry was
     /// published: the only parties the key is released to during the hold
@@ -182,8 +184,8 @@ pub async fn decryption_hold(
 
 /// What a removed `messaging` key's hold is recorded from (VTI-KEY-236 item
 /// 1), as the publisher of the change knows it **before** it publishes: the
-/// identity's holders of record and the validity period of the document in
-/// force. Snapshot into the plan's [`HOLD_HOLDERS_PREFIX`] row by
+/// identity's holders of record, and the validity period and delivery wait of
+/// the document in force. Snapshot into the plan's [`HOLD_HOLDERS_PREFIX`] row by
 /// [`snapshot_holders`] before the entry is held for publication, so the
 /// activation — by the request or, hours later, by the reconciler — names the
 /// holders as they were at publication, never an entry that became one since.
@@ -191,6 +193,7 @@ pub async fn decryption_hold(
 pub struct RemovalHolds {
     holders: Vec<String>,
     ttl: Option<u32>,
+    delivery_wait: i64,
 }
 
 /// The prefix of a plan's holder snapshot in the `keys` keyspace:
@@ -218,6 +221,15 @@ pub struct HolderSnapshot {
     /// The `ttl` in force at the head the entry follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u32>,
+    /// Seconds: the delivery wait of the document the entry follows and the
+    /// one it publishes, whichever is longer (CONVENTIONS §8). A row written
+    /// before this member existed reads as an unknown expiry.
+    #[serde(default = "unknown_delivery_wait")]
+    pub delivery_wait_secs: i64,
+}
+
+fn unknown_delivery_wait() -> i64 {
+    vta_key_roles::rotate::UNKNOWN_DELIVERY_WAIT_SECS
 }
 
 /// Snapshot `holds` for `plan`, before its entry is held for publication
@@ -248,6 +260,11 @@ pub async fn snapshot_holders(
             did: did.to_string(),
             holders: holds.holders.clone(),
             ttl: holds.ttl,
+            delivery_wait_secs: holds
+                .delivery_wait
+                .max(vta_key_roles::rotate::delivery_wait_secs([plan
+                    .preview
+                    .get("document")])),
         },
     )?;
     // Not applied: a snapshot of an earlier attempt stands.
@@ -307,13 +324,14 @@ pub async fn sweep_holds(
 
 impl RemovalHolds {
     /// The holders of record of `did` (any DID naming the same identity), as
-    /// the ACL keyspace lists them now, and `ttl`, the `ttl` in force at the
-    /// head. Read before the entry is held for publication; an unreadable
+    /// the ACL keyspace lists them now, `ttl`, the `ttl` in force at the head,
+    /// and the delivery wait of `document`, the head's own. Read before the entry is held for publication; an unreadable
     /// holder row is an error, and nothing is published.
     pub async fn read(
         acl_ks: &KeyspaceHandle,
         did: &str,
         ttl: Option<u32>,
+        document: &serde_json::Value,
     ) -> Result<Self, AppError> {
         let mut holders: Vec<String> = vti_common::acl::list_secrets_holders(acl_ks)
             .await?
@@ -325,7 +343,11 @@ impl RemovalHolds {
             .collect();
         holders.sort();
         holders.dedup();
-        Ok(Self { holders, ttl })
+        Ok(Self {
+            holders,
+            ttl,
+            delivery_wait: vta_key_roles::rotate::delivery_wait_secs([Some(document)]),
+        })
     }
 
     /// The holders this was read with.
@@ -1563,7 +1585,7 @@ async fn activation_batch(
         let mut retired = record;
         // A `messaging` key a holder of record holds is not retired by the
         // entry that removes it: it is `retiring` until that entry's cache
-        // horizon, released to the holders alone, for decryption only
+        // horizon and the delivery wait after it, released to the holders alone, for decryption only
         // (VTI-KEY-236, CONVENTIONS §8). Its record goes out of force here as
         // every removed key's does; the hold row, in this batch, is what the
         // one door that honours it reads.
@@ -1583,7 +1605,9 @@ async fn activation_batch(
                 public_key: retired.public_key.clone(),
                 preview_id: plan.preview_id.clone(),
                 published_at,
-                hold_until: published_at.saturating_add(vta_key_roles::rotate::horizon_secs(ttl)),
+                hold_until: published_at
+                    .saturating_add(vta_key_roles::rotate::horizon_secs(ttl))
+                    .saturating_add(snapshot.delivery_wait_secs.max(0)),
                 holders: snapshot.holders.clone(),
             };
             let row = hold_key(&retired.key_id);
@@ -1598,7 +1622,7 @@ async fn activation_batch(
                 hold_until = hold.hold_until,
                 holders = hold.holders.len(),
                 "a removed messaging key is held for its holders of record, for decryption only, \
-                 until the removing entry's cache horizon"
+                 until no message sent to it can still arrive"
             );
         }
         retired.status = KeyStatus::Revoked;

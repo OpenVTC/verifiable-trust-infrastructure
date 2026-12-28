@@ -45,6 +45,15 @@ async fn level1_created(
     h: &H,
     pre_rotation_count: u32,
 ) -> vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody {
+    level1_with_services(h, pre_rotation_count, None).await
+}
+
+/// [`level1_created`], with `services` in its document.
+async fn level1_with_services(
+    h: &H,
+    pre_rotation_count: u32,
+    services: Option<Vec<Value>>,
+) -> vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody {
     use crate::operations::did_webvh::{
         CreateDidWebvhDeps, CreateDidWebvhParams, create_did_webvh,
     };
@@ -65,7 +74,7 @@ async fn level1_created(
             portable: false,
             add_mediator_service: false,
             add_tsp_service: Some(false),
-            additional_services: None,
+            additional_services: services,
             pre_rotation_count,
             did_document: None,
             did_log: None,
@@ -3087,6 +3096,37 @@ async fn vti_key_236_a_retiring_messaging_predecessor_carries_its_planned_hold()
     const EXPORTER: &str = "did:key:zContextExporter";
     let auth = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
     assert!(!states(&opened_by(&h, &auth, EXPORTER).await).contains_key(&key_id));
+}
+
+/// CONVENTIONS §8 "`holdUntil`" item 2: where the document names a mediator,
+/// the planned hold also covers the messages that can still wait there.
+#[tokio::test]
+async fn vti_key_236_a_planned_hold_covers_messages_waiting_at_a_mediator() {
+    let h = H::new().await;
+    let did = level1_with_services(
+        &h,
+        1,
+        Some(vec![json!({
+            "id": "#didcomm", "type": "DIDCommMessaging",
+            "serviceEndpoint": [{ "uri": "did:web:mediator.example", "accept": ["didcomm/v2"] }],
+        })]),
+    )
+    .await
+    .did;
+    let holder = holder_of(&h, &did).await;
+    let _ = opened_by(&h, &holder, HOLDER).await;
+    let key_id = vm(&did, "key-1");
+    bind_messaging(&h, &did, &key_id).await;
+    let now = crate::clock::now_secs();
+    schedule(&h, &did, &key_id, "predecessor", now - 120, now + 600).await;
+    assert_eq!(
+        hold_untils(&opened_by(&h, &holder, HOLDER).await)[&key_id],
+        crate::clock::unix_rfc3339_secs(
+            now + 600
+                + vta_key_roles::rotate::VERIFIER_CACHE_CAP_SECS
+                + vta_key_roles::rotate::UNKNOWN_DELIVERY_WAIT_SECS
+        )
+    );
 }
 
 /// 2.0 *Conformance* item 4, VTI-CTX-033: a DID whose only key not withdrawn is

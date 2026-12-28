@@ -62,6 +62,73 @@ pub fn horizon_secs(ttl_secs: Option<u32>) -> i64 {
     i64::from(ttl_secs.unwrap_or(0)).max(VERIFIER_CACHE_CAP_SECS)
 }
 
+/// The delivery wait used for a mediator whose message expiry the VTA does not
+/// know: 7 days, the least CONVENTIONS §8 allows.
+pub const UNKNOWN_DELIVERY_WAIT_SECS: i64 = 7 * 86_400;
+
+/// The longest time a message sent to the DID of `documents` can wait before
+/// its holder receives it (CONVENTIONS §8, "The delivery wait").
+///
+/// Zero only where every document is known and none names a mediator. No task
+/// tells a VTA a mediator's message expiry, so any mediator counts as one with
+/// an unknown expiry ([`UNKNOWN_DELIVERY_WAIT_SECS`]). So does a document that
+/// is not known (`None`) and a messaging service in a form this cannot read:
+/// too long keeps a key readable to its holder alone, too short loses messages
+/// for good.
+pub fn delivery_wait_secs<'a>(documents: impl IntoIterator<Item = Option<&'a Value>>) -> i64 {
+    if documents
+        .into_iter()
+        .any(|d| d.is_none_or(names_a_mediator))
+    {
+        UNKNOWN_DELIVERY_WAIT_SECS
+    } else {
+        0
+    }
+}
+
+/// Whether a DIDComm or TSP service of `document` is reached through another
+/// DID: a `did:` endpoint, or routing keys.
+fn names_a_mediator(document: &Value) -> bool {
+    let is_messaging = |service: &Value| {
+        let known = |t: &Value| {
+            matches!(
+                t.as_str(),
+                Some(crate::posture::DIDCOMM_SERVICE_TYPE | crate::posture::TSP_SERVICE_TYPE)
+            )
+        };
+        match service.get("type") {
+            Some(Value::Array(types)) => types.iter().any(known),
+            Some(t) => known(t),
+            None => false,
+        }
+    };
+    match document.get("service") {
+        None => false,
+        Some(Value::Array(services)) => services
+            .iter()
+            .filter(|s| is_messaging(s))
+            .any(|s| !s.get("serviceEndpoint").is_some_and(is_direct)),
+        Some(_) => true,
+    }
+}
+
+/// Whether a `serviceEndpoint` is read in full and names no DID to route
+/// through.
+fn is_direct(endpoint: &Value) -> bool {
+    match endpoint {
+        Value::String(uri) => !uri.is_empty() && !uri.starts_with("did:"),
+        Value::Array(all) => !all.is_empty() && all.iter().all(is_direct),
+        Value::Object(o) => {
+            o.get("uri").is_some_and(|u| u.is_string() && is_direct(u))
+                && ["routingKeys", "routing_keys"].iter().all(|k| {
+                    o.get(*k)
+                        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Why a rotation cannot be planned.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

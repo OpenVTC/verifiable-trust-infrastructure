@@ -12,6 +12,10 @@
 //! mediator did exactly that, and the VTA, reaching the world through it,
 //! could not deliver the fix.
 //!
+//! Raising a posture removes nothing, and strands the holder all the same: it
+//! publishes keys only this VTA has, which senders encrypt to and recipients
+//! expect a signature from (VTI-KEY-228).
+//!
 //! Until the phased change (deliver, acknowledge, publish beside, switch,
 //! remove) is implemented, this guard:
 //!
@@ -584,6 +588,20 @@ pub fn redeliver_after(change: &str) -> String {
          holder at once (`vta contexts reprovision --id <context> --recipient <request.json>`, \
          installed at the holder) and restart the holder."
     )
+}
+
+/// The safe sequence for a change that publishes keys the holder has never
+/// had: the holder first (VTI-KEY-228).
+pub fn deliver_before_raise() -> String {
+    "The holder must have the new keys, and run software that uses them, before the document \
+     lists them (VTI-KEY-228), and the VTA cannot yet deliver them first for a posture change. \
+     Leave the posture as it is until it can. If you must raise it now, first confirm that the \
+     holder's software loads and uses every new key named here, stop the holder, apply the \
+     change, re-deliver the keys at once (`vta contexts reprovision --id <context> --recipient \
+     <request.json>`, installed at the holder) and start the holder again. A holder that cannot \
+     use them stays cut off until the posture is lowered again, which retires the new keys for \
+     good."
+        .to_string()
 }
 
 #[cfg(test)]
