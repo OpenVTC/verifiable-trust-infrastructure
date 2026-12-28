@@ -389,9 +389,13 @@ async fn hold_log(state: &AppState, did: &str, public_key: &str, later: &[serde_
     for (n, p) in later.iter().enumerate() {
         lines.push(entry(n + 2, p.clone()));
     }
-    vta_webvh::webvh_store::store_did_log(&state.webvh_ks, did, &lines.join("\n"))
-        .await
-        .expect("hold the log");
+    crate::operations::did_webvh::log_check::store_as_verified(
+        &state.webvh_ks,
+        did,
+        &lines.join("\n"),
+    )
+    .await
+    .expect("hold the log");
 }
 
 #[cfg(feature = "webvh")]
@@ -517,7 +521,7 @@ async fn a_key_a_log_only_lists_as_a_method_still_signs() {
             "controller": HELD_DID, "publicKeyMultibase": key }] },
     })
     .to_string();
-    vta_webvh::webvh_store::store_did_log(&f.state.webvh_ks, HELD_DID, &log)
+    crate::operations::did_webvh::log_check::store_as_verified(&f.state.webvh_ks, HELD_DID, &log)
         .await
         .unwrap();
     let out = f.sign_document(f.credential()).await;

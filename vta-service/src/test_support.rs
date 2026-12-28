@@ -97,6 +97,11 @@ pub async fn open_test_store() -> TestStore {
     let store =
         vti_common::store::test_fixture::open_with_keyspaces(&data_dir, crate::keyspaces::ALL)
             .expect("open store");
+    leave_test_config(
+        &store.keyspace(crate::keyspaces::KEYS).expect("keys ks"),
+        None,
+    )
+    .await;
     TestStore {
         contexts_ks: store
             .keyspace(crate::keyspaces::CONTEXTS)
@@ -132,6 +137,22 @@ pub async fn open_test_store() -> TestStore {
         _store: store,
         data_dir,
     }
+}
+
+/// Leave what the checks need of `config` with the store `handle` is of, as a
+/// start does: for a test that changes who approves, or the VTA's DID, in the
+/// config of a state it already has.
+pub async fn leave_known_config(handle: &KeyspaceHandle, config: &tokio::sync::RwLock<AppConfig>) {
+    let config = config.read().await;
+    crate::operations::approvers::leave_with(handle, &config);
+}
+
+/// Leave a config that names no approver with the store `handle` is of, as a
+/// running service leaves its own.
+pub(crate) async fn leave_test_config(handle: &KeyspaceHandle, vta_did: Option<&str>) {
+    let mut config = test_app_config(PathBuf::new());
+    config.vta_did = vta_did.map(str::to_string);
+    crate::operations::approvers::leave_with(handle, &config);
 }
 
 /// A minimal `AppConfig` suitable for in-memory tests. All external
@@ -876,6 +897,7 @@ impl TestAppContext {
     pub async fn adopt_vta_did(&self, did: &str) {
         use affinidi_secrets_resolver::SecretsResolver as _;
         self.config.write().await.vta_did = Some(did.to_string());
+        leave_known_config(&self.keys_ks, &self.config).await;
         let vm_id = format!("{did}#key-0");
         let key = crate::operations::keys::key_secret_for_test_support(
             &self.keys_ks,
@@ -1626,6 +1648,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         #[cfg(feature = "rest")]
         metrics_handle: None,
     };
+    leave_known_config(&state.policy_ks, &state.config).await;
     // As `server::build_app_state` does: the bridge signs what this VTA sends a
     // peer (a DID hosting service, among others) with its own key.
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -2268,4 +2291,26 @@ pub async fn seed_room_membership(
         .await
         .expect("put the room credential in the vault");
     }
+}
+
+/// Give the running service's resolver the documents a start gives it
+/// ([`crate::server::preload_self_did_document`]).
+#[cfg(feature = "webvh")]
+pub async fn preload_as_at_start(state: &crate::server::AppState) {
+    let vta_did = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .expect("a VTA DID");
+    let mut resolver = state.did_resolver.clone().expect("a resolver");
+    crate::server::preload_self_did_document(
+        &mut resolver,
+        &vta_did,
+        Some(&state.webvh_ks),
+        Some(&state.webs_ks),
+        Some((&state.keys_ks, &state.contexts_ks)),
+    )
+    .await;
 }

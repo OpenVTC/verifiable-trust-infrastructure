@@ -176,6 +176,20 @@ pub(crate) async fn resolve_trust_task_sender(
     }
 }
 
+/// Whether [`resolve_trust_task_sender`] admits `uri` from a sender with no
+/// access-control entry, a ceremony task aside (the signing classification
+/// gates those).
+#[cfg(test)]
+pub(crate) fn admits_without_entry(uri: &str) -> bool {
+    use crate::trust_tasks as t;
+    t::is_public_task(uri)
+        || t::notifications::is_counterparty_task(uri)
+        || t::room_changed::is_counterparty_task(uri)
+        || t::credential_exchange::is_counterparty_task(uri)
+        // Discovery is asked by a sender with an entry alone.
+        || uri.contains("/trust-task-discovery/")
+}
+
 /// Resolve an envelope-authenticated sender DID into unified `AuthClaims`.
 ///
 /// This is the DID-based core shared by every intrinsic-sender transport
@@ -403,6 +417,7 @@ mod tests {
             .policy
             .approver_sets
             .insert("webvh-approvers".into(), vec![APPROVER.into()]);
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         (state, dir)
     }
 

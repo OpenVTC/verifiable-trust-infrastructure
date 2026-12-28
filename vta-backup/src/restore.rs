@@ -37,6 +37,7 @@ use tracing::{info, warn};
 use vta_keys::KeyOrigin;
 use vta_sdk::protocols::backup_management::types::{BackupEnvironment, BackupPayload};
 use vta_support::restore_stage::{self, AnchorBinding, OpenedStage, StageMeta, StageState};
+use vta_support::ties;
 use vti_common::error::AppError;
 
 use crate::BackupTarget;
@@ -59,6 +60,14 @@ pub const TEE_DID_LOG_KEY: &str = "tee:did_log";
 pub const TEE_CARVEOUT_CLOSED_KEY: &str = "tee:bootstrap-carveout-closed";
 /// Mirror of `vta_service::hardened_bootstrap::HARDENED_JWT_KEY`.
 pub const HARDENED_JWT_KEY: &str = "hardened:jwt_key";
+
+/// Says, beside the provenance and with the restore's id, that what the replaced
+/// store knew of DIDs and keys could not be read ([`ties_lost`]).
+const TIES_LOST_KEY: &str = "restore:ties-lost";
+/// In `bootstrap`, which a restore leaves alone, while one is applied that must
+/// read the ties from the store it empties: an apply that finds it follows one
+/// that was cut short, and the store is no longer whole.
+const EMPTYING_KEY: &str = "restore:emptying";
 
 const INTERNAL_KEY_PREFIX: &str = "internal:";
 
@@ -147,6 +156,9 @@ pub enum PendingRestore {
 /// A committed restore waiting to be applied.
 pub struct ReadyRestore {
     stage: OpenedStage,
+    /// What the replaced store knew of DIDs and keys; `None` where the stage
+    /// does not say.
+    ties: Option<Vec<ties::CarriedRow>>,
 }
 
 /// Look for a staged restore that opens under `seed`. An uncommitted one is
@@ -156,7 +168,8 @@ pub async fn load_pending(
     seed: &[u8],
 ) -> Result<PendingRestore, AppError> {
     let bootstrap = target.bootstrap()?;
-    match restore_stage::open_stage(&bootstrap, seed).await? {
+    let (state, ties) = restore_stage::open_stage_with_ties(&bootstrap, seed).await?;
+    match state {
         StageState::None => Ok(PendingRestore::None),
         StageState::Uncommitted { restore_id } => {
             warn!(
@@ -169,8 +182,62 @@ pub async fn load_pending(
         }
         StageState::Committed(stage) => Ok(PendingRestore::Ready(Box::new(ReadyRestore {
             stage: *stage,
+            ties,
         }))),
     }
+}
+
+/// What the store about to be replaced knows of DIDs and keys, for a stage that
+/// does not say (one an earlier build wrote), and whether that is all of it. It
+/// is not where the restored seed changes the storage key, under which the store
+/// no longer reads, or after an apply that was cut short.
+///
+/// The restore is committed, so it goes ahead without what is lost, and says so:
+/// a key the lost names would have held back is then released.
+async fn still_known(
+    target: &BackupTarget<'_>,
+    restore_id: &str,
+) -> Result<(Vec<ties::CarriedRow>, bool), AppError> {
+    let bootstrap = target.bootstrap()?;
+    let cut_short =
+        bootstrap.get_raw(EMPTYING_KEY).await?.as_deref() == Some(restore_id.as_bytes());
+    let (known, unread) = match ties::carried(&target.tied()?).await {
+        Ok(known) => (known, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+    bootstrap
+        .insert_raw(EMPTYING_KEY, restore_id.as_bytes().to_vec())
+        .await?;
+    bootstrap.persist().await?;
+    let whole = !cut_short && unread.is_none();
+    if !whole {
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            restore_id,
+            error = unread.unwrap_or_else(|| "an earlier apply was cut short".into()),
+            "the names this VTA's keys had since the backup was made are lost: a key renamed, \
+             moved to another context, or listed by a DID deleted or changed since then can now \
+             be exported by an administrator of its context, whatever access-control entry that \
+             DID has. For each DID that has an entry or is in an approver set, compare its \
+             current document with the keys kept here, and rotate any key kept under another \
+             name or context"
+        );
+    }
+    Ok((known, whole))
+}
+
+/// Whether the restore this node's state derives from lost what the replaced
+/// store knew of whose key a key was.
+pub async fn ties_lost(
+    target: &BackupTarget<'_>,
+    of: &RestoreProvenance,
+) -> Result<bool, AppError> {
+    let lost = target
+        .keyspace(vta_keyspaces::KEYS)?
+        .get_raw(TIES_LOST_KEY)
+        .await?;
+    Ok(lost.as_deref() == Some(of.restore_id.as_bytes()))
 }
 
 /// What applying a restore did, for the caller's follow-up and its log.
@@ -225,8 +292,20 @@ impl ReadyRestore {
             "applying staged restore"
         );
 
+        let (known, whole) = match &self.ties {
+            Some(ties) => (ties.clone(), true),
+            None => still_known(target, &meta.restore_id).await?,
+        };
         wipe(target).await?;
         write_state(target, payload, &seed).await?;
+        // What this VTA knew of DIDs and keys is added to, never replaced.
+        ties::merge(&target.tied()?, &known).await?;
+        if !whole {
+            target
+                .keyspace(vta_keyspaces::KEYS)?
+                .insert_raw(TIES_LOST_KEY, meta.restore_id.clone().into_bytes())
+                .await?;
+        }
         let internal_keys_lost = reconcile_internal_keys(target).await?;
         let hosted_dids_detached = if meta.cross_identity {
             detach_hosted_dids(target).await?
@@ -278,7 +357,9 @@ impl ReadyRestore {
     /// state (derived indexes) has been rebuilt: until then, a crash must leave
     /// the stage in place so the next boot applies it again.
     pub async fn finish(self, target: &BackupTarget<'_>) -> Result<(), AppError> {
-        restore_stage::clear_stage(&target.bootstrap()?).await?;
+        let bootstrap = target.bootstrap()?;
+        restore_stage::clear_stage(&bootstrap).await?;
+        bootstrap.remove(EMPTYING_KEY).await?;
         info!(restore_id = %self.stage.meta.restore_id, "staged restore applied");
         Ok(())
     }

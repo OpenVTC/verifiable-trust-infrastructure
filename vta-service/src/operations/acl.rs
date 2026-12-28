@@ -473,6 +473,51 @@ fn validate_within_caller(
     Ok(())
 }
 
+/// Whether `auth` could itself write `entry` now, as it stands: every rule a
+/// create of it applies ([`create_acl`]), measured from the caller's own stored
+/// entry and not from its token. Only an administrator writes another's entry
+/// whole. The local CLI principal, which has no entry, writes any.
+pub(crate) async fn caller_could_write(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    entry: &AclEntry,
+) -> Result<bool, AppError> {
+    if auth.is_local_cli_principal() {
+        return Ok(true);
+    }
+    let me = match caller_entry(acl_ks, auth).await {
+        Ok(me) => me,
+        // No entry, or an expired one.
+        Err(AppError::Forbidden(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if me.role != Role::Admin {
+        return Ok(false);
+    }
+    let claims = claims_of(&me);
+    Ok(caller_covers_entry(&claims, entry)
+        && validate_role_assignment(&claims, &entry.role).is_ok()
+        && validate_acl_modification(&claims, &entry.role, &entry.allowed_contexts).is_ok()
+        && validate_additive_capability_grant(&claims, &entry.capabilities).is_ok()
+        && validate_approve_scope_grant(&claims, &entry.approve_scope).is_ok()
+        && validate_within_caller(&claims, &me, entry).is_ok()
+        && validate_purposes_within_caller(&me, &entry.purposes).is_ok())
+}
+
+/// The claims an entry's subject holds by the entry alone, with no session.
+pub(crate) fn claims_of(entry: &AclEntry) -> AuthClaims {
+    AuthClaims {
+        did: entry.did.clone(),
+        role: entry.role.clone(),
+        allowed_contexts: entry.allowed_contexts.clone(),
+        session_id: String::new(),
+        access_expires_at: 0,
+        issued_at: 0,
+        amr: Vec::new(),
+        acr: String::new(),
+    }
+}
+
 /// Build the hand-off marker a create is asked to set (VTI-ACL-054).
 ///
 /// The bound is the granter as it acts now: the token's role and contexts
@@ -595,6 +640,15 @@ pub async fn exercise_handoff(
             "a hand-off's successor must be a different subject".into(),
         ));
     }
+
+    super::acl_subject::refuse_a_key_of_another_context(
+        &acl_ks.sibling(crate::keyspaces::KEYS)?,
+        audit,
+        auth,
+        &successor.did,
+        channel,
+    )
+    .await?;
 
     // The granter, as it stood when it set the marker.
     let granter = AuthClaims {
@@ -951,6 +1005,24 @@ pub async fn create_acl(
             "ACL entry already exists for DID: {did}"
         )));
     }
+    // One whose keys cannot be read could be any key, and holds back the
+    // release of keys in contexts the caller may have nothing to do with.
+    if !super::subject_authority::subject_decodes(did) {
+        return Err(AppError::Validation(format!(
+            "`{did}` cannot be decoded, so nobody can sign in as it. Give a `did:peer:4` in its \
+             long form, and check any other for a missing part"
+        )));
+    }
+
+    // Nor a key kept in a context the caller does not administer.
+    super::acl_subject::refuse_a_key_of_another_context(
+        &acl_ks.sibling(crate::keyspaces::KEYS)?,
+        audit,
+        auth,
+        did,
+        channel,
+    )
+    .await?;
 
     let entry = AclEntry::new(did, role, auth.did.clone())
         .with_label(label)
@@ -1546,6 +1618,14 @@ pub async fn swap_acl(
             "new DID equals current DID; nothing to swap".into(),
         ));
     }
+    super::acl_subject::refuse_a_key_of_another_context(
+        &acl_ks.sibling(crate::keyspaces::KEYS)?,
+        audit,
+        auth,
+        &new_did,
+        channel,
+    )
+    .await?;
 
     // The caller's own entry is what gets moved — and only while it is live.
     // An expired entry confers nothing (VTI-ACL-004), so it has nothing to

@@ -77,13 +77,15 @@ pub async fn enroll_challenge_handler(
 ) -> Result<Json<EnrollPasskeyChallengeResponse>, AppError> {
     ensure_webauthn_enabled(&state).await?;
     let config = state.config.read().await;
-    let result = operations::passkey_vms::start_enrollment(
+    let result = operations::passkey_vms::start_enrollment_over(
         &state.webvh_ks,
         &state.passkey_vms_ks,
+        &state.audit_sink,
         &config,
         &auth.0,
         &body.did,
         body.label,
+        "rest",
     )
     .await?;
     Ok(Json(result))

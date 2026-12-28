@@ -223,7 +223,7 @@ async fn persist_webauthn_disabled(
     config: &Arc<RwLock<AppConfig>>,
 ) -> Result<(), DisableWebauthnError> {
     let (contents, path) = {
-        let mut cfg = config.write().await;
+        let mut cfg = crate::operations::approvers::write_config(config).await;
         cfg.services.webauthn = false;
         let contents = cfg
             .to_runtime_toml()

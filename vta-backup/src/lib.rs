@@ -65,6 +65,15 @@ impl BackupTarget<'_> {
     pub fn bootstrap(&self) -> Result<KeyspaceHandle, AppError> {
         self.store.keyspace(vta_keyspaces::BOOTSTRAP)
     }
+
+    /// The keyspaces whose ties a restore adds to.
+    fn tied(&self) -> Result<vta_support::ties::TiedKeyspaces, AppError> {
+        Ok(vta_support::ties::TiedKeyspaces {
+            keys: self.keyspace(vta_keyspaces::KEYS)?,
+            webvh: self.keyspace(vta_keyspaces::WEBVH)?,
+            webs: self.keyspace(vta_keyspaces::WEBS)?,
+        })
+    }
 }
 
 /// The restored secrets an import asks the target to adopt.

@@ -979,6 +979,83 @@ async fn a_rotation_the_host_did_not_take_is_resumed_not_repeated() {
     assert_eq!(after.state, pending.state);
 }
 
+/// An access-control subject is ended by one who could write its entry, or by
+/// itself; nothing is published for anyone else.
+#[tokio::test]
+async fn a_subjects_did_webs_is_deleted_with_authority_over_its_entry() {
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let c = created(&f, &host).await;
+    let published = host.publications();
+    let give = |contexts: Vec<String>| {
+        let entry = crate::acl::AclEntry::new(&c.did, crate::acl::Role::Admin, "test")
+            .with_contexts(contexts);
+        let acl_ks = f.ts.acl_ks.clone();
+        async move { crate::acl::store_acl_entry(&acl_ks, &entry).await.unwrap() }
+    };
+    let deps = f.deps();
+    let acme = admin_claims_for_context("acme");
+    crate::acl::store_acl_entry(
+        &f.ts.acl_ks,
+        &crate::acl::AclEntry::new(&acme.did, crate::acl::Role::Admin, "test")
+            .with_contexts(vec!["acme".into()]),
+    )
+    .await
+    .unwrap();
+    let delete = || delete_did_webs(&deps, &acme, &c.did, None, &host, "test");
+    for contexts in [vec![], vec!["elsewhere".into()]] {
+        give(contexts).await;
+        let err = delete().await.expect_err("not its to end");
+        assert!(matches!(err, WebsError::App(AppError::Forbidden(_))));
+        assert_eq!(host.publications(), published);
+        assert!(!record(&f, &c.did).await.deactivated);
+    }
+    give(vec!["acme".into()]).await;
+    assert!(delete().await.expect("deleted").deactivated);
+}
+
+/// A record keeps its present document alone; what the ones before it listed is
+/// kept beside it, and stays when the record goes with its context.
+#[tokio::test]
+async fn what_a_did_webs_listed_before_is_kept() {
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let c = created(&f, &host).await;
+    let first = webs_store::document_of(&record(&f, &c.did).await).unwrap();
+    rotate_did_webs_keys(
+        &f.deps(),
+        &admin_claims_for_context("acme"),
+        &c.did,
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect("rotated");
+    let now = webs_store::document_of(&record(&f, &c.did).await).unwrap();
+    let stated = || async {
+        let mut all = vta_support::ties::Stated::default();
+        for tie in vta_support::ties::all(&f.ts.webs_ks).await.unwrap() {
+            assert_eq!((&tie.did, tie.context.as_deref()), (&c.did, Some("acme")));
+            all.merge(&tie.stated);
+        }
+        all
+    };
+    let mut both = vta_support::ties::Stated::default();
+    both.add_document(&first);
+    let before = both.keys.len();
+    both.add_document(&now);
+    assert!(both.keys.len() > before, "the rotation lists another key");
+    for _ in 0..2 {
+        let kept = stated().await;
+        assert!(both.keys.iter().all(|key| kept.keys.contains(key)));
+        assert!(!kept.unreadable);
+        webs_store::purge_context(&f.ts.webs_ks, "acme")
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_deletion_deactivates_removes_the_slot_and_keeps_the_record() {
     let f = Fixture::new().await;

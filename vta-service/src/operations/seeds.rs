@@ -143,10 +143,10 @@ pub async fn rotate_seed(
         .map(|r| (r.key_id, r.key_type.to_string()))
         .collect();
 
-    if !imported_keys.is_empty() {
-        let count =
-            imported::reencrypt_all(imported_ks, keys_ks, &old_seed, &new_seed, &imported_keys)
-                .await?;
+    // Also with no such key: a secret left under a key's old name goes along.
+    let count =
+        imported::reencrypt_all(imported_ks, keys_ks, &old_seed, &new_seed, &imported_keys).await?;
+    if count > 0 {
         info!(
             channel,
             count, "re-encrypted imported secrets after seed rotation"

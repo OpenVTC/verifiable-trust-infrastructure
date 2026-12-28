@@ -79,6 +79,12 @@ pub struct WebsDeps<'a> {
 }
 
 impl<'a> WebsDeps<'a> {
+    /// What says who the access-control subjects are; `None` for a caller that
+    /// cannot reach them.
+    pub(crate) fn subjects(&self) -> Option<crate::operations::subject_authority::Subjects> {
+        crate::operations::subject_authority::Subjects::beside(self.keys_ks)
+    }
+
     /// The deps of a request served by `s`, under its config `config`.
     pub fn from_app_state(
         s: &'a crate::server::AppState,

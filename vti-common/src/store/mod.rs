@@ -19,6 +19,7 @@ pub(crate) mod encryption;
 pub(crate) mod generation;
 #[cfg(any(feature = "vsock-store", test))]
 mod key_locks;
+mod shared;
 #[cfg(feature = "vsock-store")]
 pub mod vsock;
 #[cfg(any(feature = "vsock-store", test))]
@@ -447,6 +448,38 @@ pub enum KeyspaceHandle {
 }
 
 impl KeyspaceHandle {
+    /// The keyspace `name` of the store this handle is of, with this handle's
+    /// encryption. For an operation handed one keyspace that must read another.
+    pub fn sibling(&self, name: &str) -> Result<KeyspaceHandle, AppError> {
+        match self {
+            KeyspaceHandle::Local(h) => h.sibling(name).map(KeyspaceHandle::Local),
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(h) => Ok(KeyspaceHandle::Vsock(h.sibling(name))),
+        }
+    }
+
+    /// Leave `value` with the store, for [`shared`](Self::shared) to find from
+    /// any handle of it. In memory only, and one value of each type.
+    ///
+    /// `value` must hold neither the store nor a handle of it: the store would
+    /// then never close.
+    pub fn leave_shared<T: std::any::Any + Send + Sync>(&self, value: T) {
+        self.shared_values().leave(value);
+    }
+
+    /// The `T` left with the store this handle is of.
+    pub fn shared<T: std::any::Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
+        self.shared_values().find()
+    }
+
+    fn shared_values(&self) -> &shared::Shared {
+        match self {
+            KeyspaceHandle::Local(h) => &h.origin.shared,
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(h) => &h.shared,
+        }
+    }
+
     #[cfg(feature = "encryption")]
     pub fn with_encryption(self, key: [u8; 32]) -> Self {
         match self {
@@ -1052,6 +1085,8 @@ pub struct LocalStore {
     data_dir: std::sync::Arc<std::path::Path>,
     write_locks: WriteLocks,
     writes: generation::Generations,
+    /// What is left with the store ([`KeyspaceHandle::leave_shared`]).
+    shared: shared::Shared,
     /// Keeps fjall's memtables flushed (see [`flusher`]). Shared with every
     /// keyspace handle, so it runs as long as anything can still write.
     _flusher: std::sync::Arc<flusher::Flusher>,
@@ -1095,6 +1130,8 @@ pub struct LocalKeyspaceHandle {
     encryption_key: Option<std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>>,
     /// See [`LocalStore`]'s field of the same name.
     _flusher: std::sync::Arc<flusher::Flusher>,
+    /// The store this is a keyspace of, for [`LocalKeyspaceHandle::sibling`].
+    origin: LocalStore,
     /// See `LocalStore`'s `keep_alive`. Only held, never read.
     #[cfg(any(test, feature = "test-support"))]
     _keep_alive: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
@@ -1207,6 +1244,7 @@ impl LocalStore {
             data_dir: std::sync::Arc::from(config.data_dir.as_path()),
             write_locks: WriteLocks::default(),
             writes: generation::Generations::default(),
+            shared: Default::default(),
             _flusher: std::sync::Arc::new(flusher),
             #[cfg(any(test, feature = "test-support"))]
             keep_alive: None,
@@ -1233,6 +1271,7 @@ impl LocalStore {
             #[cfg(feature = "encryption")]
             encryption_key: None,
             _flusher: self._flusher.clone(),
+            origin: self.clone(),
             #[cfg(any(test, feature = "test-support"))]
             _keep_alive: self.keep_alive.clone(),
         })
@@ -1248,6 +1287,16 @@ impl LocalStore {
 }
 
 impl LocalKeyspaceHandle {
+    fn sibling(&self, name: &str) -> Result<Self, AppError> {
+        let sibling = self.origin.keyspace(name)?;
+        #[cfg(feature = "encryption")]
+        let sibling = Self {
+            encryption_key: self.encryption_key.clone(),
+            ..sibling
+        };
+        Ok(sibling)
+    }
+
     /// See [`KeyspaceHandle::probe`].
     pub async fn probe(&self) -> Result<(), AppError> {
         let db = self.db.clone();

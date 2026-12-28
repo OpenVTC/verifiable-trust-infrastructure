@@ -421,6 +421,8 @@ mod tests {
             data_dir: data_dir.clone(),
         })
         .expect("open store");
+        let any = store.keyspace(crate::keyspaces::KEYS).unwrap();
+        crate::test_support::leave_test_config(&any, None).await;
         TestEnv {
             contexts_ks: store.keyspace(crate::keyspaces::CONTEXTS).unwrap(),
             keys_ks: store.keyspace(crate::keyspaces::KEYS).unwrap(),

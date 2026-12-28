@@ -1145,6 +1145,24 @@ pub(super) async fn handle_upsert(
         return app_error_to_reject(&doc, e);
     }
 
+    // And a key of the entry's own DID: signing with it names that key's
+    // method, which is whose signature it is.
+    if let VaultSecret::DidSelfIssued {
+        did,
+        signing_key_id,
+        ..
+    }
+    | VaultSecret::DidcommPeer {
+        peer_did: did,
+        signing_key_id,
+        ..
+    } = &secret
+        && let Err(e) =
+            crate::operations::vault::entry_method(&state.keys_ks, did, signing_key_id).await
+    {
+        return app_error_to_reject(&doc, e);
+    }
+
     if !secret.matches_kind(req.secret_kind) {
         return reject_with(
             &doc,
@@ -2094,7 +2112,7 @@ pub(super) async fn handle_sign_trust_task(
     // (operations layer; P2.4). The typed `SignTrustTaskError` maps back to the
     // canonical spec reject codes.
     use crate::operations::vault::sign_trust_task::SignTrustTaskError;
-    let signed = match crate::operations::vault::sign_trust_task::sign_envelope(
+    let signed = match crate::operations::vault::sign_trust_task::sign_envelope_for(
         &state.keys_ks,
         &state.imported_ks,
         &state.contexts_ks,
@@ -2102,6 +2120,8 @@ pub(super) async fn handle_sign_trust_task(
         &*state.seed_store,
         crate::operations::persona::PersonaStores::from_state(state),
         &stored.entry.context_id,
+        auth,
+        &crate::operations::standing_documents::StandingGate::from_state(state).await,
         &stored.secret,
         &req.unsigned_envelope,
     )

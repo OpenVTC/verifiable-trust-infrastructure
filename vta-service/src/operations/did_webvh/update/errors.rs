@@ -101,6 +101,13 @@ pub enum UpdateDidWebvhError {
     #[error("noChange: {0}")]
     NoChange(String),
 
+    /// The new document brings a key into the DID of an access-control subject
+    /// whose entry the caller could not write (`operations::subject_authority`).
+    /// Answered as a refusal, unlike [`Self::Forbidden`]: the caller already
+    /// administers the DID's context, so the DID is no secret to it.
+    #[error("{0}")]
+    SubjectAuthority(String),
+
     /// Failed to publish the new log entry to the webvh hosting server.
     /// The local log was written successfully; the operator can retry
     /// publication independently.
@@ -146,6 +153,7 @@ impl From<UpdateDidWebvhError> for AppError {
             UpdateDidWebvhError::NotFound(msg) | UpdateDidWebvhError::Forbidden(msg) => {
                 AppError::NotFound(msg)
             }
+            UpdateDidWebvhError::SubjectAuthority(msg) => AppError::Forbidden(msg),
             UpdateDidWebvhError::Conflict(msg) => AppError::Conflict(msg),
             UpdateDidWebvhError::InvalidDocument(msg)
             | UpdateDidWebvhError::InvalidWitness(msg)

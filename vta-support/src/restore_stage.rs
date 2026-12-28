@@ -53,6 +53,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::ties::CarriedRow;
 use vta_sdk::protocols::backup_management::types::{BackupEnvironment, BackupPayload};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -120,6 +121,13 @@ pub struct StageMeta {
 struct StagedBody {
     meta: StageMeta,
     payload: BackupPayload,
+    /// What the store the restore replaces knew of DIDs and keys, added to what
+    /// it brings back ([`crate::ties`]). Read when the restore is staged: at the
+    /// boot that applies it the store may be under a key the VTA no longer has.
+    /// `None` where whoever staged it did not say, a build before this member
+    /// included: not known, which is not the same as nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ties: Option<Vec<CarriedRow>>,
 }
 
 /// A staged restore whose body opened under the current seed.
@@ -181,10 +189,36 @@ pub async fn write_stage(
     meta: StageMeta,
     payload: BackupPayload,
 ) -> Result<(), AppError> {
+    write(bootstrap_ks, seed, meta, payload, None).await
+}
+
+/// [`write_stage`] with what the replaced store knew of DIDs and keys, sealed
+/// with the rest.
+pub async fn write_stage_with_ties(
+    bootstrap_ks: &KeyspaceHandle,
+    seed: &[u8],
+    meta: StageMeta,
+    payload: BackupPayload,
+    ties: Vec<CarriedRow>,
+) -> Result<(), AppError> {
+    write(bootstrap_ks, seed, meta, payload, Some(ties)).await
+}
+
+async fn write(
+    bootstrap_ks: &KeyspaceHandle,
+    seed: &[u8],
+    meta: StageMeta,
+    payload: BackupPayload,
+    ties: Option<Vec<CarriedRow>>,
+) -> Result<(), AppError> {
     clear_stage(bootstrap_ks).await?;
 
     let restore_id = meta.restore_id.clone();
-    let body = StagedBody { meta, payload };
+    let body = StagedBody {
+        meta,
+        payload,
+        ties,
+    };
     let mut plaintext = Zeroizing::new(
         serde_json::to_vec(&body)
             .map_err(|e| AppError::Internal(format!("serialize staged restore: {e}")))?,
@@ -254,11 +288,21 @@ pub async fn open_stage(
     bootstrap_ks: &KeyspaceHandle,
     seed: &[u8],
 ) -> Result<StageState, AppError> {
+    Ok(open_stage_with_ties(bootstrap_ks, seed).await?.0)
+}
+
+/// [`open_stage`] with the ties a committed stage carries
+/// ([`write_stage_with_ties`]): `None` where it does not say.
+pub async fn open_stage_with_ties(
+    bootstrap_ks: &KeyspaceHandle,
+    seed: &[u8],
+) -> Result<(StageState, Option<Vec<CarriedRow>>), AppError> {
     let Some(header) = read_stage_header(bootstrap_ks).await? else {
-        return Ok(StageState::None);
+        return Ok((StageState::None, None));
     };
-    let uncommitted = || StageState::Uncommitted {
-        restore_id: header.restore_id.clone(),
+    let uncommitted = || {
+        let restore_id = header.restore_id.clone();
+        (StageState::Uncommitted { restore_id }, None)
     };
 
     let mut ciphertext = Vec::new();
@@ -303,10 +347,11 @@ pub async fn open_stage(
     if body.meta.restore_id != header.restore_id {
         return Ok(uncommitted());
     }
-    Ok(StageState::Committed(Box::new(OpenedStage {
+    let stage = OpenedStage {
         meta: body.meta,
         payload: body.payload,
-    })))
+    };
+    Ok((StageState::Committed(Box::new(stage)), body.ties))
 }
 
 /// Remove the staged restore (header first, so a crash part-way leaves only
@@ -406,6 +451,35 @@ mod tests {
             }
             _ => panic!("stage must open under the seed it was sealed for"),
         }
+    }
+
+    /// Ties travel sealed with the rest. A stage that says nothing of them, as
+    /// every stage of an earlier build does, is read, and is not one with none.
+    #[tokio::test]
+    async fn a_stage_says_its_ties_or_that_it_does_not() {
+        let (store, _d) = store();
+        let bs = store.keyspace("bootstrap").unwrap();
+        let ties = async || match open_stage_with_ties(&bs, &[1u8; 32]).await.unwrap() {
+            (StageState::Committed(_), ties) => ties,
+            _ => panic!("the stage opens"),
+        };
+        write_stage(&bs, &[1u8; 32], meta("r1"), payload(1))
+            .await
+            .unwrap();
+        assert_eq!(ties().await, None);
+        write_stage_with_ties(&bs, &[1u8; 32], meta("r2"), payload(1), vec![])
+            .await
+            .unwrap();
+        assert_eq!(ties().await, Some(vec![]));
+
+        // The member's absence is what an earlier build wrote.
+        let body = serde_json::to_value(StagedBody {
+            meta: meta("r3"),
+            payload: payload(1),
+            ties: None,
+        })
+        .unwrap();
+        assert!(body.get("ties").is_none());
     }
 
     /// The whole crash-consistency argument rests on this: until the restored

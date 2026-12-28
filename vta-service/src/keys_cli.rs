@@ -66,6 +66,63 @@ pub async fn run_keys_list(
     Ok(())
 }
 
+/// `vta keys check`: see [`crate::operations::key_record_check`].
+#[cfg(feature = "webvh")]
+pub async fn run_keys_check(
+    config_path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::operations::key_record_check::{ADVICE, check_key_records, joined};
+    use crate::operations::keys::{KeySecrets, describe, needs_repair};
+
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
+    let seed_store = create_seed_store(&config)?;
+    let secrets = KeySecrets {
+        imported_ks: &cs.keyspace(crate::keyspaces::IMPORTED_SECRETS)?,
+        internal_ks: &cs.keyspace(crate::keyspaces::INTERNAL_KEYS)?,
+        seeds: Some(&*seed_store),
+    }
+    .check(&keys_ks)
+    .await?;
+    let findings = check_key_records(
+        &keys_ks,
+        &cs.keyspace(crate::keyspaces::WEBVH)?,
+        Some(&cs.keyspace(crate::keyspaces::WEBS)?),
+        config.vta_did.as_deref(),
+    )
+    .await?;
+    for secret in &secrets {
+        println!("{}.", describe(secret));
+    }
+    let to_repair = secrets.iter().filter(|s| needs_repair(s)).count();
+    if to_repair > 0 {
+        println!(
+            "The steps are in docs/02-vta/did-webvh-update.md#imported-and-internal-keys. \
+             Nothing was changed."
+        );
+    }
+    if findings.is_empty() {
+        println!("Every key record matches its DID.");
+        if to_repair == 0 {
+            return Ok(());
+        }
+        return Err(format!("{to_repair} key(s) do not match their stored secrets.").into());
+    }
+    for finding in &findings {
+        println!(
+            "{}\n  {}",
+            finding.key_id.escape_debug(),
+            joined(&finding.problems)
+        );
+    }
+    Err(format!(
+        "{} key record(s) do not match their DIDs. {ADVICE}",
+        findings.len()
+    )
+    .into())
+}
+
 pub async fn run_keys_secrets(
     config_path: Option<PathBuf>,
     key_ids: Vec<String>,

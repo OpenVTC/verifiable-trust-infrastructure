@@ -53,7 +53,9 @@ impl<'a> ExportChannel<'a> {
 /// 3. **scope** — the key's context, or super-admin for an unscoped key;
 /// 4. **never an internal key**, to anybody;
 /// 5. **never a key marked non-exportable**;
-/// 6. a **durable audit row**, written before the material is returned — see
+/// 6. **authority over each access-control subject the key acts for**
+///    ([`crate::operations::subject_authority`]), checked with scope;
+/// 7. a **durable audit row**, written before the material is returned — see
 ///    [`release_key_secret`].
 ///
 /// The transports are thin: `GET /keys/{id}/secret`, DIDComm `get-key-secret`
@@ -167,6 +169,16 @@ pub async fn export_key_secret(
         )
         .into());
     }
+    let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    crate::operations::subject_authority::require_authority_over_key(
+        acl_ks,
+        crate::operations::persona::StoresBeside::of(keys_ks)?.stores(),
+        audit,
+        auth,
+        &record,
+        channel.audit_channel(),
+    )
+    .await?;
     release_key_secret(
         keys_ks,
         imported_ks,
@@ -273,14 +285,9 @@ pub(super) async fn release_key_secret(
             let seed = load_seed_bytes(keys_ks, &**seed_store, None)
                 .await
                 .map_err(|e| AppError::Internal(format!("{e}")))?;
-            let mut secret_bytes = imported::load_secret(
-                imported_ks,
-                keys_ks,
-                &seed,
-                key_id,
-                &record.key_type.to_string(),
-            )
-            .await?;
+            let mut secret_bytes =
+                vta_keys::stored_secret::load_imported(imported_ks, keys_ks, &seed, &record)
+                    .await?;
             let priv_mb = encode_private_multibase(&record.key_type, &secret_bytes);
             secret_bytes.zeroize();
             (record.public_key.clone(), priv_mb)
@@ -425,9 +432,25 @@ pub async fn set_key_exportability(
         }
     }
 
-    record.exportable = Some(exportable);
-    record.updated_at = chrono::Utc::now();
-    keys_ks.insert(keys::store_key(key_id), &record).await?;
+    // Only while it still says what was authorized above.
+    let as_authorized = record.exportable;
+    record = keys::record_write::amend_key_record(
+        keys_ks,
+        key_id,
+        keys::record_write::Expected::of(&record),
+        |r| {
+            if r.exportable == as_authorized {
+                r.exportable = Some(exportable);
+                r.updated_at = chrono::Utc::now();
+            }
+        },
+    )
+    .await?;
+    if record.exportable != Some(exportable) {
+        return Err(AppError::Conflict(format!(
+            "key {key_id} changed while it was being updated; try again"
+        )));
+    }
 
     audit!(
         "key.set_exportability",
@@ -529,14 +552,9 @@ pub async fn get_key_secret_internal(
             let seed = load_seed_bytes(keys_ks, seed_store, None)
                 .await
                 .map_err(|e| AppError::Internal(format!("{e}")))?;
-            let mut secret_bytes = imported::load_secret(
-                imported_ks,
-                keys_ks,
-                &seed,
-                key_id,
-                &record.key_type.to_string(),
-            )
-            .await?;
+            let mut secret_bytes =
+                vta_keys::stored_secret::load_imported(imported_ks, keys_ks, &seed, &record)
+                    .await?;
             let priv_mb = encode_private_multibase(&record.key_type, &secret_bytes);
             secret_bytes.zeroize();
             (record.public_key.clone(), priv_mb)

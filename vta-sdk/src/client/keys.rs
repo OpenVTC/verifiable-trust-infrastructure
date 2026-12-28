@@ -9,6 +9,7 @@ use crate::error::VtaError;
 use crate::keys::{KeyRecord, KeyType};
 use crate::protocols::key_management::derive_and_sign::DeriveAndSignResultBody;
 use crate::protocols::key_management::derive_and_sign_document::DeriveAndSignDocumentResultBody;
+use crate::protocols::key_management::revoke::{KeySecretLeft, secrets_left};
 use crate::protocols::key_management::sign::SignAlgorithm;
 use crate::trust_tasks;
 
@@ -339,6 +340,12 @@ impl VtaClient {
     /// lie inside `m/26'/9'` (the VTA's delegated-identity subtree). Returns the
     /// derived public key + signature.
     ///
+    /// The signature is over
+    /// [`opaque_signing_input`](crate::protocols::key_management::sign::opaque_signing_input)
+    /// of `payload`, so verify it over that. Use
+    /// [`derive_and_sign_document`](Self::derive_and_sign_document) to sign a
+    /// document.
+    ///
     /// This is how a client (e.g. a fleet manager whose fleet seed *is* this
     /// VTA's seed) acts as a derived child identity — e.g. a per-VTA super-admin
     /// at `m/26'/9'/<idx>'` — so the seed never leaves the VTA. REST:
@@ -415,6 +422,27 @@ impl VtaClient {
         }
         self.rpc_tt(trust_tasks::TASK_KEYS_REVOKE_0_1, body, 30)
             .await
+    }
+
+    /// [`Self::invalidate_key_with_reason`], with the VTA's word on a stored
+    /// secret it did not destroy: the key is revoked and the secret may still
+    /// be there. Show it to whoever revoked the key.
+    pub async fn invalidate_key_reporting(
+        &self,
+        key_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(InvalidateKeyResponse, Vec<KeySecretLeft>), VtaError> {
+        let mut body = serde_json::json!({ "keyId": key_id });
+        if let Some(r) = reason {
+            body["reason"] = serde_json::Value::String(r.to_string());
+        }
+        let mut reply: serde_json::Value = self
+            .rpc_tt(trust_tasks::TASK_KEYS_REVOKE_0_1, body, 30)
+            .await?;
+        let left = secrets_left(&reply["ext"].take());
+        let key = serde_json::from_value(reply)
+            .map_err(|e| VtaError::Protocol(format!("revoke response decode: {e}")))?;
+        Ok((key, left))
     }
 
     pub async fn rename_key(

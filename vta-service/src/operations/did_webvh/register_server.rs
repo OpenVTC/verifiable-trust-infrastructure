@@ -162,6 +162,26 @@ pub async fn register_did_with_server(
         .await?
         .ok_or_else(|| RegisterDidWithServerError::LogMissing(params.did.clone()))?;
 
+    // A log that a key of another context than the record's added to is not
+    // made the DID's by publishing it.
+    if super::log_check::authorized_elsewhere(
+        deps.webvh_ks,
+        deps.keys_ks,
+        deps.contexts_ks,
+        &params.did,
+        &did_log,
+    )
+    .await?
+    {
+        return Err(RegisterDidWithServerError::Publish(AppError::Conflict(
+            format!(
+                "the stored log of {} was signed with a key of another context than its record's, \
+                 so it is not published; `vta did-mgmt dids check-logs` says what to do",
+                params.did
+            ),
+        )));
+    }
+
     // 4. Atomic claim-and-publish on the host (`did/register/0.1`).
     //    Single round-trip equivalent of `request_uri` + `publish_did`,
     //    batched on the host so any in-flight resolver hits either prior

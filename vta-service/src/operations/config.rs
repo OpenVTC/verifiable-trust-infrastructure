@@ -376,7 +376,7 @@ pub async fn update_config(
     }
 
     let (contents, path, detail) = {
-        let mut config = config.write().await;
+        let mut config = crate::operations::approvers::write_config(config).await;
         for (def, value) in &writes {
             match (def.key, value) {
                 ("vta_name", Parsed::Text(v)) => config.vta_name = Some(v.clone()),

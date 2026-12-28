@@ -194,6 +194,32 @@ pub async fn delete_context(ks: &KeyspaceHandle, id: &str) -> Result<(), AppErro
 /// aborting the whole listing — one corrupt context must not break
 /// context management for every other context.
 pub async fn list_contexts(ks: &KeyspaceHandle) -> Result<Vec<ContextRecord>, AppError> {
+    let (records, skipped) = read_contexts(ks).await?;
+    if skipped > 0 {
+        tracing::warn!(skipped, "list_contexts skipped corrupt rows");
+    }
+    Ok(records)
+}
+
+/// List all context records, refusing if any row is unreadable.
+///
+/// For decisions that depend on the *whole* set of contexts, such as which
+/// context owns a derivation path (key custody rule 8: the deepest base strictly
+/// above it). Skipping an unreadable child context would hand its paths to its
+/// parent. The error names how many rows were unreadable, never their contents.
+pub async fn list_contexts_strict(ks: &KeyspaceHandle) -> Result<Vec<ContextRecord>, AppError> {
+    let (records, skipped) = read_contexts(ks).await?;
+    if skipped > 0 {
+        return Err(AppError::Internal(format!(
+            "{skipped} context record(s) could not be read, so which context owns a key \
+             cannot be established; refusing"
+        )));
+    }
+    Ok(records)
+}
+
+/// Every readable context row, and how many were skipped as unreadable.
+async fn read_contexts(ks: &KeyspaceHandle) -> Result<(Vec<ContextRecord>, usize), AppError> {
     let raw = ks.prefix_iter_raw("ctx:").await?;
     let mut records = Vec::with_capacity(raw.len());
     let mut skipped = 0usize;
@@ -205,15 +231,12 @@ pub async fn list_contexts(ks: &KeyspaceHandle) -> Result<Vec<ContextRecord>, Ap
                 tracing::warn!(
                     key = %String::from_utf8_lossy(&key),
                     error = %e,
-                    "skipping undeserializable context row in list_contexts"
+                    "skipping undeserializable context row"
                 );
             }
         }
     }
-    if skipped > 0 {
-        tracing::warn!(skipped, "list_contexts skipped corrupt rows");
-    }
-    Ok(records)
+    Ok((records, skipped))
 }
 
 /// Allocate the next context index and return `(index, base_path)`.

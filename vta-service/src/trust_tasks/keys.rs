@@ -5,6 +5,7 @@
 //! (Application or higher) for sign.
 
 use super::helpers::TrustTaskOutcome;
+use vta_sdk::protocols::key_management::revoke::{KeySecretLeft, secrets_left_ext};
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -142,7 +143,12 @@ pub(super) async fn handle_rename(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match operations::keys::rename_key(
+    match operations::keys::rename_key_in(
+        Some(operations::keys::KeySecrets {
+            imported_ks: &state.imported_ks,
+            internal_ks: &state.internal_ks,
+            seeds: Some(&*state.seed_store),
+        }),
         &state.keys_ks,
         &state.audit_sink,
         auth,
@@ -171,9 +177,15 @@ pub(super) async fn handle_revoke(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match operations::keys::revoke_key(
+    // Whom the key acts for is read before it is revoked, and said after.
+    let ends = crate::operations::subject_authority::of_key_to_end(state, auth, &req.key_id).await;
+    match operations::keys::revoke_key_in(
         &state.keys_ks,
-        &state.imported_ks,
+        operations::keys::KeySecrets {
+            imported_ks: &state.imported_ks,
+            internal_ks: &state.internal_ks,
+            seeds: Some(&*state.seed_store),
+        },
         &state.audit_sink,
         auth,
         &req.key_id,
@@ -182,7 +194,26 @@ pub(super) async fn handle_revoke(
     )
     .await
     {
-        Ok(body) => success_response(&doc, body),
+        Ok((body, secret)) => {
+            if let Some(judged) = ends {
+                crate::operations::subject_authority::note_ended(
+                    judged,
+                    auth,
+                    &req.key_id,
+                    "a key revocation",
+                    TRANSPORT_TRUST_TASK,
+                    &state.audit_sink,
+                )
+                .await;
+            }
+            let mut reply = serde_json::json!(body);
+            // The published reply has no member for it: the key is revoked, and
+            // its stored secret is not known to be gone.
+            if let Some(reason) = secret.not_destroyed() {
+                reply["ext"] = secrets_left_ext(&[KeySecretLeft::new(&body.key_id, reason)]);
+            }
+            success_response(&doc, reply)
+        }
         Err(e) => app_error_to_reject(&doc, e),
     }
 }
@@ -1188,7 +1219,7 @@ mod key_export_tests {
                         derivation_path: "m/26'/0'/0'/0'".into(),
                         key_type: KeyType::Ed25519,
                         status: KeyStatus::Active,
-                        public_key: "z6MkUnused".into(),
+                        public_key: "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
                         label: None,
                         context_id: None,
                         seed_id: None,

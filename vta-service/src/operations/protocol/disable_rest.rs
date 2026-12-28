@@ -166,7 +166,7 @@ pub async fn disable_rest(
         .await
         .map_err(|e| DisableRestError::Storage(format!("runtime state: {e}")))?;
     {
-        let mut cfg = deps.config.write().await;
+        let mut cfg = crate::operations::approvers::write_config(deps.config).await;
         cfg.services.rest = false;
     }
 

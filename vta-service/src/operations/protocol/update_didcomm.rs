@@ -396,7 +396,7 @@ async fn persist_new_mediator(
     setup_acl: bool,
 ) -> Result<(), UpdateDidcommError> {
     let (contents, path) = {
-        let mut cfg = config.write().await;
+        let mut cfg = crate::operations::approvers::write_config(config).await;
         cfg.messaging = Some(MessagingConfig {
             mediator_url: mediator_endpoint.to_string(),
             mediator_did: mediator_did.to_string(),

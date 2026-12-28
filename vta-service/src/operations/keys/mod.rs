@@ -3,6 +3,7 @@
 //! - `records` — create, import, read, list, rename, revoke;
 //! - `gates` — the capability gates (`ensure_may_*`, `require_key_nameable`);
 //! - `secret` — releasing a private key (export, internal use, exportability);
+//! - `stored` — the stored secrets of imported and internal keys;
 //! - `sign` — the signing oracle.
 //!
 //! Everything is re-exported here, so `crate::operations::keys::…` paths are
@@ -15,7 +16,6 @@ use crate::auth::AuthClaims;
 use crate::contexts::get_context;
 use crate::error::{AppError, key_derivation_error};
 use crate::keys::derivation::Bip32Extension;
-use crate::keys::imported;
 use crate::keys::paths::allocate_path;
 use crate::keys::seed_store::SeedStore;
 use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
@@ -48,6 +48,7 @@ mod gates;
 mod records;
 mod secret;
 mod sign;
+mod stored;
 #[cfg(test)]
 mod test_support;
 
@@ -55,3 +56,4 @@ pub(crate) use gates::*;
 pub use records::*;
 pub use secret::*;
 pub use sign::*;
+pub use stored::*;

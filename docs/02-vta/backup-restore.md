@@ -89,6 +89,24 @@ a committed restore; restore KMS reachability and boot again.
   without the restored seed, and the next boot discards it.
 - **After:** every boot applies it until it has been applied completely.
 
+### If the restore says that key names were lost
+
+A VTA remembers each name and context its keys had, and each DID that listed them, so
+that a key is not released past the access-control entry of the DID it acts for. A
+restore carries this over. It cannot where the import was committed by a version before
+this one, the VTA was upgraded before the restore was applied, and either the backup's
+seed gives the store another encryption key or the first attempt to apply it was cut
+short. The restore still goes ahead. It logs a security alert, and its
+`backup.restore.applied` audit row has `key_names_lost=true`.
+
+Until you have checked, an administrator of a context can export a key kept there that
+such a name would have held back. For each DID that has an access-control entry or is in
+an approver set:
+
+1. Compare the keys in its current document with the keys kept here (`pnm keys list`).
+2. If one of them is kept under another name than the DID's, or in a context the DID's
+   entry does not cover, rotate the DID's keys.
+
 ## Requirements
 
 - `pnm` must reach the VTA over DIDComm or TSP. A backup export or import is

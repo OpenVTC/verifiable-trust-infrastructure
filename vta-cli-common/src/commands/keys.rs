@@ -5,6 +5,7 @@ use ratatui::{
     widgets::{Block, Cell, Row, Table},
 };
 use vta_sdk::prelude::*;
+use vta_sdk::protocols::key_management::revoke::{KeySecretLeft, secrets_left_ext};
 
 use crate::render::{is_full_display, print_full_entry, print_full_list_title, print_widget};
 
@@ -428,9 +429,14 @@ pub async fn cmd_key_revoke(
     if !crate::confirm::confirm_or_cancel(&format!("revoke key {key_id}"), yes)? {
         return Ok(());
     }
-    let resp = client.invalidate_key_with_reason(key_id, reason).await?;
+    let (resp, left) = client.invalidate_key_reporting(key_id, reason).await?;
     if crate::render::is_json_output() {
-        crate::render::print_json(&resp)?;
+        let mut reply = serde_json::to_value(&resp)?;
+        if !left.is_empty() {
+            reply["ext"] = secrets_left_ext(&left);
+        }
+        crate::render::print_json(&reply)?;
+        warn_secrets_left(&left);
         return Ok(());
     }
     println!("Key revoked:");
@@ -440,7 +446,46 @@ pub async fn cmd_key_revoke(
         "  Updated At: {}",
         crate::duration::format_local_datetime(resp.updated_at)
     );
+    warn_secrets_left(&left);
     Ok(())
+}
+
+/// Say on stderr which keys are gone while their stored secrets are not known
+/// to be, for whoever ended them because they leaked.
+pub(crate) fn warn_secrets_left(left: &[KeySecretLeft]) {
+    if let Some(text) = secrets_left_warning(left) {
+        eprintln!("{text}");
+    }
+}
+
+fn secrets_left_warning(left: &[KeySecretLeft]) -> Option<String> {
+    if left.is_empty() {
+        return None;
+    }
+    let mut text = String::from("\nwarning: the VTA did NOT destroy the stored secret of:\n");
+    for one in left {
+        text += &format!(
+            "  - {}: {}\n",
+            one.key_id.escape_debug(),
+            one.reason.escape_debug()
+        );
+    }
+    text += "The key no longer works, but its secret may still be on the VTA's host and in its \
+             backups. Run `vta keys check` there.";
+    Some(text)
+}
+
+#[cfg(test)]
+mod secrets_left_tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_that_was_not_destroyed_is_said() {
+        assert!(secrets_left_warning(&[]).is_none());
+        let text =
+            secrets_left_warning(&[KeySecretLeft::new("leaked", "no secret found")]).unwrap();
+        assert!(text.contains("did NOT destroy") && text.contains("leaked: no secret found"));
+    }
 }
 
 pub async fn cmd_key_rename(

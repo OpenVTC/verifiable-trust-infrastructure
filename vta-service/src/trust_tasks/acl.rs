@@ -308,6 +308,26 @@ pub(super) async fn handle_list(
     typed_response::<list_spec::Response>(&doc, body, list_codes())
 }
 
+/// Tell the writer of an entry when the subject's keys may be in other hands
+/// (`operations::subject_exposure`).
+async fn note_keys(
+    state: &AppState,
+    auth: &AuthClaims,
+    subject: &str,
+    body: &mut Result<Value, V03Error>,
+) {
+    if let Ok(body) = body {
+        operations::subject_exposure::note_on_entry(
+            state,
+            auth,
+            subject,
+            TRANSPORT_TRUST_TASK,
+            body,
+        )
+        .await;
+    }
+}
+
 /// Handler for `acl/grant/0.3`.
 pub(super) async fn handle_create(
     state: &AppState,
@@ -337,7 +357,7 @@ pub(super) async fn handle_create(
         Err(reason) => return app_error_to_reject(&doc, AppError::Validation(reason)),
     };
     let successor = entry.subject.clone();
-    let result = if rollover {
+    let mut result = if rollover {
         operations::acl_v0_3::rollover(
             &state.acl_ks,
             &state.audit_sink,
@@ -370,6 +390,7 @@ pub(super) async fn handle_create(
     {
         tracing::warn!(error = %e, "could not carry collection claims across a rollover");
     }
+    note_keys(state, auth, &successor, &mut result).await;
     typed_response::<grant_spec::Response>(&doc, result, grant_codes())
 }
 
@@ -420,7 +441,8 @@ pub(super) async fn handle_update(
         Ok(r) => r,
         Err(e) => return refuse(&doc, e, update_codes()),
     };
-    let body = operations::acl_v0_3::update(
+    let subject = req.subject.clone();
+    let mut body = operations::acl_v0_3::update(
         &state.acl_ks,
         &state.audit_sink,
         &state.contexts_ks,
@@ -429,6 +451,7 @@ pub(super) async fn handle_update(
         TRANSPORT_TRUST_TASK,
     )
     .await;
+    note_keys(state, auth, &subject, &mut body).await;
     typed_response::<update_spec::Response>(&doc, body, update_codes())
 }
 
@@ -451,7 +474,7 @@ pub(super) async fn handle_change_role(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let body = operations::acl_v0_3::change_role(
+    let mut body = operations::acl_v0_3::change_role(
         &state.acl_ks,
         &state.audit_sink,
         auth,
@@ -462,6 +485,7 @@ pub(super) async fn handle_change_role(
         TRANSPORT_TRUST_TASK,
     )
     .await;
+    note_keys(state, auth, &req.subject, &mut body).await;
     typed_response::<change_role_spec::Response>(&doc, body, change_role_codes())
 }
 

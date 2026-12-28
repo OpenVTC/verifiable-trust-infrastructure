@@ -942,6 +942,18 @@ pub(super) async fn sign_body(
     key: crate::operations::persona::PersonaKey,
     mut body: Value,
 ) -> Result<Vec<u8>, AppError> {
+    crate::operations::standing_documents::require_authority_over_signer(
+        &crate::operations::standing_documents::StandingGate::from_state(state).await,
+        auth,
+        key.verification_method
+            .split('#')
+            .next()
+            .unwrap_or_default(),
+        &body,
+        "rooms/keys/seal",
+        super::helpers::TRANSPORT_TRUST_TASK,
+    )
+    .await?;
     let signer = crate::operations::room_issuance::VtaKeySigner::new(
         super::room_group::signing_context(state, auth),
         key.key_id,

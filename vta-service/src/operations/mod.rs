@@ -1,4 +1,5 @@
 pub mod acl;
+pub(crate) mod acl_subject;
 pub mod acl_v0_3;
 /// Versioned, namespaced application state. Backs the
 /// `vta/app-state/{get,put,list,delete,get-many,put-many}/1.0` Trust Tasks.
@@ -8,6 +9,7 @@ pub mod acl_v0_3;
 /// [`memory`] — clearing an agent's memory must stay safe, which it cannot be
 /// if account state lives there.
 pub mod app_state;
+pub(crate) mod approvers;
 #[cfg(feature = "tee")]
 pub mod attestation;
 pub mod audit;
@@ -49,6 +51,8 @@ pub mod export;
 pub mod holder_keys;
 pub mod internal_authority;
 pub mod key_custody;
+#[cfg(feature = "webvh")]
+pub mod key_record_check;
 pub mod keys;
 /// Per-context key/value store for AI-agent memory. Backs the
 /// `vta/memory/{put,list,delete}/0.1` Trust Tasks. Entries are keyed
@@ -110,6 +114,12 @@ mod sign_characterization_tests;
 pub mod sign_formats;
 /// The document types the general signing doors never sign (VTI-KEY-089).
 pub(crate) mod signing_classification;
+/// Which caller may have a document signed that acts at this VTA as another
+/// DID: one rule, applied by every signing door.
+pub(crate) mod standing_documents;
+/// Whose authority the keys and the document of an access-control subject are.
+pub(crate) mod subject_authority;
+pub(crate) mod subject_exposure;
 /// The guess limit behind a `vtaPin` user-verification key.
 pub mod uv_pin;
 pub mod vault;

@@ -11,7 +11,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
 use sha2::{Digest, Sha256};
 
 use vta_sdk::protocols::backup_management::types::{BackupEnvironment, BackupPayload};
-use vta_support::restore_stage::AnchorBinding;
+use vta_support::restore_stage::{self, AnchorBinding, StageState};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -508,6 +508,20 @@ async fn an_uncommitted_restore_is_discarded_and_changes_nothing() {
 /// A boot interrupted while applying applies again, to the same result.
 #[tokio::test]
 async fn applying_a_restore_twice_is_the_same_as_once() {
+    apply_twice(BackupEnvironment::Hardened, false, true).await;
+}
+
+/// A stage of a build that sealed no ties with it: what the replaced store
+/// knew is read from that store before it is emptied, unless the restored seed
+/// changed its storage key. The restore is applied all the same, and says what it
+/// could not carry over, as it does where an apply was cut short.
+#[tokio::test]
+async fn a_stage_without_ties_takes_them_from_the_store_it_replaces() {
+    apply_twice(BackupEnvironment::Plain, true, true).await;
+    apply_twice(BackupEnvironment::Hardened, true, false).await;
+}
+
+async fn apply_twice(environment: BackupEnvironment, by_an_earlier_build: bool, both_kept: bool) {
     let source = open_test_store().await;
     let mut config = test_app_config(source.data_dir.clone());
     config.vta_did = Some("did:example:restored".into());
@@ -519,11 +533,26 @@ async fn applying_a_restore_twice_is_the_same_as_once() {
         b"secret",
     )
     .await;
+    let tie = |context: &str| vta_support::ties::Tie {
+        did: "did:web:kept.example".into(),
+        context: Some(context.into()),
+        stated: vta_support::ties::Stated::default(),
+    };
+    let webvh_of = |target: &BackupTarget<'_>| target.keyspace(vta_keyspaces::WEBVH).unwrap();
+    vta_support::ties::keep(
+        &webvh_of(&target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)),
+        &tie("of-the-backup"),
+    )
+    .await
+    .unwrap();
     let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
 
     let target = open_test_store().await;
     let seed_store = MemSeedStore::new(&TARGET_SEED);
-    let before = target_for(&target, BackupEnvironment::Hardened, &TARGET_SEED);
+    let before = target_for(&target, environment, &TARGET_SEED);
+    vta_support::ties::keep(&webvh_of(&before), &tie("of-this-vta"))
+        .await
+        .unwrap();
     let config_lock = tokio::sync::RwLock::new(test_app_config(target.data_dir.clone()));
     stage_import(
         payload,
@@ -541,18 +570,42 @@ async fn applying_a_restore_twice_is_the_same_as_once() {
     .unwrap();
 
     let seed = seed_store.current();
-    let after = target_for(&target, BackupEnvironment::Hardened, &seed);
+    let after = target_for(&target, environment, &seed);
+    if by_an_earlier_build {
+        let bootstrap = after.bootstrap().unwrap();
+        let StageState::Committed(stage) =
+            restore_stage::open_stage(&bootstrap, &seed).await.unwrap()
+        else {
+            panic!("committed")
+        };
+        restore_stage::write_stage(&bootstrap, &seed, stage.meta, stage.payload)
+            .await
+            .unwrap();
+    }
     let mut config = config_lock.into_inner();
     let PendingRestore::Ready(first) = restore::load_pending(&after, &seed).await.unwrap() else {
         panic!("pending")
     };
-    first.apply(&after, &mut config).await.unwrap();
+    let applied = first.apply(&after, &mut config).await.unwrap();
+    let lost = restore::ties_lost(&after, &applied.provenance)
+        .await
+        .unwrap();
+    assert_eq!(lost, !both_kept);
     // "Crash" before finish: the stage is still there, and applies again.
     let PendingRestore::Ready(second) = restore::load_pending(&after, &seed).await.unwrap() else {
         panic!("an unfinished restore must still be pending")
     };
-    second.apply(&after, &mut config).await.unwrap();
+    let applied = second.apply(&after, &mut config).await.unwrap();
+    let lost = restore::ties_lost(&after, &applied.provenance)
+        .await
+        .unwrap();
+    assert_eq!(lost, by_an_earlier_build);
     second.finish(&after).await.unwrap();
+    // What both knew of a DID is kept, and once.
+    let kept = vta_support::ties::all(&webvh_of(&after)).await.unwrap();
+    assert_eq!(kept.len(), 1 + usize::from(both_kept), "{kept:?}");
+    assert!(kept.contains(&tie("of-the-backup")));
+    assert_eq!(kept.contains(&tie("of-this-vta")), both_kept);
 
     assert_eq!(
         get(&after.keyspace(vta_keyspaces::VAULT).unwrap(), "entry:1").await,

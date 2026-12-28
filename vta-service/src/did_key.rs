@@ -177,7 +177,7 @@ fn read_private_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, Box<dyn std
 /// the record is marked [`KeyOrigin::Imported`] with no derivation path.
 ///
 /// Idempotent: `key_id` is derived from the key material, so an identical
-/// re-run overwrites the same record with the same value.
+/// re-run finds the record of the first and leaves it.
 async fn import_ed25519_did_key(
     cs: &CliStore,
     keys_ks: &crate::store::KeyspaceHandle,
@@ -206,11 +206,36 @@ async fn import_ed25519_did_key(
         created_at: now,
         updated_at: now,
     };
-    keys_ks.insert(keys::store_key(&key_id), &record).await?;
+    // The id is the key's own, so a record there is of this key. One that is
+    // active in this context is left as it is and only its secret is stored
+    // again; any other says something else of the key, and is not written over.
+    let stored: Option<KeyRecord> = keys_ks.get(keys::store_key(&key_id)).await?;
+    match stored {
+        Some(r)
+            if r.public_key == record.public_key
+                && r.context_id == record.context_id
+                && r.origin == KeyOrigin::Imported
+                && r.status == KeyStatus::Active => {}
+        Some(_) => {
+            return Err(format!(
+                "{key_id} is already recorded on this VTA and is not an active imported key of \
+                 context `{context_id}`; nothing was written"
+            )
+            .into());
+        }
+        None => keys::record_write::insert_new_key_record(keys_ks, &record).await?,
+    }
 
     let imported_ks = cs.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
-    keys::imported::store_secret(&imported_ks, keys_ks, seed, &key_id, "ed25519", &*key_bytes)
-        .await?;
+    keys::stored_secret::store_imported(
+        &imported_ks,
+        keys_ks,
+        seed,
+        &key_id,
+        "ed25519",
+        &*key_bytes,
+    )
+    .await?;
 
     eprintln!("Imported external Ed25519 signing key as {key_id}");
     Ok((did, private_key_multibase))

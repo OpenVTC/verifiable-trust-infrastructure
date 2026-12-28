@@ -1823,3 +1823,53 @@ async fn only_the_named_phone_approving_this_grant_counts() {
     }
     assert_eq!(signed, 1, "exactly the approved grant is signed");
 }
+
+/// The entry of the DID `did`, an administrator of `contexts`.
+async fn set_entry(app: &App, did: &str, contexts: Vec<String>) {
+    let mut entry = vti_common::acl::get_acl_entry(&app.ctx.acl_ks, did)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| {
+            vti_common::acl::AclEntry::new(did, vti_common::acl::Role::Admin, "test")
+        });
+    entry.allowed_contexts = contexts;
+    vti_common::acl::store_acl_entry(&app.ctx.acl_ks, &entry)
+        .await
+        .unwrap();
+}
+
+/// This vault signs an approval only when it declines. Addressed to this VTA,
+/// one that does also needs authority over the persona's entry, or, where it
+/// has none, the widest there is.
+#[tokio::test]
+async fn an_approval_addressed_here_needs_authority_over_the_persona() {
+    let app = app(None).await;
+    let (device, _) = did_for_seed(DEVICE_SEED);
+    set_entry(&app, &device, vec![CONTEXT.into()]).await;
+    let to = |recipient: &str| {
+        json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": DECISION,
+            "issuer": app.principal,
+            "recipient": recipient,
+            "issuedAt": now(),
+            "payload": { "challenge": "c", "payloadDigest": "zQm", "decision": "deny" },
+        })
+    };
+    let refused = |(status, body): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["payload"]["code"], "permissionDenied", "{body}");
+    };
+
+    // No entry, and one that reaches further than the caller's.
+    refused(sign(&app, &to(&app.vta_did), None).await);
+    set_entry(&app, &app.principal, vec![]).await;
+    refused(sign(&app, &to(&app.vta_did), None).await);
+    // Elsewhere it stays the persona's own answer.
+    let (s, b) = sign(&app, &to(VTC), None).await;
+    assert_signed(s, &b, "assertionMethod");
+    // One the caller could write.
+    set_entry(&app, &app.principal, vec![CONTEXT.into()]).await;
+    let (s, b) = sign(&app, &to(&app.vta_did), None).await;
+    assert_signed(s, &b, "assertionMethod");
+}

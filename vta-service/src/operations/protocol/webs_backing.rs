@@ -366,6 +366,7 @@ pub(crate) async fn publish(
         vta_did,
         Some(deps.webvh_ks),
         Some(deps.webs_ks),
+        Some((deps.keys_ks, deps.contexts_ks)),
     )
     .await;
 
