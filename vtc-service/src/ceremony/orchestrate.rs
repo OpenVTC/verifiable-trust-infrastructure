@@ -766,20 +766,61 @@ pub const ADMIN_REMOVE_ERR_NOT_FOUND: &str =
 pub const SELF_REMOVE_ERR_NOT_MEMBER: &str =
     members_specs::self_remove::v0_1::error_codes::NOT_MEMBER.code;
 
-/// Forcefully **purge** a member row — operator cleanup for a lingering
-/// tombstone (a Tombstone/Historical departure left the Member row after its
-/// ACL was deleted), or a hard delete of a live member. Hard-deletes the ACL
-/// (if any) + Member row, decrements the row count, and best-effort flips the
-/// revocation bit. Super-admin only at the route layer.
-///
-/// Unlike [`remove_inner`], this does **not** require an existing ACL (so it can
-/// clean up tombstones) and does **not** run the removal policy — it's a
-/// forceful admin op. The executor's no-last-admin invariant still applies, so
-/// purging the sole admin is refused (`Conflict`).
+/// [`purge_member_as`] for a caller that holds no document: the gesture is the
+/// one for `vtc/members/purge/0.1` of `target_did` with nothing else in it.
+/// Every gate is the same.
 pub async fn purge_member(
     state: &AppState,
     actor_did: &str,
     target_did: &str,
+) -> Result<LeaveOutcome, TaskError> {
+    purge_member_as(
+        state,
+        actor_did,
+        target_did,
+        crate::acl::admin_consent::Operation {
+            type_uri: <members_specs::purge::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+            payload: &json!({ "did": target_did }),
+        },
+    )
+    .await
+}
+
+/// Forcefully **purge** a member row — operator cleanup for a lingering
+/// tombstone (a Tombstone/Historical departure left the Member row after its
+/// ACL was deleted), or a hard delete of a live member. Hard-deletes the ACL
+/// (if any) + Member row, decrements the row count, and best-effort flips the
+/// revocation bit. The door asks for `vtc.members.manage`
+/// (`vtc-admin-roles.md` §4: "suspend, remove, purge").
+///
+/// Unlike [`remove_inner`], this does **not** require an existing ACL (so it can
+/// clean up tombstones) and does **not** run the removal policy — it's a
+/// forceful admin op. Two things keep it from being a way around the gates
+/// that removal has:
+///
+/// - **Another live administrator is refused.** Removing one takes the cover
+///   check (VTI-ACL-050) and the gesture and consent of VTI-APV-019
+///   ([`crate::members::ops::remove::admin_remove_inner`]), none of which a
+///   purge runs. `vtc/members/admin-remove` with `disposition: purge` erases
+///   the same rows through those gates, so nothing is lost by sending it
+///   there. A purge used to accept any subject, so a moderator holding
+///   `vtc.members.manage` alone could erase a community administrator that
+///   `admin-remove` refuses it.
+/// - **Every purge takes the actor's gesture, bound to `op`**
+///   ([`crate::acl::bound_step_up`]): it cannot be undone, so a stolen or
+///   delegated signing key alone must not be enough. A console key can redeem
+///   the gesture its administrator's passkey records, but cannot make one.
+///
+/// The executor's no-last-admin invariant still applies, so purging the sole
+/// admin is refused (`Conflict`); it is checked before the gesture is asked for
+/// too, so a purge that would be refused never asks for one.
+///
+/// `op` is the document as it was signed, so the gesture is for exactly that.
+pub(crate) async fn purge_member_as(
+    state: &AppState,
+    actor_did: &str,
+    target_did: &str,
+    op: crate::acl::admin_consent::Operation<'_>,
 ) -> Result<LeaveOutcome, TaskError> {
     let audit_writer = state
         .audit_writer
@@ -795,6 +836,53 @@ pub async fn purge_member(
             PURGE_ERR_NOT_FOUND,
             AppError::NotFound(format!("no member or tombstone to purge: {target_did}")),
         ));
+    }
+
+    // Another live administrator: `admin-remove`'s gates, not this one.
+    if actor_did != target_did
+        && let Some(prior) = prior_acl.as_ref()
+        && prior.is_administrator()
+    {
+        return Err(AppError::Forbidden(format!(
+            "{target_did} is an administrator: purging it would skip the cover check \
+             (VTI-ACL-050) and the gesture and consent removing an administrator takes \
+             (VTI-APV-019) — send vtc/members/admin-remove {{\"did\": \"{target_did}\", \
+             \"disposition\": \"purge\"}} instead"
+        ))
+        .into());
+    }
+
+    // A purge the attrition guard would refuse never asks for a gesture. The
+    // executor checks again under its lock.
+    if let Some(prior) = prior_acl.as_ref()
+        && crate::acl::admin_consent::is_live_role_assigner(
+            prior,
+            crate::auth::session::now_epoch(),
+        )
+    {
+        crate::acl::admin_consent::check_attrition(state, target_did)
+            .await
+            .map_err(|e| match e {
+                e @ AppError::Conflict(_) => TaskError::declared(PURGE_ERR_LAST_ADMINISTRATOR, e),
+                e => TaskError::App(e),
+            })?;
+    }
+
+    // Irreversible: the actor's gesture, bound to this one purge (VTI-B126).
+    // After every check that decides it, before anything is written.
+    match crate::acl::bound_step_up::redeem_or_request(
+        state,
+        actor_did,
+        op.type_uri,
+        op.payload,
+        &format!("Permanently erase the member record of {target_did}. This cannot be undone."),
+    )
+    .await?
+    {
+        crate::acl::bound_step_up::Gate::Satisfied => {}
+        crate::acl::bound_step_up::Gate::Required(request) => {
+            return Err(TaskError::step_up(request));
+        }
     }
 
     // Reuse the single state-mutating seam with a forced Purge disposition.

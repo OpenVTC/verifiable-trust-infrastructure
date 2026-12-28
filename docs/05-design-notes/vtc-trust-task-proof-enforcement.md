@@ -421,6 +421,15 @@ same question `SuperAdminAuth` asks — because its bearer route demanded a
 super-admin and a gate copied one notch loose is the failure mode this whole
 migration risks.
 
+*Since #1924* (roles, `vtc-admin-roles.md` §4) `purge` takes
+`vtc.members.manage` instead. That change dropped the super-admin check
+without putting anything in its place for an administrator subject, so a
+moderator could purge an administrator that `admin-remove` refused it
+(SEC-4254). `purge` now refuses another live administrator, whose removal is
+`admin-remove`'s (VTI-ACL-050 cover, VTI-APV-019 gesture and consent; it takes
+`disposition: purge`), and every purge takes the actor's operation-bound
+gesture, since it cannot be undone.
+
 The batch is four rather than more because the work is not the binding: it is
 lifting each route handler's body into a transport-free inner that both doors
 call, so the two cannot answer differently. `members/update` was kept in
