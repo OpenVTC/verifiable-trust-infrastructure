@@ -96,7 +96,9 @@ impl Moves {
             .iter()
             .filter(|m| {
                 let recorded = self.0.get(&m.from).into_iter().flatten();
-                !recorded.into_iter().any(|r| (r.at - m.at).abs() <= SAME_MOVE)
+                !recorded
+                    .into_iter()
+                    .any(|r| (r.at - m.at).abs() <= SAME_MOVE)
             })
             .collect();
         for m in missing {

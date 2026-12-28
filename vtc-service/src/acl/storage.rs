@@ -172,7 +172,7 @@ pub async fn get_acl_entry(
 /// over-restricted, never an open reduction whose subject still acts — and
 /// [`crate::admin_actions::reconcile_suspensions`] settles it at the next
 /// start and every sweep.
-const SUSPENSION_PREFIX: &str = "suspended:";
+pub(crate) const SUSPENSION_PREFIX: &str = "suspended:";
 
 fn suspension_key(did: &str) -> String {
     format!("{SUSPENSION_PREFIX}{did}")

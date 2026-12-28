@@ -453,7 +453,9 @@ async fn import(
     state.config_ks.persist().await?;
     drop(issuing);
 
-    // Clear every backed-up keyspace, then replay.
+    // Clear every backed-up keyspace, then replay. The suspensions in the access
+    // list are never cleared: the action list that holds them is not replaced
+    // either.
     for name in keyspaces::BACKED_UP {
         let ks = backed_up_handle(state, name).ok_or_else(|| {
             AppError::Internal(format!("backup: no AppState handle for keyspace '{name}'"))
@@ -473,6 +475,15 @@ async fn import(
             let val = BASE64
                 .decode(v_b64)
                 .map_err(|e| AppError::Validation(format!("backup: bad row value b64: {e}")))?;
+            // A suspension belongs to the action list of the node that raised
+            // it, which no backup carries. This node's were kept, so nobody
+            // under one acts at any moment of the restore, however it ends;
+            // the backup's have no action here to end them.
+            if dump.name == keyspaces::ACL
+                && key.starts_with(crate::acl::storage::SUSPENSION_PREFIX.as_bytes())
+            {
+                continue;
+            }
             // An ACL row is written as migrated, never as it arrived.
             let val = match acl_rows.iter().find(|(k, _, _)| *k == key) {
                 Some((_, entry, _)) => serde_json::to_vec(entry)
@@ -875,19 +886,32 @@ fn backed_up_handle<'a>(state: &'a AppState, name: &str) -> Option<&'a KeyspaceH
     })
 }
 
-/// Clear keyspace `name` before a replay.
-async fn clear_backed_up(_name: &str, ks: &KeyspaceHandle) -> Result<(), AppError> {
-    clear_keyspace(ks).await
+/// Clear keyspace `name` before a replay, keeping the suspensions this node's own
+/// action list holds.
+async fn clear_backed_up(name: &str, ks: &KeyspaceHandle) -> Result<(), AppError> {
+    let keep: &[u8] = if name == keyspaces::ACL {
+        crate::acl::storage::SUSPENSION_PREFIX.as_bytes()
+    } else {
+        &[]
+    };
+    clear_keyspace_keeping(ks, keep).await
 }
 
 /// Remove every row from a keyspace (whole-keyspace clear — VTC
 /// keyspaces are single-purpose, unlike the VTA's prefix-shared ones).
 async fn clear_keyspace(ks: &KeyspaceHandle) -> Result<(), AppError> {
+    clear_keyspace_keeping(ks, &[]).await
+}
+
+/// [`clear_keyspace`], keeping every row whose key starts with `keep` (none
+/// when `keep` is empty).
+async fn clear_keyspace_keeping(ks: &KeyspaceHandle, keep: &[u8]) -> Result<(), AppError> {
     let keys: Vec<Vec<u8>> = ks
         .prefix_iter_raw(Vec::<u8>::new())
         .await?
         .into_iter()
         .map(|(k, _)| k)
+        .filter(|k| keep.is_empty() || !k.starts_with(keep))
         .collect();
     for k in keys {
         ks.remove(k).await?;
