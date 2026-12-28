@@ -6388,8 +6388,8 @@ mod response_coverage {
     /// hand-written row would exercise a different lookup than production does.
     #[tokio::test]
     async fn pending_approve_presents_a_held_credential() {
-        use crate::operations::credential_exchange::pending::{
-            PendingPresentation, put as put_pending,
+        use crate::operations::credential_exchange::{
+            defer_presentation, pending::PendingPresentation,
         };
 
         const VCT: &str = "https://openvtc.org/credentials/MembershipCredential";
@@ -6439,14 +6439,22 @@ mod response_coverage {
             "expires_at": "2126-06-12T00:00:00Z"
         }))
         .expect("pending record deserialises");
-        put_pending(&state.vault_ks, &record)
-            .await
-            .expect("seed the deferral");
+        let id = defer_presentation(
+            &state.vault_ks,
+            "cov-thread-1",
+            &record.verifier_did,
+            record.requested,
+            &record.query,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("seed the deferral")
+        .id;
 
         ok(
             &state,
             vta_sdk::protocols::credential_exchange::PENDING_APPROVE,
-            json!({ "id": "cov-pending-1" }),
+            json!({ "id": id }),
         )
         .await;
     }

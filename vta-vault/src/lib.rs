@@ -71,7 +71,9 @@ pub use model::{
     BodyEncoding, CredentialFormat, CredentialPurpose, CredentialStatus, IndexField,
     StoredCredential,
 };
-pub use present::{present_di_vc, present_sd_jwt_vc};
+pub use present::{
+    present_di_vc, present_di_vc_as_read, present_sd_jwt_vc, present_sd_jwt_vc_as_read,
+};
 pub use query::{CredentialDescriptor, CredentialQuery, search};
 pub use receive::{IssuerKey, receive, receive_di_vc, receive_sd_jwt_vc};
 pub use status::{
