@@ -269,16 +269,20 @@ async fn authenticate_token<S: AuthState>(
             return Err(AppError::Unauthorized("session not authenticated".into()));
         }
 
-        // jti pin: when the session records a `token_id`, only the token whose
-        // `jti` matches it authenticates. Minting a fresh token (login, refresh,
-        // step-up) rotates `token_id`, so every previously-issued access token
-        // for this session is superseded immediately — the mechanism that keeps
-        // a non-rotating session_id revocable. Skipped when `token_id` is unset
-        // (sessions written before this field, or intrinsic-sender sessions that
-        // carry no JWT), preserving their existing behaviour.
-        if let Some(ref pinned) = session.token_id
-            && claims.jti != *pinned
-        {
+        // jti pin: only the token whose `jti` is the session's `token_id`
+        // authenticates. Minting a fresh token (login, refresh, step-up)
+        // rotates `token_id`, so every previously-issued access token for this
+        // session is superseded immediately — the mechanism that keeps a
+        // non-rotating session_id revocable.
+        //
+        // A session with no `token_id` issued no token, so none speaks for
+        // it: a DIDComm or TSP sender's, whose id is the DID itself, or a row
+        // stored before the field existed, which a refresh pins.
+        let Some(pinned) = &session.token_id else {
+            warn!(session_id = %claims.session_id, "auth rejected: the session issued no token");
+            return Err(AppError::Unauthorized("session issued no token".into()));
+        };
+        if claims.jti != *pinned {
             warn!(session_id = %claims.session_id, "auth rejected: token superseded (jti mismatch)");
             return Err(AppError::Unauthorized("token superseded".into()));
         }
@@ -874,7 +878,8 @@ mod tests {
                 900,
                 false,
             )
-            .with_aal(vec!["passkey".to_string()], acr);
+            .with_aal(vec!["passkey".to_string()], acr)
+            .with_jti("test-jti");
         let token = state.keys.encode(&claims).expect("encode jwt");
 
         let session = Session {
@@ -890,7 +895,7 @@ mod tests {
             amr: vec!["passkey".to_string()],
             acr: acr.to_string(),
             acr_expires_at,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };
@@ -1224,14 +1229,17 @@ mod tests {
     /// A session for `did` whose `last_seen` is ten minutes old, and request
     /// headers carrying its token in the admin session cookie.
     async fn stale_cookie_session(state: &TestState, did: &str) -> axum::http::HeaderMap {
-        let claims = state.keys.new_claims(
-            did.to_string(),
-            did.to_string(),
-            "admin".to_string(),
-            Vec::new(),
-            900,
-            false,
-        );
+        let claims = state
+            .keys
+            .new_claims(
+                did.to_string(),
+                did.to_string(),
+                "admin".to_string(),
+                Vec::new(),
+                900,
+                false,
+            )
+            .with_jti("test-jti");
         let token = state.keys.encode(&claims).expect("encode jwt");
         let stale = now_epoch() - 600;
         let session = Session {
@@ -1247,7 +1255,7 @@ mod tests {
             amr: Vec::new(),
             acr: "aal1".to_string(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };

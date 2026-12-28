@@ -20,8 +20,7 @@ use vta_sdk::protocols::auth::{
 use crate::acl::{get_acl_entry, resolve_auth_role};
 use crate::auth::AuthClaims;
 use crate::auth::session::{
-    Session, SessionState, delete_session, get_session, list_sessions, now_epoch,
-    store_refresh_index, store_session,
+    Session, SessionState, delete_session, get_session, list_sessions, now_epoch, start_session,
 };
 use crate::error::{AppError, TaskError};
 use crate::server::AppState;
@@ -381,6 +380,13 @@ async fn authenticate_trust_task(
         vti_common::auth::verify_trust_task_proof_value(&received, &state.trust_task_vm_resolver())
             .await
             .map_err(|e| AppError::Authentication(e.to_string()))?;
+    // The document is its issuer's only when the issuer signed it (SPEC §4.7),
+    // as the spine holds `POST /v1/trust-tasks` to.
+    if doc.issuer.as_deref() != Some(signer_did.as_str()) {
+        return Err(AppError::Authentication(
+            "the proof is not by the document's issuer".into(),
+        ));
+    }
     let payload: authenticate::Payload = serde_json::from_value(doc.payload.clone())
         .map_err(|e| AppError::Authentication(format!("invalid authenticate payload: {e}")))?;
     // A proxied login (`principal` unequal to the signer) is refused: this
@@ -977,8 +983,7 @@ pub(crate) async fn mint_admin_cookie_session(
         session_pubkey_b58btc,
         not_after,
     };
-    store_session(&state.sessions_ks, &session).await?;
-    store_refresh_index(&state.sessions_ks, &minted.refresh_token, &session_id).await?;
+    start_session(&state.sessions_ks, &session, &minted.refresh_token).await?;
 
     let max_age = minted.access_expires_at.saturating_sub(now_epoch()).max(1);
     let session_cookie = build_session_cookie(&minted.access_token, max_age);

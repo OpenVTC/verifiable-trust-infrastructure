@@ -454,3 +454,70 @@ async fn vti_45_a_javascript_whole_second_authenticate_document_logs_in() {
 
     mock.shutdown().await;
 }
+
+/// Both sign-in doors hold a signed authenticate document to the same rule:
+/// the proof is its `issuer`'s. A document naming another issuer, or none, is
+/// refused, and the holder can still redeem the same challenge.
+#[tokio::test]
+async fn a_sign_in_document_is_signed_by_its_issuer() {
+    let mock = MockVtc::start().await;
+    let base = mock.base_url().to_string();
+    let client = reqwest::Client::new();
+    let (did, _) = did_key_from_seed(0x51);
+    let (other, _) = did_key_from_seed(0x52);
+    store_acl_entry(&mock.vtc.state.acl_ks, &admin_entry(&did))
+        .await
+        .expect("seed admin acl row");
+    let vtc = vtc_did(&mock).await;
+    let vm = format!("{did}#{}", did.trim_start_matches("did:key:"));
+
+    for door in ["/v1/trust-tasks", "/v1/wallet/auth/"] {
+        let (challenge, session_id) = get_challenge(&client, &base, &vtc, &did).await;
+        for (issuer, accepted) in [
+            (Some(&other), false),
+            (None, false),
+            // The refusals consumed nothing.
+            (Some(&did), true),
+        ] {
+            let now = javascript_whole_second_now();
+            let mut doc = json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": AUTHENTICATE_TASK,
+                "recipient": vtc,
+                "issuedAt": now,
+                "payload": { "challenge": challenge, "sessionId": session_id },
+            });
+            if let Some(issuer) = issuer {
+                doc["issuer"] = json!(issuer);
+            }
+            sign_received(&mut doc, 0x51, &vm, "authentication", &now);
+            let resp = client
+                .post(format!("{base}{door}"))
+                .header("content-type", "application/json")
+                .body(doc.to_string())
+                .send()
+                .await
+                .expect("post the sign-in");
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_default();
+            assert_eq!(
+                status == StatusCode::OK,
+                accepted,
+                "{door}, issuer {issuer:?}: {status} {body}"
+            );
+            // The wallet door answers `{ session, tokens }`, the signed door a
+            // document carrying it.
+            let result = body.get("payload").unwrap_or(&body);
+            assert_eq!(
+                result["tokens"]["accessToken"].is_string(),
+                accepted,
+                "{door}, issuer {issuer:?}: {body}"
+            );
+            if accepted {
+                assert_eq!(result["session"]["subject"], json!(did), "{door}");
+            }
+        }
+    }
+
+    mock.shutdown().await;
+}

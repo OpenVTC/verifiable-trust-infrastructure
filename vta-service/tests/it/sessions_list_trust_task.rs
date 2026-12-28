@@ -36,7 +36,7 @@ async fn seed_session(
         amr,
         acr: acr.into(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
@@ -93,14 +93,17 @@ async fn sessions_list_returns_only_callers_active_sessions() {
     .await;
 
     // Bearer for the caller (its own session is sess-a).
-    let claims = ctx.jwt_keys.new_claims(
-        did.into(),
-        "sess-a".into(),
-        "admin".into(),
-        vec![],
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.into(),
+            "sess-a".into(),
+            "admin".into(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let token = ctx.jwt_keys.encode(&claims).unwrap();
 
     // `auth/sessions/list/0.1` declares `proof` REQUIRED. The caller's DID is

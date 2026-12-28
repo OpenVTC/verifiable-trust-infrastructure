@@ -364,8 +364,9 @@ When adding a flow, add it here and a line to the root index.
     best-effort (a racing refresh can slip past it), so `/auth/refresh` also
     refuses any claimed token that is not the one its session *currently*
     issues — answered as `RefreshSuperseded`, same as above. Currency comes
-    from a `refresh-current:{session_id}` record written only by
-    `store_refresh_index` (i.e. login and rotation), **never** from
+    from a `refresh-current:{session_id}` record written only when a token is
+    issued (`start_session` at login, `rotate_session` at refresh, each in one
+    batch with the row), **never** from
     `session.refresh_token`: the row is read-modify-written without atomicity
     (`resolve_did_session` on every DIDComm/TSP message, `touch_last_seen`,
     step-up's `update_session`), which can write an older token back into it.

@@ -90,21 +90,24 @@ async fn did_signed_approve_response_elevates_session_to_aal2() {
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
 
     // 2. A bearer token for that session (the caller is the subject).
-    let claims = ctx.jwt_keys.new_claims(
-        did.clone(),
-        session_id.clone(),
-        "admin".to_string(),
-        vec![],
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.clone(),
+            session_id.clone(),
+            "admin".to_string(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let token = ctx.jwt_keys.encode(&claims).unwrap();
 
     // 3. A pending step-up the relying party minted (challenge-bound).
@@ -252,20 +255,23 @@ async fn explicit_did_signed_approve_response_elevates_session_to_aal2() {
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
 
-    let claims = ctx.jwt_keys.new_claims(
-        did.clone(),
-        session_id.clone(),
-        "admin".to_string(),
-        vec![],
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.clone(),
+            session_id.clone(),
+            "admin".to_string(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let token = ctx.jwt_keys.encode(&claims).unwrap();
 
     let pending = new_pending_step_up(
@@ -380,19 +386,22 @@ async fn trust_task_acl_mutation_requires_step_up() {
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
-    let claims = ctx.jwt_keys.new_claims(
-        did.clone(),
-        session_id.clone(),
-        "admin".to_string(),
-        vec![],
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.clone(),
+            session_id.clone(),
+            "admin".to_string(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let token = ctx.jwt_keys.encode(&claims).unwrap();
 
     // A well-formed acl/create addressed to the test VTA. The step-up gate fires
@@ -498,19 +507,22 @@ async fn v0_2_minted_request_completes_with_a_0_7_response() {
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
-    let claims = ctx.jwt_keys.new_claims(
-        did.clone(),
-        session_id.clone(),
-        "admin".to_string(),
-        vec![],
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.clone(),
+            session_id.clone(),
+            "admin".to_string(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let token = ctx.jwt_keys.encode(&claims).unwrap();
 
     // 1. An AAL2-gated trust-task mutation → rejected with the minted
@@ -662,7 +674,7 @@ async fn delegated_approve_response_elevates_the_subjects_session() {
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
@@ -688,21 +700,24 @@ async fn delegated_approve_response_elevates_the_subjects_session() {
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &approver_session)
         .await
         .unwrap();
-    let approver_claims = ctx.jwt_keys.new_claims(
-        approver_did.clone(),
-        approver_session_id.clone(),
-        "admin".to_string(),
-        vec![],
-        900,
-        false,
-    );
+    let approver_claims = ctx
+        .jwt_keys
+        .new_claims(
+            approver_did.clone(),
+            approver_session_id.clone(),
+            "admin".to_string(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let approver_token = ctx.jwt_keys.encode(&approver_claims).unwrap();
 
     // Pending step-up: subject == requester, approver == the delegate.
@@ -806,7 +821,7 @@ async fn unauthorized_approver_cannot_elevate() {
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
@@ -848,21 +863,24 @@ async fn unauthorized_approver_cannot_elevate() {
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &rogue_session)
         .await
         .unwrap();
-    let rogue_claims = ctx.jwt_keys.new_claims(
-        rogue_did.clone(),
-        rogue_session_id.clone(),
-        "admin".to_string(),
-        vec![],
-        900,
-        false,
-    );
+    let rogue_claims = ctx
+        .jwt_keys
+        .new_claims(
+            rogue_did.clone(),
+            rogue_session_id.clone(),
+            "admin".to_string(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let rogue_token = ctx.jwt_keys.encode(&rogue_claims).unwrap();
 
     // C signs its own well-formed approve-response for the subject's session.

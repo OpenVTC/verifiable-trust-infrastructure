@@ -104,7 +104,7 @@ async fn authed(ctx: &TestAppContext, tag: &str, role: &str, allowed_contexts: &
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
@@ -113,7 +113,8 @@ async fn authed(ctx: &TestAppContext, tag: &str, role: &str, allowed_contexts: &
     let contexts: Vec<String> = allowed_contexts.iter().map(|s| s.to_string()).collect();
     let claims = ctx
         .jwt_keys
-        .new_claims(did, session_id, role.to_string(), contexts, 900, false);
+        .new_claims(did, session_id, role.to_string(), contexts, 900, false)
+        .with_jti("test-jti");
     ctx.jwt_keys.encode(&claims).unwrap()
 }
 
@@ -145,15 +146,16 @@ async fn authed_other(ctx: &TestAppContext, tag: &str, allowed_contexts: &[&str]
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
     let contexts: Vec<String> = allowed_contexts.iter().map(|s| s.to_string()).collect();
-    let claims =
-        ctx.jwt_keys
-            .new_claims(did, session_id, "admin".to_string(), contexts, 900, false);
+    let claims = ctx
+        .jwt_keys
+        .new_claims(did, session_id, "admin".to_string(), contexts, 900, false)
+        .with_jti("test-jti");
     ctx.jwt_keys.encode(&claims).unwrap()
 }
 

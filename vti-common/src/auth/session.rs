@@ -19,7 +19,7 @@ pub enum SessionState {
 /// derive would render it inline — any `tracing::debug!("{session:?}")`,
 /// panic backtrace, or `dbg!()` call holding a `Session` would otherwise
 /// exfiltrate a bearer-equivalent secret to logs.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub session_id: String,
     pub did: String,
@@ -91,9 +91,9 @@ pub struct Session {
     /// same session — the `AuthClaims` extractor compares the JWT's
     /// `jti` against this field and rejects mismatches.
     ///
-    /// Optional because not every consumer uses per-token-issue
-    /// rotation; the canonical extractor checks this only when
-    /// `Some(_)`. `#[skip_serializing_if = "Option::is_none"]`
+    /// `None` for a session that issued no token (an intrinsic-sender one, or
+    /// a row from before this field): the extractor then admits no token.
+    /// `#[skip_serializing_if = "Option::is_none"]`
     /// keeps the field out of the serialised form when unused so
     /// existing storage rows do not gain a `token_id: null` column.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,9 +256,9 @@ fn refresh_key(token: &str) -> String {
 /// through [`update_session_with`], which refuses a stale write, but
 /// [`update_session`] is still a blind overwrite — and a rotation that lands
 /// between a blind writer's read and its write is silently reverted in the
-/// row. Only
-/// [`store_refresh_index`] writes this key, and only login and rotation
-/// call that, so nothing can put an older token back.
+/// row. Only issuing a token writes this key ([`start_session`],
+/// [`rotate_session`], [`store_refresh_index`]), so nothing can put an older
+/// token back.
 ///
 /// The prefix must not start with `refresh:` or `session:`, which are
 /// swept as index entries and session rows respectively.
@@ -631,12 +631,12 @@ pub async fn resolve_did_session(
 /// Store a reverse index from refresh token to session_id, and make
 /// `token` the one refresh token `session_id` currently issues.
 ///
-/// Issuing a token *is* making it current — login and rotation are the
-/// only callers — so the two writes live together here rather than
-/// relying on every caller to remember the second. They are one store
-/// batch: no reader, and no recovery after a crash, can observe an index
-/// entry whose token is not yet current, or a current token that cannot
-/// be presented.
+/// Issuing a token *is* making it current, so the two writes live together
+/// here rather than relying on every caller to remember the second.
+///
+/// This leaves the session row to another write, and between the two a reader
+/// sees one session's row with another's token. A login writes all three with
+/// [`start_session`], and a rotation with [`rotate_session`].
 ///
 /// A token whose index entry outlives its currency — the previous login's,
 /// or a parallel chain's — is refused by `/auth/refresh`
@@ -656,6 +656,84 @@ pub async fn store_refresh_index(
         .insert_raw(refresh_key(token), session_id.as_bytes().to_vec());
     sessions.apply_batch(batch).await?;
     Ok(())
+}
+
+/// Store the session a login made, which issues `refresh_token`, in place of
+/// any session under the same id.
+///
+/// One store batch: the row, the record that the token is current and the
+/// token's index entry. This is a security limit: never write them apart, since
+/// a session belongs only to the token stored with it.
+pub async fn start_session(
+    sessions: &KeyspaceHandle,
+    session: &Session,
+    refresh_token: &str,
+) -> Result<(), AppError> {
+    let mut batch = Batch::new();
+    stage_issuing_session(&mut batch, session, refresh_token)?;
+    sessions.apply_batch(batch).await?;
+    debug!(session_id = %session.session_id, did = %session.did, "session started");
+    Ok(())
+}
+
+/// Stage `session` and the refresh token it issues.
+///
+/// The order matters only behind a storage proxy without atomic batches, which
+/// writes one row at a time while others read. The current-token record comes
+/// before the row, so a reader that sees the new session never takes an older
+/// token for its current one, and before the index entry, which the sweep
+/// deletes when it is not current or has no row.
+pub(crate) fn stage_issuing_session(
+    batch: &mut Batch,
+    session: &Session,
+    refresh_token: &str,
+) -> Result<(), AppError> {
+    let session_id = &session.session_id;
+    batch
+        .insert_raw(
+            current_refresh_key(session_id),
+            refresh_token_hash(refresh_token).into_bytes(),
+        )
+        .insert(session_key(session_id), session)?
+        .insert_raw(refresh_key(refresh_token), session_id.as_bytes().to_vec());
+    Ok(())
+}
+
+/// Replace the session `read` with `rotated`, which issues
+/// `new_refresh_token`, while the stored row is still the one read and
+/// `read_current` is still the recorded hash of its current token
+/// ([`current_refresh_hash`]; `None` when none is recorded).
+///
+/// One conditional store batch: the row, the index entry of the new token and
+/// the record that it is current are written together, or nothing is. Returns
+/// `Ok(false)`, writing nothing, when the session has gone or changed, or
+/// another token has become current, since they were read; the caller judges
+/// the session again as it now stands.
+pub async fn rotate_session(
+    sessions: &KeyspaceHandle,
+    read: &Session,
+    read_current: Option<&str>,
+    rotated: &Session,
+    new_refresh_token: &str,
+) -> Result<bool, AppError> {
+    let key = session_key(&read.session_id);
+    let Some(raw) = sessions.get_raw(key.clone()).await? else {
+        return Ok(false);
+    };
+    let stored: Session = serde_json::from_slice(&raw)
+        .map_err(|e| AppError::Internal(format!("invalid session bytes: {e}")))?;
+    if stored != *read {
+        return Ok(false);
+    }
+    let mut batch = Batch::new();
+    batch.require_unchanged(key, raw);
+    let current_key = current_refresh_key(&read.session_id);
+    match read_current {
+        Some(hash) => batch.require_unchanged(current_key, hash),
+        None => batch.require_absent(current_key),
+    };
+    stage_issuing_session(&mut batch, rotated, new_refresh_token)?;
+    Ok(sessions.apply_batch(batch).await?.is_applied())
 }
 
 /// Hash of the refresh token `session_id` currently issues, if recorded.
@@ -994,7 +1072,7 @@ pub async fn cleanup_expired_sessions(
     //
     // Hygiene, not the security boundary. `/auth/refresh` already refuses
     // a claimed token that is not current (`current_refresh_hash`), so an
-    // orphan cannot mint anything. But `store_refresh_index` writes with no
+    // orphan cannot mint anything. But an index entry is written with no
     // TTL and nothing else removes a superseded entry, so without this pass
     // they accumulate for the life of the store.
     //
@@ -1003,7 +1081,7 @@ pub async fn cleanup_expired_sessions(
     // (`resolve_did_session`, `touch_last_seen`, step-up) can put an older
     // token back into it, and deciding from the row would then delete the
     // index of the token the client actually holds and sign it out. The
-    // record is safe to race: `store_refresh_index` writes it *before* the
+    // record is safe to race: issuing a token writes it *before* the
     // index entry, so any entry that exists was current when it was
     // written, and only a newer issuance can move the record off it.
     //

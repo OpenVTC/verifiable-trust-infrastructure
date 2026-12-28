@@ -150,14 +150,16 @@ async fn build() -> Fixture {
                 amr: Vec::new(),
                 acr: String::new(),
                 acr_expires_at: None,
-                token_id: None,
+                token_id: Some("test-jti".into()),
                 session_pubkey_b58btc: None,
                 not_after: None,
             },
         )
         .await
         .unwrap();
-        let claims = jwt_keys.new_claims(did.into(), session_id, role.into(), vec![], 3600, true);
+        let claims = jwt_keys
+            .new_claims(did.into(), session_id, role.into(), vec![], 3600, true)
+            .with_jti("test-jti");
         jwt_keys.encode(&claims).unwrap()
     }
 

@@ -77,9 +77,7 @@ pub(crate) async fn authenticate_member_token(
     if session.did != claims.sub {
         return Err(AppError::Unauthorized("session subject mismatch".into()));
     }
-    if let Some(pinned) = &session.token_id
-        && claims.jti != *pinned
-    {
+    if session.token_id.as_deref() != Some(claims.jti.as_str()) {
         return Err(AppError::Unauthorized("token superseded".into()));
     }
     Ok((claims, session))
