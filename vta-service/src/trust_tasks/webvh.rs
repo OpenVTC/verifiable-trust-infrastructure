@@ -51,7 +51,7 @@ use vta_sdk::protocols::did_management::{
     servers::{
         ListWebvhServerDomainsBody, ListWebvhServersBody, ReconcileWebvhServerDidsBody,
         RegisterDidWithServerBody, RegisterDidWithServerResultBody, RegisterWebvhServerBody,
-        RemoveWebvhServerBody,
+        RemoveWebvhServerBody, WARNINGS_EXT,
     },
     update::{RotateDidWebvhKeysBody, UpdateDidWebvhBody},
 };
@@ -1086,6 +1086,8 @@ pub(super) async fn handle_dids_register_with_server(
                 did: result.did,
                 server_id: result.server_id,
                 log_entry_count: result.log_entry_count,
+                ext: (!result.warnings.is_empty())
+                    .then(|| serde_json::json!({ WARNINGS_EXT: result.warnings })),
             },
         ),
         Err(e) => app_error_to_reject(&doc, map_register_err(e)),

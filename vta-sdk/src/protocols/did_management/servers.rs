@@ -314,6 +314,21 @@ pub struct RegisterDidWithServerResultBody {
     pub server_id: String,
     #[serde(alias = "log_entry_count")]
     pub log_entry_count: u32,
+    /// Extension members (SPEC.md §4.5.1), [`WARNINGS_EXT`] among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext: Option<serde_json::Value>,
+}
+
+/// The `ext` member of a register-with-server response with what the operator
+/// should know of a registration that was made all the same: an array of
+/// sentences.
+pub const WARNINGS_EXT: &str = "org.openvtc.warnings";
+
+impl RegisterDidWithServerResultBody {
+    /// What the VTA warns of ([`WARNINGS_EXT`]).
+    pub fn warnings(&self) -> Vec<String> {
+        ext_items(self.ext.as_ref(), WARNINGS_EXT)
+    }
 }
 
 /// Retire an **orphaned** slot on a hosting server — one the host serves for

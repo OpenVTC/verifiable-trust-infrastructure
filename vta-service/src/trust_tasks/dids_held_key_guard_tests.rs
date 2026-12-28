@@ -1326,6 +1326,41 @@ mod holder_records {
         assert_eq!(b["payload"]["ext"].as_object().unwrap().len(), 1, "{b}");
     }
 
+    /// Registering an imported log with `force` may replace a newer one of the
+    /// party that signs it: whoever asked for it is told.
+    #[tokio::test]
+    async fn a_forced_registration_of_an_imported_log_warns() {
+        use vta_sdk::protocols::did_management::servers::WARNINGS_EXT;
+        for (imported, force) in [(true, true), (true, false), (false, true)] {
+            let mut h = H::new().await;
+            let _host = super::super::retire::hosted(&mut h).await;
+            let sa = Caller::super_admin();
+            let did = h.level_one().await;
+            if imported {
+                holder_record::record_imported(&h.state.webvh_ks, &did)
+                    .await
+                    .unwrap();
+            }
+            let doc = doc_with(
+                &sa.auth.did,
+                vta_sdk::trust_tasks::TASK_WEBVH_DIDS_REGISTER_WITH_SERVER_1_0,
+                json!({ "did": did, "serverId": "stub-host", "force": force }),
+            );
+            let b = body(
+                &crate::trust_tasks::webvh::handle_dids_register_with_server(
+                    &h.state, &sa.auth, doc,
+                )
+                .await,
+            );
+            assert_eq!(b["payload"]["serverId"], "stub-host", "{b}");
+            let warned = b["payload"]["ext"][WARNINGS_EXT][0]
+                .as_str()
+                .is_some_and(|w| w.contains("set-owner"));
+            assert_eq!(warned, imported && force, "{b}");
+            assert_eq!(b["payload"].get("ext").is_some(), warned, "{b}");
+        }
+    }
+
     /// VTI-KEY-226: a DID handed over is not an orphan on its host once this
     /// VTA forgets its log. `servers/retire-orphan` never removes it, whether
     /// or not the host names the DID, and the reconcile report says whose it is.

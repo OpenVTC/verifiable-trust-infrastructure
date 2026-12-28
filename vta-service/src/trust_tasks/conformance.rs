@@ -12783,7 +12783,8 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<wv::dids::register_with_server::v1_0::Payload>,
             ),
             (
-                json!({ "did": did, "serverId": "prod", "logEntryCount": 4 }),
+                json!({ "did": did, "serverId": "prod", "logEntryCount": 4,
+                  "ext": { vta_sdk::protocols::did_management::servers::WARNINGS_EXT: ["a sentence"] } }),
                 parses::<wv::dids::register_with_server::v1_0::Response>,
             ),
         ),
