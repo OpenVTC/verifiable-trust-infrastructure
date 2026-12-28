@@ -182,7 +182,9 @@ The manifest must be valid as the ballot box would judge it, this community's ow
 trusted ballot box, and use an identifier the community has not used. A sealed or
 tallied-encrypted manifest names its trustees (`trustees.dids`, `threshold`): at least two, the
 threshold at least two, and neither the community nor the ballot box among them; it allows no
-running totals, and a tallied-encrypted one asks choice questions only (VTI-VOT-061 – 064). It is then recorded and registered **remote first**:
+running totals, and a tallied-encrypted one asks choice questions only (VTI-VOT-061 – 064). The ballot box is asked
+whether it already holds the election, and nothing is created until it answers
+([after a restore](backup-restore.md#elections-stop-issuing-tickets)). It is then recorded and registered **remote first**:
 `registered` only once the ballot box said so; refused at once means nothing is kept
 (`ballotBoxRefused`); no answer leaves it `pendingRegistration`, and the community's own sweeper
 is the one retry owner, with a capped backoff. No ticket is issued before registration.
