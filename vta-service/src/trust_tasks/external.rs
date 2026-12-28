@@ -1960,8 +1960,7 @@ pub(super) async fn require_post_quantum_signer(
     };
     let signed_by_ml_dsa = proofs
         .iter()
-        .filter_map(|p| p.get("verificationMethod").and_then(Value::as_str))
-        .any(|m| ml_dsa.contains(&absolute_method_id(signer, m)));
+        .any(|proof| is_ml_dsa_proof_by_one_of(proof, signer, &ml_dsa));
     if signed_by_ml_dsa {
         return Ok(());
     }
@@ -1970,6 +1969,16 @@ pub(super) async fn require_post_quantum_signer(
          one of them; sign it with one of: {}",
         ml_dsa.join(", ")
     ))
+}
+
+/// Whether `proof` is under an ML-DSA cryptosuite and names one of `methods`:
+/// both, so that what the proof was verified as and what the method was read as
+/// are the same kind of key.
+fn is_ml_dsa_proof_by_one_of(proof: &Value, signer: &str, methods: &[String]) -> bool {
+    let text = |member: &str| proof.get(member).and_then(Value::as_str);
+    text("cryptosuite").is_some_and(|suite| suite.starts_with("mldsa"))
+        && text("verificationMethod")
+            .is_some_and(|m| methods.contains(&absolute_method_id(signer, m)))
 }
 
 /// The absolute ids of the ML-DSA methods `document` lists under
@@ -2262,6 +2271,27 @@ mod tests {
         .await
         .unwrap();
         (armored, key.kid)
+    }
+
+    /// A post-quantum proof is one under an ML-DSA suite, by an ML-DSA method.
+    #[test]
+    fn an_ml_dsa_proof_names_the_suite_and_the_method() {
+        let did = "did:web:a.example";
+        let methods = [format!("{did}#pq")];
+        let by = |suite: &str, method: &str| {
+            let proof = json!({ "cryptosuite": suite, "verificationMethod": method });
+            is_ml_dsa_proof_by_one_of(&proof, did, &methods)
+        };
+        assert!(by("mldsa65-jcs-2024", &methods[0]));
+        assert!(by("mldsa65-jcs-2024", "#pq"));
+        assert!(!by("eddsa-jcs-2022", &methods[0]));
+        assert!(!by("mldsa65-jcs-2024", &format!("{did}#op")));
+        assert!(!by("mldsa65-jcs-2024", "did:web:b.example#pq"));
+        assert!(!is_ml_dsa_proof_by_one_of(
+            &json!({ "verificationMethod": methods[0] }),
+            did,
+            &methods
+        ));
     }
 
     /// A `DidSigned` producer assertion over a v2 bundle binds the wrapping
