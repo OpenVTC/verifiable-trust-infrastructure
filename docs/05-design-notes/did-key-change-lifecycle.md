@@ -420,6 +420,36 @@ local record) and does not push the log it holds
 (`vta/webvh/dids/register-with-server`, what an operator runs after a restore).
 A did:webs identity has no holder record yet.
 
+### Notices and answers
+
+What the VTA asked each holder, and what each answered, is kept in one row per
+DID (`webvh ▸ held-changes:<log DID>`, `operations::dids::held_change`), so it
+is in a backup. An ended change is kept 31 days.
+
+- **Notice.** `vta/contexts/secrets/changed/0.2`, signed, to the holder's own
+  credential as its ACL entry has it now. It is refused for the mediator this
+  VTA connects through, and for a holder reached only through the DID that is
+  changing. The push engine repeats it for seven days, each time with fresh
+  challenges; a change still waiting then gets a new one. Only challenges'
+  nonces and the digests of sealed values are kept.
+- **Answer.** `vta/contexts/secrets/adopted/0.2`. It counts only from a holder
+  of record that is one of the change's, for the phase the change is in, with
+  a proof for every challenge of one of the last eight notices, and naming a
+  bundle this VTA released to that entry with the keys in the right states
+  (`webvh ▸ held-bundles:<log DID>\0<entryId>`, the last eight, written by
+  every release). It is audited (`did.held_change.answered`), refused or not.
+- **A repeat** of the last answer is told what was recorded. An earlier answer
+  is `phaseOutOfOrder`, and one for a change that ended is `unknownChange`: the
+  holder fetches its keys and follows their states.
+- **A revocation** ends an open change that adds a key it revoked, and takes a
+  revoked key off the list of keys to keep. It is closed only by a bundle at or
+  after the `bundleVersion` it raised that no longer has the key.
+- **A holder that has only `context-messaging-release`** is told of messaging
+  keys alone.
+
+Nothing here publishes or removes a key: the operation that runs the change
+does, and asks for the next phase once every holder has answered.
+
 ### The phases
 
 The order is **deliver → acknowledge → publish beside the old → switch →

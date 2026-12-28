@@ -2372,6 +2372,7 @@ pub async fn deliver(
             fingerprint: plan.fingerprint,
             version: plan.version,
             ids,
+            states,
         },
     })
 }
@@ -2387,6 +2388,9 @@ pub struct Commit {
     fingerprint: String,
     version: BundleVersion,
     ids: Vec<String>,
+    /// The state of each key, as [`Self::ids`].
+    #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
+    states: Vec<ReleaseState>,
 }
 
 /// Finish a release once its bundle is sealed: raise `bundleVersion` to the
@@ -2432,6 +2436,33 @@ pub async fn commit(
         Err(_) => {
             tracing::warn!(%did, "bundleVersion could not be raised");
             refusal.record("bundle-version-unwritten", None).await;
+            return Err(Refused::Internal);
+        }
+    }
+    // What the holder's answer to a key change is checked against
+    // (`vta/contexts/secrets/adopted`, `bundleDigest`), recorded before the
+    // bundle leaves.
+    #[cfg(feature = "webvh")]
+    {
+        let keys: Vec<(String, &'static str)> = commit
+            .ids
+            .iter()
+            .cloned()
+            .zip(commit.states.iter().map(|s| s.as_str()))
+            .collect();
+        if super::dids::held_change::record_released(
+            deps.webvh_ks,
+            did,
+            &commit.entry_id,
+            digest,
+            commit.version.version,
+            &keys,
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(%did, "a released bundle could not be recorded; it is discarded");
+            refusal.record("bundle-unrecorded", None).await;
             return Err(Refused::Internal);
         }
     }

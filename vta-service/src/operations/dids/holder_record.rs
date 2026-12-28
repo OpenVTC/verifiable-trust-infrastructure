@@ -50,7 +50,7 @@ const MAX_RETRY_WAIT_MS: u64 = 100;
 
 /// Wait a random moment before attempt `n + 1`, so writers that collided do
 /// not all come back at once.
-async fn wait_before_retry(n: u32) {
+pub(super) async fn wait_before_retry(n: u32) {
     use rand::RngExt as _;
     let most = RETRY_WAIT_MS
         .saturating_mul(1 << n.min(16))
@@ -338,7 +338,7 @@ pub(crate) async fn marker_evidence(
 }
 
 /// The log DID `did` names, or `did` itself where this VTA holds no log.
-async fn log_did(webvh_ks: &KeyspaceHandle, did: &str) -> Result<String, AppError> {
+pub(crate) async fn log_did(webvh_ks: &KeyspaceHandle, did: &str) -> Result<String, AppError> {
     Ok(crate::webvh_store::log_did_for(webvh_ks, did)
         .await?
         .unwrap_or_else(|| did.to_string()))

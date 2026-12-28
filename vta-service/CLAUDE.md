@@ -1143,6 +1143,13 @@ When adding a flow, add it here and a line to the root index.
   its credential together (`record_exported`); the markers are never deleted,
   `cleared_at` ends what they say. did:webs has no holder record yet.
   Corrections are offline only, audited before they are made.
+- **Held changes** (`dids::held_change`, `webvh ▸ held-changes:<log DID>`; sent
+  and answered by `trust_tasks::held_changes`): the notices of a key change to
+  its holders of record (`vta/contexts/secrets/changed/0.2`) and their answers
+  (`adopted/0.2`). Only `held_change::answer` records an answer, and only
+  `next_phase` moves a change on. The push engine is the one retry owner;
+  `send_due` queues what no push carries. Every 2.0 release must call
+  `record_released`, or its holder can never answer.
 - **Invariants to preserve**: `heldElsewhere` is overridable only by an
   explicit acknowledgement — `ext["org.openvtc.holder-break"].acknowledge` on
   the versions before `vta/dids/_shared/0.6`, the typed
@@ -1171,6 +1178,8 @@ When adding a flow, add it here and a line to the root index.
   exist yet.
 - **Code**: `vta-service/src/operations/did_webvh/holder_guard.rs`,
   `vta-service/src/operations/dids/holder_record.rs`,
+  `vta-service/src/operations/dids/held_change.rs`,
+  `vta-service/src/trust_tasks/held_changes.rs`,
   `vta-service/src/holders_cli.rs`,
   `vta-sdk/src/client/dids.rs` (`dispatch_held_keys`),
   `key_roles_{upgrade,retire,revoke,posture}.rs`,
