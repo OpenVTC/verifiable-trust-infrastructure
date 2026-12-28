@@ -89,6 +89,11 @@ enum KeysCommand {
         /// compromised) instead of keeping them until their tokens expire.
         #[arg(long)]
         drop_old_keys: bool,
+        /// The DID's current log (`pnm did-mgmt dids get-log <did> --out <file>`).
+        /// Needed when `serve` answers the log and the one it has does not list
+        /// the new keys.
+        #[arg(long)]
+        did_log: Option<PathBuf>,
     },
 }
 
@@ -170,7 +175,11 @@ async fn main() -> ExitCode {
                 bundle,
                 digest,
                 drop_old_keys,
-            } => keys_cli::run_import(&config, &bundle, &digest, drop_old_keys).await,
+                did_log,
+            } => {
+                keys_cli::run_import(&config, &bundle, &digest, drop_old_keys, did_log.as_deref())
+                    .await
+            }
         },
     };
     match result {

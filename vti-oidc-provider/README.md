@@ -8,17 +8,12 @@ Design: [`docs/05-design-notes/oidc-provider.md`](../docs/05-design-notes/oidc-p
 [`oidc-provider-plan.md`](../docs/05-design-notes/oidc-provider-plan.md). This crate is `publish = false` and not a
 default member of the workspace.
 
-**Status: tasks 1a, 1b, 1b', 1c, 1d, 2a and 2b.** The configuration, the allow list, the store, the keys and setup, the `auth/oob`
-door, the ID-token signer and the pairwise subject are in. The sign-in page (`web/`, a script with no dependencies and no
-build step) and the QR route `GET /signin/qr/<request id>` are in, and `serve` serves the page and the OIDC endpoints:
-discovery (`/.well-known/openid-configuration`), `/jwks.json`, `/authorize` and `/authorize/resume`, `/token` and
-`/userinfo`. The linking page `/link` and the claim rules of note §3.5 are in (step 2, below).
-**Status: tasks 1a, 1b, 1b', 1c and 1d, and step 4 (operations).** The configuration, the allow list, the store, the keys and setup, the `auth/oob`
-door, the ID-token signer and the pairwise subject are in. The sign-in page (`web/`, a script with no dependencies and no
-build step) and the QR route `GET /signin/qr/<request id>` are in, and `serve` serves the page and the OIDC endpoints:
-discovery (`/.well-known/openid-configuration`), `/jwks.json`, `/authorize` and `/authorize/resume`, `/token` and
-`/userinfo`. Step 4 adds `/livez` and `/readyz`, a separate metrics listener and the operator's backup, restore,
-rotation and failure guidance (sections 4 to 9 below).
+**Status:** tasks 1a, 1b, 1b', 1c, 1d, 2a and 2b, and steps 4 (operations), 5 (back-channel logout) and 6 (admission from
+a VTC). The configuration, the allow list, the store, the keys and setup, the `auth/oob` door, the sign-in page (`web/`,
+a script with no dependencies and no build step) with its QR route `GET /signin/qr/<request id>`, the ID-token signer and
+the pairwise subject are in. `serve` serves the page, the OIDC endpoints (discovery at
+`/.well-known/openid-configuration`, `/jwks.json`, `/authorize`, `/authorize/resume`, `/token`, `/userinfo`), the linking
+page `/link`, `/livez` and `/readyz`, and a separate metrics listener. It has not been used with a wallet on a phone.
 
 ## Conformance testing
 
@@ -50,7 +45,7 @@ vta_did        = "did:webvh:…"
 setup_key_file = "setup-key.json"
 public_url     = "https://signin.example.org"   # https, a DNS name, no port, no path
 service_name   = "Example sign-in"
-webvh_server   = "prod"                          # a registered DID-hosting server; omit to serve the log yourself
+webvh_server   = "prod"                          # a registered DID-hosting server; omit and `serve` answers the log
 
 [secrets]
 keyring_service = "vti-oidc-provider"            # or another backend; `config_seed` is refused
@@ -58,6 +53,10 @@ keyring_service = "vti-oidc-provider"            # or another backend; `config_s
 
 Setup keeps the DID's keys (the service identity key and the two ID-token keys) and a new subject secret in the
 `[secrets]` store, writes `provider.toml` (mode 0600) and an empty `allow.toml`. The provider holds no VTA credential.
+
+**The DID log.** Without `webvh_server` the DID resolves to this provider's own host, and `serve` answers it at the DID's
+path (`https://signin.example.org/.well-known/did.jsonl` for the file above) from `<data_dir>/did/provider.jsonl`, which
+setup writes. A TLS proxy in front must pass that path through. The file is read on each request.
 
 ### 2. The allow list
 
@@ -85,7 +84,7 @@ no fragment), and optionally `sector_identifier`, `id_token_signed_response_alg`
 `Ed25519`; **never RS256**: an app that accepts only RS256 cannot sign in), `refresh_tokens`, `groups` and `email`,
 `app_name` (what the sign-in and confirmation pages call the app, for example `"Lakeside School"`; 1 to 80 characters,
 no control characters; without it the pages show the `client_id`; display only, never a claim), and
-for an app that can receive a logout token, `backchannel_logout_uri` and `backchannel_logout_session_secs` (section 11).
+for an app that can receive a logout token, `backchannel_logout_uri` and `backchannel_logout_session_secs` (section 12).
 
 ```sh
 vti-oidc-provider clients new-secret --client-id app-1     # the secret is shown once; configure the digest
@@ -113,7 +112,8 @@ Rotating the provider's DID in the VTA replaces the service identity key and bot
 ```sh
 vti-oidc-provider keys request --config provider.toml --out request.json     # keeps the request's secret in the store
 vta keys bundle -c <vta-config.toml> --context <context> --recipient request.json > bundle.armor   # on the VTA host; note the digest it prints
-vti-oidc-provider keys import --config provider.toml --bundle bundle.armor --digest <digest>   # provider stopped
+pnm did-mgmt dids get-log <provider DID> --out did.jsonl                                    # where `serve` answers the log
+vti-oidc-provider keys import --config provider.toml --bundle bundle.armor --digest <digest> --did-log did.jsonl   # provider stopped
 ```
 
 Export the bundle with the offline `vta keys bundle` on the VTA host. `pnm keys bundle` is refused over REST ("a private key
@@ -125,8 +125,13 @@ has a command that rotates a DID's keys (the rotate-keys Trust Task has none), s
 
 The old ID-token public keys stay in the JWKS for `tokens.id_token_ttl_secs`, so tokens signed with them still verify. An
 app that meets an unknown `kid` fetches the JWKS again (OIDC Core §10.1.1); one that does not fails until its cache
-expires. On suspicion of compromise add `--drop-old-keys`, which removes the old public keys at once. Where the DID log is
-self-hosted, republish it, then start the provider. The subject secret is not derived from the keys, so rotation changes
+expires. On suspicion of compromise add `--drop-old-keys`, which removes the old public keys at once; run the same
+command again with it if you have already imported without it.
+
+**The DID log follows the keys.** Where `serve` answers the log, `--did-log` installs the current one. The import is
+refused, changing nothing, if the log that would be served does not list the new keys, and `--did-log` is refused if it
+does not continue the log the provider has. The import does not check the log's proofs; a wallet does. A log hosted
+anywhere else is republished there. Then start the provider. The subject secret is not derived from the keys, so rotation changes
 no `sub`. Assumption (design note §3.8, read in code, not yet run against a VTA): the export after a rotation carries every
 slot's new key; if it does not, run `setup` again into a new DID (every `sub` is kept only if you copy the subject secret,
 which `setup` does not do, so treat that as a new provider).
@@ -206,8 +211,11 @@ the DID as a short reference, reason; never a token or a code). Keep it apart wi
 
 ### 9. Backup and restore
 
-Back up exactly two things: the **secret store** and the **allow list**. Nothing in the provider's own store
-(`<data_dir>/store`) needs a backup: it holds only codes, sessions and tokens that last minutes to hours.
+Back up the **secret store** and the **allow list**. With the allow list, nothing in the provider's own store
+(`<data_dir>/store`) needs a backup: it holds only codes, sessions and tokens that last minutes to hours. With VTC
+admission (section 11) it also holds the `vtc_subjects` keyspace (the continuity ledger): back up `<data_dir>/store`
+together with the secret store, or a lost ledger gives every member who rotated a new `sub` (a member who never rotated
+keeps theirs). Stop the provider, or use a filesystem snapshot, when copying it.
 
 - The secret store holds the DID's keys, the retired public keys and the **subject secret**. Losing the subject secret
   changes every `sub` in every app, which each app sees as a new person. Back it up where the backend allows (the
@@ -226,25 +234,27 @@ again.
 
 Wallet sign-in to the apps that use it **fails closed**: an app's redirect to the provider gets an error or no answer, and
 no one is signed in on an app they were not already signed in to. The provider's outage does not touch what the app has
-already decided: **a person with a live session in an app stays signed in until the app's own session ends** (back-channel logout, section 11,
+already decided: **a person with a live session in an app stays signed in until the app's own session ends** (back-channel logout, section 12,
 reaches only the apps that can receive it, and only when the provider can tell the person was removed), and an app's own sign-in (a local password, another identity
 provider) keeps working, so keep one in place for administrators. After the provider returns, in-flight authorizations are
 gone and people start again. If the allow file is broken or unreadable the provider is up but refuses everyone, and
 `/readyz` says `allowList: unavailable`. An ID token already issued stays valid until it expires (300 s by default).
 
-Nothing in the provider's store needs a backup except, with VTC admission (§6), the `vtc_subjects` keyspace (the
-continuity ledger). Back up the secret store (the subject secret above all: losing it changes every `sub`) and the allow
-list. Back up `<data_dir>/store` together with the secret store: a lost ledger gives every member who rotated a new `sub`
-(a member who never rotated keeps theirs). Stop the provider, or use a filesystem snapshot, when copying it.
-
-### 6. Admission from the members of a VTC
+### 11. Admission from the members of a VTC
 
 Instead of an allow list, the members of one community can sign in. Set `[admission] source = "vtc"` and a `[vtc]` table
 (design: `docs/05-design-notes/oidc-provider-vtc-admission.md`; keys: `did`, `rest_url`, `transport`, `refresh_secs`,
 `max_age_secs`, `request_timeout_secs`, `refresh_timeout_secs`, `admit_roles`, `continuity_file`, `decide_cache_secs`,
 `[vtc.group_map]`). `allow_file` and `[vtc]` are not both allowed.
 
-**Transport: do not use HTTPS yet.** VTC admission over HTTPS (`transport = "https"`, or `auto` falling to HTTPS) does not verify reply proofs in `vtc-client` yet (a separate `vtc-client` security change is coming), so do not use it for a real community until that lands. Use `didcomm` or `tsp`. With `transport = "auto"` the provider uses HTTPS only when the VTC's DID advertises no TSP or DIDComm (it never replaces a messaging session that fails with HTTPS); set `transport = "tsp"` or `"didcomm"` explicitly to rule HTTPS out. For a client that picks "the best transport both documents advertise" to find the provider, set `mediator_did` in the setup file so the provider's own DID document lists `TSPTransport` and `DIDCommMessaging` (only for a mediator that routes both protocols to the provider).
+**Transport.** With `transport = "auto"` the provider takes TSP, then DIDComm, then HTTPS, by what the VTC's DID
+advertises; it never replaces a messaging session that fails with HTTPS. Set `"tsp"`, `"didcomm"` or `"https"` to use only
+that one. Over TSP and DIDComm the session authenticates the VTC's reply. Over HTTPS every reply must carry a proof by the
+VTC's DID for the request that was sent, or it is refused, so a VTC that answers unsigned (one not yet provisioned) admits
+nobody. **Known limit:** for a VTC whose DID separates its keys by role (key level 2 or 3), `vtc-client` does not yet
+require the `operational` key on a reply (VTI-KEY-087). For a client that picks "the best transport both documents
+advertise" to find the provider, set `mediator_did` in the setup file so the provider's own DID document lists
+`TSPTransport` and `DIDCommMessaging` (only for a mediator that routes both protocols to the provider).
 
 **Give the provider an entry at the VTC.** The provider reads as its own service DID, so its entry is that DID, with a role
 that can read the member list and nothing else:
@@ -288,7 +298,7 @@ change needs a restart, a DID listed twice is refused, and an entry that contrad
 sign-ins fail (`subject_conflict`) rather than change a `sub`. The reason, with what to do, is written to the provider's log and audit line; the person is told only that the account is not allowed (a refusal that cannot be answered is never explained to the person; a refusal decided after they approved says "This account is not allowed to sign in here."). A member removed and admitted again gets a new slot and join
 time, so a new `sub` unless the file names their old DID.
 
-### 11. Back-channel logout
+### 12. Back-channel logout
 
 When the provider withdraws a person's access it tells each app that can receive it to end the session it made, by sending
 a signed logout token (OpenID Connect Back-Channel Logout 1.0). Registering an app is two keys in its `[[clients]]` table:
@@ -334,16 +344,7 @@ otherwise ephemeral and not backed up, so a restore loses them).
 
 Short app sessions are still the main control; this is the second.
 
-## Development
-
-```sh
-cargo test -p vti-oidc-provider
-cargo clippy -p vti-oidc-provider --all-targets -- -D warnings
-cargo tree -p vti-oidc-provider -e normal -i rsa          # must find nothing
-cargo tree -p vti-oidc-provider -e normal -i openssl-sys  # must find nothing
-```
-
-### 12. What a person sees, and what logging out does not do
+### 13. What a person sees, and what logging out does not do
 
 The sign-in page names the app (`app_name`, else `client_id`), shows the QR code and an **Open on this device** button
 (the same link the QR encodes), and the number to enter once the phone has scanned. A code nobody scans expires after about
@@ -357,3 +358,12 @@ only; the provider session (up to `session_max_secs`, default one hour) stays, s
 sign in to that app again with one click and without a phone. Only **Not me** on the confirmation page ends the provider
 session (and tells the apps that can receive a logout token). The confirmation page says so. On a shared computer, use
 `prompt=login` in the app's authorization request, or set `session_max_secs = 0`, to require the phone every time.
+
+## Development
+
+```sh
+cargo test -p vti-oidc-provider
+cargo clippy -p vti-oidc-provider --all-targets -- -D warnings
+cargo tree -p vti-oidc-provider -e normal -i rsa          # must find nothing
+cargo tree -p vti-oidc-provider -e normal -i openssl-sys  # must find nothing
+```

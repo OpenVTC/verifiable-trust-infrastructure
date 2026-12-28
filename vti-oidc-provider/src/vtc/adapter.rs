@@ -3,11 +3,8 @@
 //! The transport is `vtc-client`'s: TSP, then DIDComm, then HTTPS, by the
 //! service types the VTC's DID advertises (never the `#id`), with session and
 //! retry done there. Over TSP and DIDComm the session authenticates the
-//! reply's sender. Over HTTPS the reply proof is NOT verified yet: only TLS
-//! protects it (`post_document` in `vtc-client` returns the payload without
-//! checking its proof), and a separate `vtc-client` security change is
-//! coming. Do not use VTC admission over HTTPS for a real community until it
-//! lands; configure `transport = "didcomm"` or `"tsp"`. This module writes none of it;
+//! reply's sender; over HTTPS `vtc-client` verifies the reply's proof before
+//! it reads it. This module writes none of it;
 //! it connects lazily (a VTC that is down at start is reached when it is back,
 //! and `/readyz` says not ready meanwhile), maps what comes back to the two
 //! reads, and drops every roster field the provider does not use.
@@ -33,8 +30,7 @@ pub fn transport_choice(choice: VtcTransportChoice) -> TransportChoice {
 
 /// The text of a failed connect. Under `auto`, a VTC that advertises TSP or
 /// DIDComm whose session cannot be opened is refused, and the provider does not
-/// fall back to HTTPS (its replies are not proof-checked yet). Say so, and name
-/// the setting, instead of leaving the operator to wonder why HTTPS was not tried.
+/// fall back to HTTPS. Say so, and name the setting, instead of leaving the operator to wonder why HTTPS was not tried.
 pub fn explain_connect_error(choice: VtcTransportChoice, e: &VtcError) -> String {
     let text = e.to_string();
     match (choice, e) {
@@ -45,8 +41,7 @@ pub fn explain_connect_error(choice: VtcTransportChoice, e: &VtcError) -> String
                 "{text}. The provider refuses on purpose to use HTTPS in place of a TSP or \
                  DIDComm transport the VTC advertises. To change what it does, set `[vtc] \
                  transport` in provider.toml: `didcomm` or `tsp` to use only that one (the one \
-                 that works), or `https` to use HTTPS only (not for a real community: HTTPS \
-                 replies are not proof-checked yet)"
+                 that works), or `https` to use HTTPS only"
             )
         }
         _ => text,

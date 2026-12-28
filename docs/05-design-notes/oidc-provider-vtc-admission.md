@@ -319,7 +319,8 @@ and does the session, reply-proof checking and retry (`vta_sdk::client::VtaClien
 - `[vtc] transport = "auto"` (default) reads the VTC DID's services: `#tsp` then `connect_tsp`, else a mediator then
   `connect_didcomm`, else the HTTPS base then `connect`/`with_key`. A value fixes one. The VTC DID and its HTTPS base
   are configured; the rest is resolved with the provider's own `did_resolver`.
-- **Operator warning:** VTC admission over HTTPS (`transport = "https"`, or `auto` falling to HTTPS) does not verify reply proofs in `vtc-client` yet (a separate `vtc-client` security change is coming), so do not use it for a real community until that lands. Use `didcomm` or `tsp`.
+- Over HTTPS `vtc-client` verifies each reply's proof (the VTC's DID, the request sent) and refuses an unsigned answer.
+  It does not yet require the `operational` key of a level-2 or level-3 VTC (VTI-KEY-087).
 - Over TSP or DIDComm the VTC takes the authcrypt sender as the signer, so the sender DID must be the provider's service
   DID (§3), and the key is the service identity key from the secret store.
 - `vtc-client` is an in-house crate, so adding it follows the §0.3 rule for crates already in the workspace: from its

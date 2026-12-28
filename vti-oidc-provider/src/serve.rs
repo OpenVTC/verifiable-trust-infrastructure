@@ -68,6 +68,25 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
         signers_loaded,
         readiness,
     ));
+    // A serverless DID: nobody else holds its log.
+    let did_log = crate::did_log::router(
+        ring.did(),
+        &config.server.public_url,
+        &config.store.data_dir,
+    );
+    if did_log.is_some() {
+        let file = crate::did_log::log_file(&config.store.data_dir);
+        let checked = std::fs::read_to_string(&file)
+            .map_err(anyhow::Error::from)
+            .and_then(|log| crate::did_log::check_log(&log, &ring));
+        if let Err(e) = checked {
+            tracing::warn!(
+                path = %file.display(),
+                error = %e,
+                "wallets cannot verify this provider until its DID log is right"
+            );
+        }
+    }
     let subject_secret = ring.subject_secret().clone();
     let op_store = store.clone();
     let op_admission = admission.clone();
@@ -126,13 +145,16 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
     let addr: SocketAddr = config.server.listen.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, issuer = %config.server.public_url, "serving");
+    let mut app = router(door)
+        .merge(crate::probes::router(probes))
+        .merge(signin_routes(signin))
+        .merge(crate::op::router(op_state));
+    if let Some(did_log) = did_log {
+        app = app.merge(did_log);
+    }
     axum::serve(
         listener,
-        router(door)
-            .merge(crate::probes::router(probes))
-            .merge(signin_routes(signin))
-            .merge(crate::op::router(op_state))
-            .into_make_service_with_connect_info::<SocketAddr>(),
+        app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;

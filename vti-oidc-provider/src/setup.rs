@@ -400,7 +400,7 @@ pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
     }
 
     let did_log_path = match &did_log {
-        Some(log) => Some(write_did_log(&data_dir, log)?),
+        Some(log) => Some(crate::did_log::install(&data_dir, log)?),
         None => None,
     };
     let allow_written = write_allow_stub(&inputs.allow_file())?;
@@ -497,14 +497,6 @@ fn provision_failed(msg: &str) -> anyhow::Error {
     )
 }
 
-fn write_did_log(data_dir: &Path, log: &str) -> anyhow::Result<PathBuf> {
-    let dir = data_dir.join("did");
-    std::fs::create_dir_all(&dir).map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
-    let path = dir.join("provider.jsonl");
-    std::fs::write(&path, log).map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
-    Ok(path)
-}
-
 /// The allow-list stub: it admits nobody until an entry is added.
 const ALLOW_STUB: &str = "\
 # The people who may sign in through this provider. Closed by default: with no
@@ -559,11 +551,17 @@ fn print_summary(
     println!("service_did={}", config.identity.service_did);
     println!("issuer={}", config.server.public_url);
     if let Some(path) = did_log {
-        println!(
-            "did_log path={}: the VTA returned this log; if the DID is serverless, serve it where \
-             the DID resolves",
-            path.display()
-        );
+        match crate::did_log::served_path(&config.identity.service_did, &inputs.public_url) {
+            Some(route) => println!(
+                "did_log path={}: `serve` answers {route} from it",
+                path.display()
+            ),
+            None => println!(
+                "did_log path={}: the DID does not resolve to this host, so `serve` does not \
+                 answer it",
+                path.display()
+            ),
+        }
     }
     println!(
         "setup_did={}: never handed off, the provider holds no VTA credential. Its grant ends at \

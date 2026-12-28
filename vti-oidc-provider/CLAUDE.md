@@ -50,6 +50,7 @@ vti-oidc-provider-conformance`, which must find nothing.
 | `src/store.rs` | keyspace names (plan §1.3), the row types, `digest_key` (rows are keyed by the SHA-256 of what the client holds) |
 | `src/keys.rs` | `ProviderKeyring`: one versioned blob in the `[secrets]` store (the DID's secrets bundle, retired public keys, the subject secret, a pending `keys request`) |
 | `src/keys_cli.rs` | `keys request` / `keys import --bundle` |
+| `src/did_log.rs` | a serverless DID's log: `serve` answers it at the DID's own path from `<data_dir>/did/provider.jsonl`; `keys import` refuses keys the served log does not list |
 | `src/setup.rs` | two-phase setup over `provision-integration`, as `vti-witness/src/setup.rs`; ships the DID template |
 | `src/oob_host.rs` | `ProviderOobHost`: the `OobHost` (gates from admission, audit, `complete` = approval + provider session) |
 | `src/http.rs` | the `/v1/trust-tasks` door on `vti-trust-task-server`'s `Spine`, per-address limits, the `request` precheck, router, `/health` |
@@ -73,7 +74,9 @@ vti-oidc-provider-conformance`, which must find nothing.
 
 ## Invariants to preserve
 
-- **VTC admission over HTTPS is not safe for a real community yet.** VTC admission over HTTPS (`transport = "https"`, or `auto` falling to HTTPS) does not verify reply proofs in `vtc-client` yet (a separate `vtc-client` security change is coming), so do not use it for a real community until that lands. Use `didcomm` or `tsp`. Never add a fallback from a failed TSP or DIDComm session to HTTPS.
+- **VTC admission over HTTPS** trusts a reply because `vtc-client` verifies its proof (VTC's DID, this request) before
+  reading it. It does not yet require the `operational` key of a level-2 or level-3 VTC (VTI-KEY-087). Never add a
+  fallback from a failed TSP or DIDComm session to HTTPS.
 
 - **Pages a person reads share one shell** (`op::errors::page_shell`: viewport meta, `/signin/signin.css`, no script). Their CSP is `PLAIN_PAGE_CSP` = `default-src 'none'; style-src 'self'; frame-ancestors 'none'`: no inline style, no external asset. An error page links back to an application only when the browser's live provider session already confirmed a registered client, and the link is the origin of that client's first registered redirect URI (`ClientConfig::origin`), never a value from the request.
 - **One word for the person's identity: "your VTA".** The phone app is named once, on the sign-in page ("approve on your phone in your wallet app (it holds your VTA sign-in)"); no page says a bare "wallet". `the_pages_say_your_vta_and_explain_the_wallet_app_once` and `web/signin.test.js` hold it.

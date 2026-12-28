@@ -8,7 +8,10 @@
 //!    `[secrets]` store.
 //! 2. At the VTA: `pnm keys bundle <context> --recipient <request> > bundle.armor`.
 //!    The digest is printed there; carry it here separately from the bundle.
-//! 3. `keys import --bundle bundle.armor --digest <hex>` opens the bundle and
+//!    Where `serve` answers the DID log ([`crate::did_log`]), also export the
+//!    log: `pnm did-mgmt dids get-log <did> --out did.jsonl`.
+//! 3. `keys import --bundle bundle.armor --digest <hex> [--did-log did.jsonl]`
+//!    opens the bundle and
 //!    replaces the keys, keeping the old ID-token public keys until the longest
 //!    token signed with them has expired (`--drop-old-keys` drops them at once,
 //!    also when run again after an import without it).
@@ -74,29 +77,70 @@ pub async fn run_request(config_path: &Path, out: Option<PathBuf>) -> anyhow::Re
     eprintln!();
     eprintln!("At the VTA, seal this provider's current keys to it:");
     eprintln!("  pnm keys bundle <context> --recipient <this request file> > bundle.armor");
+    if crate::did_log::served_path(did, &config.server.public_url).is_some() {
+        eprintln!("This provider serves its own DID log, so export that too:");
+        eprintln!("  pnm did-mgmt dids get-log {did} --out did.jsonl");
+    }
     eprintln!();
     eprintln!("Then, with the provider stopped:");
     eprintln!(
-        "  vti-oidc-provider keys import --config {} --bundle bundle.armor --digest <digest pnm printed>",
+        "  vti-oidc-provider keys import --config {} --bundle bundle.armor --digest <digest pnm printed> [--did-log did.jsonl]",
         config_path.display()
     );
     Ok(())
 }
 
-/// `keys import --bundle <file> --digest <hex> [--drop-old-keys]`.
+/// `keys import --bundle <file> --digest <hex> [--drop-old-keys] [--did-log <file>]`.
 pub async fn run_import(
     config_path: &Path,
     bundle_path: &Path,
     digest: &str,
     drop_old_keys: bool,
+    did_log: Option<&Path>,
 ) -> anyhow::Result<()> {
     let config = ProviderConfig::load(config_path)?;
     let (store, mut ring) = open_keyring(&config).await?;
+    let data_dir = &config.store.data_dir;
+    let new_log = did_log
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))
+        })
+        .transpose()?;
+    let old_log = match std::fs::read_to_string(crate::did_log::log_file(data_dir)) {
+        Ok(log) => Some(log),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => anyhow::bail!("read the stored DID log: {e}"),
+    };
+    if let (Some(old), Some(new)) = (&old_log, &new_log) {
+        crate::did_log::check_extends(old, new)?;
+    }
+    let served = crate::did_log::served_path(ring.did(), &config.server.public_url).is_some();
+    // The log that will be served beside `ring` must list its keys.
+    let check_served = |ring: &ProviderKeyring| -> anyhow::Result<()> {
+        match (&new_log, &old_log) {
+            (Some(new), _) => crate::did_log::check_log(new, ring),
+            (None, Some(old)) if served => crate::did_log::check_log(old, ring).map_err(|e| {
+                e.context(format!(
+                    "nothing was changed: `serve` answers this DID's log, so give the current one \
+                     with --did-log (`pnm did-mgmt dids get-log {} --out did.jsonl`)",
+                    ring.did()
+                ))
+            }),
+            _ => Ok(()),
+        }
+    };
     // Run again after a plain import: the request is spent, so no bundle can
     // be opened, but the replaced keys can still be taken out of publication.
     if drop_old_keys && !ring.has_pending_request() && !ring.retired().is_empty() {
         let dropped = ring.drop_retired();
+        if new_log.is_some() {
+            check_served(&ring)?;
+        }
         ring.save(&*store).await?;
+        if let Some(log) = &new_log {
+            crate::did_log::install(data_dir, log)?;
+        }
         println!(
             "{}: no `keys request` is pending, so the bundle was not read. Dropped the retired \
              public keys:",
@@ -119,7 +163,13 @@ pub async fn run_import(
         RetirePolicy::KeepFor(config.tokens.id_token_ttl_secs)
     };
     let report = ring.import(secrets, now(), policy)?;
+    // Before anything is saved: a refused import keeps the pending request.
+    check_served(&ring)?;
     ring.save(&*store).await?;
+    if let Some(log) = &new_log {
+        let path = crate::did_log::install(data_dir, log)?;
+        println!("Installed the DID log at {}.", path.display());
+    }
 
     let did = ring.did();
     match report {
@@ -151,7 +201,8 @@ pub async fn run_import(
                 );
             }
             println!(
-                "Where the DID log is self-hosted, republish it. Start the provider to load the new keys."
+                "Where the DID log is hosted anywhere else, republish it there. Start the provider \
+                 to load the new keys."
             );
         }
     }

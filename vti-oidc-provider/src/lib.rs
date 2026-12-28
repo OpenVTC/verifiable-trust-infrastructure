@@ -25,6 +25,7 @@ pub mod binding;
 pub mod check;
 pub mod config;
 pub mod cookie;
+pub mod did_log;
 pub mod http;
 pub mod keys;
 pub mod keys_cli;
