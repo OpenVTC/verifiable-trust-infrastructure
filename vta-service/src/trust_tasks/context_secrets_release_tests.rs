@@ -2111,8 +2111,14 @@ async fn vti_ctx_030_v2_an_entry_holding_both_is_answered_under_key_export() {
 /// A copy of `did#key-1`'s record as `did#key-9`, bound to `did` as an
 /// `operational` role key and in no document: `staged`.
 async fn stage_key(h: &H, did: &str) -> String {
-    let staged = vm(did, "key-9");
-    let mut record = key(h, &vm(did, "key-1")).await;
+    stage_copy(h, did, "key-1", "key-9", "operational").await
+}
+
+/// A copy of `did#from`'s record as `did#to`, bound to `did` as a `role` key
+/// and in no document: `staged`.
+async fn stage_copy(h: &H, did: &str, from: &str, to: &str, role: &str) -> String {
+    let staged = vm(did, to);
+    let mut record = key(h, &vm(did, from)).await;
     record.key_id = staged.clone();
     h.state
         .keys_ks
@@ -2129,7 +2135,7 @@ async fn stage_key(h: &H, did: &str) -> String {
             serde_json::to_vec(&json!({
                 "keyId": staged,
                 "did": did,
-                "role": "operational",
+                "role": role,
                 "slot": "current",
                 "assuranceLevel": 2,
                 "export": { "neverExportable": false, "inBackups": true },
@@ -2330,6 +2336,12 @@ async fn vti_ctx_035_v2_an_ml_dsa_caller_must_sign_with_ml_dsa() {
 
 /// A 2.0 document from `sk`'s `did:key` for [`CONTEXT`], signed, as bytes.
 async fn signed_v2(h: &H, sk: &SigningKey, sealing_key: &str) -> Vec<u8> {
+    let payload = json!({ "id": CONTEXT, "sealingKey": sealing_key });
+    signed(h, sk, SECRETS_2_0, payload).await
+}
+
+/// A document from `sk`'s `did:key` to this VTA, signed, as bytes.
+async fn signed(h: &H, sk: &SigningKey, type_uri: &str, payload: Value) -> Vec<u8> {
     let (issuer, mb) = did_key(sk);
     let vta_did = h
         .state
@@ -2341,11 +2353,11 @@ async fn signed_v2(h: &H, sk: &SigningKey, sealing_key: &str) -> Vec<u8> {
         .expect("vta_did");
     let mut doc: TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": SECRETS_2_0,
+        "type": type_uri,
         "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": issuer,
         "recipient": vta_did,
-        "payload": { "id": CONTEXT, "sealingKey": sealing_key },
+        "payload": payload,
     }))
     .unwrap();
     let mut di = DataIntegrityProof::new(
@@ -3704,3 +3716,7 @@ async fn vti_ctx_044_messaging_release_needs_its_grant() {
     let auth = granted(&h, &did, vec![Capability::ContextCreate]).await;
     assert_refused(&h, &auth, fetch(&h, &auth).await, "capability-not-held").await;
 }
+
+/// Key changes that wait for the holder of record.
+#[path = "held_changes_tests.rs"]
+mod held_changes_tests;

@@ -2013,6 +2013,49 @@ impl crate::operations::vault::oob_sign_in::RemoteApproval for StateRemoteApprov
     }
 }
 
+/// The refusal to sign as an entry's principal whose document is `pq`: every
+/// recipient refuses the one classical proof this task attaches from such a
+/// signer. `None` for any other principal, and for an entry with none, which
+/// the signer refuses. `policyDeny`, which every served version declares.
+async fn refuse_pq_principal(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    entry_id: &str,
+    stored: &StoredVaultEntry,
+) -> Option<TrustTaskOutcome> {
+    let principal = VaultEntry::principal_did_from_secret(&stored.secret)?;
+    let persona = crate::operations::persona::PersonaStores::from_state(state);
+    match crate::operations::vault::pq_principal::declares_pq(persona, &principal).await {
+        Ok(false) => return None,
+        Ok(true) => {}
+        Err(e) => return Some(app_error_to_reject(doc, e)),
+    }
+    crate::audit::record_with_detail_best_effort(
+        &state.audit_sink,
+        "vault.sign-trust-task.refused",
+        &auth.did,
+        Some(entry_id),
+        "denied",
+        Some(super::helpers::TRANSPORT_TRUST_TASK),
+        Some(&stored.entry.context_id),
+        Some("policyDeny pq-principal"),
+    )
+    .await;
+    Some(reject_with(
+        doc,
+        RejectReason::TaskFailed {
+            reason: format!(
+                "vault/sign-trust-task:policyDeny — {principal} is a `pq` identity: every \
+                 recipient requires an ML-DSA proof from it, and the vault signs with one \
+                 classical proof. Set the identity to `hybrid`, or sign with a client that holds \
+                 its keys"
+            ),
+            details: Some(serde_json::json!({ "principalDid": principal })),
+        },
+    ))
+}
+
 /// The audit action of a `vault/sign-trust-task` signature: what the dispatch
 /// spine's generic vault row names it, so the trail reads as it did when the
 /// spine wrote it.
@@ -2409,6 +2452,10 @@ async fn sign_trust_task(
             }
         }
     };
+
+    if let Some(refusal) = refuse_pq_principal(state, auth, &doc, &req.entry_id, &stored).await {
+        return refusal;
+    }
 
     // Validate the envelope against the entry's principal identity and sign
     // (operations layer; P2.4). The typed `SignTrustTaskError` maps back to the

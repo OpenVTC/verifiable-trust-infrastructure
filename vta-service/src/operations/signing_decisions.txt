@@ -690,6 +690,7 @@ vta/contexts/secrets/1.0
 vta/contexts/secrets/1.1
 vta/contexts/secrets/2.0
 vta/contexts/secrets/adopted/0.1
+vta/contexts/secrets/adopted/0.2 = a service states what it did with keys it holds; the receiver checks it by proofs of possession and by the credential, never as a person's approval
 vta/contexts/secrets/changed/0.1
 vta/contexts/secrets/changed/0.2
 vta/contexts/update/1.0

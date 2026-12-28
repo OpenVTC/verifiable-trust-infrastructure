@@ -34,6 +34,7 @@ async fn offline_signing_bridge(
     contexts_ks: &crate::store::KeyspaceHandle,
     webvh_ks: &crate::store::KeyspaceHandle,
     webs_ks: Option<&crate::store::KeyspaceHandle>,
+    service_state_ks: crate::store::KeyspaceHandle,
     seed_store: &Arc<dyn crate::keys::seed_store::SeedStore>,
     audit: &vta_audit::SharedAuditSink,
 ) -> Arc<DIDCommBridge> {
@@ -50,7 +51,10 @@ async fn offline_signing_bridge(
     )
     .await
     {
-        Ok(bridge) => Arc::new(bridge),
+        Ok(bridge) => {
+            bridge.set_proof_set_peers(service_state_ks);
+            Arc::new(bridge)
+        }
         Err(e) => {
             eprintln!(
                 "warning: could not load this VTA's signing key ({e}); nothing sent to a DID \
@@ -275,6 +279,7 @@ pub async fn run_create_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
+        cs.keyspace(crate::keyspaces::SERVICE_STATE)?,
         &seed_store,
         &audit,
     )
@@ -468,6 +473,7 @@ pub async fn run_delete_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
+        cs.keyspace(crate::keyspaces::SERVICE_STATE)?,
         &seed_store,
         &audit,
     )
@@ -621,6 +627,7 @@ pub async fn run_edit_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
+        cs.keyspace(crate::keyspaces::SERVICE_STATE)?,
         &seed_store,
         &audit,
     )
@@ -891,6 +898,7 @@ pub async fn run_register_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
+        cs.keyspace(crate::keyspaces::SERVICE_STATE)?,
         &seed_store,
         &audit,
     )
