@@ -1,5 +1,5 @@
 //! Moving a member to a new key (`acl/swap-key`, `vtc/members/rotate`) while
-//! something else acts on them.
+//! something else acts on them, and what follows the entry.
 
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use crate::test_support::{TEST_VTC_DID, TestVtc};
 /// Long enough for a task to run until it waits for a lock the test holds.
 const SETTLE: Duration = Duration::from_millis(700);
 
-async fn vtc() -> TestVtc {
+pub(crate) async fn vtc() -> TestVtc {
     TestVtc::builder()
         .vtc_did(TEST_VTC_DID)
         .with_public_url("https://vtc.example.com")
@@ -44,7 +44,7 @@ fn signing_key(p: &Party) -> ed25519_dalek::SigningKey {
 }
 
 /// `from` moves its own entry to `to` with `acl/swap-key`.
-async fn swap(state: &AppState, from: &Party, to: &Party) -> Result<(), String> {
+pub(crate) async fn swap(state: &AppState, from: &Party, to: &Party) -> Result<(), String> {
     let proof = vta_sdk::protocols::acl_management::swap::build_swap_presentation(
         &signing_key(to),
         &to.did,
@@ -67,7 +67,7 @@ async fn swap(state: &AppState, from: &Party, to: &Party) -> Result<(), String> 
 }
 
 /// `from` moves to `to` with `vtc/members/rotate`.
-async fn rotate(state: &AppState, from: &Party, to: &Party) -> Result<(), String> {
+pub(crate) async fn rotate(state: &AppState, from: &Party, to: &Party) -> Result<(), String> {
     use crate::members::ops::rotate::{canonical_signing_bytes, challenge_inner, rotate_inner};
     use ed25519_dalek::Signer as _;
     let challenge = challenge_inner(state, &from.did, None)
@@ -95,7 +95,7 @@ async fn rotate(state: &AppState, from: &Party, to: &Party) -> Result<(), String
         .map_err(|e| format!("{e:?}"))
 }
 
-async fn move_by(swapped: bool, state: &AppState, from: &Party, to: &Party) {
+pub(crate) async fn move_by(swapped: bool, state: &AppState, from: &Party, to: &Party) {
     let moved = if swapped {
         swap(state, from, to).await
     } else {
@@ -162,4 +162,32 @@ async fn a_removal_during_a_move_finds_the_member_under_one_did() {
                 .is_none()
         );
     }
+}
+
+/// A DID that already has a member record, a former member's included, takes
+/// nobody's entry: refused before anything moves.
+#[tokio::test]
+async fn a_did_with_a_member_record_takes_no_entry() {
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let m = member(state, AdminAuthority::none()).await;
+    let former = Party::new();
+    let mut record = Member::fresh(&former.did);
+    record.tombstone();
+    store_member(&state.members_ks, &record).await.unwrap();
+
+    assert!(swap(state, &m, &former).await.is_err());
+    assert!(rotate(state, &m, &former).await.is_err());
+    assert!(
+        get_acl_entry(&state.acl_ks, &m.did)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        get_acl_entry(&state.acl_ks, &former.did)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
