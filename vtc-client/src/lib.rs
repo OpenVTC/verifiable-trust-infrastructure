@@ -121,6 +121,7 @@ pub mod acl;
 pub mod actions;
 pub mod boards;
 mod connect;
+pub mod election_disclosure;
 pub mod elections;
 pub mod git_ns;
 pub mod members;

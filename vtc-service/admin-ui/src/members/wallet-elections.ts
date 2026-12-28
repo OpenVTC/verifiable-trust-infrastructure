@@ -17,6 +17,7 @@
 // how to get it instead.
 
 import { isThemePreview } from "@/lib/theme-preview";
+import { keysRepeat, plain, withholdsText } from "@/lib/election-shown";
 import { messageOf } from "@/lib/messages";
 
 /** One election as the community lists it to the member. */
@@ -65,6 +66,8 @@ export interface PageElectionView {
    *  written answer may identify its author (VTI-VOT-090). Absent from a wallet that does not
    *  pass it on yet. */
   textReleaseThreshold?: number;
+  /** What the community says of how it is run. The wallet does not say that it compared this with
+   *  the manifest, so the page shows it as the community's word. */
   disclosure: {
     ballotBox: string;
     ballotBoxOperator: string;
@@ -77,7 +80,7 @@ export interface PageElectionView {
      *  wallet that does not pass it on yet. */
     rollCredential?: {
       memberOf: string;
-      memberOfKind: "thisCommunity" | "communityGroup" | "memberParty" | string;
+      memberOfKind?: "thisCommunity" | "communityGroup" | "memberParty" | string;
       memberOfName?: string;
     };
   };
@@ -177,13 +180,23 @@ export function walletElections(): WalletElections | null {
   const takeTickets = raw.takeTickets;
   const checkVote = raw.checkVote;
   return {
-    list: async (p) => electionListOf(await raw.list(p)),
-    show: (p) => raw.show(p),
+    list: async (p) => plain(electionListOf(await raw.list(p))),
+    show: async (p) => plain(await raw.show(p)),
     takeTicket: (p) => raw.takeTicket(p),
     ...(typeof takeTickets === "function" ? { takeTickets: (p) => takeTickets.call(raw, p) } : {}),
     ...(typeof checkVote === "function" ? { checkVote: (p) => checkVote.call(raw, p) } : {}),
     vote: (p) => raw.vote(p),
   };
+}
+
+/** Why `v` cannot be described to the member as `electionId`, or `null`. */
+export function viewFault(v: PageElectionView, electionId: string): string | null {
+  if (v.electionId !== electionId) return "it is about another election";
+  if ("titleDigest" in v || "descriptionDigest" in v || withholdsText(v.questions)) {
+    return "it shows a digest where it should show what the election asks";
+  }
+  if (keysRepeat(v.questions)) return "one key names two of its questions or options";
+  return null;
 }
 
 /** The notifications naming an election the community's list does not show the member, one

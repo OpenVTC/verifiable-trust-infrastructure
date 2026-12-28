@@ -2190,7 +2190,8 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         DID, KeyType, OneOrMany, PeerKeyRole, PeerService, PeerServiceEndpoint,
         PeerServiceEndpointLong,
     };
-    use vta_cli_common::commands::elections::{VoteTarget, cmd_ticket, cmd_vote};
+    use vta_cli_common::commands::elections::{VoteTarget, cmd_ticket, cmd_vote_confirming};
+    use vta_cli_common::commands::elections_confirm::{Ask, VoteConfirmation};
     use vta_sdk::client::{CreateContextRequest, CreateKeyRequest};
     use vta_sdk::keys::KeyType as VtaKeyType;
     use vta_test_support::MockVta;
@@ -2317,6 +2318,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     m["community"] = json!(community);
     m["ballotBox"] = json!(box_did);
     m["board"]["auditors"] = json!([]);
+    m["questions"][0]["options"][0]["label"] = json!("Alice");
     let opens = SystemTime::now() + clock::seconds(8);
     m["votingOpensAt"] = json!(stamp(opens));
     let (status, doc) = create(tv, &chair, m).await;
@@ -2350,6 +2352,74 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         context: CTX,
     };
 
+    // What the member read, and the same election shown later with another label.
+    let ks = tv.state.elections.ks();
+    let registered = vtc_service::elections::store::get(ks, "e2e-member")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut relabelled = registered.clone();
+    relabelled.manifest["questions"][0]["options"][0]["label"] = json!("Bob");
+    relabelled.manifest_digest =
+        vtc_client::election_disclosure::manifest_digest(&relabelled.manifest).unwrap();
+    let mut misstated = relabelled.clone();
+    misstated.manifest_digest = registered.manifest_digest.clone();
+    // Only what it asks changes: the community's count of tickets and the rest stay.
+    let show_as = |as_: vtc_service::elections::store::ElectionRecord| async move {
+        vtc_service::elections::store::update(ks, "e2e-member", |rec| {
+            rec.manifest = as_.manifest;
+            rec.manifest_digest = as_.manifest_digest;
+        })
+        .await
+        .unwrap();
+    };
+    let vote = |now: bool, by: VoteConfirmation<'static>| {
+        let (client, target) = (&client, target());
+        async move {
+            let answers = ["chair=alice".to_string()];
+            cmd_vote_confirming(client, target, "e2e-member", &answers, None, now, true, by)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    };
+    let tickets = || async {
+        let shown = call(
+            tv,
+            &chair,
+            &uri("show"),
+            json!({ "electionId": "e2e-member" }),
+        )
+        .await;
+        payload(&shown.1)["ticketsIssued"].clone()
+    };
+    let named: &'static str = Box::leak(registered.manifest_digest.clone().into_boxed_str());
+    let naming = || VoteConfirmation::new(false, Some(named), None);
+
+    let relabelled_as: &'static str =
+        Box::leak(relabelled.manifest_digest.clone().into_boxed_str());
+    let naming_now = || VoteConfirmation::new(false, Some(relabelled_as), None);
+
+    // 0. VTI-VOT-011: a script that names no digest does not vote, and with the digest `show` printed, an election shown since with another label
+    //    is refused, and so is one shown under a digest that is not its manifest's.
+    let e = vote(true, VoteConfirmation::new(true, None, None))
+        .await
+        .unwrap_err();
+    assert!(e.contains("--manifest-digest"), "{e}");
+    show_as(relabelled.clone()).await;
+    let e = vote(true, naming()).await.unwrap_err();
+    assert!(e.contains("is not what you named"), "{e}");
+    show_as(misstated.clone()).await;
+    let e = vote(true, naming()).await.unwrap_err();
+    assert!(e.contains("not that of the manifest shown"), "{e}");
+    show_as(registered.clone()).await;
+    //    A voter who does not say yes takes no ticket.
+    let no: Ask<'static> = Box::new(|_| Ok("no".into()));
+    let e = vote(true, VoteConfirmation::new(false, None, Some(no)))
+        .await
+        .unwrap_err();
+    assert!(e.contains("not confirmed"), "{e}");
+    assert_eq!(tickets().await, 0);
+
     // 1. The ticket, through the member's VTA, blind.
     cmd_ticket(&client, target(), "e2e-member")
         .await
@@ -2366,17 +2436,23 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     // 2. Once voting opens, the vote: built in the VTA, cast at the ballot box's HTTPS door.
     let wait = clock::millis_between(opens, SystemTime::now()).max(0) as u64 + 1_000;
     tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-    cmd_vote(
-        &client,
-        target(),
-        "e2e-member",
-        &["chair=alice".to_string()],
-        None,
-        false,
-        true,
-    )
-    .await
-    .unwrap_or_else(|e| panic!("pnm elections vote: {e}"));
+    //    Not in another election than the ticket was taken for, which the VTA holds it to even
+    //    under the digest it now has; and not without a yes.
+    show_as(relabelled.clone()).await;
+    let e = vote(false, naming_now()).await.unwrap_err();
+    assert!(
+        e.contains("electionChanged") || e.contains("manifestMismatch"),
+        "{e}"
+    );
+    show_as(registered.clone()).await;
+    let no: Ask<'static> = Box::new(|_| Ok(String::new()));
+    vote(false, VoteConfirmation::new(false, None, Some(no)))
+        .await
+        .unwrap_err();
+    //    A script that names the digest votes; the result below counts this cast alone.
+    vote(false, naming())
+        .await
+        .unwrap_or_else(|e| panic!("pnm elections vote: {e}"));
 
     // 3. Closed and certified by the community from the board it reads back: one ballot, the
     //    member's, counted.

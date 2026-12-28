@@ -9,13 +9,18 @@
 //! works out the next step from what the ballot box reports, so `step` can be run again and
 //! again — or with `--watch` — until the ceremony needs nothing more of this trustee.
 
+// What another party wrote reaches the terminal through `tell!` and `tell_err!` alone.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use vta_sdk::client::VtaClient;
+use vtc_client::election_disclosure::plain;
 
 use super::elections::ballot_box_url;
 use crate::render::{BOLD, DIM, GREEN, RESET, YELLOW, is_json_output, print_json};
+use crate::tell;
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -57,7 +62,7 @@ impl BallotBox {
             return Err(format!(
                 "the ballot box refused {}: {} {}",
                 doc["type"].as_str().unwrap_or_default(),
-                answer["payload"]["code"].as_str().unwrap_or("unknown"),
+                plain(answer["payload"]["code"].as_str().unwrap_or("unknown")),
                 answer["payload"]["message"].as_str().unwrap_or_default(),
             )
             .into());
@@ -341,13 +346,13 @@ pub async fn cmd_status(client: &VtaClient, t: TrusteeTarget<'_>, election_id: &
     let n = v.manifest["trustees"]["dids"]
         .as_array()
         .map_or(0, Vec::len);
-    println!(
+    tell!(
         "{BOLD}{election_id}{RESET}  phase {}  — you are trustee {} of {n}, threshold {}",
         v.phase(),
         v.index,
         v.status["threshold"]
     );
-    println!(
+    tell!(
         "  enrolled {}/{n}   dealt {}/{n}   confirmed {}/{n}   decrypted {}",
         count("transportKeys"),
         count("dealings"),
@@ -356,10 +361,10 @@ pub async fn cmd_status(client: &VtaClient, t: TrusteeTarget<'_>, election_id: &
     );
     let open = v.unanswered();
     if !open.is_empty() {
-        println!("  {YELLOW}complaints against your dealing to answer: {open:?}{RESET}");
+        tell!("  {YELLOW}complaints against your dealing to answer: {open:?}{RESET}");
     }
     if v.status.get("electionKey").is_some() {
-        println!("  {DIM}the election key has formed{RESET}");
+        tell!("  {DIM}the election key has formed{RESET}");
     }
     Ok(())
 }
@@ -381,13 +386,13 @@ pub async fn cmd_step(
             print_json(&json!({ "did": p.did, "waiting": p.waiting, "finished": p.finished }))?;
         } else {
             for d in &p.did {
-                println!("{GREEN}{d}{RESET}");
+                tell!("{GREEN}{d}{RESET}");
             }
             match (&p.waiting, p.finished) {
                 (_, true) => {
-                    println!("{GREEN}nothing more is needed of you: the result is out{RESET}")
+                    tell!("{GREEN}nothing more is needed of you: the result is out{RESET}")
                 }
-                (Some(w), _) => println!("{DIM}waiting for {w}{RESET}"),
+                (Some(w), _) => tell!("{DIM}waiting for {w}{RESET}"),
                 (None, _) => {}
             }
         }
