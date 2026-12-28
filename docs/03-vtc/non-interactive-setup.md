@@ -225,6 +225,44 @@ The KEK sources, the file format and the threat model (it protects a copied
 disk, image or backup; it does not protect against root on the running host)
 are described in [secret backends](../02-vta/secret-backends.md#encrypted-file-encrypted_file).
 
+## Secrets from the environment
+
+Two secrets can come from an environment variable instead of the file. A
+variable overrides the file at every start, and its value is never written to
+`config.toml`: a backup import that saves the file leaves the file's own line
+as it was.
+
+| Variable | Setting |
+|---|---|
+| `VTC_AUTH_JWT_SIGNING_KEY` | `[auth] jwt_signing_key` |
+| `VTC_SECRETS_SECRET` | `[secrets] secret` (backend `config`) |
+
+`vtc keys refresh` refuses to run while `VTC_SECRETS_SECRET` is set, because it
+could not keep the new keys.
+
+At every start the VTC warns when a variable is set and the file holds a value
+for the same setting, without printing either. The value can be the one setup
+generated, or a copy an earlier version saved there. The copy stays when the
+variable changes, and comes back into use if the variable is removed. To clean
+up:
+
+1. Stop the VTC and delete the line the warning names. Setup writes
+   `config.toml` readable by its owner only; check that yours still is
+   (`chmod 600 config.toml`).
+2. If the file held the value the variable had, now or before, and anyone else
+   could read the file or a backup of it, replace the key too:
+   - **JWT signing key:** session tokens can be forged with it. Set the
+     variable to a new value (32 random bytes, base64url without padding) and
+     start the VTC. Tokens signed with the old key stop working.
+   - **Key bundle:** it holds the VTC's DID keys, and the key that encrypts the
+     store is derived from it. Rotate the DID's keys at the VTA. For a
+     `did:webs` VTC, then [take them over](../02-vta/did-webs.md) with
+     `vtc keys refresh`, once the bundle is in a backend it can write to. A
+     VTC with another kind of DID cannot take over rotated keys yet. Rotating
+     does not change the storage key, so whoever has the old bundle can still
+     read any copy of the store, later ones included.
+3. Delete old copies and backups of the file.
+
 ## Kubernetes
 
 The two phases map cleanly onto a cluster bring-up:
