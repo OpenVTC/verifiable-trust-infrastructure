@@ -198,9 +198,30 @@ impl Elections {
         from: &str,
         to: &str,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, crate::error::AppError> {
-        let guard = self.issue_lock.lock().await;
-        store::carry_tickets(&self.ks, from, to).await?;
+        let guard = self.hold_issuance().await;
+        self.carry_tickets_held(&guard, from, to).await?;
         Ok(guard)
+    }
+
+    /// Hold ticket issuance. A move of an entry takes this before
+    /// `crate::acl::ops::hold_for_move`, never after: an issuance in progress may take long, and
+    /// nothing else should wait for it.
+    pub(crate) async fn hold_issuance(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.issue_lock.lock().await
+    }
+
+    /// [`Self::carry_tickets`] under the guard [`Self::hold_issuance`] gave: so that a move first
+    /// decides that it may happen, and copies nothing when it may not.
+    ///
+    /// # Errors
+    /// A store failure; the caller then does not rotate.
+    pub(crate) async fn carry_tickets_held(
+        &self,
+        _held: &tokio::sync::MutexGuard<'_, ()>,
+        from: &str,
+        to: &str,
+    ) -> Result<(), crate::error::AppError> {
+        store::carry_tickets(&self.ks, from, to).await.map(|_| ())
     }
 }
 

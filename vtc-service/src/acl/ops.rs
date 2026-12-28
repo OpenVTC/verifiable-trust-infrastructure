@@ -959,11 +959,21 @@ pub(crate) async fn commit_grant(
     // git-namespace write lock, so a grant written between plan and commit is
     // not lost.
     let mut entry = entry;
+    let had_entry = prior.is_some();
     {
         let _git = crate::git_ns::store::write_lock().await;
         // So are the grants its groups provision (VTI-DIR-100): the groups'
         // own writer keeps them, under the same lock.
         let stored = get_acl_entry(&state.acl_ks, &entry.did).await?;
+        // The entry this write was planned on moved to another key or was
+        // removed meanwhile: writing it would put it back.
+        if had_entry && stored.is_none() {
+            return Err(AppError::Conflict(format!(
+                "{}'s ACL entry was moved or removed while this write was being decided; \
+                 nothing was written — re-read it and retry",
+                entry.did
+            )));
+        }
         entry.resource_grants = stored
             .as_ref()
             .map(|e| e.resource_grants.clone())
@@ -1430,7 +1440,7 @@ pub(crate) async fn set_community_role(
     // The ceremony's executor owns the write; re-read and stamp provenance
     // (item 15: `updatedAt`, `updatedBy`).
     let acl = state.acl_ks.clone();
-    let mut written = get_acl_entry(&acl, did)
+    let (mut written, as_read) = crate::acl::get_acl_entry_with_bytes(&acl, did)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
     written.updated_at = Some(now_epoch());
@@ -1438,7 +1448,12 @@ pub(crate) async fn set_community_role(
     if written.admin.is_administrator() && written.admin != prior.admin {
         written.delegated_by = Some(actor.did.clone());
     }
-    store_acl_entry(&acl, &written).await?;
+    if !crate::acl::replace_acl_entry_if_unchanged(&acl, as_read, &written).await? {
+        return Err(AppError::Conflict(format!(
+            "{did}'s ACL entry changed right after its role was set, so who set it was not \
+             recorded on the entry — re-read it"
+        )));
+    }
 
     if written.admin.is_administrator() {
         ensure_admin_sister_record(state, did).await?;
@@ -1654,9 +1669,11 @@ pub(crate) async fn remove_entry(
     .await?;
 
     let _admin_set = crate::ceremony::lock_admin_set().await;
-    if let Some(live) = get_acl_entry(&acl, &did).await?
-        && crate::acl::admin_consent::is_live_role_assigner(&live, now_epoch())
-    {
+    // Moved to another key or removed meanwhile: there is nothing here to remove.
+    let Some(live) = get_acl_entry(&acl, &did).await? else {
+        return Err(not_present());
+    };
+    if crate::acl::admin_consent::is_live_role_assigner(&live, now_epoch()) {
         crate::acl::admin_consent::check_attrition(state, &did)
             .await
             .map_err(attrition)?;
@@ -1802,6 +1819,56 @@ impl From<AppError> for SwapError {
 /// The longest a link proof may live (VTI-CLT-026: short-lived).
 const LINK_PROOF_MAX_TTL_SECS: u64 = 900;
 
+/// What [`hold_for_move`] holds, released when it is dropped.
+pub(crate) struct MoveHold {
+    _actions: tokio::sync::MutexGuard<'static, ()>,
+    _git: tokio::sync::MutexGuard<'static, ()>,
+    _admin_set: tokio::sync::MutexGuard<'static, ()>,
+}
+
+/// Hold off what decides about `did`'s authority while its entry moves to a new
+/// key: the admin set, the grants on the entry and the action list, in the
+/// order every other writer takes them. Refused while a reduction of `did` is
+/// undecided ([`crate::admin_actions::hold_for_move`]).
+///
+/// Every caller of [`crate::acl::move_acl_entry`] takes this, then reads the
+/// entry and moves it. A move also calls it once, and drops it, before it looks
+/// the new DID up, so a refusal costs no look-up.
+pub(crate) async fn hold_for_move(state: &AppState, did: &str) -> Result<MoveHold, AppError> {
+    let admin_set = crate::ceremony::lock_admin_set().await;
+    let git = crate::git_ns::store::write_lock().await;
+    let actions = crate::admin_actions::hold_for_move(state, did).await?;
+    if let Some(s) = crate::acl::storage::get_suspension(&state.acl_ks, did).await? {
+        return Err(s.refusal(did));
+    }
+    Ok(MoveHold {
+        _actions: actions,
+        _git: git,
+        _admin_set: admin_set,
+    })
+}
+
+/// `did`'s live entry and the bytes it was read from, for [`swap_key`].
+async fn live_entry_to_roll(
+    state: &AppState,
+    did: &str,
+    now: u64,
+) -> Result<(VtcAclEntry, Vec<u8>), SwapError> {
+    let Some((entry, bytes)) = crate::acl::get_acl_entry_with_bytes(&state.acl_ks, did).await?
+    else {
+        return Err(SwapError::SubjectNotFound(format!(
+            "{did} has no ACL entry"
+        )));
+    };
+    if entry.is_expired(now) {
+        return Err(SwapError::SubjectNotFound(format!(
+            "{did}'s ACL entry has expired; an expired entry confers nothing to roll \
+             (VTI-ACL-004)"
+        )));
+    }
+    Ok((entry, bytes))
+}
+
 /// Roll `current`'s ACL entry to `new` — the subject's own self-service
 /// rotation (**VTI-CLT-025 – 032**; the one exception **VTI-ACL-052** makes to
 /// "no subject modifies its own entry").
@@ -1818,6 +1885,9 @@ const LINK_PROOF_MAX_TTL_SECS: u64 = 900;
 ///   re-derived, so a rotation can never be a grant (VTI-CLT-029). Delegations
 ///   naming `current` as their granter are re-pointed to `new`, so a rotation
 ///   is not a departure (§6.3).
+/// - The entry is read **after** the new DID was looked up, under
+///   [`hold_for_move`], and moves only as read. While it is suspended or a
+///   reduction of it is undecided it does not move: both name `current`.
 /// - The rotation is audited **before** it commits, and not committed if it
 ///   cannot be (VTI-CLT-032), then committed as one move of the row that
 ///   succeeds only while the entry is exactly as read (VTI-CLT-025; concurrent
@@ -1844,17 +1914,10 @@ pub(crate) async fn swap_key(
         );
     }
     let now = now_epoch();
-    let Some(entry) = get_acl_entry(&state.acl_ks, current).await? else {
-        return Err(SwapError::SubjectNotFound(format!(
-            "{current} has no ACL entry"
-        )));
-    };
-    if entry.is_expired(now) {
-        return Err(SwapError::SubjectNotFound(format!(
-            "{current}'s ACL entry has expired; an expired entry confers nothing to roll \
-             (VTI-ACL-004)"
-        )));
-    }
+    // Asked first so that a refusal costs no look-up; what decides is asked
+    // again below, once the new DID has been looked up.
+    live_entry_to_roll(state, current, now).await?;
+    drop(hold_for_move(state, current).await?);
     if get_acl_entry(&state.acl_ks, new).await?.is_some()
         || get_member(&state.members_ks, new).await?.is_some()
     {
@@ -1878,22 +1941,25 @@ pub(crate) async fn swap_key(
     };
     verify_link_proof(state, &proof, new, now).await?;
 
+    // VTI-VOT-022: no ticket is issued from here until the rotation has committed.
+    let issuance = state.elections.hold_issuance().await;
+    let hold = hold_for_move(state, current).await?;
+    // Asked again now that no entry can be created.
+    if get_acl_entry(&state.acl_ks, new).await?.is_some()
+        || get_member(&state.members_ks, new).await?.is_some()
+    {
+        return Err(SwapError::SubjectAlreadyInUse(format!(
+            "{new} gained an ACL entry or a membership concurrently"
+        )));
+    }
+    // The look-up may have taken long: the time and the entry are read now.
+    let now = now_epoch();
+    let (entry, expected) = live_entry_to_roll(state, current, now).await?;
     // VTI-CLT-029: everything but the subject is the predecessor's, verbatim.
     let mut successor = entry.clone();
     successor.did = new.to_string();
     successor.updated_at = Some(now);
     successor.updated_by = Some(current.to_string());
-
-    // VTI-VOT-022: the member's tickets follow them, before the rotation commits and with
-    // issuance held until it has.
-    let _tickets = state.elections.carry_tickets(current, new).await?;
-    let _admin_set = crate::ceremony::lock_admin_set().await;
-    let old_key = format!("acl:{current}");
-    let Some(expected) = state.acl_ks.get_raw(old_key.as_bytes()).await? else {
-        return Err(SwapError::SubjectNotFound(format!(
-            "{current} has no ACL entry"
-        )));
-    };
     // VTI-CLT-032 (and VTI-ACL-057 for its hand-off sibling): durably audited
     // before the commit, and not committed if it cannot be.
     let writer = state.audit_writer.as_ref().ok_or_else(|| {
@@ -1916,6 +1982,12 @@ pub(crate) async fn swap_key(
                 "the rotation could not be audited, so it was not made: {e}"
             ))
         })?;
+    // VTI-VOT-022: the member's tickets follow them, before the rotation commits — and only once
+    // nothing is left that could refuse it, so a refused one leaves none with the new DID.
+    state
+        .elections
+        .carry_tickets_held(&issuance, current, new)
+        .await?;
     // With its authority and grant-holder index rows, in the same batch.
     match crate::acl::move_acl_entry(&state.acl_ks, current, Some(expected), &successor).await? {
         vti_common::store::MoveOutcome::Moved => {}
@@ -1937,7 +2009,7 @@ pub(crate) async fn swap_key(
             )));
         }
     }
-    drop(_admin_set);
+    drop(hold);
 
     // The membership row follows the entry, as a member's own rotation moves it.
     if let Some(mut m) = get_member(&state.members_ks, current).await? {

@@ -304,7 +304,24 @@ pub(crate) async fn update_member_inner(
             updated.label_set_by_subject = self_set;
             updated.updated_at = Some(now_epoch());
             updated.updated_by = Some(auth.did.clone());
-            crate::acl::store_acl_entry(&state.acl_ks, &updated).await?;
+            // Only the label changes, on the entry as stored now: whatever
+            // else changed since `acl` was read stays.
+            let changed = || {
+                AppError::Conflict(format!(
+                    "{did}'s ACL entry changed while its label was being set — re-read it and \
+                     retry"
+                ))
+            };
+            let (mut stored, as_read) = crate::acl::get_acl_entry_with_bytes(&state.acl_ks, did)
+                .await?
+                .ok_or_else(changed)?;
+            stored.label = updated.label;
+            stored.label_set_by_subject = updated.label_set_by_subject;
+            stored.updated_at = updated.updated_at;
+            stored.updated_by = updated.updated_by;
+            if !crate::acl::replace_acl_entry_if_unchanged(&state.acl_ks, as_read, &stored).await? {
+                return Err(changed().into());
+            }
             fields_changed.push("label".into());
         }
     }
