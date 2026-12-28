@@ -1183,6 +1183,98 @@ mod hybrid_replies {
         assert_dual_signed(&doc, &h.operational(), &ml_dsa);
     }
 
+    /// A hybrid VTA's request carries both proofs to a recipient whose document
+    /// is hybrid or `pq`, and one classical proof to any other, one whose
+    /// document cannot be read included: at every door it signs a request or an
+    /// approval prompt.
+    #[tokio::test]
+    async fn a_hybrid_vtas_request_carries_both_proofs_where_the_recipient_needs_them() {
+        const HYBRID: &str = "did:web:hybrid.example";
+        const PQ: &str = "did:web:pq.example";
+        const CLASSICAL: &str = "did:web:classical.example";
+        let (mut h, ml_dsa) = H::hybrid().await;
+        let mut resolver = crate::operations::request_proofs::tests::resolver_with(&[
+            (HYBRID, Some("hybrid")),
+            (PQ, Some("pq")),
+            (CLASSICAL, None),
+        ])
+        .await;
+        resolver
+            .add_did_document(&h.did, serde_json::from_value(h.doc.clone()).unwrap())
+            .await;
+        h.state.did_resolver = Some(resolver.clone());
+        let request = |recipient: Option<&str>| {
+            let mut doc = json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": "https://example.org/t",
+                "issuer": h.did,
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                "payload": {},
+            });
+            if let Some(recipient) = recipient {
+                doc["recipient"] = json!(recipient);
+            }
+            doc
+        };
+        let check = |doc: &Value, both: bool| {
+            if both {
+                assert_dual_signed(doc, &h.operational(), &ml_dsa);
+            } else {
+                assert_eq!(doc["proof"]["cryptosuite"], "eddsa-jcs-2022", "{doc}");
+                assert_eq!(doc["proof"]["verificationMethod"], h.operational(), "{doc}");
+                assert_eq!(doc["proof"]["proofPurpose"], "authentication", "{doc}");
+            }
+        };
+        let prompt = |recipient: Option<&'static str>| {
+            let (state, did) = (h.state.clone(), h.did.clone());
+            let mut doc = request(recipient);
+            async move {
+                let classical = load_operational_secret(&state, &did, "test").await.unwrap();
+                let keys = own_prompt_keys(&state, classical, recipient).await.unwrap();
+                assert!(sign_prompt_with(&keys, &mut doc).await);
+                doc
+            }
+        };
+        for (recipient, both) in [
+            (HYBRID, true),
+            (PQ, true),
+            (CLASSICAL, false),
+            (
+                "did:key:z6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv",
+                false,
+            ),
+            ("did:web:nowhere.invalid", false),
+        ] {
+            let mut doc = request(Some(recipient));
+            assert!(sign_outbound_request(&h.state, &mut doc).await);
+            check(&doc, both);
+            #[cfg(any(feature = "didcomm", feature = "tsp"))]
+            {
+                let bridge = crate::didcomm_bridge::DIDCommBridge::placeholder();
+                bridge.set_live_document_signer(
+                    h.state.secrets_resolver.clone().unwrap(),
+                    h.state.own_keys.clone(),
+                );
+                let mut doc = request(Some(recipient));
+                assert!(bridge.sign_request_to_recipient(&resolver, &mut doc).await);
+                check(&doc, both);
+            }
+            check(&prompt(Some(recipient)).await, both);
+        }
+        // Any of several approvers may answer: no recipient, one proof.
+        check(&prompt(None).await, false);
+
+        // The ML-DSA key gone: what needs it is not signed, the rest is.
+        let secret = h.held(&ml_dsa).await.expect("held");
+        crate::operations::own_identity::retire_own_material(&secret);
+        let mut doc = request(Some(HYBRID));
+        assert!(!sign_outbound_request(&h.state, &mut doc).await);
+        assert!(doc.get("proof").is_none(), "{doc}");
+        let mut doc = request(Some(CLASSICAL));
+        assert!(sign_outbound_request(&h.state, &mut doc).await);
+        check(&doc, false);
+    }
+
     /// The in-place raise alone — `vta/dids/posture/set`, no switch and no
     /// restart — makes the very next reply carry the ML-DSA proof, or withhold
     /// a success while the key is not yet held: never one classical proof from

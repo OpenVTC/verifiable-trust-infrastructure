@@ -133,6 +133,7 @@ pub mod protocol;
 /// `create_did_webvh`.
 #[cfg(feature = "webvh")]
 pub mod provision_integration;
+pub(crate) mod request_proofs;
 pub mod room_act;
 pub mod room_anchor;
 pub mod room_groups;

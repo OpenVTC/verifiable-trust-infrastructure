@@ -467,7 +467,11 @@ impl<'a> WebvhHostClient<'a> {
             if let Some(map) = doc.as_object_mut() {
                 map.remove("issuer");
             }
-        } else if !self.bridge.sign_outbound_request(&mut doc).await {
+        } else if !self
+            .bridge
+            .sign_request_to_recipient(self.resolver, &mut doc)
+            .await
+        {
             return Err(AppError::Internal(
                 "could not sign the DID-management task with this VTA's operational key".into(),
             ));

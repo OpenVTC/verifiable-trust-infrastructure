@@ -45,7 +45,6 @@
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 use std::time::Duration;
 
-use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_secrets_resolver::secrets::Secret;
 use base64::Engine as _;
@@ -793,17 +792,24 @@ fn reason_and_context(payload: &Value) -> (&str, Option<&Value>) {
     (reason, ctx)
 }
 
-/// Load the VTA's operational key for signing a step-up approve-request
-/// (`proofPurpose: authentication`, VTI-KEY-106). Thin wrapper over
-/// [`super::load_operational_secret`] (the same key task-consent requests are
-/// signed with) that logs the failure and flattens
-/// the error to `Err(())` for the gate surfaces' internal-error mapping.
-async fn load_step_up_signing_secret(state: &AppState, vta_did: &str) -> Result<Secret, ()> {
-    super::load_operational_secret(state, vta_did, "step-up")
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to load VTA issuer key for step-up approve-request");
-        })
+/// Load the VTA's keys for signing a step-up approve-request to `approver`
+/// (`proofPurpose: authentication`, VTI-KEY-106): its operational key
+/// ([`super::load_operational_secret`], the same key task-consent requests are
+/// signed with), with its ML-DSA key where the approver needs that proof too
+/// ([`super::own_prompt_keys`]). Logs the failure and flattens the error to
+/// `Err(())` for the gate surfaces' internal-error mapping.
+async fn load_step_up_signers(
+    state: &AppState,
+    vta_did: &str,
+    approver: &str,
+) -> Result<Vec<Secret>, ()> {
+    let signers = match super::load_operational_secret(state, vta_did, "step-up").await {
+        Ok(classical) => super::own_prompt_keys(state, classical, Some(approver)).await,
+        Err(e) => Err(e),
+    };
+    signers.map_err(|e| {
+        tracing::error!(error = %e, "failed to load VTA issuer key for step-up approve-request");
+    })
 }
 
 /// Whether `did` already has at least one enrolled passkey verification
@@ -867,7 +873,7 @@ pub(super) async fn subject_has_passkey(_state: &AppState, _did: &str) -> bool {
 async fn mint_pending_step_up(
     sessions_ks: &KeyspaceHandle,
     vta_did: &str,
-    secret: &Secret,
+    signers: &[Secret],
     subject: &str,
     recipient: &str,
     approver_any: bool,
@@ -960,29 +966,11 @@ async fn mint_pending_step_up(
         doc["payload"]["ext"] = json!({ EXT_KEY_AUTHZ_CONTEXT: ctx });
     }
     // Sign the complete document (spec: proof REQUIRED) — same pattern as
-    // `consent_request::mint_signed_requests`. The proof's verificationMethod
+    // `consent_request::mint_signed_requests`. Every proof's verificationMethod
     // resolves under the VTA DID, so issuer DID == proof VM DID.
-    let proof = match DataIntegrityProof::sign(
-        &doc,
-        secret,
-        SignOptions::new()
-            .with_proof_purpose("authentication")
-            .with_cryptosuite(CryptoSuite::EddsaJcs2022),
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to sign step-up approve-request");
-            return Err(());
-        }
-    };
-    match serde_json::to_value(&proof) {
-        Ok(p) => doc["proof"] = p,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to serialize step-up approve-request proof");
-            return Err(());
-        }
+    if !super::sign_prompt_with(signers, &mut doc).await {
+        tracing::error!("failed to sign step-up approve-request");
+        return Err(());
     }
     Ok(doc)
 }
@@ -1453,7 +1441,7 @@ pub(super) async fn initiate_disclosure_step_up(
         .vta_did
         .clone()
         .unwrap_or_default();
-    let secret = match load_step_up_signing_secret(state, &vta_did).await {
+    let signers = match load_step_up_signers(state, &vta_did, &auth.did).await {
         Ok(s) => s,
         Err(()) => {
             return Err(RejectReason::InternalError {
@@ -1503,7 +1491,7 @@ pub(super) async fn initiate_disclosure_step_up(
     match mint_pending_step_up(
         &state.sessions_ks,
         &vta_did,
-        &secret,
+        &signers,
         &auth.did,
         &auth.did, // the holder approves their own disclosure
         false,
@@ -1565,7 +1553,7 @@ pub(super) async fn initiate_self_step_up(
         .clone()
         .unwrap_or_default();
     let (reason, authorization_context) = reason_and_context(payload);
-    let secret = match load_step_up_signing_secret(state, &vta_did).await {
+    let signers = match load_step_up_signers(state, &vta_did, &auth.did).await {
         Ok(s) => s,
         Err(()) => {
             return RejectReason::InternalError {
@@ -1577,7 +1565,7 @@ pub(super) async fn initiate_self_step_up(
     match mint_pending_step_up(
         &state.sessions_ks,
         &vta_did,
-        &secret,
+        &signers,
         &auth.did,
         &auth.did, // self-approve: the subject is its own approver
         false,
@@ -1742,7 +1730,7 @@ mod tests {
             "approveRequest": mint_pending_step_up(
                 &ks,
                 &vta_did,
-                &secret,
+                std::slice::from_ref(&secret),
                 "did:key:zHolder",
                 // self-approval: recipient == subject
                 "did:key:zHolder",
@@ -1874,7 +1862,7 @@ mod tests {
             "approveRequest": mint_pending_step_up(
                 &ks,
                 &vta_did,
-                &secret,
+                std::slice::from_ref(&secret),
                 "did:key:zHolder",
                 "did:key:zHolder",
                 false,
@@ -2176,7 +2164,7 @@ mod tests {
         let doc = mint_pending_step_up(
             &ks,
             &vta_did,
-            &secret,
+            std::slice::from_ref(&secret),
             "did:key:zPasskeyHolder",
             "did:key:zPasskeyHolder",
             false,
@@ -2225,7 +2213,7 @@ mod tests {
         let req = mint_pending_step_up(
             &state.sessions_ks,
             &vta_did2,
-            &secret2,
+            std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
             false,
@@ -2396,7 +2384,7 @@ mod tests {
             mint_pending_step_up(
                 &state.sessions_ks,
                 &vta_did2,
-                &secret2,
+                std::slice::from_ref(&secret2),
                 &subject_did,
                 &subject_did,
                 false,
@@ -2496,7 +2484,7 @@ mod tests {
             let req = mint_pending_step_up(
                 &state.sessions_ks,
                 &vta_did2,
-                &secret2,
+                std::slice::from_ref(&secret2),
                 &subject_did,
                 &approver_did,
                 false,
@@ -2604,7 +2592,7 @@ mod tests {
         let req1 = mint_pending_step_up(
             &state.sessions_ks,
             &vta_did2,
-            &secret2,
+            std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
             false,
@@ -2646,7 +2634,7 @@ mod tests {
         let req2 = mint_pending_step_up(
             &state.sessions_ks,
             &vta_did2,
-            &secret2,
+            std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
             false,
@@ -2710,7 +2698,7 @@ mod tests {
         let req3 = mint_pending_step_up(
             &state.sessions_ks,
             &vta_did2,
-            &secret2,
+            std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
             false,
@@ -2936,7 +2924,7 @@ mod tests {
             let req = mint_pending_step_up(
                 &state.sessions_ks,
                 vta_did,
-                vta_secret,
+                std::slice::from_ref(vta_secret),
                 subject,
                 subject,
                 false,

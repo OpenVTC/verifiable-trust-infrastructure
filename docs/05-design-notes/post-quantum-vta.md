@@ -810,7 +810,8 @@ the follow-on once the operational ML-DSA-65 key exists.
 | Artefact | Today | After |
 |---|---|---|
 | Credentials / authorization VCs / bootstrap VCs | Ed25519 | attestation proof set (Ed25519 + ML-DSA-44) |
-| Trust Task request and response proofs | Ed25519 | operational proof set (Ed25519 + ML-DSA-65) |
+| Trust Task response proofs | Ed25519 | operational proof set (Ed25519 + ML-DSA-65) |
+| Trust Task request proofs | Ed25519 | operational proof set where the recipient declares `hybrid` or `pq`, or the VTA is `pq`; otherwise one Ed25519 proof, which a recipient from before proof sets accepts (`operations::request_proofs`) |
 | Audit checkpoints | Ed25519 | operational proof set |
 | Sealed-transfer producer assertion | Ed25519 | operational proof set, v2 domain tag |
 | DID log entries | Ed25519 | Ed25519 + pre-rotation |
