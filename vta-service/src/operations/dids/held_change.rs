@@ -568,7 +568,6 @@ impl HeldChange {
         lost
     }
 
-    /// End it: nothing more is asked or accepted, so its challenges go.
     /// Decided on for publishing, and not known to be published: whether an
     /// entry was signed is for its plan to say.
     pub fn may_be_unsigned(&self) -> bool {
@@ -577,6 +576,7 @@ impl HeldChange {
             && self.published_in.is_none()
     }
 
+    /// End it: nothing more is asked or accepted, so its challenges go.
     fn end(&mut self, state: State, reason: Option<String>, now: i64) {
         self.state = state;
         self.ended_at = Some(now);
@@ -1152,7 +1152,8 @@ pub async fn is_delivering(
 
 /// Take the one decision between publishing `change_id` and ending it
 /// (CONVENTIONS §22.8): from here it counts as published, so [`abort`] refuses
-/// it, and after an abort this refuses. Made before the entry is signed.
+/// it unless its caller found that no entry was signed, and after an abort this
+/// refuses. Made before the entry is signed.
 /// Asking again while it is `publishing` is how an interrupted one resumes.
 pub async fn begin_publish(
     webvh_ks: &KeyspaceHandle,

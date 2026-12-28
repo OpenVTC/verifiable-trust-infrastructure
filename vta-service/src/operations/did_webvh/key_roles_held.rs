@@ -34,7 +34,8 @@
 //! - after the change is opened, before the plan is spent: the same request
 //!   gets the same change;
 //! - once a publication is decided (`held_change::begin_publish`) the change
-//!   can no longer be aborted. The entry's own plan says what became of it,
+//!   can be aborted only while no entry of it is signed ([`abort`]). The entry's
+//!   own plan says what became of it,
 //!   and the successors' schedule rows say when it was published;
 //! - an abort marks the change first, then destroys its keys: a crash between
 //!   leaves them to [`destroy_orphans`].
