@@ -22,6 +22,7 @@ const NODE_DID: &str = "did:webvh:QmNodeOwn:node.example";
 
 fn deps(h: &H) -> ExportDeps<'_> {
     ExportDeps {
+        approvers: Some(&h.state.approvers),
         keys_ks: &h.state.keys_ks,
         contexts_ks: &h.state.contexts_ks,
         imported_ks: &h.state.imported_ks,
@@ -661,6 +662,7 @@ async fn vti_ctx_030_the_capability_opens_no_per_key_export() {
         &h.state.imported_ks,
         &h.state.contexts_ks,
         &h.state.acl_ks,
+        crate::operations::persona::PersonaStores::from_state(&h.state),
         &h.state.key_engine,
         &h.state.audit_sink,
         &holder,

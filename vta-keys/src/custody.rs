@@ -770,6 +770,11 @@ pub async fn derive_instance_secret(
     Ok(Zeroizing::new(hasher.finalize().into()))
 }
 
+/// Whether the key at `path` is of the context whose keys lie under `base`.
+pub fn lies_in_base(base: &str, path: &str) -> Result<bool, CustodyViolation> {
+    Ok(is_strictly_within(&parse_path(base)?, &parse_path(path)?))
+}
+
 /// A key at `path`, which must lie strictly inside `base`: rule 6 for keys
 /// the VTA allocated under a context's base and recorded outside the key store
 /// (a did:webvh authorization key's handle, a rotated verification method's
@@ -787,7 +792,6 @@ pub async fn derive_secret_in_base(
     path: &str,
     key_type: &KeyType,
 ) -> Result<Secret, AppError> {
-    let base_path = parse_path(base).map_err(AppError::from)?;
     let parsed = parse_path(path).map_err(AppError::from)?;
     if is_in_instance_secret_root(&parsed) {
         return Err(CustodyViolation::InsideInstanceSecretRoot {
@@ -795,7 +799,7 @@ pub async fn derive_secret_in_base(
         }
         .into());
     }
-    if !is_strictly_within(&base_path, &parsed) {
+    if !lies_in_base(base, path)? {
         return Err(CustodyViolation::OutsideBase {
             path: path.to_string(),
             base: base.to_string(),

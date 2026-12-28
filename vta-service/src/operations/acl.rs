@@ -1044,6 +1044,14 @@ async fn prepare_claim_rotation(
         channel,
     )
     .await?;
+    super::acl_subject::refuse_a_key_of_another_context(
+        keys_ks,
+        audit,
+        auth,
+        &successor.did,
+        channel,
+    )
+    .await?;
     // A rotation changes the name, never the role (VTI-CLT-029).
     if successor.role != me.role {
         return Err(AppError::Forbidden(format!(
@@ -1372,9 +1380,18 @@ pub async fn create_acl(
             "ACL entry already exists for DID: {did}"
         )));
     }
+    // One whose keys cannot be read could be any key, and holds back the
+    // release of keys in contexts the caller may have nothing to do with.
+    if !super::context_secrets_release::subject_decodes(did) {
+        return Err(AppError::Validation(format!(
+            "`{did}` cannot be decoded, so nobody can sign in as it. Give a `did:peer:4` in its \
+             long form, and check any other for a missing part"
+        )));
+    }
     // An entry's subject is a credential of its own, never a DID document's
     // key the VTA holds (VTI-KEY-021). Audited when refused.
     super::acl_subject::refuse_a_did_documents_key(keys_ks, audit, &auth.did, did, channel).await?;
+    super::acl_subject::refuse_a_key_of_another_context(keys_ks, audit, auth, did, channel).await?;
 
     let entry = AclEntry::new(did, role, auth.did.clone())
         .with_label(label)
@@ -2469,6 +2486,33 @@ pub(crate) fn could_write(adopter: &AclEntry, dependant: &AclEntry, now: u64) ->
         && validate_entry_write(&claims_of(adopter), adopter, dependant, Some(root)).is_ok()
 }
 
+/// Whether `auth` could itself write `entry` now, as it stands: the caller's own
+/// stored entry, its standing, and [`could_write`]. A grant of
+/// `sign-attestation` the entry carries is written only by a party that holds
+/// the capability for its identity (VTI-ACL-112); here that is an unrestricted
+/// administrator holding it. The local CLI principal, which has no entry,
+/// writes any.
+pub(crate) async fn caller_could_write(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    entry: &AclEntry,
+) -> Result<bool, AppError> {
+    if auth.is_local_cli_principal() {
+        return Ok(true);
+    }
+    let now = now_epoch();
+    let (me, _) = match caller_entry_with_bytes(acl_ks, auth).await {
+        Ok(me) => me,
+        // No entry, or one that confers nothing now.
+        Err(AppError::Forbidden(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(could_write(&me, entry, now)
+        && (entry.attestation_grants.is_empty()
+            || super::attestation_grants::holds_sign_attestation(&me, true, None, now))
+        && adopter_stands(acl_ks, &me, now).await?)
+}
+
 /// Whether a named adopter stands at `now` beyond its own row: its writer has
 /// not departed, and, where it is a sub-service, its service owner stands
 /// (VTI-ACL-075, VTI-CTX-042). Fails closed.
@@ -2920,6 +2964,8 @@ pub async fn swap_acl_to(
     // key the VTA holds (VTI-KEY-021), even though the caller proved it holds
     // it — an exported verification method proves just as well.
     super::acl_subject::refuse_a_did_documents_key(keys_ks, audit, &auth.did, &new_did, channel)
+        .await?;
+    super::acl_subject::refuse_a_key_of_another_context(keys_ks, audit, auth, &new_did, channel)
         .await?;
 
     // The caller's own entry is what gets moved — and only while it is live.

@@ -569,6 +569,7 @@ async fn a_tsp_service_gets_the_mlkem768x25519_key_and_its_secret_is_provisioned
         .await
         .unwrap();
     let deps = crate::operations::export::ExportDeps {
+        approvers: Some(&h.state.approvers),
         keys_ks: &h.state.keys_ks,
         contexts_ks: &h.state.contexts_ks,
         imported_ks: &h.state.imported_ks,
@@ -686,6 +687,7 @@ async fn a_peer_seals_hybrid_tsp_to_a_raised_identity_and_its_holder_opens_it() 
         .await
         .unwrap();
     let deps = crate::operations::export::ExportDeps {
+        approvers: Some(&h.state.approvers),
         keys_ks: &h.state.keys_ks,
         contexts_ks: &h.state.contexts_ks,
         imported_ks: &h.state.imported_ks,

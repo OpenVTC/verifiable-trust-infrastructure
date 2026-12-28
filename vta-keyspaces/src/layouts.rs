@@ -109,21 +109,30 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"rotation_record:",
             segments: &[Segment::hidden(b'|'), Segment::hidden_rest()],
         },
-        // `retired_path:<canonical derivation path>` → the key id whose
-        // record was deleted with its identity or context: the path stays
-        // refused to `keys/create` (VTI-KEY-125). Read by exact key.
+        // `retired_path:<canonical derivation path>@<seed>:<digest>` → what a
+        // record deleted with its identity or context said: the path stays
+        // refused to `keys/create` (VTI-KEY-125), and the key's names and
+        // contexts are read of it. One written before ends with the path.
+        // Scanned whole.
         Family {
             name: "retired_path",
             head: b"retired_path:",
             segments: &[Segment::hidden_rest()],
         },
-        // `retired_material:<hex of the multicodec key material>` → the key
-        // id, public key and type of an imported or internal key whose record
+        // `retired_material:<hex of the multicodec key material>:<digest>` →
+        // the same of an imported or internal key whose record
         // was deleted with its identity or context: its material stays
         // refused to `keys/import` (VTI-KEY-125). Scanned whole on an import.
         Family {
             name: "retired_material",
             head: b"retired_material:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `ties:key:<digest>`: a key whose record a restore replaced
+        // (`vta_support::ties`). Written once and never removed; scanned whole.
+        Family {
+            name: "ties",
+            head: b"ties:",
             segments: &[Segment::hidden_rest()],
         },
         // `room_retiring:{did,key,ns,scid}:<…>` → the room: a retiring mark
@@ -717,6 +726,20 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"published:",
             segments: &[Segment::hidden_rest()],
         },
+        // `imported:<DID>`: the DID's log was brought in with an import, not
+        // made here. Goes with the DID's record.
+        Family {
+            name: "imported",
+            head: b"imported:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `ties:<identity>:<digest>`: what a DID stated that its log no longer says
+        // (`vta_support::ties`). Written once and never removed; scanned whole.
+        Family {
+            name: "ties",
+            head: b"ties:",
+            segments: &[Segment::hidden_rest()],
+        },
         Family {
             name: "scid",
             head: b"scid:",
@@ -773,11 +796,20 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
 /// [`WEBS`]. Visible: the literal head.
 pub const WEBS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: WEBS,
-    families: &[Family {
-        name: "did",
-        head: b"did:",
-        segments: &[Segment::hidden_rest()],
-    }],
+    families: &[
+        Family {
+            name: "did",
+            head: b"did:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `ties:<identity>:<digest>`: what a DID's document has stated
+        // (`vta_support::ties`). Written once and never removed; scanned whole.
+        Family {
+            name: "ties",
+            head: b"ties:",
+            segments: &[Segment::hidden_rest()],
+        },
+    ],
 };
 
 /// [`PASSKEY_VMS`]. Visible: the literal heads (and the fixed MDS cache key).

@@ -286,6 +286,7 @@ pub async fn run_create_did(
     .await;
     let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
     let deps = operations::did_webvh::CreateDidWebvhDeps {
+        approvers: None,
         keys_ks: &keys_ks,
         imported_ks: &imported_ks,
         contexts_ks: &contexts_ks,
@@ -479,6 +480,8 @@ pub async fn run_delete_did(
     )
     .await;
     let deps = operations::did_webvh::WebvhDeps {
+        approvers: None,
+        acl_ks: None,
         delete_cascade: Some(crate::operations::did_webvh::DeleteCascadeDeps {
             acl_ks: &acl_ks,
             sessions_ks: &sessions_ks,
@@ -547,6 +550,90 @@ pub async fn run_delete_did(
 
 /// `vta did-mgmt dids get-log` — print the raw `did.jsonl` log for a DID the
 /// VTA knows (provisioning-time snapshot).
+/// `vta did-mgmt dids check-logs`.
+pub async fn run_check_logs(
+    config_path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use operations::did_webvh::log_check;
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
+    let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
+    let findings = log_check::check_stored_logs(&webvh_ks, &keys_ks, &contexts_ks).await?;
+    if findings.is_empty() {
+        println!("Every stored DID log verifies, with its record in its keys' context.");
+        return Ok(());
+    }
+    let failed = findings.iter().filter(|f| f.failed()).count();
+    println!(
+        "{failed} stored DID(s) fail the check; {} more to look at.\n",
+        findings.len() - failed
+    );
+    for f in &findings {
+        println!("  {}", if f.failed() { "FAILS" } else { "To look at" });
+        println!("  DID:      {}", f.did);
+        println!(
+            "  Context:  {}",
+            f.context_id.as_deref().unwrap_or("(no record)")
+        );
+        for problem in &f.problems {
+            println!("  Because:  {problem}");
+        }
+        if f.failed() && log_check::is_own(&webvh_ks, config.vta_did.as_deref(), &f.did).await {
+            println!("  {}", log_check::own_did_advice(&f.did));
+        }
+        println!();
+    }
+    if failed > 0 {
+        println!(
+            "Compare each that fails with the did.jsonl its host publishes now, and put that \
+             back with `vta did-mgmt dids restore-log`. The audit log's `did.create` rows \
+             (`source=didLog`) say who imported a DID, and when; for an import by an earlier \
+             version, look in the service's log for `did:webvh created (final mode)`. The \
+             `did.update:` and `did.webvh.rotate_keys` rows say who changed it."
+        );
+    }
+    Ok(())
+}
+
+/// `vta did-mgmt dids restore-log`.
+pub async fn run_restore_log(
+    config_path: Option<PathBuf>,
+    did: String,
+    file: PathBuf,
+    current: bool,
+    context: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use operations::did_webvh::log_check;
+    let log =
+        std::fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
+    let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
+    let context = log_check::restore_log(
+        &webvh_ks,
+        &keys_ks,
+        &contexts_ks,
+        &did,
+        &log,
+        current,
+        context.as_deref(),
+    )
+    .await?;
+    cs.audit_break_glass(log_check::LOG_RESTORED_ACTION, &did, Some(&context))
+        .await?;
+    cs.persist().await?;
+    eprintln!("Log of {did} restored; its record is in context {context}.");
+    eprintln!(
+        "If the DID is published at a hosting server and `vta did-mgmt dids list` shows it as \
+         serverless, register it again with `vta did-mgmt dids register`."
+    );
+    Ok(())
+}
+
 pub async fn run_did_log(
     config_path: Option<PathBuf>,
     did: String,
@@ -733,6 +820,8 @@ pub async fn run_edit_did(
     let auth = cli_super_admin();
     let vta_did = config.vta_did.clone();
     let deps = crate::operations::did_webvh::WebvhDeps {
+        approvers: None,
+        acl_ks: None,
         // `update` publishes a new log entry; it deletes nothing.
         delete_cascade: None,
         keys_ks: &keys_ks,
@@ -906,6 +995,8 @@ pub async fn run_register_did(
 
     let auth = cli_super_admin();
     let deps = operations::did_webvh::WebvhDeps {
+        approvers: None,
+        acl_ks: None,
         // This surface publishes; it deletes nothing.
         delete_cascade: None,
         keys_ks: &keys_ks,

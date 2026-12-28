@@ -927,6 +927,9 @@ async fn create_did_webvh_final_mode_stores_record() {
     );
     let log_entry = created["logEntry"].as_str().expect("logEntry string");
 
+    // Imported by a VTA that does not keep the DID: an import adds one, and
+    // replaces none.
+    let (app, ctx) = TestApp::new().await;
     let admin2 = setup_context(&app, &ctx, "test-final-2").await;
     let (status, body) = webvh_create(
         &app,

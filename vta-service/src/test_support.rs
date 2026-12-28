@@ -60,6 +60,8 @@ pub struct TestStore {
     pub did_templates_ks: KeyspaceHandle,
     pub keys_ks: KeyspaceHandle,
     pub acl_ks: KeyspaceHandle,
+    /// No configured set; the store's own row.
+    pub approvers: crate::operations::approvers::Approvers,
     pub audit_ks: KeyspaceHandle,
     /// The sink over [`Self::audit_ks`] — tests that *write* audit rows take
     /// this, tests that read them back take the keyspace.
@@ -112,6 +114,7 @@ pub async fn open_test_store() -> TestStore {
             .expect("did_templates ks"),
         keys_ks: store.keyspace(crate::keyspaces::KEYS).expect("keys ks"),
         acl_ks: store.keyspace(crate::keyspaces::ACL).expect("acl ks"),
+        approvers: stored_approvers(&store),
         audit_ks: store.keyspace(crate::keyspaces::AUDIT).expect("audit ks"),
         audit: vta_audit::shared_keyspace_sink(
             store.keyspace(crate::keyspaces::AUDIT).expect("audit ks"),
@@ -144,6 +147,14 @@ pub async fn open_test_store() -> TestStore {
         _store: store,
         data_dir,
     }
+}
+
+/// The approver sets of `store`'s own row, none configured.
+pub fn stored_approvers(store: &Store) -> crate::operations::approvers::Approvers {
+    crate::operations::approvers::Approvers::new(
+        Default::default(),
+        store.keyspace(crate::keyspaces::POLICY).expect("policy ks"),
+    )
 }
 
 /// A minimal `AppConfig` suitable for in-memory tests. All external
@@ -194,6 +205,7 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
 /// full happy path is needed.
 pub fn test_deps(ts: &TestStore) -> ProvisionIntegrationDeps {
     ProvisionIntegrationDeps {
+        approvers: ts.approvers.clone(),
         keys_ks: ts.keys_ks.clone(),
         acl_ks: ts.acl_ks.clone(),
         audit: vta_audit::shared_keyspace_sink(ts.audit_ks.clone()),
@@ -646,6 +658,7 @@ pub async fn bootstrap_test_vta(ts: &TestStore) -> (String, ProvisionIntegration
     .expect("DID resolver");
 
     let deps = ProvisionIntegrationDeps {
+        approvers: ts.approvers.clone(),
         keys_ks: ts.keys_ks.clone(),
         acl_ks: ts.acl_ks.clone(),
         audit: vta_audit::shared_keyspace_sink(ts.audit_ks.clone()),
@@ -1625,7 +1638,12 @@ async fn build_test_app_sealed_with(
 
     let policy_ks = store.keyspace(crate::keyspaces::POLICY).unwrap();
     let memory_locks = crate::operations::app_state::NamespaceLocks::default();
+    let approvers = crate::operations::approvers::Approvers::new(
+        config.read().await.policy.approver_sets.clone(),
+        policy_ks.clone(),
+    );
     let state = crate::server::AppState {
+        approvers,
         // The chained sink, as `build_app_state` installs in production: a test
         // VTA that writes a flat, keyless trail cannot show what a real one
         // records — the chain, or the commitments that stand in for personal
@@ -2489,4 +2507,26 @@ pub fn did_over_4096() -> String {
             did
         })
         .clone()
+}
+
+/// Give the running service's resolver the documents a start gives it
+/// ([`crate::server::preload_self_did_document`]).
+#[cfg(feature = "webvh")]
+pub async fn preload_as_at_start(state: &crate::server::AppState) {
+    let vta_did = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .expect("a VTA DID");
+    let mut resolver = state.did_resolver.clone().expect("a resolver");
+    crate::server::preload_self_did_document(
+        &mut resolver,
+        &vta_did,
+        Some(&state.webvh_ks),
+        Some(&state.webs_ks),
+        Some((&state.keys_ks, &state.contexts_ks)),
+    )
+    .await;
 }

@@ -54,7 +54,9 @@ fn passkey_vm_code(slug: &str, err: &PasskeyVmError) -> (TrustTaskCode, Option<&
     };
     match err {
         // Standard framework codes.
-        PasskeyVmError::PermissionDenied(_) => (StandardCode::PermissionDenied.into(), None),
+        PasskeyVmError::PermissionDenied(_) | PasskeyVmError::SubjectAuthority(_) => {
+            (StandardCode::PermissionDenied.into(), None)
+        }
         PasskeyVmError::NotAvailable(_) => (StandardCode::Unavailable.into(), None),
         PasskeyVmError::Persistence(_)
         | PasskeyVmError::Internal(_)
@@ -123,10 +125,13 @@ pub(super) async fn handle_enroll_challenge(
     match operations::passkey_vms::start_enrollment(
         &state.webvh_ks,
         &state.passkey_vms_ks,
+        operations::subject_authority::Subjects::from_state(state),
+        &state.audit_sink,
         &config,
         auth,
         &req.did,
         req.label,
+        TRANSPORT_TRUST_TASK,
     )
     .await
     {

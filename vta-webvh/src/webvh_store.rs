@@ -1,5 +1,6 @@
 use vta_sdk::webvh::{WebvhDidRecord, WebvhServerRecord};
 
+use vta_support::ties::{self, Tie};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -170,12 +171,55 @@ pub async fn get_did(ks: &KeyspaceHandle, did: &str) -> Result<Option<WebvhDidRe
     ks.get(did_key(did)).await
 }
 
+/// Store the record of a DID. One that moves it to another context first keeps
+/// what the DID stated in the context it was in ([`vta_support::ties`]).
 pub async fn store_did(ks: &KeyspaceHandle, record: &WebvhDidRecord) -> Result<(), AppError> {
+    let before = ks.get_raw(did_key(&record.did)).await?;
+    if before
+        .and_then(|raw| serde_json::from_slice::<WebvhDidRecord>(&raw).ok())
+        .is_some_and(|before| before.context_id != record.context_id)
+    {
+        keep_ties(ks, &record.did).await?;
+    }
     ks.insert(did_key(&record.did), record).await
 }
 
+/// Keep what `did` stated, before what says it is taken away.
+async fn keep_ties(ks: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
+    let log = ks.get_raw(log_key(did)).await?;
+    let record = ks.get_raw(did_key(did)).await?;
+    if log.is_none() && record.is_none() {
+        return Ok(());
+    }
+    ties::keep(ks, &Tie::of_webvh(did, record.as_deref(), log.as_deref())).await
+}
+
+/// Delete what is kept of `did`: its log, the version last confirmed at its host
+/// and that it was imported, then its record, which is what a deletion run again
+/// starts from. What the DID stated stays, in [`vta_support::ties`].
 pub async fn delete_did(ks: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
+    keep_ties(ks, did).await?;
+    ks.remove(log_key(did)).await?;
+    ks.remove(published_key(did)).await?;
+    ks.remove(imported_key(did)).await?;
     ks.remove(did_key(did)).await
+}
+
+/// That `did`'s log was brought in with an import, and not made here. Beside the
+/// record, whose type is the wire record of `list`/`get`.
+fn imported_key(did: &str) -> String {
+    format!("imported:{did}")
+}
+
+/// Record that the log of `did` is an imported one. Written before its record,
+/// and gone only with it: a later update here does not make the log this VTA's.
+pub async fn mark_imported(ks: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
+    ks.insert_raw(imported_key(did), Vec::new()).await
+}
+
+/// Whether [`mark_imported`] recorded an import of `did`.
+pub async fn is_imported(ks: &KeyspaceHandle, did: &str) -> Result<bool, AppError> {
+    Ok(ks.get_raw(imported_key(did)).await?.is_some())
 }
 
 pub async fn list_dids(ks: &KeyspaceHandle) -> Result<Vec<WebvhDidRecord>, AppError> {
@@ -193,11 +237,22 @@ pub async fn get_did_log(ks: &KeyspaceHandle, did: &str) -> Result<Option<String
     Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
 }
 
+/// Store the log of a DID. One that does not go on from the log stored now
+/// takes entries away, so what those stated is kept first ([`vta_support::ties`]).
 pub async fn store_did_log(
     ks: &KeyspaceHandle,
     did: &str,
     log_content: &str,
 ) -> Result<(), AppError> {
+    if let Some(before) = ks.get_raw(log_key(did)).await? {
+        let goes_on = log_content
+            .as_bytes()
+            .strip_prefix(before.trim_ascii_end())
+            .is_some_and(|added| added.first().is_none_or(|b| b.is_ascii_whitespace()));
+        if !goes_on {
+            keep_ties(ks, did).await?;
+        }
+    }
     ks.insert_raw(log_key(did), log_content.as_bytes().to_vec())
         .await
 }
@@ -431,5 +486,59 @@ mod tests {
         delete_server(&ks, "prod").await.unwrap();
         assert!(get_server(&ks, "prod").await.unwrap().is_none());
         assert!(list_servers(&ks).await.unwrap().is_empty());
+    }
+
+    /// What a log stated, and where its record was, stays when either is taken
+    /// away or replaced. A log that only grows says it itself.
+    #[tokio::test]
+    async fn what_a_did_stated_outlives_its_log_and_record() {
+        let (_dir, ks) = setup_ks().await;
+        let old = "did:webvh:QmS:old.example";
+        let did = "did:webvh:QmS:now.example";
+        let entry = |id: &str| format!("{{\"state\":{{\"id\":\"{id}\"}}}}\n");
+        let mut record = record_in(did, "a");
+        store_did(&ks, &record).await.unwrap();
+        store_did_log(&ks, did, &entry(old)).await.unwrap();
+        store_did_log(&ks, did, &(entry(old) + &entry(did)))
+            .await
+            .unwrap();
+        store_did(&ks, &record).await.unwrap();
+        assert_eq!(ties::all(&ks).await.unwrap(), []);
+
+        store_did_log(&ks, did, &entry(did)).await.unwrap();
+        let kept = ties::all(&ks).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].context.as_deref(), Some("a"));
+        assert!(kept[0].stated.names.contains(old));
+
+        record.context_id = "b".into();
+        store_did(&ks, &record).await.unwrap();
+        delete_did(&ks, did).await.unwrap();
+        delete_did(&ks, did).await.unwrap();
+        let kept = ties::all(&ks).await.unwrap();
+        let mut contexts: Vec<_> = kept.iter().filter_map(|t| t.context.as_deref()).collect();
+        contexts.sort_unstable();
+        assert_eq!(contexts, ["a", "a", "b"]);
+        let of = "ties:did:scid:vh:1:QmS:";
+        for key in ks.prefix_keys("ties:").await.unwrap() {
+            assert!(String::from_utf8(key).unwrap().starts_with(of));
+        }
+    }
+
+    fn record_in(did: &str, context: &str) -> WebvhDidRecord {
+        let at = affinidi_time::now();
+        WebvhDidRecord {
+            did: did.into(),
+            server_id: "serverless".into(),
+            mnemonic: String::new(),
+            scid: "QmS".into(),
+            context_id: context.into(),
+            portable: true,
+            log_entry_count: 1,
+            pre_rotation_count: 0,
+            next_fragment_id: 2,
+            created_at: at,
+            updated_at: at,
+        }
     }
 }

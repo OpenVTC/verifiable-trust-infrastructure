@@ -20,8 +20,9 @@
 //! - **Audited** — `credentials.issue` / `credentials.revoke` via
 //!   [`crate::audit::record`].
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
+use vti_specs::vta::credentials::issue::v0_2::error_codes::VALIDITY_TOO_LONG;
 
 use vta_sdk::protocols::credentials_issuance::{
     IssueCredentialBody, IssueCredentialResponse, ListCredentialsBody, RevokeCredentialBody,
@@ -30,10 +31,13 @@ use vta_sdk::protocols::credentials_issuance::{
 
 use crate::audit;
 use crate::auth::AuthClaims;
-use crate::operations::credentials::{self, IssueParams};
+use crate::operations::credentials::{self, IssueParams, IssueRefusal};
 use crate::server::AppState;
 
-use super::helpers::{TRANSPORT_TRUST_TASK, app_error_to_reject, parse_payload, success_response};
+use super::helpers::{
+    TRANSPORT_TRUST_TASK, app_error_to_reject, parse_payload, reject_declared_with_details,
+    success_response,
+};
 
 /// Handler for `spec/vta/credentials/issue/0.2`.
 pub(super) async fn handle_issue(
@@ -81,7 +85,22 @@ pub(super) async fn handle_issue(
     .await
     {
         Ok(r) => r,
-        Err(e) => return app_error_to_reject(&doc, e),
+        Err(IssueRefusal::ValidityTooLong {
+            requested_seconds,
+            max_seconds,
+            latest,
+        }) => {
+            let message = format!(
+                "the credential may not outlast the caller's own access-control entry: \
+                 validUntil no later than {latest}"
+            );
+            let details = json!({
+                "requestedSeconds": requested_seconds,
+                "maxSeconds": max_seconds,
+            });
+            return reject_declared_with_details(&doc, VALIDITY_TOO_LONG, message, details);
+        }
+        Err(IssueRefusal::App(e)) => return app_error_to_reject(&doc, e),
     };
 
     // 5. Audit (`detail` carries the operator-supplied purpose, like the vault
@@ -240,7 +259,6 @@ mod tests {
     use super::*;
     use crate::acl::Role;
     use crate::test_support::{build_signing_test_app_state, super_admin_claims};
-    use serde_json::json;
     use trust_tasks_rs::TypeUri;
     use vta_sdk::trust_tasks::{TASK_VTA_CREDENTIALS_ISSUE_0_2, TASK_VTA_CREDENTIALS_REVOKE_0_1};
 
@@ -394,6 +412,70 @@ mod tests {
             .unwrap_or_default();
         assert!(types.contains(&"VerifiableCredential"));
         assert!(types.contains(&"MembershipCredential"));
+    }
+
+    /// A credential reaches no further than the entry of the one who asks: it
+    /// ends with the entry at the latest, and its key is one the entry covers.
+    #[tokio::test]
+    async fn a_credential_goes_no_further_than_the_callers_entry() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let caller = stepped_up_admin();
+        let end = vti_common::auth::session::now_epoch() + 3600;
+        let vta_did = state.config.read().await.vta_did.clone().unwrap();
+        let signing = crate::self_keys::self_keys_from_state(&state, &vta_did)
+            .await
+            .signing
+            .record_id;
+        let issue = |seconds: u64| {
+            let (state, caller) = (&state, &caller);
+            async move {
+                let out = handle_issue(
+                    state,
+                    caller,
+                    issue_doc(json!({
+                        "holder": "did:key:zHolder",
+                        "claims": { "role": "member" },
+                        "validitySeconds": seconds,
+                    })),
+                )
+                .await;
+                (out.status, response_payload(&out))
+            }
+        };
+        let store = |expires: Option<u64>, keys: Option<Vec<String>>| {
+            let mut entry = crate::acl::AclEntry::new(&caller.did, Role::Admin, "test");
+            entry.expires_at = expires;
+            entry.allowed_keys = keys.map(|k| k.into_iter().collect());
+            let acl = state.acl_ks.clone();
+            async move { crate::acl::store_acl_entry(&acl, &entry).await.unwrap() }
+        };
+
+        store(Some(end), None).await;
+        let (status, payload) = issue(3000).await;
+        assert!(status.is_success(), "{payload}");
+        let (status, payload) = issue(3700).await;
+        assert!(!status.is_success());
+        assert_eq!(payload["code"], "vta/credentials/issue:validityTooLong");
+        assert_eq!(payload["details"]["requestedSeconds"], 3700);
+        let max = payload["details"]["maxSeconds"].as_u64().unwrap();
+        assert!((3500..=3600).contains(&max), "{payload}");
+        assert!(
+            payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("no later than 20"),
+            "{payload}"
+        );
+
+        store(None, Some(vec!["another-key".into()])).await;
+        let (status, payload) = issue(3600).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{payload}");
+        store(None, Some(vec![signing])).await;
+        let (status, payload) = issue(3600).await;
+        assert!(status.is_success(), "{payload}");
+        store(None, None).await;
+        let (status, payload) = issue(1_000_000).await;
+        assert!(status.is_success(), "{payload}");
     }
 
     #[tokio::test]

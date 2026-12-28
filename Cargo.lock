@@ -12500,6 +12500,7 @@ dependencies = [
  "tokio",
  "vta-keyspaces",
  "vta-sdk",
+ "vta-support",
  "vti-common",
 ]
 

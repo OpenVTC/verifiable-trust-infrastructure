@@ -527,6 +527,7 @@ mod tests {
 
         fn stores(&self) -> OwnerKeyStores<'_> {
             OwnerKeyStores {
+                approvers: None,
                 keys_ks: &self.ts.keys_ks,
                 #[cfg(feature = "webvh")]
                 webvh_ks: &self.ts.webvh_ks,
@@ -887,6 +888,7 @@ mod tests {
             webs_ks: &deps.webs_ks,
             did_templates_ks: None,
             acl_ks: None,
+            approvers: None,
             audit: &deps.audit,
             key_engine: &deps.key_engine,
             config: &config,
@@ -909,6 +911,7 @@ mod tests {
         assert!(!keys.attestation.is_empty(), "a key-role identity");
 
         let stores = OwnerKeyStores {
+            approvers: None,
             keys_ks: &deps.keys_ks,
             #[cfg(feature = "webvh")]
             webvh_ks: &deps.webvh_ks,

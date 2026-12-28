@@ -6,6 +6,7 @@
 
 use super::helpers::TrustTaskOutcome;
 use super::key_names;
+use vta_sdk::protocols::key_management::revoke::{KeySecretLeft, secrets_left_ext};
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -236,7 +237,12 @@ pub(super) async fn handle_rename(
         Err(resp) => return resp,
     };
     // The new name stays in the key's own namespace (`keys/rename/0.2`).
-    match operations::keys::rename_key_typed(
+    match operations::keys::rename_key_typed_in(
+        Some(operations::keys::KeySecrets {
+            imported_ks: &state.imported_ks,
+            internal_ks: &state.internal_ks,
+            engine: Some(&*state.key_engine),
+        }),
         &state.keys_ks,
         &state.audit_sink,
         auth,
@@ -309,9 +315,16 @@ pub(super) async fn handle_revoke(
         .await;
         return app_error_to_reject(&doc, crate::error::AppError::Conflict(reason.into()));
     }
-    match operations::keys::revoke_key(
+    // Whom the key acts for is read before it is revoked, and said after.
+    let ends =
+        crate::operations::subject_authority::of_key_to_end(state, auth, &named.storage).await;
+    match operations::keys::revoke_key_in(
         &state.keys_ks,
-        &state.imported_ks,
+        operations::keys::KeySecrets {
+            imported_ks: &state.imported_ks,
+            internal_ks: &state.internal_ks,
+            engine: Some(&*state.key_engine),
+        },
         &state.audit_sink,
         auth,
         &named.storage,
@@ -320,11 +333,28 @@ pub(super) async fn handle_revoke(
     )
     .await
     {
-        Ok(mut body) => {
+        Ok((mut body, secret)) => {
+            if let Some(judged) = ends {
+                crate::operations::subject_authority::note_ended(
+                    judged,
+                    auth,
+                    &named.storage,
+                    "a key revocation",
+                    TRANSPORT_TRUST_TASK,
+                    &state.audit_sink,
+                )
+                .await;
+            }
             // A collected session holding the key drops it now.
             state.collection.kick();
             body.key_id = key_names::wire_id(&named, &body.key_id);
-            success_response(&doc, body)
+            let mut reply = serde_json::json!(body);
+            // The published reply has no member for it: the key is revoked, and
+            // its stored secret is not known to be gone.
+            if let Some(reason) = secret.not_destroyed() {
+                reply["ext"] = secrets_left_ext(&[KeySecretLeft::new(&body.key_id, reason)]);
+            }
+            success_response(&doc, reply)
         }
         Err(operations::keys::KeyOpError::Refused(refusal, message)) => {
             bound_key_refusal(&doc, "keys/revoke", refusal, message)
@@ -464,6 +494,7 @@ pub(super) async fn handle_export_secret(
         &state.imported_ks,
         &state.contexts_ks,
         &state.acl_ks,
+        crate::operations::persona::PersonaStores::from_state(state),
         &state.key_engine,
         &state.audit_sink,
         auth,
@@ -1214,6 +1245,7 @@ pub(super) async fn handle_sign_document(
         key_names::vocabulary(&doc),
         suites,
         signer_did_max_chars,
+        &operations::standing_documents::StandingGate::from_state(state).await,
         TRANSPORT_TRUST_TASK,
     )
     .await;
@@ -1367,6 +1399,7 @@ pub(super) async fn handle_derive_and_sign_document(
         &req.derivation_path,
         req.document,
         req.proof_purpose.as_deref(),
+        &operations::standing_documents::StandingGate::from_state(state).await,
         TRANSPORT_TRUST_TASK,
     )
     .await
@@ -1739,7 +1772,7 @@ mod key_export_tests {
                         derivation_path: "m/26'/0'/0'/0'".into(),
                         key_type: KeyType::Ed25519,
                         status: KeyStatus::Active,
-                        public_key: "z6MkUnused".into(),
+                        public_key: "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
                         label: None,
                         context_id: None,
                         seed_id: None,

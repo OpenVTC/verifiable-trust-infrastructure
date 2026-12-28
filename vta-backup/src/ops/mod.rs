@@ -46,6 +46,7 @@ use vta_keys::seed_store::SeedStore;
 use vta_keys::seeds::{SeedRecord, get_active_seed_id, save_seed_record, set_active_seed_id};
 use vta_support::restore_stage::{self, StageMeta};
 use vta_support::seal::SealRecord;
+use vta_support::ties;
 use vti_common::auth::AuthClaims;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -571,6 +572,7 @@ pub async fn stage_import(
             .as_deref()
             .map(restore_stage::sha256_hex),
         anchor: prepared.anchor.clone(),
+        ties: ties::carried(&req.target.tied()?).await?,
     };
     let result = import_result(
         &payload,

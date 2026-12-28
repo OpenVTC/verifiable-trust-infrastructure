@@ -194,6 +194,21 @@ pub struct ProvisionIntegrationDeps {
     pub config: Arc<RwLock<AppConfig>>,
     pub did_resolver: Option<DIDCacheClient>,
     pub didcomm_bridge: Arc<DIDCommBridge>,
+    pub approvers: super::approvers::Approvers,
+}
+
+impl ProvisionIntegrationDeps {
+    /// The stores a DID's own document is read from.
+    pub(crate) fn persona_stores(&self) -> super::persona::PersonaStores<'_> {
+        super::persona::PersonaStores {
+            approvers: Some(&self.approvers),
+            keys_ks: &self.keys_ks,
+            #[cfg(feature = "webvh")]
+            webvh_ks: &self.webvh_ks,
+            #[cfg(feature = "webs")]
+            webs_ks: &self.webs_ks,
+        }
+    }
 }
 
 impl From<&AppState> for ProvisionIntegrationDeps {
@@ -201,6 +216,7 @@ impl From<&AppState> for ProvisionIntegrationDeps {
         Self {
             keys_ks: state.keys_ks.clone(),
             acl_ks: state.acl_ks.clone(),
+            approvers: state.approvers.clone(),
             audit: std::sync::Arc::clone(&state.audit_sink),
             contexts_ks: state.contexts_ks.clone(),
             did_templates_ks: state.did_templates_ks.clone(),
@@ -697,6 +713,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
                 .as_ref()
                 .ok_or_else(|| AppError::Internal("DID resolver not initialized".into()))?;
             let create_deps = super::did_webvh::CreateDidWebvhDeps {
+                approvers: Some(&state.approvers),
                 keys_ks: &state.keys_ks,
                 imported_ks: &state.imported_ks,
                 contexts_ks: &state.contexts_ks,
@@ -895,6 +912,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
             // `state` is a `ProvisionIntegrationDeps`, not an `AppState`, so build
             // the create-deps by hand (it carries all the fields).
             let create_deps = super::did_webvh::CreateDidWebvhDeps {
+                approvers: Some(&state.approvers),
                 keys_ks: &state.keys_ks,
                 imported_ks: &state.imported_ks,
                 contexts_ks: &state.contexts_ks,
@@ -1038,6 +1056,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
                 &state.imported_ks,
                 &state.contexts_ks,
                 &state.acl_ks,
+                state.persona_stores(),
                 &state.key_engine,
                 &state.audit,
                 auth,
@@ -1080,6 +1099,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
             &state.imported_ks,
             &state.contexts_ks,
             &state.acl_ks,
+            state.persona_stores(),
             &state.key_engine,
             &state.audit,
             auth,
@@ -1092,6 +1112,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
             &state.imported_ks,
             &state.contexts_ks,
             &state.acl_ks,
+            state.persona_stores(),
             &state.key_engine,
             &state.audit,
             auth,
@@ -1177,6 +1198,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
                 &state.imported_ks,
                 &state.contexts_ks,
                 &state.acl_ks,
+                state.persona_stores(),
                 &state.key_engine,
                 &state.audit,
                 auth,

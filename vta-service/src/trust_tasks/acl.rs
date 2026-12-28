@@ -345,6 +345,26 @@ pub(super) async fn handle_list_v0_7(
     typed_response::<spec::Response>(&doc, body, codes)
 }
 
+/// Tell the writer of an entry when the subject's keys may be in other hands
+/// (`operations::subject_exposure`).
+async fn note_keys(
+    state: &AppState,
+    auth: &AuthClaims,
+    subject: &str,
+    body: &mut Result<Value, V03Error>,
+) {
+    if let Ok(body) = body {
+        operations::subject_exposure::note_on_entry(
+            state,
+            auth,
+            subject,
+            TRANSPORT_TRUST_TASK,
+            body,
+        )
+        .await;
+    }
+}
+
 /// Handler for `acl/grant/0.3`.
 pub(super) async fn handle_create(
     state: &AppState,
@@ -386,7 +406,8 @@ pub(super) async fn handle_create(
         Err(reason) => return app_error_to_reject(&doc, AppError::Validation(reason)),
     }
     let writer = operations::acl_v0_3::AttestationGrantWriter::from_state(state).await;
-    let result = operations::acl_v0_3::grant(
+    let subject = entry.subject.clone();
+    let mut result = operations::acl_v0_3::grant(
         &state.acl_ks,
         &state.audit_sink,
         &state.keys_ks,
@@ -398,6 +419,7 @@ pub(super) async fn handle_create(
         TRANSPORT_TRUST_TASK,
     )
     .await;
+    note_keys(state, auth, &subject, &mut result).await;
     typed_response::<grant_spec::Response>(&doc, result, grant_codes())
 }
 
@@ -450,7 +472,8 @@ pub(super) async fn handle_update(
         Err(e) => return refuse(&doc, e, update_codes()),
     };
     let writer = operations::acl_v0_3::AttestationGrantWriter::from_state(state).await;
-    let body = operations::acl_v0_3::update(
+    let subject = req.subject.clone();
+    let mut body = operations::acl_v0_3::update(
         &state.acl_ks,
         &state.audit_sink,
         &state.contexts_ks,
@@ -460,6 +483,7 @@ pub(super) async fn handle_update(
         TRANSPORT_TRUST_TASK,
     )
     .await;
+    note_keys(state, auth, &subject, &mut body).await;
     typed_response::<update_spec::Response>(&doc, body, update_codes())
 }
 
@@ -483,7 +507,7 @@ pub(super) async fn handle_change_role(
         Err(resp) => return resp,
     };
     let writer = operations::acl_v0_3::AttestationGrantWriter::from_state(state).await;
-    let body = operations::acl_v0_3::change_role(
+    let mut body = operations::acl_v0_3::change_role(
         &state.acl_ks,
         &state.audit_sink,
         auth,
@@ -495,6 +519,7 @@ pub(super) async fn handle_change_role(
         TRANSPORT_TRUST_TASK,
     )
     .await;
+    note_keys(state, auth, &req.subject, &mut body).await;
     typed_response::<change_role_spec::Response>(&doc, body, change_role_codes())
 }
 

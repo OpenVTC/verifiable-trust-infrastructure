@@ -290,7 +290,19 @@ pub async fn sign_as(
     {
         return Err(AppError::Forbidden(refusal.message("rooms/keys/act")));
     }
+    // Nor one that acts at this VTA as another DID, but for a caller with
+    // authority over that DID's entry.
+    crate::operations::standing_documents::require_authority_over_signer(
+        &crate::operations::standing_documents::StandingGate::from_state(state).await,
+        auth,
+        did,
+        &document,
+        "rooms/keys/act",
+        "rooms-keys-act",
+    )
+    .await?;
     let key = authentication_key(state, auth, did).await?;
+    crate::operations::standing_documents::require_own_method(did, &key.verification_method)?;
     let obj = document
         .as_object_mut()
         .ok_or_else(|| AppError::Validation("a room request is a JSON object".into()))?;

@@ -83,10 +83,13 @@ pub async fn enroll_challenge_handler(
     let result = operations::passkey_vms::start_enrollment(
         &state.webvh_ks,
         &state.passkey_vms_ks,
+        operations::subject_authority::Subjects::from_state(&state),
+        &state.audit_sink,
         &config,
         &auth.0,
         &body.did,
         body.label,
+        "rest",
     )
     .await?;
     Ok(Json(result))
