@@ -1287,12 +1287,13 @@ pub(crate) async fn own_reply_keys(
 /// cannot be signed.
 pub(crate) async fn own_request_keys(
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    peers: Option<&crate::store::KeyspaceHandle>,
     secrets: &affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
     ids: &crate::operations::own_identity::OwnKeyIds,
     recipient: Option<&str>,
 ) -> Option<Result<Vec<affinidi_secrets_resolver::secrets::Secret>, ReplyKeyRefusal>> {
     use crate::operations::own_identity::ReplyPqKey;
-    if need_both_proofs(did_resolver, ids, &[recipient]).await == [true] {
+    if need_both_proofs(did_resolver, peers, ids, &[recipient]).await == [true] {
         return own_keys_of(secrets, ids).await;
     }
     own_keys_of(secrets, &ids.clone().with_reply_pq(ReplyPqKey::None)).await
@@ -1307,6 +1308,7 @@ pub(crate) async fn own_request_keys(
 /// (`operations::request_proofs`).
 async fn need_both_proofs(
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    peers: Option<&crate::store::KeyspaceHandle>,
     ids: &crate::operations::own_identity::OwnKeyIds,
     recipients: &[Option<&str>],
 ) -> Vec<bool> {
@@ -1319,7 +1321,7 @@ async fn need_both_proofs(
         ReplyPqKey::MlDsa65(_) | ReplyPqKey::NotSignable => {
             let named: Vec<&str> = recipients.iter().flatten().copied().collect();
             let mut needs =
-                crate::operations::request_proofs::need_proof_sets(did_resolver, &named)
+                crate::operations::request_proofs::need_proof_sets(did_resolver, peers, &named)
                     .await
                     .into_iter();
             recipients
@@ -1351,7 +1353,13 @@ pub(crate) async fn own_prompt_keys_each(
 ) -> Result<Vec<Vec<affinidi_secrets_resolver::secrets::Secret>>, crate::error::AppError> {
     let ids = state.own_keys.snapshot();
     let one = vec![classical];
-    let needs = need_both_proofs(state.did_resolver.as_ref(), &ids, recipients).await;
+    let needs = need_both_proofs(
+        state.did_resolver.as_ref(),
+        Some(&state.service_state_ks),
+        &ids,
+        recipients,
+    )
+    .await;
     if !needs.contains(&true) {
         return Ok(vec![one; recipients.len()]);
     }
@@ -1554,19 +1562,45 @@ pub(crate) async fn sign_outbound_request(state: &AppState, doc: &mut serde_json
         return false;
     };
     let ids = state.own_keys.snapshot();
-    sign_request_with(state.did_resolver.as_ref(), secrets, &ids, doc).await
+    sign_request_with(
+        state.did_resolver.as_ref(),
+        Some(&state.service_state_ks),
+        secrets,
+        &ids,
+        doc,
+    )
+    .await
+}
+
+/// Learn from `document`, a request that verified as signed by `did`, that
+/// `did` accepts proof sets (`operations::proof_set_peers`). Only of a DID the
+/// ACL holds: a stranger's request writes nothing.
+async fn learn_from_request(state: &AppState, did: &str, document: &serde_json::Value) {
+    use crate::operations::proof_set_peers;
+    let ks = &state.service_state_ks;
+    if proof_set_peers::carries_hybrid_set(document)
+        && !proof_set_peers::is_known(ks, did).await
+        && matches!(
+            vti_common::acl::get_acl_entry(&state.acl_ks, did).await,
+            Ok(Some(_))
+        )
+    {
+        proof_set_peers::learn(ks, state.did_resolver.as_ref(), did, document).await;
+    }
 }
 
 /// [`sign_outbound_request`] over the ids and holders given: what the bridge
-/// signs with too, which holds no [`AppState`].
+/// signs with too, which holds no [`AppState`]. `peers` holds which recipients
+/// are known to accept a proof set (`operations::proof_set_peers`).
 pub(crate) async fn sign_request_with(
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    peers: Option<&crate::store::KeyspaceHandle>,
     secrets: &affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
     ids: &crate::operations::own_identity::OwnKeyIds,
     doc: &mut serde_json::Value,
 ) -> bool {
     let recipient = doc.get("recipient").and_then(serde_json::Value::as_str);
-    match own_request_keys(did_resolver, secrets, ids, recipient).await {
+    match own_request_keys(did_resolver, peers, secrets, ids, recipient).await {
         None => {
             tracing::warn!("no signing key configured; an outbound request cannot be signed");
             false
@@ -3225,6 +3259,10 @@ async fn dispatch_claimed(
                 transport: auth.did.clone(),
             }),
         );
+    }
+
+    if doc.proof.is_some() && doc.issuer.is_some() {
+        learn_from_request(state, &auth.did, &received::document_as_received(&doc)).await;
     }
 
     // A client's acknowledgement of an HCP revocation notice: a `#response`,

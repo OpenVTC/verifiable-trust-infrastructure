@@ -1339,6 +1339,8 @@ pub(super) async fn trigger_gateway_wake(
         return;
     }
     let bridge = state.didcomm_bridge.clone();
+    let service_state_ks = state.service_state_ks.clone();
+    let did_resolver = state.did_resolver.clone();
     let gateway = wake.gateway.clone();
     let approver = recipient.to_string();
     tokio::spawn(async move {
@@ -1353,32 +1355,41 @@ pub(super) async fn trigger_gateway_wake(
             )
             .await
         {
-            Ok(reply) => match wake_reply_status(&reply.body) {
-                Some(push_wake::ResponseStatus::TokenUnregistered) => tracing::warn!(
-                    gateway = %gateway, approver = %approver,
-                    "push/wake: gateway reports tokenUnregistered — dead platform token, \
-                     handle dropped; mediator queue + pickup fallback applies"
-                ),
-                Some(push_wake::ResponseStatus::Delivered) => {
-                    tracing::info!(gateway = %gateway, approver = %approver, "push/wake delivered by gateway")
+            Ok(reply) => {
+                crate::operations::proof_set_peers::learn_from_unverified_reply(
+                    &service_state_ks,
+                    did_resolver.as_ref(),
+                    &gateway,
+                    &reply.body,
+                )
+                .await;
+                match wake_reply_status(&reply.body) {
+                    Some(push_wake::ResponseStatus::TokenUnregistered) => tracing::warn!(
+                        gateway = %gateway, approver = %approver,
+                        "push/wake: gateway reports tokenUnregistered — dead platform token, \
+                         handle dropped; mediator queue + pickup fallback applies"
+                    ),
+                    Some(push_wake::ResponseStatus::Delivered) => {
+                        tracing::info!(gateway = %gateway, approver = %approver, "push/wake delivered by gateway")
+                    }
+                    // `#[non_exhaustive]`: the registry can add a status after this
+                    // binary was built. Named separately from `None` because the two
+                    // say different things — `None` is "no status we could read at
+                    // all", this is "a status we read but do not know", and only the
+                    // second is worth an operator's attention. Either way the
+                    // mediator queue and pickup fallback still apply, so wake stays
+                    // best-effort rather than failing.
+                    Some(other) => tracing::warn!(
+                        gateway = %gateway, approver = %approver, status = ?other,
+                        "push/wake: gateway returned a status this build does not know; \
+                         treating as sent — mediator queue + pickup fallback applies"
+                    ),
+                    None => tracing::info!(
+                        gateway = %gateway, approver = %approver,
+                        "push/wake sent to gateway (no recognizable 0.2 response status)"
+                    ),
                 }
-                // `#[non_exhaustive]`: the registry can add a status after this
-                // binary was built. Named separately from `None` because the two
-                // say different things — `None` is "no status we could read at
-                // all", this is "a status we read but do not know", and only the
-                // second is worth an operator's attention. Either way the
-                // mediator queue and pickup fallback still apply, so wake stays
-                // best-effort rather than failing.
-                Some(other) => tracing::warn!(
-                    gateway = %gateway, approver = %approver, status = ?other,
-                    "push/wake: gateway returned a status this build does not know; \
-                     treating as sent — mediator queue + pickup fallback applies"
-                ),
-                None => tracing::info!(
-                    gateway = %gateway, approver = %approver,
-                    "push/wake sent to gateway (no recognizable 0.2 response status)"
-                ),
-            },
+            }
             Err(e) => tracing::warn!(
                 error = %e, gateway = %gateway, approver = %approver,
                 "push/wake to gateway failed (best-effort)"

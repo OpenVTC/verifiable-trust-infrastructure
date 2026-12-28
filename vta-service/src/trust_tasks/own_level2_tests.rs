@@ -1183,24 +1183,39 @@ mod hybrid_replies {
         assert_dual_signed(&doc, &h.operational(), &ml_dsa);
     }
 
-    /// A hybrid VTA's request carries both proofs to a recipient whose document
-    /// is hybrid or `pq`, and one classical proof to any other, one whose
-    /// document cannot be read included: at every door it signs a request or an
-    /// approval prompt.
+    /// A hybrid VTA's request carries both proofs to a recipient that is `pq`,
+    /// or `hybrid` and known to accept them, and one classical proof to any
+    /// other, one whose document cannot be read included: at every door it
+    /// signs a request or an approval prompt.
     #[tokio::test]
     async fn a_hybrid_vtas_request_carries_both_proofs_where_the_recipient_needs_them() {
         const HYBRID: &str = "did:web:hybrid.example";
+        const UNKNOWN: &str = "did:web:not-seen-yet.example";
         const PQ: &str = "did:web:pq.example";
         const CLASSICAL: &str = "did:web:classical.example";
         let (mut h, ml_dsa) = H::hybrid().await;
         // Without this VTA's own document: its store has it.
         let resolver = crate::operations::request_proofs::tests::resolver_with(&[
             (HYBRID, Some("hybrid")),
+            (UNKNOWN, Some("hybrid")),
             (PQ, Some("pq")),
             (CLASSICAL, None),
         ])
         .await;
         h.state.did_resolver = Some(resolver.clone());
+        let set = json!({ "proof": [
+            { "cryptosuite": "eddsa-jcs-2022" },
+            { "cryptosuite": "mldsa65-jcs-2024" },
+        ]});
+        assert!(
+            crate::operations::proof_set_peers::learn(
+                &h.state.service_state_ks,
+                Some(&resolver),
+                HYBRID,
+                &set
+            )
+            .await
+        );
         let request = |recipient: Option<&str>| {
             let mut doc = json!({
                 "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
@@ -1235,6 +1250,7 @@ mod hybrid_replies {
         };
         for (recipient, both) in [
             (HYBRID, true),
+            (UNKNOWN, false),
             (PQ, true),
             (CLASSICAL, false),
             (
@@ -1253,6 +1269,7 @@ mod hybrid_replies {
                     h.state.secrets_resolver.clone().unwrap(),
                     h.state.own_keys.clone(),
                 );
+                bridge.set_proof_set_peers(h.state.service_state_ks.clone());
                 let mut doc = request(Some(recipient));
                 assert!(bridge.sign_request_to_recipient(&resolver, &mut doc).await);
                 check(&doc, both);
@@ -1271,6 +1288,157 @@ mod hybrid_replies {
         let mut doc = request(Some(CLASSICAL));
         assert!(sign_outbound_request(&h.state, &mut doc).await);
         check(&doc, false);
+    }
+
+    /// A document from `h` to itself: `h` stands for the service too, the one
+    /// hybrid identity these tests hold keys of.
+    fn to_itself(h: &H, type_uri: &str, payload: Value) -> Value {
+        json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": type_uri,
+            "issuer": h.did,
+            "recipient": h.did,
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+            "payload": payload,
+        })
+    }
+
+    /// `h` with a resolver that has its document, where nothing is known of it.
+    async fn hybrid_and_resolvable() -> (H, String) {
+        let (mut h, ml_dsa) = H::hybrid().await;
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        // Without its services: the test's own endpoint answers for it.
+        let mut doc = h.doc.clone();
+        doc["service"] = json!([]);
+        resolver
+            .add_did_document(&h.did, serde_json::from_value(doc).unwrap())
+            .await;
+        h.state.did_resolver = Some(resolver);
+        h.state.endpoint_policy = vta_sdk::http::EndpointPolicy::private_allowed();
+        (h, ml_dsa)
+    }
+
+    /// A hybrid service this VTA does not know refuses its one proof. The
+    /// refusal, signed with a set, teaches that the service accepts one: the
+    /// caller hears that trying again may work, nothing is sent again by
+    /// itself, and the next request carries a set. A later reply with one
+    /// proof leaves that as it is.
+    #[tokio::test]
+    async fn a_refusal_signed_with_a_set_teaches_that_the_service_accepts_one() {
+        use crate::error::AppError;
+        use crate::operations::outbound::{Outbound, ReplyTrust};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (h, ml_dsa) = hybrid_and_resolvable().await;
+        let secrets = h.state.secrets_resolver.clone().unwrap();
+        let both = own_keys_of(&secrets, &h.state.own_keys.snapshot())
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("the keys load"));
+        let answer = async |keys: &[affinidi_secrets_resolver::secrets::Secret],
+                            type_uri: &str,
+                            payload: Value| {
+            let server = MockServer::start().await;
+            let mut reply = to_itself(&h, type_uri, payload);
+            reply["threadId"] = json!("urn:uuid:the-request");
+            assert!(sign_as_authentication_with(keys, &mut reply, EnvelopeRole::Response).await);
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&reply))
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        };
+        let send = async |server: &MockServer, doc: Value| {
+            Outbound::from_app_state(&h.state, h.state.did_resolver.as_ref().unwrap())
+                .with_https_base(Some(server.uri()))
+                .rest_only()
+                .send(&h.did, doc, ReplyTrust::SignedByRecipient)
+                .await
+        };
+        let request = async || {
+            let mut doc = to_itself(&h, "https://trusttasks.org/spec/vta/test/0.1", json!({}));
+            assert!(sign_outbound_request(&h.state, &mut doc).await);
+            doc
+        };
+        const ERROR: &str = "https://trusttasks.org/spec/trust-task-error/0.5";
+        let invalid = json!({ "code": "proofInvalid", "message": "no" });
+
+        // By another identity, which has no proof to add: the refusal stands.
+        let mut other = request().await;
+        other["issuer"] = json!("did:web:persona.example");
+        let server = answer(&both, ERROR, invalid.clone()).await;
+        let reply = send(&server, other).await.unwrap();
+        assert_eq!(reply["payload"]["code"], "proofInvalid");
+        crate::operations::proof_set_peers::forget(&h.state.service_state_ks, &h.did)
+            .await
+            .unwrap()
+            .expect("learned all the same");
+
+        let first = request().await;
+        assert_eq!(first["proof"]["cryptosuite"], "eddsa-jcs-2022", "{first}");
+        let server = answer(&both, ERROR, invalid.clone()).await;
+        let refused = send(&server, first).await.unwrap_err();
+        assert!(matches!(&refused, AppError::Conflict(m) if m.contains("trying again may work")));
+
+        let second = request().await;
+        assert_dual_signed(&second, &h.operational(), &ml_dsa);
+        // Refused with a set on it: that is the service's answer, as before.
+        let server = answer(&both, ERROR, invalid).await;
+        let reply = send(&server, second).await.unwrap();
+        assert_eq!(reply["payload"]["code"], "proofInvalid");
+
+        let server = answer(
+            &both[..1],
+            "https://trusttasks.org/spec/vta/test/0.1#response",
+            json!({}),
+        )
+        .await;
+        send(&server, request().await).await.unwrap();
+        assert_dual_signed(&request().await, &h.operational(), &ml_dsa);
+    }
+
+    /// A caller that signs its request with a set accepts one. Only a caller in
+    /// the ACL is remembered, and only for a set that verified.
+    #[tokio::test]
+    async fn a_callers_proof_set_teaches_only_of_a_caller_in_the_acl() {
+        use crate::operations::proof_set_peers::{is_known, list};
+        let (h, _) = hybrid_and_resolvable().await;
+        let ks = &h.state.service_state_ks;
+        let auth = AuthClaims {
+            did: h.did.clone(),
+            ..crate::test_support::super_admin_claims()
+        };
+        let secrets = h.state.secrets_resolver.clone().unwrap();
+        let both = own_keys_of(&secrets, &h.state.own_keys.snapshot())
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("the keys load"));
+        let request = async || {
+            let mut doc = to_itself(&h, vta_sdk::trust_tasks::TASK_ACL_LIST_0_4, json!({}));
+            assert!(sign_as_authentication_with(&both, &mut doc, EnvelopeRole::Request).await);
+            doc
+        };
+        crate::acl::delete_acl_entry(&h.state.acl_ks, &h.did)
+            .await
+            .ok();
+        h.through_spine(&auth, &request().await).await;
+        assert!(list(ks).await.unwrap().is_empty(), "not in the ACL");
+
+        crate::acl::store_acl_entry(
+            &h.state.acl_ks,
+            &crate::acl::AclEntry::new(h.did.clone(), crate::acl::Role::Admin, "test"),
+        )
+        .await
+        .unwrap();
+        let mut forged = request().await;
+        forged["payload"] = json!({ "changed": true });
+        h.through_spine(&auth, &forged).await;
+        assert!(list(ks).await.unwrap().is_empty(), "it does not verify");
+        h.through_spine(&auth, &request().await).await;
+        assert!(is_known(ks, &h.did).await);
     }
 
     /// What this VTA's own document asks for decides before any recipient's: a

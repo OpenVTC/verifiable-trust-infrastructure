@@ -2631,6 +2631,7 @@ async fn register_vta_did_on_host(
         .await
         .map_err(|e| format!("load the VTA's signing key to register it: {e}"))?,
     );
+    bridge.set_proof_set_peers(service_state_ks.clone());
     let resolver = vta_sdk::resolver::shared_did_resolver_from_env().await?;
     let deps = operations::did_webvh::WebvhDeps {
         delete_cascade: None,

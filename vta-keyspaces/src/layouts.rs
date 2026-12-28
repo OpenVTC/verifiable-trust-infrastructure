@@ -616,7 +616,7 @@ pub const VAULT_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     ],
 };
 
-/// [`SERVICE_STATE`]. Visible: every key (fixed names).
+/// [`SERVICE_STATE`]. Visible: every key but the identity of a `proof_set_peer:` row (fixed names).
 pub const SERVICE_STATE_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: SERVICE_STATE,
     families: &[
@@ -639,6 +639,13 @@ pub const SERVICE_STATE_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             name: "hosting_acct",
             head: b"hosting_account",
             segments: &[],
+        },
+        // `proof_set_peer:<SCID, or a DID without one>`: an identity known to
+        // accept a proof set.
+        Family {
+            name: "proof_peer",
+            head: b"proof_set_peer:",
+            segments: &[Segment::hidden_rest()],
         },
     ],
 };

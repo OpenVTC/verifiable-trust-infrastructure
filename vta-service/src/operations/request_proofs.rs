@@ -3,15 +3,14 @@
 //!
 //! A recipient from before proof sets refuses one outright, and a single
 //! classical proof is accepted by every recipient whose own posture asks for
-//! no more. So a set goes out only where one proof would be refused
-//! ([`need_proof_sets`]): to a recipient whose document declares `hybrid` or
-//! `pq`, which must read sets (`vta/dids/_shared/0.5` CONVENTIONS §21.5,
-//! framework §4.7.4), and from a signer that is `pq` itself.
+//! no more. So a set goes out only where one proof would be refused and a set
+//! is read ([`need_proof_sets`]; framework §4.7.4): to a recipient whose
+//! document declares `pq`, to a `hybrid` one known to accept a set
+//! ([`proof_set_peers`]), and from a signer that is `pq` itself.
 //!
 //! A reply is not decided here: a client of a DID publishing an ML-DSA
 //! authentication key requires both proofs on it, so a reply always carries
 //! both (`trust_tasks::own_reply_keys`).
-
 //!
 //! Only recipients are read here. What this VTA's own document asks for comes
 //! from its own store, with the ids it signs under
@@ -24,6 +23,9 @@ use std::time::Duration;
 use affinidi_did_common::posture::{CryptoPosture, crypto_posture};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 
+use super::proof_set_peers;
+use crate::store::KeyspaceHandle;
+
 /// The longest a request waits for the documents of all its recipients, which
 /// are read at the same time. A lookup that takes longer goes on without the
 /// request ([`finish_in_background`]) and answers the next one from the
@@ -33,25 +35,51 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// The longest a lookup goes on after the request that started it.
 const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Whether a document to each of `recipients` needs a proof set: its effective
-/// posture is `hybrid` or `pq`. One answer per recipient, in their order, all
-/// within [`READ_TIMEOUT`].
+/// Whether a document to each of `recipients` goes with a proof set. One
+/// answer per recipient, in their order, all within [`READ_TIMEOUT`].
 ///
-/// A recipient whose document cannot be read does not ask for a set: a set
-/// might be refused, and one proof is what it is sent today. That is logged at
-/// warn with its DID, because a recipient that is hybrid after all may refuse
-/// the one proof.
+/// - `pq`: always. It cannot accept anything less.
+/// - `hybrid`: once `peers` has it as one that accepts a set
+///   ([`proof_set_peers`]). Until then it is sent one proof, because its
+///   software may be from before proof sets and would refuse the array.
+/// - `classical`: never, and what `peers` had of it is removed.
+/// - Unreadable: if `peers` has it. Otherwise one proof, logged at warn with
+///   the DID, because a hybrid recipient may refuse that.
 pub(crate) async fn need_proof_sets(
     resolver: Option<&DIDCacheClient>,
+    peers: Option<&KeyspaceHandle>,
     recipients: &[&str],
 ) -> Vec<bool> {
-    futures_util::future::join_all(recipients.iter().map(|did| needs_proof_set(resolver, did)))
-        .await
+    futures_util::future::join_all(
+        recipients
+            .iter()
+            .map(|did| needs_proof_set(resolver, peers, did)),
+    )
+    .await
 }
 
-async fn needs_proof_set(resolver: Option<&DIDCacheClient>, recipient: &str) -> bool {
-    match posture_of(resolver, recipient).await {
-        Ok(posture) => posture != CryptoPosture::Classical,
+async fn needs_proof_set(
+    resolver: Option<&DIDCacheClient>,
+    peers: Option<&KeyspaceHandle>,
+    recipient: &str,
+) -> bool {
+    let posture = posture_of(resolver, recipient).await;
+    if matches!(posture, Ok(CryptoPosture::Pq)) {
+        return true;
+    }
+    let known = match peers {
+        Some(peers) => proof_set_peers::is_known(peers, recipient).await,
+        None => false,
+    };
+    match posture {
+        Ok(CryptoPosture::Classical) => {
+            if known && let Some(peers) = peers {
+                proof_set_peers::drop_classical(peers, recipient).await;
+            }
+            false
+        }
+        Ok(_) => known,
+        Err(_) if known => true,
         Err(error) => {
             tracing::warn!(
                 did = %recipient,
@@ -66,7 +94,10 @@ async fn needs_proof_set(resolver: Option<&DIDCacheClient>, recipient: &str) -> 
 
 /// The effective posture `did`'s document declares, or why it could not be
 /// read within [`READ_TIMEOUT`].
-async fn posture_of(resolver: Option<&DIDCacheClient>, did: &str) -> Result<CryptoPosture, String> {
+pub(super) async fn posture_of(
+    resolver: Option<&DIDCacheClient>,
+    did: &str,
+) -> Result<CryptoPosture, String> {
     // Its document declares nothing.
     if did.starts_with("did:key:") {
         return Ok(CryptoPosture::Classical);
@@ -267,28 +298,54 @@ pub(crate) mod tests {
             .collect();
         let dids: Vec<&str> = dids.iter().map(String::as_str).collect();
         let at = tokio::time::Instant::now();
-        assert_eq!(need_proof_sets(Some(&resolver), &dids).await, [false; 5]);
+        assert_eq!(
+            need_proof_sets(Some(&resolver), None, &dids).await,
+            [false; 5]
+        );
         assert_eq!(at.elapsed(), READ_TIMEOUT);
     }
 
+    /// A `hybrid` recipient gets a set once it is known to accept one, a `pq`
+    /// one always, a `classical` one never.
     #[tokio::test]
-    async fn a_set_goes_only_where_one_proof_would_be_refused() {
+    async fn a_set_goes_only_where_one_proof_would_be_refused_and_a_set_is_read() {
         const CLASSICAL: &str = "did:web:classical.example";
         const HYBRID: &str = "did:web:hybrid.example";
         const PQ: &str = "did:web:pq.example";
         const KEY: &str = "did:key:z6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv";
         // `.invalid` never resolves.
         const UNREADABLE: &str = "did:web:nowhere.invalid";
+        const ALL: [&str; 5] = [CLASSICAL, HYBRID, KEY, PQ, UNREADABLE];
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let peers = Some(&state.service_state_ks);
         let resolver = resolver_with(&[
             (CLASSICAL, None),
             (HYBRID, Some("hybrid")),
             (PQ, Some("pq")),
         ])
         .await;
+        let resolver = Some(&resolver);
+        let unknown = [false, false, false, true, false];
+        assert_eq!(need_proof_sets(resolver, None, &ALL).await, unknown);
+        assert_eq!(need_proof_sets(resolver, peers, &ALL).await, unknown);
+        assert_eq!(need_proof_sets(None, peers, &[HYBRID]).await, [false]);
+
+        // Each was `hybrid` when it was learned.
+        for did in [CLASSICAL, HYBRID, UNREADABLE] {
+            let then = resolver_with(&[(did, Some("hybrid"))]).await;
+            let set = json!({ "proof": [
+                { "cryptosuite": "eddsa-jcs-2022" },
+                { "cryptosuite": "mldsa65-jcs-2024" },
+            ]});
+            assert!(proof_set_peers::learn(&state.service_state_ks, Some(&then), did, &set).await);
+        }
         assert_eq!(
-            need_proof_sets(Some(&resolver), &[CLASSICAL, HYBRID, KEY, PQ, UNREADABLE]).await,
-            [false, true, false, true, false]
+            need_proof_sets(resolver, peers, &ALL).await,
+            [false, true, false, true, true]
         );
-        assert_eq!(need_proof_sets(None, &[HYBRID]).await, [false]);
+        // The one that became classical is no longer known, so it is asked
+        // again if it is raised again.
+        assert!(!proof_set_peers::is_known(&state.service_state_ks, CLASSICAL).await);
+        assert!(proof_set_peers::is_known(&state.service_state_ks, HYBRID).await);
     }
 }

@@ -166,6 +166,10 @@ pub struct DIDCommBridge {
     /// on (VTI-KEY-125) — held for the next session to send
     /// ([`crate::held_replies`]).
     held_replies: crate::held_replies::HeldReplies,
+    /// Where it is kept which services accept a proof set
+    /// (`operations::proof_set_peers`). `None` until installed: then a
+    /// `hybrid` recipient is sent one proof.
+    proof_set_peers: std::sync::OnceLock<crate::store::KeyspaceHandle>,
 }
 
 impl DIDCommBridge {
@@ -180,7 +184,27 @@ impl DIDCommBridge {
             pretend_sender: RwLock::new(None),
             session_end: RwLock::new(None),
             held_replies: crate::held_replies::HeldReplies::default(),
+            proof_set_peers: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Install the `service_state` keyspace, which holds the services known to
+    /// accept a proof set. The first one installed stays.
+    pub fn set_proof_set_peers(&self, service_state_ks: crate::store::KeyspaceHandle) {
+        let _ = self.proof_set_peers.set(service_state_ks);
+    }
+
+    /// The ML-DSA key the installed signer can sign requests with too.
+    #[cfg(feature = "didcomm")]
+    pub(crate) fn own_ml_dsa_65(&self) -> Option<String> {
+        let signer = self.signer.read().unwrap_or_else(|p| p.into_inner());
+        let (_, ids) = signer.as_ref()?;
+        ids.snapshot().reply_pq.ml_dsa_65().map(str::to_string)
+    }
+
+    /// What [`Self::set_proof_set_peers`] installed.
+    pub(crate) fn proof_set_peers(&self) -> Option<&crate::store::KeyspaceHandle> {
+        self.proof_set_peers.get()
     }
 
     /// The replies held for the next mediator session
@@ -495,7 +519,14 @@ impl DIDCommBridge {
             return false;
         };
         // One read of the ids, for this signature.
-        crate::trust_tasks::sign_request_with(did_resolver, &secrets, &ids.snapshot(), doc).await
+        crate::trust_tasks::sign_request_with(
+            did_resolver,
+            self.proof_set_peers(),
+            &secrets,
+            &ids.snapshot(),
+            doc,
+        )
+        .await
     }
 
     /// Publish the live delivery-layer wiring, replacing any previous session's.

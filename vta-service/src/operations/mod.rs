@@ -122,6 +122,7 @@ pub mod policy;
 /// Find-a-time: the VTA answering a community's scheduling polls for its principal, from the
 /// principal's calendar (VTI-CAL-062 – 066).
 pub mod poll_answering;
+pub mod proof_set_peers;
 /// DIDComm protocol management: enable/disable/migrate operations that
 /// patch the VTA's own DID document service array. See
 /// `docs/05-design-notes/didcomm-protocol-management.md`.
