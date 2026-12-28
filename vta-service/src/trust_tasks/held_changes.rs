@@ -40,6 +40,7 @@ fn stores<'a>(state: &'a AppState, mediator_did: Option<&'a str>) -> Stores<'a> 
         acl_ks: &state.acl_ks,
         mediator_did,
         resolver: state.did_resolver.as_ref(),
+        audit: Some(&state.audit_sink),
     }
 }
 
@@ -300,16 +301,7 @@ async fn record_left(state: &AppState, left: &held_change::Left) {
         "success",
         None,
         Some(&left.context_id),
-        Some(&format!(
-            "change={}; entry={}; lost={}",
-            left.change_id,
-            left.entry,
-            if left.entirely {
-                "all"
-            } else {
-                "all but messaging"
-            }
-        )),
+        Some(&left.detail()),
     )
     .await
     {

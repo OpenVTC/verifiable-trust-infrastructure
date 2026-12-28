@@ -21,6 +21,7 @@ fn stores(h: &H) -> Stores<'_> {
         acl_ks: &h.state.acl_ks,
         mediator_did: None,
         resolver: None,
+        audit: Some(&h.state.audit_sink),
     }
 }
 
@@ -99,6 +100,7 @@ impl Held {
             holders: vec![self.entry().await],
             started_by: "did:key:zAdmin".into(),
             revoked_at_version: None,
+            terms: None,
         }
     }
 
@@ -1482,6 +1484,63 @@ async fn an_unreadable_entry_is_not_a_holder_that_left() {
     assert!(now.holders[0].left_at.is_none());
 }
 
+/// A revocation is opened although an access entry cannot be read. It tells
+/// the holders it knows, names the entry, and stays open, whatever anybody
+/// confirms, until it is known whose the entry is. A planned change is refused.
+#[tokio::test]
+async fn a_revocation_is_opened_beside_an_unreadable_entry() {
+    let held = Held::new().await;
+    let other = held.second_holder().await;
+    let subject = did_key(&SigningKey::from_bytes(&[0x63; 32])).0;
+    let key = format!("acl:{subject}");
+    let acl = &held.h.state.acl_ks;
+    let good = acl.get_raw(key.clone()).await.unwrap().unwrap();
+    acl.insert_raw(key.clone(), b"{not json".to_vec())
+        .await
+        .unwrap();
+
+    let e = held_change::open(stores(&held.h), held.rotation().await)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains(&subject), "{e}");
+
+    let r = held_change::open(stores(&held.h), held.revocation("key-0", false, 1).await)
+        .await
+        .unwrap();
+    assert_eq!(r.unread_entry.as_deref(), Some(subject.as_str()));
+    assert_eq!(r.state, State::WaitingForHolder);
+    let audited = held
+        .rows
+        .0
+        .lock()
+        .await
+        .iter()
+        .filter(|r| r.action == held_change::UNREAD_ACTION)
+        .count();
+    assert_eq!(audited, 1);
+    assert_eq!(held.sweep().await.len(), 1, "the holder it knows is told");
+
+    let ks = &held.h.state.webvh_ks;
+    for entry in [&held.entry().await, &other] {
+        let step = held_change::Advance {
+            change_id: &r.change_id,
+            entry,
+            gate: Gate::Revoked,
+            by: None,
+            reason: Some("destroyed by hand"),
+        };
+        let now = held_change::advance(ks, &held.did, step).await.unwrap();
+        assert_eq!(now.state, State::WaitingForHolder);
+    }
+    held.sweep().await;
+    assert!(held.change(&r.change_id).await.state.is_open());
+
+    acl.insert_raw(key, good).await.unwrap();
+    held.sweep().await;
+    let r = held.change(&r.change_id).await;
+    assert_eq!((r.state, r.unread_entry), (State::Completed, None));
+}
+
 /// A planned change opened while a key it adds is being revoked does not stay
 /// open, whichever is written first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1503,3 +1562,240 @@ async fn a_planned_change_does_not_slip_past_a_revocation() {
         assert!(all.iter().all(|c| c.is_revocation() || !c.state.is_open()));
     }
 }
+
+fn terms(id: &str) -> held_change::RotationTerms {
+    held_change::RotationTerms {
+        rotation_id: id.into(),
+        role: "messaging".into(),
+        activates_at: None,
+        overlap_until: None,
+        auto_retire: true,
+        successors: Vec::new(),
+        reason: None,
+    }
+}
+
+/// Two rotations of one role started at once: one of them opens, whichever
+/// keys each names.
+#[tokio::test]
+async fn a_role_has_one_open_rotation() {
+    let held = Held::new().await;
+    let rotation = NewChange {
+        terms: Some(terms("pv_1")),
+        ..held.rotation().await
+    };
+    let mut other = AddedKey {
+        key_id: held.id("another"),
+        ..rotation.add[0].clone()
+    };
+    other.messaging = true;
+    let second = NewChange {
+        add: vec![other],
+        remove: Vec::new(),
+        terms: Some(terms("pv_2")),
+        ..rotation.clone()
+    };
+    held_change::open(stores(&held.h), rotation).await.unwrap();
+    let e = held_change::open(stores(&held.h), second.clone())
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("`messaging` role"), "{e}");
+
+    // Of another role it may go on beside it.
+    let third = NewChange {
+        terms: Some(held_change::RotationTerms {
+            role: "operational".into(),
+            ..terms("pv_3")
+        }),
+        ..second
+    };
+    held_change::open(stores(&held.h), third).await.unwrap();
+}
+
+/// CONVENTIONS §22.8: a change is either ended or published, never both, and
+/// what may have left the VTA can no longer be ended.
+#[tokio::test]
+async fn a_change_is_ended_or_published_never_both() {
+    let held = Held::new().await;
+    let (ks, did) = (&held.h.state.webvh_ks, held.did.as_str());
+    let rotation = NewChange {
+        terms: Some(terms("pv_1")),
+        ..held.rotation().await
+    };
+    let c = held_change::open(stores(&held.h), rotation.clone())
+        .await
+        .unwrap();
+    let again = held_change::open(stores(&held.h), rotation.clone())
+        .await
+        .unwrap();
+    assert_eq!(again.change_id, c.change_id, "resumed, not started twice");
+    let early = held_change::begin_publish(ks, did, &c.change_id).await;
+    assert!(
+        early.is_err(),
+        "not before every holder has loaded the keys"
+    );
+
+    let ended = held_change::abort(ks, did, &c.change_id, Some("not wanted"))
+        .await
+        .unwrap();
+    assert_eq!(ended.state, State::Aborted);
+    let again = held_change::abort(ks, did, &c.change_id, None)
+        .await
+        .unwrap();
+    assert_eq!(again, ended, "a repeat changes nothing");
+    let late = held_change::begin_publish(ks, did, &c.change_id).await;
+    assert!(late.is_err(), "an ended change is never published");
+
+    let c = held_change::open(
+        stores(&held.h),
+        NewChange {
+            terms: Some(terms("pv_2")),
+            ..rotation
+        },
+    )
+    .await
+    .unwrap();
+    let entry = held.entry().await;
+    let word = |gate| held_change::Advance {
+        change_id: &c.change_id,
+        entry: &entry,
+        gate,
+        by: Some("did:key:zAdmin"),
+        reason: Some("loaded by hand"),
+    };
+    held_change::advance(ks, did, word(Gate::Loaded))
+        .await
+        .unwrap();
+    held_change::begin_publish(ks, did, &c.change_id)
+        .await
+        .unwrap();
+    held_change::begin_publish(ks, did, &c.change_id)
+        .await
+        .expect("an interrupted publication resumes");
+    let no = held_change::abort(ks, did, &c.change_id, None).await;
+    assert!(
+        matches!(
+            no,
+            Err(held_change::StepRefusal::AlreadyPublished(
+                State::Publishing
+            ))
+        ),
+        "{no:?}"
+    );
+    let early = held_change::next_phase(ks, did, &c.change_id, Phase::Deliver, None).await;
+    assert!(early.is_err(), "nobody switches to an unpublished key");
+    let c = held_change::published(ks, did, &c.change_id, "2-Qm", 99)
+        .await
+        .unwrap();
+    assert_eq!(
+        (c.state, c.next_step_after),
+        (State::WaitingForTime, Some(99))
+    );
+    let no = held_change::abort(ks, did, &c.change_id, None).await;
+    assert!(no.is_err(), "{no:?}");
+}
+
+/// CONVENTIONS §22.8: an administrator's word stands for one holder at the
+/// gate the change waits at, is recorded as the administrator's, and leaves
+/// room for the holder's own answer.
+#[tokio::test]
+async fn an_administrators_word_is_kept_apart_from_the_holders_proof() {
+    let held = Held::new().await;
+    let c = held.open().await;
+    let (ks, did) = (&held.h.state.webvh_ks, held.did.as_str());
+    let entry = held.entry().await;
+    let word = |entry, gate| held_change::Advance {
+        change_id: &c.change_id,
+        entry,
+        gate,
+        by: Some("did:key:zAdmin"),
+        reason: Some("loaded by hand"),
+    };
+    for (entry, gate) in [
+        (entry.as_str(), Gate::Switched),
+        (entry.as_str(), Gate::Retired),
+        ("some-other-entry", Gate::Loaded),
+    ] {
+        let r = held_change::advance(ks, did, word(entry, gate)).await;
+        assert!(
+            matches!(r, Err(held_change::StepRefusal::NotWaiting)),
+            "{r:?}"
+        );
+    }
+    let notice = held.notice().await;
+    let now = held_change::advance(ks, did, word(&entry, Gate::Loaded))
+        .await
+        .unwrap();
+    assert_eq!(now.state, State::WaitingForTime);
+    assert!(matches!(
+        now.holders[0].confirmations[0].by,
+        ConfirmedBy::Administrator { .. }
+    ));
+    let again = held_change::advance(ks, did, word(&entry, Gate::Loaded))
+        .await
+        .unwrap();
+    assert_eq!(again, now, "the first record stays");
+
+    // A forged answer is still refused after it; the holder's own is kept.
+    let bundle = held.fetch().await;
+    let forged = held
+        .send(held.loaded(&c.change_id, &bundle.digest, Vec::new()))
+        .await;
+    assert_ne!(code(&forged), "", "{forged}");
+    let b = held
+        .send(held.loaded(&c.change_id, &bundle.digest, held.proofs(&notice, &bundle)))
+        .await;
+    assert_eq!(code(&b), "", "{b}");
+    let c = held.change(&c.change_id).await;
+    assert_eq!(c.holders[0].confirmations.len(), 2);
+    assert_eq!(c.state, State::WaitingForTime);
+}
+
+/// Rotating, following, advancing and ending such a change by request.
+/// An administrator can speak for the keys a holder lost, after the holder has
+/// answered for those it still has. Whoever finds the loss gets it to audit.
+#[tokio::test]
+async fn an_administrator_speaks_for_the_keys_a_holder_lost() {
+    let held = Held::new().await;
+    let c = held.open().await;
+    held.notice().await;
+    let bundle = held.fetch().await;
+    held.capabilities(vec![Capability::ContextMessagingRelease])
+        .await;
+    let ks = &held.h.state.webvh_ks;
+    let (waits, left) = held_change::sync_holders(stores(&held.h), &held.did, &c.change_id)
+        .await
+        .unwrap();
+    assert!(waits);
+    assert_eq!(left.len(), 1);
+    assert!(!left[0].entirely);
+
+    let entry = held.entry().await;
+    let notice = held_change::make_notice(stores(&held.h), &held.did, &c.change_id, &entry)
+        .await
+        .unwrap()
+        .unwrap()
+        .payload;
+    let proofs = held.proofs(&json!({ "payload": notice }), &bundle);
+    let b = held
+        .send(held.loaded(&c.change_id, &bundle.digest, proofs))
+        .await;
+    assert_eq!(code(&b), "", "{b}");
+    let now = held.change(&c.change_id).await;
+    assert_eq!(now.state, State::WaitingForHolder);
+    assert_eq!(now.holders[0].full_confirmations().count(), 0);
+
+    let step = held_change::Advance {
+        change_id: &c.change_id,
+        entry: &entry,
+        gate: Gate::Loaded,
+        by: Some("did:key:zAdmin"),
+        reason: Some("checked on the host"),
+    };
+    let now = held_change::advance(ks, &held.did, step).await.unwrap();
+    assert_eq!(now.state, State::WaitingForTime);
+    assert_eq!(now.holders[0].full_confirmations().count(), 1);
+}
+
+#[path = "held_rotation_tests.rs"]
+mod held_rotation_tests;

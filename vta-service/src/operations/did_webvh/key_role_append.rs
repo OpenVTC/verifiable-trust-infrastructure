@@ -1590,20 +1590,23 @@ where
     claim_and_append_for(deps, auth, args, ChangePurpose::Routine, change, channel).await
 }
 
-/// [`claim_and_append`] for a change made for `purpose`
-/// ([`ChangePurpose::CompromiseRevocation`]: applied past every other plan in
-/// flight, which it sets aside).
-pub async fn claim_and_append_for<F>(
+/// What claiming the plan an apply request names came to.
+#[derive(Debug)]
+pub(crate) enum Claim {
+    /// The plan waits for its bound step-up; nothing was claimed.
+    AwaitingStepUp(Box<Plan>),
+    /// The plan is this request's alone, to apply, release or complete.
+    Claimed(ClaimedPlan),
+}
+
+/// Hold the plan `args` names for its step-up, or claim it, or resume an
+/// interrupted claim of this same request: the first half of
+/// [`claim_and_append`].
+pub(crate) async fn claim(
     deps: &AppendDeps<'_>,
     auth: &AuthClaims,
     args: ApplyArgs<'_>,
-    purpose: ChangePurpose,
-    change: F,
-    channel: &str,
-) -> Result<ApplyOutcome, ApplyError>
-where
-    F: FnOnce(&Plan) -> Result<EntryChange, AppError>,
-{
+) -> Result<Claim, ApplyError> {
     use vta_key_roles::plan::{ApplyRefusal, ApplyRequest, PlanState};
 
     use crate::operations::dids::plans::ClaimError;
@@ -1627,7 +1630,7 @@ where
         && plan.approval.is_none()
         && plan.check_apply(&apply_request, now).is_ok()
     {
-        return Ok(ApplyOutcome::AwaitingStepUp(Box::new(plan)));
+        return Ok(Claim::AwaitingStepUp(Box::new(plan)));
     }
 
     let claimed = match plans.claim(args.preview_id, &apply_request, now).await {
@@ -1671,9 +1674,30 @@ where
     if args.step_up && claimed.plan().approval.is_none() {
         let plan = claimed.plan().clone();
         plans.release(claimed).await?;
-        return Ok(ApplyOutcome::AwaitingStepUp(Box::new(plan)));
+        return Ok(Claim::AwaitingStepUp(Box::new(plan)));
     }
+    Ok(Claim::Claimed(claimed))
+}
 
+/// [`claim_and_append`] for a change made for `purpose`
+/// ([`ChangePurpose::CompromiseRevocation`]: applied past every other plan in
+/// flight, which it sets aside).
+pub async fn claim_and_append_for<F>(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    args: ApplyArgs<'_>,
+    purpose: ChangePurpose,
+    change: F,
+    channel: &str,
+) -> Result<ApplyOutcome, ApplyError>
+where
+    F: FnOnce(&Plan) -> Result<EntryChange, AppError>,
+{
+    let claimed = match claim(deps, auth, args).await? {
+        Claim::Claimed(claimed) => claimed,
+        Claim::AwaitingStepUp(plan) => return Ok(ApplyOutcome::AwaitingStepUp(plan)),
+    };
+    let plans = PlanStore::new(deps.plans_ks);
     let plan = claimed.plan().clone();
     let change = match change(&plan) {
         Ok(c) => c,

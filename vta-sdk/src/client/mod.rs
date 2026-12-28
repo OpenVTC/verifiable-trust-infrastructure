@@ -484,7 +484,8 @@ pub use crate::did_templates::{
 // into the submodule path.
 mod types;
 pub use dids::{
-    DidListFilter, DidListing, PostureRequest, UNREADABLE_DIDS_EXT, UnreadableDid, UpgradeRequest,
+    DidListFilter, DidListing, PostureRequest, RotateRoleRequest, UNREADABLE_DIDS_EXT,
+    UnreadableDid, UpgradeRequest,
 };
 pub use types::*;
 

@@ -104,8 +104,17 @@ pub enum KeyRoleRotate {
     Previewed { response: Value, held: bool },
     /// The plan named by `previewId` waits for its bound step-up.
     AwaitingStepUp(Box<Plan>),
+    /// As [`Self::AwaitingStepUp`], for a role a service holds: these
+    /// credentials are given the new keys first.
+    AwaitingStepUpHeld {
+        plan: Box<Plan>,
+        holders: Vec<String>,
+    },
     /// Applied, `outcome: "applied"`.
     Applied(Value),
+    /// The new keys are delivered to the service that holds the role, and
+    /// nothing is published yet: `outcome: "waitingForHolder"`.
+    WaitingForHolder(Value),
 }
 
 /// What a rotation request was refused with.
@@ -264,7 +273,19 @@ pub async fn rotate_key_role_keys(
                 r["rotation"]["activatesAt"].as_str().unwrap_or("-"),
             ),
         ),
-        Ok(KeyRoleRotate::Previewed { held: true, .. } | KeyRoleRotate::AwaitingStepUp(_)) => (
+        Ok(KeyRoleRotate::WaitingForHolder(r)) => (
+            "success",
+            format!(
+                "role={role} previewId={} delivered to its holder; changeId={}",
+                raw.get("previewId").and_then(Value::as_str).unwrap_or(""),
+                r["change"]["changeId"].as_str().unwrap_or(""),
+            ),
+        ),
+        Ok(
+            KeyRoleRotate::Previewed { held: true, .. }
+            | KeyRoleRotate::AwaitingStepUp(_)
+            | KeyRoleRotate::AwaitingStepUpHeld { .. },
+        ) => (
             "pending",
             format!("role={role} held for the plan-bound step-up"),
         ),
@@ -365,6 +386,15 @@ fn read_request<'a>(
         serde_json::from_value(raw["role"].clone()).map_err(|e| malformed(format!("role: {e}")))?;
     let key_type: Option<KeyType> = match raw.get("keyType") {
         None => None,
+        // Named since `vta/dids/_shared/0.7`; no identity here has one, and it
+        // replaces nothing else (CONVENTIONS §14 item 7).
+        Some(v) if v == "mlkem1024p384" => {
+            return Err(RoleKeyRefusal::UnsupportedKeyType {
+                role: role.to_string(),
+                key_type: "mlkem1024p384".into(),
+            }
+            .into());
+        }
         Some(v) => Some(
             serde_json::from_value(v.clone()).map_err(|e| malformed(format!("keyType: {e}")))?,
         ),
@@ -469,7 +499,11 @@ fn refuse_unlisted_key_type(
 ) -> Result<(), KeyRoleRotateError> {
     #[allow(deprecated)] // 1.1 is still served
     let before_shared_0_3 = request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_1;
-    let before_shared_0_4 = request.type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3;
+    let before_shared_0_4 = !matches!(
+        request.type_uri,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3
+            | vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6
+    );
     let unlisted = key_types.iter().find(|t| {
         (before_shared_0_3 && **t == KeyType::Mldsa87)
             || (before_shared_0_4 && **t == KeyType::Mlkem1024)
@@ -579,11 +613,27 @@ async fn rotate(
     if let Some(t) = request.key_type {
         refuse_unlisted_key_type(&request, &[t])?;
     }
+    let holders = holders_of(deps, auth, &request, &log_did).await?;
+    // §6.4, `keys/rotate/1.6` item 6: one rotation of the role at a time.
+    // Checked below for a plan delivered already, which gets its change again.
+    let delivered = match request.preview_id {
+        Some(id) => super::key_roles_held::started_by(deps, &log_did, id).await?,
+        None => None,
+    };
+    if delivered.is_none()
+        && let Some(why) = super::key_roles_held::busy(deps, &log_did, request.role).await?
+    {
+        return Err(in_progress(why));
+    }
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         // The plan binds this request to the version it was computed against
         // (§6.1 item 2), and to the document it computed.
-        return apply(deps, auth, &request, &head, preview_id, level).await;
+        return if holders.is_empty() {
+            apply(deps, auth, &request, &head, preview_id, level).await
+        } else {
+            deliver(deps, auth, &request, &head, preview_id, level, holders).await
+        };
     }
     if let Some(expected) = request.expected_version_id
         && expected != head.version_id
@@ -898,6 +948,175 @@ async fn preview(
     )
     .await;
     Ok(response)
+}
+
+/// The entries of the services that hold the role and are given its new keys
+/// first (CONVENTIONS §22.3); empty where nobody else holds it. Refused where
+/// one cannot be taken through the change, where the caller is a party to it,
+/// and on a version that cannot answer `waitingForHolder`.
+async fn holders_of(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    log_did: &str,
+) -> Result<Vec<String>, KeyRoleRotateError> {
+    use super::holder_guard::{Family, Holding, Refusal, declares};
+    use super::key_roles_held::{Held, Unable, held_by};
+
+    let did = request.did;
+    let role = request.role;
+    let refuse = |code: &'static str, message: String, details: Value| {
+        tracing::warn!(security_alert = true, actor = %auth.did, did, code,
+            "a rotation of a role held outside this VTA was refused");
+        let refusal = Refusal {
+            code,
+            message,
+            details,
+            declared: declares(request.type_uri, code),
+        };
+        Err(if refusal.declared {
+            KeyRoleRotateError::Refused {
+                code: refusal.code,
+                message: refusal.message,
+                details: Some(refusal.details),
+            }
+        } else {
+            KeyRoleRotateError::App(refusal.into())
+        })
+    };
+    let safe = |sequence: String| async move {
+        let held = super::holder_guard::holding(deps.guard_stores(), did, log_did).await;
+        let holders = held.unwrap_or_else(|_| Holding::default()).holders();
+        json!({ "holders": holders, "safeSequence": sequence })
+    };
+    match held_by(deps, log_did, role, &auth.did).await? {
+        Held::No => Ok(Vec::new()),
+        Held::By(entries)
+            if request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6 =>
+        {
+            Ok(entries)
+        }
+        Held::By(_) => {
+            let sequence = "Send vta/dids/keys/rotate/1.6, which gives the service the new keys \
+                            first and publishes them once it has them.";
+            refuse(
+                Family::Dids.held_elsewhere(),
+                format!(
+                    "a service holds the `{role}` keys of {did}, and this version of the request \
+                     cannot say that the change waits for it. {sequence}"
+                ),
+                safe(sequence.into()).await,
+            )
+        }
+        Held::Unable(Unable::Transport) => {
+            let sequence = "Change its keys offline, with the VTA stopped.";
+            refuse(
+                Family::Dids.would_strand_transport(),
+                format!(
+                    "{did} is the mediator this VTA connects through (VTI-KEY-231). {sequence}"
+                ),
+                safe(sequence.into()).await,
+            )
+        }
+        Held::Unable(Unable::Party) => refuse(
+            super::key_roles_held::PARTY_TO_CHANGE,
+            format!(
+                "you hold the `{role}` keys of {did}, or are {did}: an administrator who does \
+                 not rotates them"
+            ),
+            Value::Null,
+        ),
+        Held::Unable(Unable::Unreachable(why)) => refuse(
+            Family::Dids.held_elsewhere(),
+            format!("the `{role}` keys of {did} are held outside this VTA: {why}"),
+            safe(why.clone()).await,
+        ),
+    }
+}
+
+/// Apply the plan `preview_id` of a role a service holds: give the service its
+/// successors, and publish nothing (`keys/rotate/1.6`, *A role held outside the
+/// VTA*; [`super::key_roles_held`]). Sent again, it answers the change it
+/// started.
+async fn deliver(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    head: &IdentityHead,
+    preview_id: &str,
+    level: KeyAssuranceLevel,
+    holders: Vec<String>,
+) -> Result<KeyRoleRotate, KeyRoleRotateError> {
+    use super::key_role_append::Claim;
+    let digest = digest(request)?;
+    let args = ApplyArgs {
+        type_uri: request.type_uri,
+        did: request.did,
+        preview_id,
+        request_digest: &digest,
+        head_version_id: &head.version_id,
+        step_up: requires_bound_step_up(KeyChange::AddRotateRetire(request.role), level),
+        authority: key_role_append::EntryAuthority::RoleKey,
+    };
+    let claimed = match key_role_append::claim(deps, auth, args).await {
+        Ok(Claim::Claimed(claimed)) => claimed,
+        Ok(Claim::AwaitingStepUp(plan)) => {
+            let mut named = Vec::new();
+            for entry in &holders {
+                named.extend(dids::held_change::credential_of(deps.acl_ks, entry).await?);
+            }
+            return Ok(KeyRoleRotate::AwaitingStepUpHeld {
+                plan,
+                holders: named,
+            });
+        }
+        Err(e) => {
+            // Its plan is spent: the answer to it, again.
+            let started =
+                super::key_roles_held::started_by(deps, &head.record.did, preview_id).await?;
+            return match started {
+                Some(change) if change.started_by == auth.did => {
+                    waiting(deps, request, &change).await
+                }
+                _ => Err(apply_error(e, request.did)),
+            };
+        }
+    };
+    let plans = PlanStore::new(deps.plans_ks);
+    let plan = claimed.plan().clone();
+    let reason = request.raw.get("reason").and_then(Value::as_str);
+    let delivered = super::key_roles_held::deliver(
+        deps,
+        &plan,
+        head,
+        request.did,
+        request.role,
+        holders,
+        reason,
+    )
+    .await;
+    match delivered {
+        Ok(change) => {
+            plans.complete(claimed).await?;
+            waiting(deps, request, &change).await
+        }
+        Err(e) => {
+            plans.release(claimed).await?;
+            Err(e.into())
+        }
+    }
+}
+
+async fn waiting(
+    deps: &AppendDeps<'_>,
+    request: &Request<'_>,
+    change: &dids::held_change::HeldChange,
+) -> Result<KeyRoleRotate, KeyRoleRotateError> {
+    Ok(KeyRoleRotate::WaitingForHolder(json!({
+        "did": request.did,
+        "outcome": "waitingForHolder",
+        "change": super::key_roles_held::view(deps, change).await?,
+    })))
 }
 
 /// Apply the plan `preview_id`: the entry publishes the plan's own document,

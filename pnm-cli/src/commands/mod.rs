@@ -32,6 +32,7 @@ pub(crate) mod hcp;
 pub(crate) mod health;
 pub(crate) mod health_crypto;
 pub(crate) mod health_render;
+pub(crate) mod key_changes;
 pub(crate) mod keys;
 pub(crate) mod memory;
 pub(crate) mod messaging;

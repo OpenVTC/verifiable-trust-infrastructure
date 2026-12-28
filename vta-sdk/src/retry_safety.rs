@@ -490,6 +490,12 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_1, ReadOnly),
+    // A gate already met, and a change already ended, answer as they were
+    // recorded and record nothing more.
+    (trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1, RetrySafe),
+    (trust_tasks::TASK_VTA_DIDS_CHANGES_ABORT_0_1, RetrySafe),
     // As keys/rotate: a preview writes only a plan, and an apply spends it, so
     // a repeat cannot retire twice — it resumes the same entry or is refused
     // `previewStale`. A lost reply to an apply leaves the caller without the

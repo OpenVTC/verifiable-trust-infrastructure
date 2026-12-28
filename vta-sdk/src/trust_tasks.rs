@@ -788,6 +788,40 @@ pub const TASK_VTA_DIDS_KEYS_ADD_1_4: &str = spec_uri!(
     "https://trusttasks.org/spec/vta/dids/keys/add/1.4"
 );
 
+/// `spec/vta/dids/keys/rotate/1.6` — as 1.3 over `vta/dids/_shared/0.7`. Where
+/// a service holds the role's keys, the new ones go to it first and the answer
+/// is `waitingForHolder` with the change to follow (VTI-KEY-228, VTI-KEY-229);
+/// every earlier version is refused `heldElsewhere` there.
+pub const TASK_VTA_DIDS_KEYS_ROTATE_1_6: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::rotate::v1_6::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/rotate/1.6"
+);
+
+/// `spec/vta/dids/changes/list/0.1` — the changes to keys that services hold,
+/// and what each waits for, in the contexts the caller administers.
+pub const TASK_VTA_DIDS_CHANGES_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::changes::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/changes/list/0.1"
+);
+
+/// `spec/vta/dids/changes/advance/0.1` — an administrator's word, in place of a
+/// service's answer, that it has done what a change waits for.
+pub const TASK_VTA_DIDS_CHANGES_ADVANCE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::changes::advance::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/changes/advance/0.1"
+);
+
+/// `spec/vta/dids/changes/abort/0.1` — end a change before anything of it is
+/// published.
+pub const TASK_VTA_DIDS_CHANGES_ABORT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::changes::abort::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/changes/abort/0.1"
+);
+
 /// `spec/vta/dids/keys/rotate/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
 #[allow(deprecated)] // superseded by keys/rotate 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_ROTATE_1_3: &str = spec_uri!(
@@ -5942,6 +5976,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_UPDATE_1_3,
     TASK_VTA_DIDS_KEYS_ADD_1_4,
     TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+    TASK_VTA_DIDS_KEYS_ROTATE_1_6,
+    TASK_VTA_DIDS_CHANGES_LIST_0_1,
+    TASK_VTA_DIDS_CHANGES_ADVANCE_0_1,
+    TASK_VTA_DIDS_CHANGES_ABORT_0_1,
     TASK_VTA_DIDS_KEYS_RETIRE_1_3,
     TASK_VTA_DIDS_KEYS_REVOKE_1_3,
     TASK_VTA_DIDS_UPGRADE_1_3,

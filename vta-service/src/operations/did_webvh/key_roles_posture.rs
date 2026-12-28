@@ -417,6 +417,11 @@ async fn set(
     // Another owner's change to make (VTI-KEY-226): at the preview and again
     // at the apply.
     holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri).await?;
+    for role in [IdentityKeyRole::Operational, IdentityKeyRole::Messaging] {
+        if let Some(why) = super::key_roles_held::busy(deps, &log_did, role).await? {
+            return Err(in_progress(why));
+        }
+    }
     let opts = PlanOptions::new(
         request.attestation_key_type,
         !head.next_key_hashes.is_empty(),
