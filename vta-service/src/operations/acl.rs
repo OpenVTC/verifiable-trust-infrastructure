@@ -280,13 +280,24 @@ async fn caller_entry(acl_ks: &KeyspaceHandle, auth: &AuthClaims) -> Result<AclE
              (VTI-ACL-004)",
             auth.did
         ))),
-        Some(entry) => Ok(entry),
+        Some(entry) => {
+            crate::auth::standing::require_unchanged(auth, &entry)?;
+            Ok(entry)
+        }
         None => Err(AppError::Forbidden(format!(
             "{} has no ACL entry of its own, so there is no authority to bound this change by \
              (VTI-ACL-001, VTI-ACL-053)",
             auth.did
         ))),
     }
+}
+
+/// Refuse a caller whose own entry no longer says what its claims do.
+pub(crate) async fn require_caller_unchanged(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+) -> Result<(), AppError> {
+    caller_entry(acl_ks, auth).await.map(|_| ())
 }
 
 /// Refuse a change to the caller's own entry (VTI-ACL-052).
@@ -635,6 +646,7 @@ pub async fn exercise_handoff(
             "the granter's authority this hand-off is bounded by has expired (VTI-ACL-055)".into(),
         ));
     }
+    crate::auth::standing::require_unchanged(auth, &me)?;
     if successor.did == auth.did {
         return Err(AppError::Validation(
             "a hand-off's successor must be a different subject".into(),
@@ -1551,6 +1563,7 @@ pub async fn delete_acl(
     // legitimately *see* an Admin ACL entry without being allowed
     // to mutate it.
     validate_role_assignment(auth, &entry.role)?;
+    caller_entry(acl_ks, auth).await?;
 
     delete_acl_entry(acl_ks, did).await?;
 

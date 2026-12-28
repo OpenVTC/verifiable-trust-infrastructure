@@ -59,6 +59,7 @@ pub(crate) async fn release_secret(
     mut stored: StoredVaultEntry,
     ttl_hint: Option<u32>,
     channel: &str,
+    still_allowed: impl Future<Output = Result<(), AppError>>,
 ) -> Result<ReleasedSecret, AppError> {
     let ttl_seconds = ttl_hint
         .map(|t| t.min(TTL_CEILING_SECS))
@@ -79,6 +80,9 @@ pub(crate) async fn release_secret(
         secret_body,
     )
     .await?;
+
+    // Sealing resolved the holder's DID, and its entry may have changed since.
+    still_allowed.await?;
 
     let secret_kind = stored.entry.secret_kind;
 

@@ -1,4 +1,5 @@
 pub mod backend;
+pub(crate) mod standing;
 
 pub use backend::VtaAuthBackend;
 pub use vti_common::auth::extractor::{

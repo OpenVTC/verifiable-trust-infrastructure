@@ -42,7 +42,7 @@ pub(super) struct World {
     /// The administrator provisioning made: DID X.
     pub(super) x: String,
     /// The caller's own bearer token.
-    token: String,
+    pub(super) token: String,
 }
 
 /// Provision a mediator into [`CTX`] exactly as the SDK's `ProvisionAsk` asks

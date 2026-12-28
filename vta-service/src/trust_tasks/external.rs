@@ -1573,6 +1573,11 @@ pub(super) async fn handle_issue(
         Ok(k) => k,
         Err(why) => return reject_declared(&doc, t::error_codes::NO_KEY_AGREEMENT, why),
     };
+    // Finding that key resolved the caller's DID, and its entry may have changed
+    // since.
+    if let Err(e) = crate::auth::standing::recheck(state, auth).await {
+        return app_error_to_reject(&doc, e);
+    }
 
     let secret = match load_secret(state, rec).await {
         Ok(s) => s,
@@ -1785,6 +1790,17 @@ mod tests {
 
     const CTX: &str = "community";
     const CONSUMER_SEED: u8 = 0x51;
+
+    /// The handler as a dispatch runs it, on claims used as given.
+    async fn handle_issue(
+        state: &AppState,
+        auth: &AuthClaims,
+        doc: TrustTask<Value>,
+    ) -> TrustTaskOutcome {
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        let issue = super::handle_issue(state, auth, doc);
+        with_dispatch(ClaimsSource::Unbacked, Vec::new(), issue).await
+    }
 
     fn claims(did: &str, role: Role) -> AuthClaims {
         AuthClaims {

@@ -481,6 +481,24 @@ async fn require_capability(
     super::helpers::require_capability(state, auth, doc, cap, &format!("vault {action}")).await
 }
 
+/// Whether the caller still stands as this dispatch found it and still carries
+/// `cap`, asked after the wait on its DID document and before a secret sealed to
+/// it leaves.
+async fn still_allowed(
+    state: &AppState,
+    auth: &AuthClaims,
+    cap: Capability,
+) -> Result<(), AppError> {
+    crate::auth::standing::recheck(state, auth).await?;
+    if crate::operations::acl::caller_has_capability(&state.acl_ks, auth, cap).await {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(format!(
+        "{} no longer carries the {cap:?} capability",
+        auth.did
+    )))
+}
+
 /// Reject if the caller may not act in `context_id` (when one is supplied).
 ///
 /// Delegates to [`AuthClaims::has_context_access`] — the predicate the REST
@@ -1664,6 +1682,7 @@ pub(super) async fn handle_release(
         stored,
         req.ttl_seconds_hint,
         super::transport::audit_channel(),
+        still_allowed(state, auth, Capability::FillRelease),
     )
     .await
     {
@@ -1805,6 +1824,7 @@ pub(super) async fn handle_proxy_login(
         req.target,
         req.nonce,
         req.ttl_seconds_hint,
+        still_allowed(state, auth, Capability::ProxyLogin),
     )
     .await
     {
