@@ -601,7 +601,11 @@ pub fn authorised_method(
 /// Whether the document marks `method` as revoked, or as expired by now. Any
 /// `revoked` counts, one that is not a time or still to come included; so does
 /// an `expires` that is not a time.
-fn has_ended(method: &VerificationMethod) -> bool {
+///
+/// For a verifier that reads the document itself; [`authorised_method`]
+/// already refuses such a method.
+#[must_use]
+pub fn has_ended(method: &VerificationMethod) -> bool {
     method.revoked.is_some()
         || method.expires.as_deref().is_some_and(|at| {
             affinidi_time::parse_rfc3339(at).map_or(true, |at| at <= affinidi_time::now())
