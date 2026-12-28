@@ -1137,6 +1137,7 @@ pub struct Recorded {
 
 /// Why an answer is not accepted: the task's declared codes.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Refusal {
     NotHolderOfRecord,
     UnknownChange,
