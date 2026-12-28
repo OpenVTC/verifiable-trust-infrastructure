@@ -4,7 +4,7 @@
 //! A recipient from before proof sets refuses one outright, and a single
 //! classical proof is accepted by every recipient whose own posture asks for
 //! no more. So a set goes out only where one proof would be refused
-//! ([`needs_proof_set`]): to a recipient whose document declares `hybrid` or
+//! ([`need_proof_sets`]): to a recipient whose document declares `hybrid` or
 //! `pq`, which must read sets (`vta/dids/_shared/0.5` CONVENTIONS §21.5,
 //! framework §4.7.4), and from a signer that is `pq` itself.
 //!
@@ -12,72 +12,115 @@
 //! authentication key requires both proofs on it, so a reply always carries
 //! both (`trust_tasks::own_reply_keys`).
 
+//!
+//! Only recipients are read here. What this VTA's own document asks for comes
+//! from its own store, with the ids it signs under
+//! (`own_identity::ReplyPqKey`).
+
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use affinidi_did_common::posture::{CryptoPosture, crypto_posture};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 
-/// The longest a signature waits for a document the resolver does not hold in
-/// its cache. A resolution cut short here goes on in the resolver and answers
-/// the next request.
+/// The longest a request waits for the documents of all its recipients, which
+/// are read at the same time. A lookup that takes longer goes on without the
+/// request ([`finish_in_background`]) and answers the next one from the
+/// resolver's cache.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Whether a document `signer` sends to `recipient` needs a proof set: the
-/// recipient's effective posture is `hybrid` or `pq`, or the signer's is `pq`.
+/// The longest a lookup goes on after the request that started it.
+const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether a document to each of `recipients` needs a proof set: its effective
+/// posture is `hybrid` or `pq`. One answer per recipient, in their order, all
+/// within [`READ_TIMEOUT`].
 ///
-/// Both documents are read through `resolver`'s cache. One that cannot be read
-/// does not ask for a set: a set might be refused by the recipient, and one
-/// proof is what it is sent today. It is logged with its DID, so that a refusal
-/// can be explained.
-pub(crate) async fn needs_proof_set(
+/// A recipient whose document cannot be read does not ask for a set: a set
+/// might be refused, and one proof is what it is sent today. That is logged at
+/// warn with its DID, because a recipient that is hybrid after all may refuse
+/// the one proof.
+pub(crate) async fn need_proof_sets(
     resolver: Option<&DIDCacheClient>,
-    signer: &str,
-    recipient: Option<&str>,
-) -> bool {
-    if let Some(recipient) = recipient
-        && matches!(
-            posture_of(resolver, recipient, "recipient").await,
-            Some(CryptoPosture::Hybrid | CryptoPosture::Pq)
-        )
-    {
-        return true;
-    }
-    posture_of(resolver, signer, "signer").await == Some(CryptoPosture::Pq)
+    recipients: &[&str],
+) -> Vec<bool> {
+    futures_util::future::join_all(recipients.iter().map(|did| needs_proof_set(resolver, did)))
+        .await
 }
 
-/// The effective posture `did`'s document declares; `None`, logged, when the
-/// document cannot be read.
-async fn posture_of(
-    resolver: Option<&DIDCacheClient>,
-    did: &str,
-    party: &'static str,
-) -> Option<CryptoPosture> {
+async fn needs_proof_set(resolver: Option<&DIDCacheClient>, recipient: &str) -> bool {
+    match posture_of(resolver, recipient).await {
+        Ok(posture) => posture != CryptoPosture::Classical,
+        Err(error) => {
+            tracing::warn!(
+                did = %recipient,
+                %error,
+                "the recipient's DID document could not be read, so it is sent one classical \
+                 proof; a hybrid recipient may refuse it"
+            );
+            false
+        }
+    }
+}
+
+/// The effective posture `did`'s document declares, or why it could not be
+/// read within [`READ_TIMEOUT`].
+async fn posture_of(resolver: Option<&DIDCacheClient>, did: &str) -> Result<CryptoPosture, String> {
     // Its document declares nothing.
     if did.starts_with("did:key:") {
-        return Some(CryptoPosture::Classical);
+        return Ok(CryptoPosture::Classical);
     }
-    let read = match resolver {
-        None => Err("no DID resolver is configured".to_string()),
-        Some(resolver) => {
-            // Boxed: a resolution's future is large, and signing sits deep in
-            // the stack of a request.
-            match tokio::time::timeout(READ_TIMEOUT, Box::pin(resolver.resolve(did))).await {
-                Ok(Ok(resolved)) => Ok(crypto_posture(&resolved.doc).effective),
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err(format!("no answer in {READ_TIMEOUT:?}")),
-            }
+    let resolver = resolver.ok_or("no DID resolver is configured")?.clone();
+    let owned = did.to_string();
+    // Boxed: a resolution's future is large, and signing sits deep in the
+    // stack of a request.
+    let mut lookup = Box::pin(async move { resolver.resolve(&owned).await });
+    match tokio::time::timeout(READ_TIMEOUT, &mut lookup).await {
+        Ok(Ok(resolved)) => Ok(crypto_posture(&resolved.doc).effective),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => {
+            finish_in_background(did, lookup);
+            Err(format!("no answer in {READ_TIMEOUT:?}"))
         }
-    };
-    read.inspect_err(|error| {
-        tracing::debug!(
-            %did,
-            party,
-            %error,
-            "the DID document could not be read, so its cryptographic posture does not ask for \
-             a proof set; a party that is hybrid or post-quantum refuses one classical proof"
-        );
-    })
-    .ok()
+    }
+}
+
+/// The DIDs whose lookup goes on in the background.
+static IN_BACKGROUND: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+/// Run `lookup`, a resolution of `did` a request stopped waiting for, to its
+/// end, so that its document reaches the resolver's cache. The resolver drops
+/// a lookup nobody waits for and caches nothing, so without this a host slower
+/// than [`READ_TIMEOUT`] would never be read. One per DID: while one runs,
+/// another is dropped.
+fn finish_in_background<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+    did: &str,
+    lookup: impl Future<Output = Result<T, E>> + Send + 'static,
+) {
+    /// Frees the DID's place however its task ends.
+    struct Place(String);
+    impl Drop for Place {
+        fn drop(&mut self) {
+            in_background().remove(&self.0);
+        }
+    }
+    if !in_background().insert(did.to_string()) {
+        return;
+    }
+    let place = Place(did.to_string());
+    tokio::spawn(async move {
+        let did = &place.0;
+        match tokio::time::timeout(BACKGROUND_TIMEOUT, lookup).await {
+            Ok(Ok(_)) => tracing::debug!(%did, "a slow DID document was read"),
+            Ok(Err(error)) => tracing::debug!(%did, %error, "a slow DID document was not read"),
+            Err(_) => tracing::debug!(%did, "a slow DID document was given up on"),
+        }
+    });
+}
+
+fn in_background() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    IN_BACKGROUND.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 #[cfg(test)]
@@ -134,6 +177,100 @@ pub(crate) mod tests {
         resolver
     }
 
+    /// Answers `did:web` after `delay`, counting its lookups that began and
+    /// that ended.
+    struct Slow {
+        delay: Duration,
+        document: serde_json::Value,
+        began: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ended: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl affinidi_did_resolver_cache_sdk::AsyncResolver for Slow {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn resolve<'a>(
+            &'a self,
+            did: &'a affinidi_did_common::DID,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = affinidi_did_resolver_cache_sdk::Resolution> + Send + 'a>,
+        > {
+            use std::sync::atomic::Ordering::SeqCst;
+            Box::pin(async move {
+                self.began.fetch_add(1, SeqCst);
+                tokio::time::sleep(self.delay).await;
+                self.ended.fetch_add(1, SeqCst);
+                let mut document = self.document.clone();
+                document["id"] = json!(did.to_string());
+                Some(Ok(serde_json::from_value(document).expect("document")))
+            })
+        }
+    }
+
+    /// A resolver whose `did:web` host answers after `delay` with an empty
+    /// document, and its counts of lookups begun and ended.
+    async fn slow_host(
+        delay: Duration,
+    ) -> (
+        DIDCacheClient,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (began, ended) = (std::sync::Arc::default(), std::sync::Arc::default());
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("resolver");
+        resolver.set_resolver(
+            affinidi_did_resolver_cache_sdk::MethodName::Web,
+            Box::new(Slow {
+                delay,
+                document: json!({ "@context": ["https://www.w3.org/ns/did/v1"] }),
+                began: std::sync::Arc::clone(&began),
+                ended: std::sync::Arc::clone(&ended),
+            }),
+        );
+        (resolver, began, ended)
+    }
+
+    /// A host slower than a request waits for is still read: its lookup goes
+    /// on, once however many requests gave up on it, and answers the next.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_document_is_read_for_the_next_request() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const SLOW: &str = "did:web:slow-host.example";
+        let (resolver, began, ended) = slow_host(Duration::from_secs(5)).await;
+        let at = tokio::time::Instant::now();
+        let reads =
+            futures_util::future::join_all((0..3).map(|_| posture_of(Some(&resolver), SLOW))).await;
+        assert!(reads.iter().all(Result::is_err), "{reads:?}");
+        assert_eq!(at.elapsed(), READ_TIMEOUT);
+        assert!(in_background().contains(SLOW));
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(ended.load(SeqCst), 1);
+        assert!(!in_background().contains(SLOW));
+        let before = began.load(SeqCst);
+        assert_eq!(
+            posture_of(Some(&resolver), SLOW).await,
+            Ok(CryptoPosture::Classical)
+        );
+        assert_eq!(began.load(SeqCst), before, "answered from the cache");
+    }
+
+    /// However many recipients a request has, their documents share one limit.
+    #[tokio::test(start_paused = true)]
+    async fn the_recipients_of_one_request_are_read_together() {
+        let (resolver, ..) = slow_host(Duration::from_secs(30)).await;
+        let dids: Vec<String> = (0..5)
+            .map(|i| format!("did:web:slow-{i}.example"))
+            .collect();
+        let dids: Vec<&str> = dids.iter().map(String::as_str).collect();
+        let at = tokio::time::Instant::now();
+        assert_eq!(need_proof_sets(Some(&resolver), &dids).await, [false; 5]);
+        assert_eq!(at.elapsed(), READ_TIMEOUT);
+    }
+
     #[tokio::test]
     async fn a_set_goes_only_where_one_proof_would_be_refused() {
         const CLASSICAL: &str = "did:web:classical.example";
@@ -148,25 +285,10 @@ pub(crate) mod tests {
             (PQ, Some("pq")),
         ])
         .await;
-        for (signer, recipient, set) in [
-            (HYBRID, Some(CLASSICAL), false),
-            (HYBRID, Some(KEY), false),
-            (HYBRID, Some(HYBRID), true),
-            (HYBRID, Some(PQ), true),
-            (HYBRID, Some(UNREADABLE), false),
-            (HYBRID, None, false),
-            (PQ, Some(CLASSICAL), true),
-            (PQ, Some(UNREADABLE), true),
-            (PQ, None, true),
-            (UNREADABLE, Some(CLASSICAL), false),
-            (UNREADABLE, Some(HYBRID), true),
-        ] {
-            assert_eq!(
-                needs_proof_set(Some(&resolver), signer, recipient).await,
-                set,
-                "{signer} to {recipient:?}"
-            );
-        }
-        assert!(!needs_proof_set(None, PQ, Some(HYBRID)).await);
+        assert_eq!(
+            need_proof_sets(Some(&resolver), &[CLASSICAL, HYBRID, KEY, PQ, UNREADABLE]).await,
+            [false, true, false, true, false]
+        );
+        assert_eq!(need_proof_sets(None, &[HYBRID]).await, [false]);
     }
 }

@@ -738,7 +738,12 @@ pub fn reply_pq_key_of(
         .iter()
         .find_map(|id| fragment_of(id).filter(|f| !f.is_empty()))
     {
-        return ReplyPqKey::MlDsa65(format!("{vta_did}#{fragment}"));
+        let id = format!("{vta_did}#{fragment}");
+        return if declares_pq(document) {
+            ReplyPqKey::MlDsa65Always(id)
+        } else {
+            ReplyPqKey::MlDsa65(id)
+        };
     }
     if [KeyType::MlDsa44, KeyType::MlDsa87]
         .into_iter()
@@ -747,6 +752,24 @@ pub fn reply_pq_key_of(
         return ReplyPqKey::NotSignable;
     }
     ReplyPqKey::None
+}
+
+/// Whether the own document's effective posture is `pq`. One that lists an
+/// ML-DSA key and whose posture cannot be read counts as `pq`: a `pq` signer's
+/// one classical proof is refused everywhere, so it is never the guess.
+fn declares_pq(document: &serde_json::Value) -> bool {
+    use affinidi_did_common::posture::{CryptoPosture, crypto_posture};
+    match serde_json::from_value(document.clone()) {
+        Ok(document) => crypto_posture(&document).effective == CryptoPosture::Pq,
+        Err(error) => {
+            tracing::error!(
+                %error,
+                "this VTA's own document does not parse, so its cryptographic posture is \
+                 unknown; every request it signs carries its ML-DSA proof"
+            );
+            true
+        }
+    }
 }
 
 /// The ids of the methods `document` lists under `relationship` whose
@@ -943,6 +966,28 @@ pub(crate) mod tests {
             ),
             ReplyPqKey::MlDsa65(format!("{did}#pq"))
         );
+        // The posture the document itself declares decides whether every
+        // request needs that proof too. One that does not parse counts as `pq`.
+        for (posture, always) in [("hybrid", false), ("pq", true)] {
+            let mut document = doc(&[ed.clone(), ("pq", key(KeyType::MlDsa65, 1952))]);
+            document["keyRoles"] = serde_json::json!({});
+            document["cryptoPosture"] = serde_json::json!(posture);
+            let id = format!("{did}#pq");
+            let want = if always {
+                ReplyPqKey::MlDsa65Always(id)
+            } else {
+                ReplyPqKey::MlDsa65(id)
+            };
+            assert_eq!(reply_pq_key_of(did, &document), want, "{posture}");
+            document["service"] = serde_json::json!("not a list");
+            assert!(
+                matches!(
+                    reply_pq_key_of(did, &document),
+                    ReplyPqKey::MlDsa65Always(_)
+                ),
+                "{posture}"
+            );
+        }
         for (t, len) in [(KeyType::MlDsa44, 1312), (KeyType::MlDsa87, 2592)] {
             assert_eq!(
                 reply_pq_key_of(did, &doc(&[ed.clone(), ("pq", key(t.clone(), len))])),

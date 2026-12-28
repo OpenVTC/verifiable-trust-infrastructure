@@ -958,8 +958,13 @@ pub enum ReplyPqKey {
     /// The document lists no ML-DSA authentication key: one classical proof.
     #[default]
     None,
-    /// Every reply also carries a proof by this ML-DSA-65 key (its method id).
+    /// Every reply also carries a proof by this ML-DSA-65 key (its method id),
+    /// and so does a request to a recipient that needs it.
     MlDsa65(String),
+    /// [`Self::MlDsa65`] of an identity whose posture is `pq`: every request
+    /// carries the proof too, whoever it is for, because every verifier refuses
+    /// one classical proof by such a signer.
+    MlDsa65Always(String),
     /// The document lists an ML-DSA authentication key of another parameter
     /// set and none of ML-DSA-65, the one the VTA mints for its own identity
     /// and loads: a reply cannot carry the proof its clients require, so a
@@ -972,6 +977,16 @@ pub enum ReplyPqKey {
     /// cannot be read is `None`: neither can list an ML-DSA key, since only a
     /// posture change of a did:webvh key-role identity adds one.
     Unreadable,
+}
+
+impl ReplyPqKey {
+    /// The method id of the ML-DSA-65 key replies carry a proof by.
+    pub fn ml_dsa_65(&self) -> Option<&str> {
+        match self {
+            Self::MlDsa65(id) | Self::MlDsa65Always(id) => Some(id),
+            Self::None | Self::NotSignable | Self::Unreadable => None,
+        }
+    }
 }
 
 impl OwnKeyIds {

@@ -92,12 +92,16 @@ pub(super) async fn mint_signed_requests(
         .map(crate::clock::rfc3339_secs)
         .ok_or_else(|| AppError::Internal("consent expiry out of range".into()))?;
 
-    let mut signed = Vec::new();
-    for approver in members {
-        if pending.exclude_requester && approver == &pending.requester_did {
-            continue;
-        }
+    let approvers: Vec<&str> = members
+        .iter()
+        .filter(|a| !(pending.exclude_requester && *a == &pending.requester_did))
+        .map(String::as_str)
+        .collect();
+    let recipients: Vec<Option<&str>> = approvers.iter().copied().map(Some).collect();
+    let keys = super::own_prompt_keys_each(state, secret, &recipients).await?;
 
+    let mut signed = Vec::new();
+    for (approver, keys) in approvers.into_iter().zip(keys) {
         let mut payload = json!({
             "challenge": pending.challenge,
             "taskType": pending.type_uri,
@@ -138,7 +142,6 @@ pub(super) async fn mint_signed_requests(
             doc["parentThreadId"] = json!(parent);
         }
 
-        let keys = super::own_prompt_keys(state, secret.clone(), Some(approver)).await?;
         if !super::sign_prompt_with(&keys, &mut doc).await {
             return Err(AppError::Internal("sign task-consent request".into()));
         }

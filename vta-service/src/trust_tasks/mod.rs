@@ -1282,10 +1282,9 @@ pub(crate) async fn own_reply_keys(
 
 /// The keys a request this VTA sends to `recipient` is signed with: those of a
 /// reply ([`own_reply_keys`]) where one classical proof would be refused
-/// (`operations::request_proofs`), its operational key alone otherwise. A VTA
-/// whose DID lists no ML-DSA authentication key reads no document for it.
-/// `None` and `Some(Err)` as for a reply, the second only for a request that
-/// needs what cannot be signed.
+/// ([`need_both_proofs`]), its operational key alone otherwise. `None` and
+/// `Some(Err)` as for a reply, the second only for a request that needs what
+/// cannot be signed.
 pub(crate) async fn own_request_keys(
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     secrets: &affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
@@ -1293,24 +1292,42 @@ pub(crate) async fn own_request_keys(
     recipient: Option<&str>,
 ) -> Option<Result<Vec<affinidi_secrets_resolver::secrets::Secret>, ReplyKeyRefusal>> {
     use crate::operations::own_identity::ReplyPqKey;
-    if needs_both_proofs(did_resolver, ids, recipient).await {
+    if need_both_proofs(did_resolver, ids, &[recipient]).await == [true] {
         return own_keys_of(secrets, ids).await;
     }
     own_keys_of(secrets, &ids.clone().with_reply_pq(ReplyPqKey::None)).await
 }
 
-/// Whether a request from this VTA to `recipient` needs its ML-DSA proof too.
-async fn needs_both_proofs(
+/// Whether a request from this VTA to each of `recipients` needs its ML-DSA
+/// proof too: one answer each, in their order.
+///
+/// What this VTA's own document asks for is read with its ids, from its own
+/// store (`OwnKeyIds::reply_pq`), and decides first. Only a VTA it leaves the
+/// question to reads the recipients' documents, all at once
+/// (`operations::request_proofs`).
+async fn need_both_proofs(
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     ids: &crate::operations::own_identity::OwnKeyIds,
-    recipient: Option<&str>,
-) -> bool {
+    recipients: &[Option<&str>],
+) -> Vec<bool> {
     use crate::operations::own_identity::ReplyPqKey;
-    let Some(own) = ids.signing.as_deref().and_then(|id| id.split('#').next()) else {
-        return false;
-    };
-    ids.reply_pq != ReplyPqKey::None
-        && crate::operations::request_proofs::needs_proof_set(did_resolver, own, recipient).await
+    match ids.reply_pq {
+        ReplyPqKey::None => vec![false; recipients.len()],
+        // Unreadable: it may be `pq`, so the request is refused for want of
+        // that proof (`own_keys_of`), never signed with one classical proof.
+        ReplyPqKey::MlDsa65Always(_) | ReplyPqKey::Unreadable => vec![true; recipients.len()],
+        ReplyPqKey::MlDsa65(_) | ReplyPqKey::NotSignable => {
+            let named: Vec<&str> = recipients.iter().flatten().copied().collect();
+            let mut needs =
+                crate::operations::request_proofs::need_proof_sets(did_resolver, &named)
+                    .await
+                    .into_iter();
+            recipients
+                .iter()
+                .map(|r| r.is_some() && needs.next().unwrap_or(false))
+                .collect()
+        }
+    }
 }
 
 /// The keys an approval prompt this VTA signs for `recipient` is signed with:
@@ -1321,23 +1338,45 @@ pub(crate) async fn own_prompt_keys(
     classical: affinidi_secrets_resolver::secrets::Secret,
     recipient: Option<&str>,
 ) -> Result<Vec<affinidi_secrets_resolver::secrets::Secret>, crate::error::AppError> {
+    let mut keys = own_prompt_keys_each(state, classical, &[recipient]).await?;
+    Ok(keys.pop().unwrap_or_default())
+}
+
+/// [`own_prompt_keys`] for each of the `recipients` of one request, in their
+/// order. Their documents are read at the same time, under one limit.
+pub(crate) async fn own_prompt_keys_each(
+    state: &AppState,
+    classical: affinidi_secrets_resolver::secrets::Secret,
+    recipients: &[Option<&str>],
+) -> Result<Vec<Vec<affinidi_secrets_resolver::secrets::Secret>>, crate::error::AppError> {
     let ids = state.own_keys.snapshot();
-    let Some(secrets) = state.secrets_resolver.as_deref() else {
-        return Ok(vec![classical]);
-    };
-    if !needs_both_proofs(state.did_resolver.as_ref(), &ids, recipient).await {
-        return Ok(vec![classical]);
+    let one = vec![classical];
+    let needs = need_both_proofs(state.did_resolver.as_ref(), &ids, recipients).await;
+    if !needs.contains(&true) {
+        return Ok(vec![one; recipients.len()]);
     }
-    match own_keys_of(secrets, &ids).await {
-        None => Ok(vec![classical]),
-        Some(Ok(keys)) => Ok(keys),
-        Some(Err(refusal)) => Err(crate::error::AppError::ServiceError {
-            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            message: format!(
-                "a request that needs this VTA's ML-DSA proof cannot be signed: {} ({})",
-                refusal.why, refusal.vm_id
-            ),
-        }),
+    let both = match state.secrets_resolver.as_deref() {
+        Some(secrets) => own_keys_of(secrets, &ids).await,
+        None => None,
+    };
+    let both = match both {
+        Some(Ok(keys)) => keys,
+        Some(Err(refusal)) => return Err(cannot_sign_request(refusal.why, &refusal.vm_id)),
+        None => return Err(cannot_sign_request("no signing key is configured", "none")),
+    };
+    Ok(needs
+        .into_iter()
+        .map(|set| if set { both.clone() } else { one.clone() })
+        .collect())
+}
+
+/// Why a request that needs this VTA's ML-DSA proof is not signed.
+fn cannot_sign_request(why: &str, vm_id: &str) -> crate::error::AppError {
+    crate::error::AppError::ServiceError {
+        status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        message: format!(
+            "a request that needs this VTA's ML-DSA proof cannot be signed: {why} ({vm_id})"
+        ),
     }
 }
 
@@ -1368,7 +1407,7 @@ async fn own_keys_of(
     };
     let pq_id = match &ids.reply_pq {
         ReplyPqKey::None => return Some(Ok(vec![classical])),
-        ReplyPqKey::MlDsa65(id) => id.clone(),
+        ReplyPqKey::MlDsa65(id) | ReplyPqKey::MlDsa65Always(id) => id.clone(),
         ReplyPqKey::NotSignable => {
             return Some(Err(ReplyKeyRefusal {
                 vm_id,
@@ -1376,8 +1415,7 @@ async fn own_keys_of(
                       sign replies with, and a reply without that proof would be refused",
             }));
         }
-        // `ReplyPqKey::Unreadable`, and any reading a later build adds.
-        _ => {
+        ReplyPqKey::Unreadable => {
             return Some(Err(ReplyKeyRefusal {
                 vm_id,
                 why: "its own DID document could not be read, so whether a reply needs an \

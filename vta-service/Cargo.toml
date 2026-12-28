@@ -452,6 +452,8 @@ aes-gcm = { workspace = true }
 hmac = { workspace = true }
 
 [dev-dependencies]
+# `test-util`: paused time, for the wait on slow DID documents (`request_proofs`).
+tokio = { workspace = true, features = ["test-util"] }
 # TDK's own TSP resolver, already in the tree through the messaging SDK: the
 # check that a `vtc-host` document listing an X-Wing key still resolves to its
 # X25519 key for a TSP peer.

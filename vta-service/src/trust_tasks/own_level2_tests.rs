@@ -1193,15 +1193,13 @@ mod hybrid_replies {
         const PQ: &str = "did:web:pq.example";
         const CLASSICAL: &str = "did:web:classical.example";
         let (mut h, ml_dsa) = H::hybrid().await;
-        let mut resolver = crate::operations::request_proofs::tests::resolver_with(&[
+        // Without this VTA's own document: its store has it.
+        let resolver = crate::operations::request_proofs::tests::resolver_with(&[
             (HYBRID, Some("hybrid")),
             (PQ, Some("pq")),
             (CLASSICAL, None),
         ])
         .await;
-        resolver
-            .add_did_document(&h.did, serde_json::from_value(h.doc.clone()).unwrap())
-            .await;
         h.state.did_resolver = Some(resolver.clone());
         let request = |recipient: Option<&str>| {
             let mut doc = json!({
@@ -1273,6 +1271,62 @@ mod hybrid_replies {
         let mut doc = request(Some(CLASSICAL));
         assert!(sign_outbound_request(&h.state, &mut doc).await);
         check(&doc, false);
+    }
+
+    /// What this VTA's own document asks for decides before any recipient's: a
+    /// `pq` VTA's requests and prompts always carry both proofs, and one whose
+    /// own document cannot be read signs neither with one classical proof. No
+    /// resolver is configured here: the own document comes from the store.
+    #[tokio::test]
+    async fn a_vtas_own_document_decides_its_requests_before_the_recipients_do() {
+        use crate::operations::own_identity::ReplyPqKey;
+        let (mut h, ml_dsa) = H::hybrid().await;
+        h.state.did_resolver = None;
+        let document = |h: &H| {
+            json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": "https://example.org/t",
+                "issuer": h.did,
+                "recipient": "did:web:classical.example",
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                "payload": {},
+            })
+        };
+        let recipients = [Some("did:web:classical.example"), None];
+
+        h.state
+            .own_keys
+            .set_reply_pq(ReplyPqKey::MlDsa65Always(ml_dsa.clone()));
+        let mut doc = document(&h);
+        assert!(sign_outbound_request(&h.state, &mut doc).await);
+        assert_dual_signed(&doc, &h.operational(), &ml_dsa);
+        let classical = load_operational_secret(&h.state, &h.did, "test")
+            .await
+            .unwrap();
+        let keys = own_prompt_keys_each(&h.state, classical.clone(), &recipients)
+            .await
+            .unwrap();
+        assert_eq!(keys.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
+
+        // Read from the store, as boot and a switch read it.
+        crate::webvh_store::store_did_log(&h.state.webvh_ks, &h.did, "not a log")
+            .await
+            .unwrap();
+        crate::operations::own_key_switch::refresh_reply_pq(
+            &h.did,
+            &crate::server::own_key_stores(&h.state),
+            &h.state.own_keys,
+        )
+        .await;
+        assert_eq!(h.state.own_keys.snapshot().reply_pq, ReplyPqKey::Unreadable);
+        let mut doc = document(&h);
+        assert!(!sign_outbound_request(&h.state, &mut doc).await);
+        assert!(doc.get("proof").is_none(), "{doc}");
+        assert!(
+            own_prompt_keys_each(&h.state, classical, &recipients)
+                .await
+                .is_err()
+        );
     }
 
     /// The in-place raise alone — `vta/dids/posture/set`, no switch and no
