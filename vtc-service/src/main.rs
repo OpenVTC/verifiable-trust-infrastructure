@@ -852,6 +852,7 @@ async fn main() {
 
             init_tracing(&config);
             config.warn_unknown_keys(&unknown_keys);
+            config.warn_secrets_also_in_file();
 
             let store = store::Store::open_with(&config.store, &config.fjall)
                 .expect("failed to open store");
