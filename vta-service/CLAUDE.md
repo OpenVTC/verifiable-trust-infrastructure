@@ -1066,8 +1066,9 @@ When adding a flow, add it here and a line to the root index.
   carry that proof set. Never require the ML-DSA proof on a task that would
   leave an operator no way back. The
   operational ML-DSA-65 key (`PLAN_OPERATIONAL_ML_DSA`, on) is minted under
-  `authentication` for **TSP signing only** (VTI-KEY-223), so `hybrid`
-  publishes the whole suite and declares `cryptoPosture`. Once the VTA's
+  `authentication` for TSP signatures and Trust Task proofs (VTI-KEY-223,
+  CONVENTIONS §21.2), so `hybrid` publishes the whole suite and declares
+  `cryptoPosture`. Once the VTA's
   **own** DID lists an ML-DSA authentication key, every reply it signs is a
   proof set — the operational key's proof and that key's
   (`trust_tasks::own_reply_keys`, `sign_as_authentication_with`;
@@ -1101,9 +1102,13 @@ When adding a flow, add it here and a line to the root index.
   document listing only an ML-DSA-44 or -87 authentication key is
   `NotSignable`. A classical own DID still signs one proof.
   A request's ML-DSA proof is required only as above
-  (`pq`), never elsewhere, and the published-algorithm rule (VTI-KEY-222,
-  attestation only) is never applied to authentication proofs
-  (`dids_posture_tests` holds this). Never change an existing attestation key's
+  (`pq`), and of a signer that declares `pq`. That is less than CONVENTIONS
+  §21.5 asks: a `hybrid` verifier requires the ML-DSA proof wherever the
+  signer publishes an ML-DSA key. This VTA's own requests carry a set where
+  the recipient needs one (`operations::request_proofs`). Applying the rule to
+  requests it receives (`verify_core`) comes after the callers send sets, or
+  it refuses callers that do nothing wrong today. A `classical` verifier keeps
+  accepting one Ed25519 proof (`dids_posture_tests` holds this). Never change an existing attestation key's
   algorithm; a new one is mldsa44 unless `attestationKeyType` names a draft.
   `[crypto] posture` absent keeps today's behaviour (`pq_hybrid_didcomm`);
   `pq`, once available, derives `min_sealed_transfer_version = 3`, which an
