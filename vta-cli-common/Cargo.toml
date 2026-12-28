@@ -76,6 +76,8 @@ thiserror = { workspace = true }
 qrcode = { workspace = true }
 
 [dev-dependencies]
+# `VtaClient::loopback`: a VTA answered in-process, for the tests of a room client.
+vta-sdk = { path = "../vta-sdk", features = ["test-loopback"] }
 # `test-util` for `#[tokio::test(start_paused = true)]`: the consent loop sleeps
 # between polls, and a paused clock lets its tests assert the poll/stop
 # behaviour without spending the real interval on every run.

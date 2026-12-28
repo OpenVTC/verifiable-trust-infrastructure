@@ -2,6 +2,9 @@
 //! means.
 
 use super::*;
+// What a host, a community or another member wrote is in what is printed here, so none of
+// it goes to the terminal as it came. JSON goes out through `render::print_json`.
+use crate::terminal_println as println;
 
 /// `vtc/rooms/memberships/list/0.2`, signed as the member through `rooms/keys/act/0.10`:
 /// the community's whole record of their admissions, with each room's own state (one page at

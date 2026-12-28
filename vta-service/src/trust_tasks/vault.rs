@@ -2045,6 +2045,16 @@ pub(super) async fn handle_sign_trust_task(
         return reject;
     }
 
+    if let Err(e) = crate::operations::room_act::refuse_cleartext_for_sealed_room(
+        state,
+        &req.unsigned_envelope,
+        None,
+    )
+    .await
+    {
+        return app_error_to_reject(&doc, e);
+    }
+
     // Step-up (vault/sign-trust-task floor) is enforced centrally by the PDP gate.
 
     // Wallet sign-in documents (`auth/oob/identify`, `auth/oob/grant`) carry

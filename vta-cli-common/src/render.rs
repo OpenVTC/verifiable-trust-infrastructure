@@ -208,21 +208,26 @@ pub fn is_json_output() -> bool {
 /// as a CLI error rather than a panic so the caller can render via
 /// `print_cli_error`.
 pub fn print_json<T: serde::Serialize>(value: &T) -> Result<(), serde_json::Error> {
-    println!("{}", escaped(&serde_json::to_string_pretty(value)?));
+    let text = serde_json::to_string_pretty(value)?;
+    println!("{}", json_for_terminal(&text));
     Ok(())
 }
 
-/// JSON `text` with each character a terminal acts on, or shows nothing for, in its `\\u` form,
-/// which reads as the same value. Only a string in it can hold one.
-fn escaped(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c != '\n' && vtc_client::election_disclosure::hidden(c) {
+/// The same JSON with the characters serde writes raw and a terminal acts on (C1 controls,
+/// DEL, bidirectional and other format characters) as `\u` escapes. They occur only inside
+/// strings, so every parser reads the same value.
+#[must_use]
+pub fn json_for_terminal(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        let shown = !vta_sdk::untrusted_text::is_unsafe_display_char(c)
+            && !vtc_client::election_disclosure::hidden(c);
+        if c == '\n' || shown {
+            out.push(c);
+        } else {
             for unit in c.encode_utf16(&mut [0; 2]) {
                 out.push_str(&format!("\\u{unit:04x}"));
             }
-        } else {
-            out.push(c);
         }
     }
     out
@@ -450,11 +455,55 @@ macro_rules! tell_err {
     ($($arg:tt)*) => { $crate::render::tell_err_line(&format!($($arg)*)) };
 }
 
-/// `eprintln!` for an error, which may quote another party's refusal: [`clean`], and left in one
-/// piece so that a command or a link in it can be copied.
-macro_rules! report {
-    () => { eprintln!() };
-    ($($arg:tt)*) => { eprintln!("{}", clean(&format!($($arg)*))) };
+// ── Text from elsewhere ─────────────────────────────────────────────
+
+/// `text` with what would drive the terminal escaped (`\u{1b}`): control characters but
+/// newline and tab, and the format characters that reorder or hide text. The two joiners
+/// that scripts and emoji are written with stay, and so do this module's own colours,
+/// which is what lets a finished line go through here with a server's words in it.
+#[must_use]
+pub fn terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let ours = [BOLD, DIM, GREEN, RED, CYAN, YELLOW, RESET]
+            .into_iter()
+            .find(|a| rest.starts_with(a.code()));
+        if let Some(colour) = ours {
+            out.push_str(colour.code());
+            rest = &rest[colour.code().len()..];
+            continue;
+        }
+        let plain = matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}');
+        if plain || !vta_sdk::untrusted_text::is_unsafe_display_char(c) {
+            out.push(c);
+        } else {
+            out.extend(c.escape_default());
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// [`std::println`] through [`terminal_text`], for output that carries what a server or
+/// another person wrote.
+#[macro_export]
+macro_rules! terminal_println {
+    () => { ::std::println!() };
+    ($($arg:tt)*) => { ::std::println!("{}", $crate::render::terminal_text(&::std::format!($($arg)*))) };
+}
+
+/// [`std::print`] through [`terminal_text`]; see [`terminal_println`].
+#[macro_export]
+macro_rules! terminal_print {
+    ($($arg:tt)*) => { ::std::print!("{}", $crate::render::terminal_text(&::std::format!($($arg)*))) };
+}
+
+/// [`std::eprintln`] through [`terminal_text`]; see [`terminal_println`].
+#[macro_export]
+macro_rules! terminal_eprintln {
+    () => { ::std::eprintln!() };
+    ($($arg:tt)*) => { ::std::eprintln!("{}", $crate::render::terminal_text(&::std::format!($($arg)*))) };
 }
 
 // ── Error reporting ─────────────────────────────────────────────────
@@ -467,31 +516,45 @@ macro_rules! report {
 /// chain for anything else, so unknown failures still get their underlying
 /// cause surfaced.
 ///
+/// Printed through [`terminal_text`] and [`clean`]: an error often quotes what a server answered.
+///
 /// Call this from the top-level CLI match instead of `eprintln!("Error:
 /// {e}")` — the raw form loses auth/network context that operators need
 /// to fix things themselves.
 pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
+    eprint!("{}", clean(&terminal_text(&cli_error_text(err))));
+}
+
+/// What [`print_cli_error`] prints, before [`terminal_text`].
+pub(crate) fn cli_error_text(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = String::new();
+    macro_rules! line {
+        ($($arg:tt)*) => {{
+            out.push_str(&format!($($arg)*));
+            out.push('\n');
+        }};
+    }
     use vta_sdk::error::VtaError;
     if let Some(vta_err) = err.downcast_ref::<VtaError>() {
         match vta_err {
             VtaError::Auth(msg) => {
-                report!("{RED}\u{2717}{RESET} Authentication failed: {msg}");
-                report!(
+                line!("{RED}\u{2717}{RESET} Authentication failed: {msg}");
+                line!(
                     "  {DIM}Token may be expired. {}, or check that the VTA's `/auth` endpoint \
                      is reachable.{RESET}",
                     reauth_hint(bin_name())
                 );
             }
             VtaError::Forbidden(msg) => {
-                report!("{RED}\u{2717}{RESET} Forbidden: {msg}");
-                report!(
+                line!("{RED}\u{2717}{RESET} Forbidden: {msg}");
+                line!(
                     "  {DIM}Your role or context access doesn't permit this operation. \
                      Inspect with {}.{RESET}",
                     acl_inspect_hint(bin_name(), session_did())
                 );
             }
             VtaError::NotFound(msg) => {
-                report!("{RED}\u{2717}{RESET} Not found: {msg}");
+                line!("{RED}\u{2717}{RESET} Not found: {msg}");
             }
             VtaError::Conflict(msg) => {
                 // The SDK preserves the full 409 JSON body so programmatic
@@ -499,7 +562,7 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
                 // For humans, surface the `message` (or `error`) field rather
                 // than dumping the raw JSON; fall back to the raw text for
                 // non-JSON bodies.
-                report!(
+                line!(
                     "{RED}\u{2717}{RESET} Conflict: {}",
                     extract_human_message(msg)
                 );
@@ -509,7 +572,7 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
                 // the full 410 body, so surface the human field rather than
                 // dumping raw JSON at the operator.
                 let human = extract_human_message(msg);
-                report!("{RED}\u{2717}{RESET} Resource is gone: {human}");
+                line!("{RED}\u{2717}{RESET} Resource is gone: {human}");
                 // 410 has more than one producer — the TEE bootstrap carve-out
                 // and the one-shot backup blob slots — so the carve-out
                 // walkthrough only prints when the refusal is actually about
@@ -520,14 +583,14 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
                 // the generic hint, never a wrong one.
                 if human.contains(CARVE_OUT_MARKER) {
                     let bin = bin_name();
-                    report!(
+                    line!(
                         "  {DIM}This usually means the bootstrap carve-out has already been \
                          used. For a second admin, run `{bin} bootstrap provision-request` from \
                          the new operator's host and have an existing admin run \
                          `{bin} bootstrap provision-integration` against this VTA.{RESET}"
                     );
                 } else {
-                    report!(
+                    line!(
                         "  {DIM}This resource was single-use or time-limited, and has been \
                          consumed or has expired. Retrying will not help — restart the \
                          operation to get a fresh one.{RESET}"
@@ -535,7 +598,7 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
                 }
             }
             VtaError::Validation(msg) => {
-                report!("{RED}\u{2717}{RESET} Invalid request: {msg}");
+                line!("{RED}\u{2717}{RESET} Invalid request: {msg}");
             }
             VtaError::RateLimited {
                 limited_by,
@@ -551,57 +614,57 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
                     chrono::Utc::now(),
                     bin_name(),
                 );
-                report!("{RED}\u{2717}{RESET} {headline}");
+                line!("{RED}\u{2717}{RESET} {headline}");
                 for hint in hints {
-                    report!("  {DIM}{hint}{RESET}");
+                    line!("  {DIM}{hint}{RESET}");
                 }
             }
             VtaError::Network(e) => {
-                report!("{RED}\u{2717}{RESET} Network error: {e}");
-                report!(
+                line!("{RED}\u{2717}{RESET} Network error: {e}");
+                line!(
                     "  {DIM}Is the VTA reachable? {}.{RESET}",
                     network_hint(bin_name())
                 );
             }
             VtaError::Server { status, body } => {
-                report!("{RED}\u{2717}{RESET} Server error (HTTP {status}): {body}");
-                report!(
+                line!("{RED}\u{2717}{RESET} Server error (HTTP {status}): {body}");
+                line!(
                     "  {DIM}This is a VTA-side failure. Check server logs or contact the operator.{RESET}"
                 );
             }
             VtaError::UnsupportedTransport(msg) => {
-                report!("{RED}\u{2717}{RESET} Unsupported transport: {msg}");
-                report!(
+                line!("{RED}\u{2717}{RESET} Unsupported transport: {msg}");
+                line!(
                     "  {DIM}This operation requires a specific transport (REST or DIDComm). \
                      Check which mode your CLI is in and whether the endpoint supports it.{RESET}"
                 );
             }
             VtaError::DidcommTransport(msg) => {
-                report!("{RED}\u{2717}{RESET} DIDComm transport error: {msg}");
-                report!(
+                line!("{RED}\u{2717}{RESET} DIDComm transport error: {msg}");
+                line!(
                     "  {DIM}Mediator or peer unreachable. Retry after checking mediator \
                      connectivity.{RESET}"
                 );
             }
             VtaError::DidcommRemote { code, comment } => {
-                report!("{RED}\u{2717}{RESET} Remote error ({code}): {comment}");
+                line!("{RED}\u{2717}{RESET} Remote error ({code}): {comment}");
             }
             VtaError::Protocol(msg) => {
-                report!("{RED}\u{2717}{RESET} Protocol error: {msg}");
+                line!("{RED}\u{2717}{RESET} Protocol error: {msg}");
             }
             VtaError::Rejected { code, message, .. } => {
-                report!("{RED}\u{2717}{RESET} Refused [{code}]: {message}");
+                line!("{RED}\u{2717}{RESET} Refused [{code}]: {message}");
                 if let Some(fix) = vta_sdk::client::webs_refusal_fix(vta_err) {
-                    report!("  {DIM}{fix}{RESET}");
+                    line!("  {DIM}{fix}{RESET}");
                 }
             }
             // ── Runtime service-management variants (T0.2) ────────
             VtaError::LastServiceRefused => {
                 let bin = bin_name();
-                report!(
+                line!(
                     "{RED}\u{2717}{RESET} Refused: would leave the VTA with no advertised services."
                 );
-                report!(
+                line!(
                     "  {DIM}At least one transport (REST or DIDComm) must remain advertised. \
                      Enable the other transport first via `{bin} services <kind> enable …`, \
                      then retry.{RESET}"
@@ -609,8 +672,8 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
             }
             VtaError::ServiceNotPresent => {
                 let bin = bin_name();
-                report!("{RED}\u{2717}{RESET} Service is not present.");
-                report!(
+                line!("{RED}\u{2717}{RESET} Service is not present.");
+                line!(
                     "  {DIM}The service kind isn't currently enabled. Use `{bin} services \
                      <kind> enable …` to bring it online before updating, disabling, or rolling \
                      it back.{RESET}"
@@ -618,15 +681,15 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
             }
             VtaError::ServiceAlreadyEnabled => {
                 let bin = bin_name();
-                report!("{RED}\u{2717}{RESET} Service is already enabled.");
-                report!(
+                line!("{RED}\u{2717}{RESET} Service is already enabled.");
+                line!(
                     "  {DIM}Use `{bin} services <kind> update …` to change its configuration, \
                      or `{bin} services <kind> disable` to remove it.{RESET}"
                 );
             }
             VtaError::MediatorHandshakeFailed { reason } => {
-                report!("{RED}\u{2717}{RESET} Mediator handshake failed: {reason}");
-                report!(
+                line!("{RED}\u{2717}{RESET} Mediator handshake failed: {reason}");
+                line!(
                     "  {DIM}Confirm the mediator DID is correct and the mediator is reachable. \
                      The reason above is the specific cause from the handshake protocol.{RESET}"
                 );
@@ -636,11 +699,11 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
                 max,
                 requested,
             } => {
-                report!(
+                line!(
                     "{RED}\u{2717}{RESET} Drain TTL {requested}s is outside the allowed range \
                      [{min}s, {max}s]."
                 );
-                report!(
+                line!(
                     "  {DIM}Pick a value within those bounds. The minimum applies when the \
                      command is delivered over DIDComm transport (so the listener stays up long \
                      enough for the response).{RESET}"
@@ -653,29 +716,30 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
             } => {
                 let (headline, hints) =
                     no_matching_protocol_message(counterparty_did, ours, theirs, bin_name());
-                report!("{RED}\u{2717}{RESET} {headline}");
+                line!("{RED}\u{2717}{RESET} {headline}");
                 for hint in hints {
-                    report!("  {DIM}{hint}{RESET}");
+                    line!("  {DIM}{hint}{RESET}");
                 }
             }
             VtaError::NoPriorMutation => {
                 let bin = bin_name();
-                report!("{RED}\u{2717}{RESET} No prior mutation to roll back.");
-                report!(
+                line!("{RED}\u{2717}{RESET} No prior mutation to roll back.");
+                line!(
                     "  {DIM}Use `{bin} services <kind> {{enable,update,disable}} …` directly \
                      instead of rollback.{RESET}"
                 );
             }
-            other => report!("{RED}\u{2717}{RESET} Error: {other}"),
+            other => line!("{RED}\u{2717}{RESET} Error: {other}"),
         }
-        return;
+        return out;
     }
-    report!("{RED}\u{2717}{RESET} Error: {err}");
+    line!("{RED}\u{2717}{RESET} Error: {err}");
     let mut source = err.source();
     while let Some(s) = source {
-        report!("  {DIM}caused by: {s}{RESET}");
+        line!("  {DIM}caused by: {s}{RESET}");
         source = s.source();
     }
+    out
 }
 
 /// The operator-facing text for [`VtaError::NoMatchingProtocol`]: a headline,
@@ -1353,8 +1417,77 @@ mod tell_tests {
     #[test]
     fn json_keeps_its_value_and_holds_no_raw_control() {
         let v = serde_json::json!({ "t": "a\u{9b}2J\u{202e}\u{e0041}b\n" });
-        let text = escaped(&serde_json::to_string_pretty(&v).unwrap());
+        let text = json_for_terminal(&serde_json::to_string_pretty(&v).unwrap());
         assert!(text.is_ascii(), "{text}");
         assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), v);
+    }
+}
+
+#[cfg(test)]
+mod terminal_text_tests {
+    use super::*;
+
+    /// Clears the screen, sets the title, a C1 control sequence, and a reversal.
+    const HOSTILE: &str = "no\u{1b}[2J\u{1b}]0;x\u{7}\u{9b}2J\u{202e}yes\r";
+
+    #[test]
+    fn a_servers_words_cannot_drive_the_terminal() {
+        let shown = terminal_text(HOSTILE);
+        assert_eq!(
+            shown,
+            "no\\u{1b}[2J\\u{1b}]0;x\\u{7}\\u{9b}2J\\u{202e}yes\\r"
+        );
+    }
+
+    #[test]
+    fn our_colours_lines_and_joined_characters_stay() {
+        let text = format!(
+            "{}ok{}\n\t👩\u{200d}👩\u{200d}👧 می\u{200c}خواهم",
+            RED.code(),
+            RESET.code()
+        );
+        assert_eq!(terminal_text(&text), text);
+    }
+
+    #[test]
+    fn json_keeps_its_value_and_drives_nothing() {
+        let value = serde_json::json!({ "title": format!("{HOSTILE}\u{7f}\u{e0001}\nنامه 👧") });
+        let shown = json_for_terminal(&serde_json::to_string_pretty(&value).unwrap());
+        assert!(
+            !shown
+                .chars()
+                .any(|c| c != '\n' && vta_sdk::untrusted_text::is_unsafe_display_char(c)),
+            "{shown:?}"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&shown).unwrap(),
+            value
+        );
+    }
+
+    #[test]
+    fn a_printed_error_carries_none_of_a_servers_control_characters() {
+        use vta_sdk::error::VtaError;
+        let refused = vtc_client::VtcError::Http {
+            status: 422,
+            body: HOSTILE.into(),
+        };
+        let relayed = std::io::Error::other(HOSTILE);
+        let server = VtaError::Server {
+            status: 500,
+            body: HOSTILE.into(),
+        };
+        let errors: [&(dyn std::error::Error + 'static); 3] = [&refused, &relayed, &server];
+        for err in errors {
+            let shown = terminal_text(&cli_error_text(err));
+            for bad in ['\u{7}', '\u{9b}', '\u{202e}', '\r'] {
+                assert!(!shown.contains(bad), "{shown:?}");
+            }
+            assert!(
+                !shown.contains("\u{1b}[2J") && !shown.contains("\u{1b}]"),
+                "{shown:?}"
+            );
+            assert!(shown.contains("yes"), "{shown:?}");
+        }
     }
 }

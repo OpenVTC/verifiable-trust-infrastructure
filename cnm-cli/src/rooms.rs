@@ -24,6 +24,7 @@ use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use vta_cli_common::duration::parse_duration_secs;
 use vta_cli_common::render::{BOLD, DIM, RESET, bin_name, is_json_output, print_json};
+use vta_cli_common::{terminal_eprintln as eprintln, terminal_println as println};
 use vtc_client::community_rooms as spec;
 use vtc_client::git_ns::task_error;
 use vtc_client::{HolderKey, VtcClient, VtcError};

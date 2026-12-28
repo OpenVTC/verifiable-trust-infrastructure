@@ -34,6 +34,7 @@ use vti_common::error::AppError;
 
 use crate::auth::AuthClaims;
 use crate::operations::persona::{PersonaKey, PersonaStores, Relationship, persona_key_for};
+use crate::operations::room_groups;
 use crate::operations::room_issuance::VtaKeySigner;
 use crate::operations::room_oracle::{self, Principal};
 use crate::server::AppState;
@@ -258,6 +259,101 @@ pub async fn authentication_key(
     })
 }
 
+/// Whether this VTA knows `room_id` to be of a sealed tier, without its host
+/// ([`room_groups::known_sealed`]); `persona` is the member it is asked for, if any.
+pub(crate) async fn is_known_sealed(
+    state: &AppState,
+    room_id: &str,
+    persona: Option<&str>,
+) -> Result<bool, AppError> {
+    room_groups::known_sealed(&state.room_groups_ks, room_id, persona).await
+}
+
+/// Refuse `document` where it carries content in the clear to a room this VTA knows
+/// to be sealed ([`is_known_sealed`]). Its host may not have the content, nor the key of a
+/// file a cleartext record names; a client writes it there only when it is wrong about the
+/// room's tier, which it learns from the host. Every door that signs a document a caller
+/// supplied asks this first. Read from the members alone, whatever version the type names.
+///
+/// The host decides what a room id it is sent means, so another spelling of the id is no way
+/// round: one that is not [plain](is_plain_did) is refused, and so is any DID of a sealed
+/// room's log ([`room_groups::known_sealed_log`]). `signer` is who it will be signed as,
+/// where that is not yet its `issuer`.
+pub(crate) async fn refuse_cleartext_for_sealed_room(
+    state: &AppState,
+    document: &Value,
+    signer: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(payload) = document.get("payload") else {
+        return Ok(());
+    };
+    let Some(room_id) = payload.get("roomId").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if payload.get("cleartext").is_none() {
+        return Ok(());
+    }
+    if !is_plain_did(room_id) {
+        return Err(AppError::Validation(format!(
+            "`{room_id}` is not a room's DID as it is written: no `#`, `?`, `/` or space, the \
+             host in lower case, and an escape only where one is needed, in upper case (`%3A`). \
+             Nothing is written to it in the clear. If the room goes by its DID in that form, name \
+             it so. If the room itself was registered as `{room_id}`, another form will not reach \
+             it, and only its owner can put that right: register the room under its DID in plain \
+             form and issue its members' credentials for that id. Reading it is not affected"
+        )));
+    }
+    let issuer = signer.or_else(|| document.get("issuer").and_then(Value::as_str));
+    if is_known_sealed(state, room_id, issuer).await?
+        || room_groups::known_sealed_log(&state.room_groups_ks, room_id, issuer).await?
+    {
+        return Err(AppError::Validation(format!(
+            "room `{room_id}` is sealed: this VTA holds its keys or asked to join its group, and \
+             signs nothing that carries content to it in the clear. Seal the record with \
+             rooms/keys/seal"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `did` is a bare DID in the one spelling its method has: the characters of a DID
+/// and nothing a DID URL adds, percent-escapes in upper case and only of what must be
+/// escaped, and the host of a `did:web`, `did:webvh` or `did:webs` in lower case.
+pub(crate) fn is_plain_did(did: &str) -> bool {
+    let allowed =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'%');
+    if !did.bytes().all(allowed) {
+        return false;
+    }
+    let escapes = did.split('%').skip(1).all(|rest| {
+        rest.get(..2).is_some_and(|hex| {
+            !hex.bytes().any(|b| b.is_ascii_lowercase())
+                && u8::from_str_radix(hex, 16)
+                    .is_ok_and(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+        })
+    });
+    let mut parts = did.split(':');
+    let (Some("did"), Some(method)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let host = match method {
+        "web" | "webs" => parts.next(),
+        "webvh" => parts.nth(1),
+        _ => None,
+    }
+    .unwrap_or_default();
+    // An escape is upper case in the host too.
+    let host = host.split('%').enumerate().all(|(i, part)| {
+        let named = if i == 0 {
+            part
+        } else {
+            part.get(2..).unwrap_or_default()
+        };
+        !named.bytes().any(|b| b.is_ascii_uppercase())
+    });
+    escapes && host && !method.bytes().any(|b| b.is_ascii_uppercase())
+}
+
 /// Sign `document` as `did` for `authentication`, through the gated oracle, and set its
 /// `issuer` to `did` first — the proof covers every member, `recipient` included.
 pub async fn sign_as(
@@ -275,6 +371,7 @@ pub async fn sign_as(
         "rooms-keys-act",
     )
     .await?;
+    refuse_cleartext_for_sealed_room(state, &document, Some(did)).await?;
     let key = authentication_key(state, auth, did).await?;
     crate::operations::standing_documents::require_own_method(did, &key.verification_method)?;
     let obj = document
