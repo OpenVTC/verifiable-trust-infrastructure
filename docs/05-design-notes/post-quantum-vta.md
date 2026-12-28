@@ -811,7 +811,7 @@ the follow-on once the operational ML-DSA-65 key exists.
 |---|---|---|
 | Credentials / authorization VCs / bootstrap VCs | Ed25519 | attestation proof set (Ed25519 + ML-DSA-44) |
 | Trust Task response proofs | Ed25519 | operational proof set (Ed25519 + ML-DSA-65) |
-| Trust Task request proofs | Ed25519 | operational proof set where the VTA or the recipient is `pq`, or the recipient is `hybrid` and known to accept one; otherwise one Ed25519 proof (see below) |
+| Trust Task request proofs, signed as the VTA itself | Ed25519 | operational proof set where the VTA or the recipient is `pq`, or the recipient is `hybrid` and known to accept one; otherwise one Ed25519 proof (see below) |
 | Audit checkpoints | Ed25519 | operational proof set |
 | Sealed-transfer producer assertion | Ed25519 | operational proof set, v2 domain tag |
 | DID log entries | Ed25519 | Ed25519 + pre-rotation |
@@ -825,6 +825,10 @@ set that recipient signed itself, a reply or a request
 `hybrid` recipient that insists on a set refuses it; if that refusal is itself
 signed with a set, the VTA has learned what it needs, and the error says that
 trying again may work. Nothing is sent again by itself.
+
+This covers the requests the VTA signs as itself. A request it signs as a member
+or persona (`rooms/keys/act`, `rooms/keys/seal`, room hosts, calendar and poll
+answers) still carries one proof.
 
 What is known is one record per DID log, removed when the recipient's posture
 becomes `classical`. A service moved back to a release from before proof sets

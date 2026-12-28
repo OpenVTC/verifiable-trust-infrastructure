@@ -1359,7 +1359,7 @@ mod hybrid_replies {
                 .await
         };
         let request = async || {
-            let mut doc = to_itself(&h, "https://trusttasks.org/spec/vta/test/0.1", json!({}));
+            let mut doc = to_itself(&h, "https://example.org/spec/vta/test/0.1", json!({}));
             assert!(sign_outbound_request(&h.state, &mut doc).await);
             doc
         };
@@ -1372,10 +1372,12 @@ mod hybrid_replies {
         let server = answer(&both, ERROR, invalid.clone()).await;
         let reply = send(&server, other).await.unwrap();
         assert_eq!(reply["payload"]["code"], "proofInvalid");
-        crate::operations::proof_set_peers::forget(&h.state.service_state_ks, &h.did)
-            .await
-            .unwrap()
-            .expect("learned all the same");
+        assert!(
+            crate::operations::proof_set_peers::forget(&h.state.service_state_ks, &h.did)
+                .await
+                .unwrap(),
+            "learned all the same"
+        );
 
         let first = request().await;
         assert_eq!(first["proof"]["cryptosuite"], "eddsa-jcs-2022", "{first}");
@@ -1392,7 +1394,7 @@ mod hybrid_replies {
 
         let server = answer(
             &both[..1],
-            "https://trusttasks.org/spec/vta/test/0.1#response",
+            "https://example.org/spec/vta/test/0.1#response",
             json!({}),
         )
         .await;
@@ -1425,7 +1427,7 @@ mod hybrid_replies {
             .await
             .ok();
         h.through_spine(&auth, &request().await).await;
-        assert!(list(ks).await.unwrap().is_empty(), "not in the ACL");
+        assert!(list(ks).await.unwrap().0.is_empty(), "not in the ACL");
 
         crate::acl::store_acl_entry(
             &h.state.acl_ks,
@@ -1436,7 +1438,7 @@ mod hybrid_replies {
         let mut forged = request().await;
         forged["payload"] = json!({ "changed": true });
         h.through_spine(&auth, &forged).await;
-        assert!(list(ks).await.unwrap().is_empty(), "it does not verify");
+        assert!(list(ks).await.unwrap().0.is_empty(), "it does not verify");
         h.through_spine(&auth, &request().await).await;
         assert!(is_known(ks, &h.did).await);
     }

@@ -1334,17 +1334,18 @@ pub(super) async fn trigger_gateway_wake(
         &wake.handle,
         approver_mediator,
     );
-    if !super::sign_outbound_request(state, &mut wake_doc).await {
-        tracing::warn!(gateway = %wake.gateway, "push/wake not sent: it could not be signed");
-        return;
-    }
-    let bridge = state.didcomm_bridge.clone();
-    let service_state_ks = state.service_state_ks.clone();
-    let did_resolver = state.did_resolver.clone();
+    let state = state.clone();
     let gateway = wake.gateway.clone();
     let approver = recipient.to_string();
     tokio::spawn(async move {
-        match bridge
+        // Signed here: signing may wait for the gateway's DID document, and the
+        // next approver's push must not wait with it.
+        if !super::sign_outbound_request(&state, &mut wake_doc).await {
+            tracing::warn!(gateway = %gateway, "push/wake not sent: it could not be signed");
+            return;
+        }
+        match state
+            .didcomm_bridge
             .send_and_wait(
                 &gateway,
                 TRUST_TASK_ENVELOPE_TYPE,
@@ -1357,8 +1358,8 @@ pub(super) async fn trigger_gateway_wake(
         {
             Ok(reply) => {
                 crate::operations::proof_set_peers::learn_from_unverified_reply(
-                    &service_state_ks,
-                    did_resolver.as_ref(),
+                    &state.service_state_ks,
+                    state.did_resolver.as_ref(),
                     &gateway,
                     &reply.body,
                 )

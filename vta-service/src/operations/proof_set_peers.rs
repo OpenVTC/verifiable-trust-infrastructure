@@ -70,22 +70,34 @@ pub(super) async fn drop_classical(ks: &KeyspaceHandle, did: &str) {
     }
 }
 
-/// Remove `did`'s record; what it held.
-pub async fn forget(ks: &KeyspaceHandle, did: &str) -> Result<Option<ProofSetPeer>, AppError> {
-    let held = ks.get(key(did)).await?;
-    if held.is_some() {
+/// Whether there is a record of `did`, readable or not.
+pub async fn is_recorded(ks: &KeyspaceHandle, did: &str) -> Result<bool, AppError> {
+    Ok(ks.get_raw(key(did)).await?.is_some())
+}
+
+/// Remove `did`'s record, readable or not. Whether there was one.
+pub async fn forget(ks: &KeyspaceHandle, did: &str) -> Result<bool, AppError> {
+    let held = is_recorded(ks, did).await?;
+    if held {
         ks.remove(key(did)).await?;
     }
     Ok(held)
 }
 
-/// Every record.
-pub async fn list(ks: &KeyspaceHandle) -> Result<Vec<ProofSetPeer>, AppError> {
-    ks.prefix_iter_raw(PREFIX)
-        .await?
-        .into_iter()
-        .map(|(_, value)| Ok(serde_json::from_slice(&value)?))
-        .collect()
+/// Every record, and what is left of the key of each one that cannot be read:
+/// the SCID or DID that [`forget`] takes.
+pub async fn list(ks: &KeyspaceHandle) -> Result<(Vec<ProofSetPeer>, Vec<String>), AppError> {
+    let (mut peers, mut unreadable) = (Vec::new(), Vec::new());
+    for (key, value) in ks.prefix_iter_raw(PREFIX).await? {
+        match serde_json::from_slice(&value) {
+            Ok(peer) => peers.push(peer),
+            Err(_) => {
+                let key = String::from_utf8_lossy(&key);
+                unreadable.push(key.strip_prefix(PREFIX).unwrap_or(&key).to_string());
+            }
+        }
+    }
+    Ok((peers, unreadable))
 }
 
 /// Learn from `document`, which verified whole as signed by `did` under its
@@ -227,7 +239,7 @@ mod tests {
         }
         assert!(!learn(ks, resolver, CLASSICAL, &set).await);
         assert!(!learn(ks, resolver, "did:web:nowhere.invalid", &set).await);
-        assert!(list(ks).await.unwrap().is_empty());
+        assert!(list(ks).await.unwrap().0.is_empty());
 
         assert!(learn(ks, resolver, WEBVH, &set).await);
         assert!(!learn(ks, resolver, WEBVH, &set).await, "written once");
@@ -241,14 +253,26 @@ mod tests {
             assert!(is_known(ks, name).await, "{name}");
         }
         assert!(!is_known(ks, "did:webvh:QmOther:host.example:a").await);
-        assert_eq!(list(ks).await.unwrap().len(), 1);
+        assert_eq!(list(ks).await.unwrap().0.len(), 1);
 
         // A single proof later keeps the record; an operator removes it.
         let single = json!({ "proof": { "cryptosuite": "eddsa-jcs-2022" } });
         learn_from_reply(ks, resolver, WEBVH, &single).await;
         assert!(is_known(ks, WEBVH).await);
-        assert_eq!(forget(ks, WEBVH).await.unwrap().unwrap().did, WEBVH);
-        assert!(forget(ks, WEBVH).await.unwrap().is_none());
+        assert!(forget(ks, WEBVH).await.unwrap());
+        assert!(!forget(ks, WEBVH).await.unwrap());
         assert!(!is_known(ks, WEBVH).await);
+
+        // One that cannot be read is named beside the others, counts as not
+        // known, and can be removed by that name.
+        assert!(learn(ks, resolver, WEBVH, &set).await);
+        ks.insert_raw(key("did:webvh:QmBad:host.example"), b"{".to_vec())
+            .await
+            .unwrap();
+        let (peers, unreadable) = list(ks).await.unwrap();
+        assert_eq!((peers.len(), unreadable), (1, vec!["QmBad".to_string()]));
+        assert!(!is_known(ks, "did:webvh:QmBad:host.example").await);
+        assert!(forget(ks, "QmBad").await.unwrap());
+        assert!(list(ks).await.unwrap().1.is_empty());
     }
 }

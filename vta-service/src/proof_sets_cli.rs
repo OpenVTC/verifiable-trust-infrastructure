@@ -27,8 +27,9 @@ const FORGET_ACTION: &str = "proofSets.forget";
 pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
-    let peers = proof_set_peers::list(&cs.keyspace(crate::keyspaces::SERVICE_STATE)?).await?;
-    if peers.is_empty() {
+    let (peers, unreadable) =
+        proof_set_peers::list(&cs.keyspace(crate::keyspaces::SERVICE_STATE)?).await?;
+    if peers.is_empty() && unreadable.is_empty() {
         println!("No identity is known to accept proof sets.");
     }
     for peer in peers {
@@ -36,6 +37,12 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
             "{}\n  learned: {}",
             sanitize_display(&peer.did),
             vta_sdk::tt_time::rfc3339_offset(peer.learned_at).unwrap_or_default()
+        );
+    }
+    for id in unreadable {
+        println!(
+            "{}\n  cannot be read, so it counts as not known: remove it with `vta proof-sets forget`",
+            sanitize_display(&id)
         );
     }
     Ok(())
@@ -46,7 +53,7 @@ pub async fn run_forget(config_path: Option<PathBuf>, did: String, reason: Strin
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
     let ks = cs.keyspace(crate::keyspaces::SERVICE_STATE)?;
-    if !proof_set_peers::is_known(&ks, &did).await {
+    if !proof_set_peers::is_recorded(&ks, &did).await? {
         return Err(
             format!("`{did}` is not known to accept proof sets (vta proof-sets list)").into(),
         );
