@@ -12475,6 +12475,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "trust-tasks-rs",
+ "unicode-normalization",
  "url",
  "vta-sdk",
  "vti-rooms",

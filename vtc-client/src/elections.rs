@@ -105,6 +105,21 @@ impl VtcClient {
             .await
     }
 
+    /// [`Self::elections_show`], with the answer as received: the manifest keeps the JSON its
+    /// digest is taken over, for [`crate::election_disclosure::holds_together`].
+    ///
+    /// # Errors
+    /// As [`Self::elections_show`].
+    pub async fn elections_show_json(
+        &self,
+        election_id: &str,
+        key: &HolderKey,
+    ) -> Result<Value, VtcError> {
+        let payload = checked::<show::Payload>(json!({ "electionId": election_id }))?;
+        self.acl_task(task::SHOW, payload, key, show::ERROR_CODES)
+            .await
+    }
+
     /// `vtc/elections/tombstones/show/0.1` — what the community keeps of an election on a deleted
     /// board (VTI-BRD-009): identifier, manifest digest, ballot box and the board heads it kept,
     /// each in the ballot box's signed document, to check a receipt against.

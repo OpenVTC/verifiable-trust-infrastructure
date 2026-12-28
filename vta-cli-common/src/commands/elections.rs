@@ -15,6 +15,9 @@
 //! straight after its ticket can be paired by the two clocks. `vote` with no ticket held takes
 //! one and stops, unless told `--now`.
 
+// What another party wrote reaches the terminal through `tell!` and `tell_err!` alone.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -22,10 +25,15 @@ use rand::RngExt as _;
 use serde_json::{Value, json};
 use vta_sdk::client::VtaClient;
 use vtc_client::VtcClient;
+use vtc_client::election_disclosure::{self, plain, plain_json};
+use vtc_client::elections::list;
+
+use super::elections_confirm::VoteConfirmation;
 
 use crate::render::{BOLD, DIM, GREEN, RED, RESET, YELLOW, is_json_output, print_json};
+use crate::{tell, tell_err};
 
-type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// The community, and who the member is there.
 pub struct VoteTarget<'a> {
@@ -101,11 +109,28 @@ async fn read_presenting(
         .map_err(|e| community_refusal(t.vtc_did, &e.to_string()))
 }
 
+/// The election as the community shows it, once the answer is seen to hold together
+/// ([`election_disclosure::holds_together`]): nothing is shown, signed or cast on one that does not.
+/// Its digest is taken here, over the JSON as received (VTI-VOT-011).
+async fn read_election(
+    client: &VtaClient,
+    t: &VoteTarget<'_>,
+    election_id: &str,
+    presenting: Presenting<'_>,
+) -> CliResult<Value> {
+    let payload = json!({ "electionId": election_id });
+    let shown = read_presenting(client, t, "show", payload, presenting).await?;
+    election_disclosure::holds_together(&shown, election_id, t.vtc_did)
+        .map_err(|why| format!("{}: {why}", t.vtc_did))?;
+    Ok(shown)
+}
+
 /// A community's refusal, with what to do about an `indeterminate` answer: a check the
 /// community makes on a presentation could not be completed (a status list or a DID document
 /// it could not fetch), nothing was recorded, and the same request may be made again later
 /// (VTI-VOT-018).
-fn community_refusal(vtc_did: &str, text: &str) -> Box<dyn std::error::Error> {
+pub(super) fn community_refusal(vtc_did: &str, text: &str) -> Box<dyn std::error::Error> {
+    let text = plain(text);
     if text.contains("\"indeterminate\"") {
         return format!(
             "{vtc_did}: {text}\n\nThe community could not complete a check of your membership \
@@ -118,6 +143,7 @@ fn community_refusal(vtc_did: &str, text: &str) -> Box<dyn std::error::Error> {
 }
 
 fn hint_member(text: String, member: &str) -> Box<dyn std::error::Error> {
+    let text = plain(&text);
     if text.contains("membershipCredentialRequired") {
         return format!(
             "{text}\n\nThis election's roll is the holders of a membership credential: claim \
@@ -147,15 +173,23 @@ fn hint_member(text: String, member: &str) -> Box<dyn std::error::Error> {
 /// `pnm elections list`.
 pub async fn cmd_list(client: &VtaClient, t: VoteTarget<'_>) -> CliResult {
     let answer = read(client, &t, "list", json!({})).await?;
+    election_disclosure::written_as_published::<list::Response>(&answer)
+        .map_err(|why| format!("{}: {why}", t.vtc_did))?;
     if is_json_output() {
         return Ok(print_json(&answer)?);
     }
+    print_list(&answer);
+    Ok(())
+}
+
+fn print_list(answer: &Value) {
+    let answer = plain_json(answer);
     let items = answer["elections"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
-        println!("{DIM}no elections you may vote in{RESET}");
+        tell!("{DIM}no elections you may vote in{RESET}");
     }
     for e in items {
-        println!(
+        tell!(
             "{BOLD}{}{RESET}  {}  {} → {}{}  {DIM}{}{RESET}",
             e["electionId"].as_str().unwrap_or_default(),
             e["state"].as_str().unwrap_or_default(),
@@ -169,80 +203,105 @@ pub async fn cmd_list(client: &VtaClient, t: VoteTarget<'_>) -> CliResult {
             e["title"].as_str().unwrap_or_default(),
         );
     }
-    Ok(())
 }
 
 /// What a member is told about an election before taking a ticket (VTI-VOT-090).
 fn print_disclosure(shown: &Value) {
+    let shown = &plain_json(shown);
     let m = &shown["manifest"];
     let d = &shown["disclosure"];
-    println!(
+    tell!(
         "{BOLD}{}{RESET}  {}",
-        m["title"]
-            .as_str()
-            .unwrap_or(m["electionId"].as_str().unwrap_or_default()),
+        plain(
+            m["title"]
+                .as_str()
+                .unwrap_or(m["electionId"].as_str().unwrap_or_default())
+        ),
         shown["state"].as_str().unwrap_or_default()
     );
-    println!(
+    tell!(
+        "  digest      {}",
+        shown["manifestDigest"].as_str().unwrap_or_default()
+    );
+    tell!(
         "  voting      {} → {}",
         m["votingOpensAt"].as_str().unwrap_or_default(),
         m["votingClosesAt"].as_str().unwrap_or_default()
     );
-    println!(
-        "  ballot box  {} (run by {})",
-        d["ballotBox"].as_str().unwrap_or_default(),
-        d["ballotBoxOperator"].as_str().unwrap_or_default()
+    tell!(
+        "  ballot box  {}",
+        plain(m["ballotBox"].as_str().unwrap_or_default())
     );
-    if d["sameOperator"] == true {
-        println!(
-            "  {YELLOW}the same operator runs this community and the ballot box: they could link \
-             your ticket to your ballot{RESET}"
-        );
-    }
-    println!(
+    tell!("{}", operator_line(d));
+    tell!(
         "  board       {}; a later vote {}",
-        d["boardVisibility"].as_str().unwrap_or_default(),
-        if d["revote"] == "replace" {
+        plain(m["board"]["visibility"].as_str().unwrap_or_default()),
+        if m["revote"] == "replace" {
             "replaces the earlier one"
         } else {
             "is refused"
         }
     );
-    println!(
+    tell!(
         "  {DIM}you can prove how you voted, so this election cannot protect you against being made to vote a certain way{RESET}"
     );
-    if let Some(roll) = roll_credential(d) {
-        println!("  roll        {roll}");
-        println!(
-            "  {YELLOW}{}{RESET}",
-            roll_credential_warning(d).unwrap_or_default()
+    if let Some(roll) = roll_credential(m, d) {
+        tell!("  roll        {roll}");
+        tell!(
+            "  {YELLOW}claiming a ticket presents that credential: the community learns that you \
+             are a member of that party{RESET}"
         );
     }
     if let Some(release) = written_answers(m) {
-        println!("  written     {release}");
+        tell!("  written     {release}");
     }
     if let Some(warning) = written_answers_warning(m) {
-        println!("  {YELLOW}{warning}{RESET}");
+        tell!("  {YELLOW}{warning}{RESET}");
     }
     for q in m["questions"].as_array().into_iter().flatten() {
-        let opts: Vec<&str> = q["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|o| o["key"].as_str())
-            .collect();
-        println!(
-            "  {BOLD}{}{RESET}  {}  [{}]{}",
-            q["key"].as_str().unwrap_or_default(),
-            q["text"].as_str().unwrap_or_default(),
-            opts.join(", "),
-            if q["optional"] == true {
-                " (optional)"
-            } else {
-                ""
-            }
-        );
+        for line in question_lines(q) {
+            tell!("{line}");
+        }
     }
+}
+
+/// The wording of a question (`text`) or an option (`label`), never its key.
+pub(super) fn wording(of: &Value, member: &str) -> String {
+    let said = plain(of[member].as_str().unwrap_or_default());
+    if said.trim().is_empty() {
+        "(no wording given)".to_string()
+    } else {
+        said
+    }
+}
+
+/// The key of a question or an option.
+pub(super) fn key(of: &Value) -> String {
+    plain(of["key"].as_str().unwrap_or_default())
+}
+
+/// A question as its voter reads it: its wording, then each option's, each beside the key that
+/// `--answer` takes and the ballot carries. A key is never shown in place of the wording.
+fn question_lines(q: &Value) -> Vec<String> {
+    let mut lines = vec![format!(
+        "  {BOLD}{}{RESET}  (question {}){}",
+        wording(q, "text"),
+        key(q),
+        if q["optional"] == true {
+            " (optional)"
+        } else {
+            ""
+        }
+    )];
+    for o in q["options"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "    {}={}  {}",
+            key(q),
+            key(o),
+            wording(o, "label")
+        ));
+    }
+    lines
 }
 
 /// When the manifest `m` releases written answers, if it asks for any or releases them below
@@ -276,35 +335,31 @@ fn written_answers_warning(m: &Value) -> Option<String> {
     })
 }
 
-/// Whose membership credential admits a voter, under a credential roll: the disclosure's
-/// `rollCredential` (VTI-VOT-090). `None` under every other rule.
-fn roll_credential(d: &Value) -> Option<String> {
-    let r = d.get("rollCredential")?;
-    let did = r["memberOf"].as_str()?;
-    let what = match r["memberOfKind"].as_str() {
-        Some("thisCommunity") => "this community",
-        Some("communityGroup") => "a group of this community",
-        Some("memberParty") => "a party that is itself a member of this community",
-        _ => "a party",
-    };
-    let name = r["memberOfName"]
-        .as_str()
-        .map(|n| format!(" \"{n}\""))
-        .unwrap_or_default();
-    Some(format!(
-        "holders of a membership credential issued by {what}{name} ({did})"
-    ))
+/// Who runs the ballot box, which no manifest states: the community's word, and said to be.
+fn operator_line(d: &Value) -> String {
+    let (operator, another) = election_disclosure::operator(d);
+    let operator = plain(operator);
+    if another {
+        format!(
+            "  run by      the community says: {operator}, which is not its own operator. If it \
+             were, together they could link your ticket to your ballot"
+        )
+    } else {
+        format!(
+            "  run by      the community says: {operator}\n  {YELLOW}that operator runs this \
+             community too, or may: they could link your ticket to your ballot{RESET}"
+        )
+    }
 }
 
-/// What claiming a ticket under a credential roll shows the community (VTI-VOT-025,
-/// VTI-VOT-090). `None` under every other rule.
-fn roll_credential_warning(d: &Value) -> Option<String> {
-    d.get("rollCredential")?;
-    Some(
-        "claiming a ticket presents that credential: the community learns that you are a \
-         member of that party"
-            .to_string(),
-    )
+/// Whose membership credential admits a voter, under a credential roll (VTI-VOT-090): the DID the
+/// manifest names, and what the community calls it. `None` under every other rule.
+fn roll_credential(m: &Value, d: &Value) -> Option<String> {
+    let party = election_disclosure::roll_party_words(m, d)?;
+    Some(format!(
+        "holders of a membership credential issued by {}",
+        plain(&party)
+    ))
 }
 
 /// `pnm elections show <id>`.
@@ -322,25 +377,26 @@ pub async fn cmd_show_presenting(
     election_id: &str,
     presenting: Presenting<'_>,
 ) -> CliResult {
-    let shown = read_presenting(
-        client,
-        &t,
-        "show",
-        json!({ "electionId": election_id }),
-        presenting,
-    )
-    .await?;
+    let shown = read_election(client, &t, election_id, presenting).await?;
+    let compared = same_as_ticketed(client, &t, election_id, &shown).await?;
     if is_json_output() {
+        if !compared {
+            tell_err!("{NOT_COMPARED}");
+        }
         return Ok(print_json(&shown)?);
     }
     print_disclosure(&shown);
+    if !compared {
+        tell!("  ticket      {DIM}{NOT_COMPARED}{RESET}");
+    }
     if let Some(told) = presenting.member_of
         && let Some(names) = shown["manifest"]["roll"]["memberOf"].as_str()
         && names != told
     {
-        println!(
+        tell!(
             "  {YELLOW}you were told this election is put to the members of {told}, but its roll \
-             names {names}{RESET}"
+             names {}{RESET}",
+            plain(names)
         );
     }
     Ok(())
@@ -466,7 +522,7 @@ pub async fn ticket_for(
     t: &VoteTarget<'_>,
     election_id: &str,
 ) -> CliResult<bool> {
-    let shown = read(client, t, "show", json!({ "electionId": election_id })).await?;
+    let shown = read_election(client, t, election_id, Presenting::default()).await?;
     take_ticket(client, t, &shown, None).await
 }
 
@@ -481,8 +537,8 @@ fn register_payload(t: &VoteTarget<'_>, shown: &Value) -> Value {
 
 /// What a member is told after taking a ticket in a run that does not cast.
 fn print_ticket_taken(election_id: &str) {
-    println!("{GREEN}ticket taken{RESET} — the community signed it blind");
-    println!(
+    tell!("{GREEN}ticket taken{RESET} — the community signed it blind");
+    tell!(
         "{DIM}vote later with `pnm elections vote {election_id} …`: a cast sent now could be paired \
          with your ticket by when each arrived{RESET}"
     );
@@ -511,14 +567,7 @@ pub async fn cmd_ticket_presenting(
     } else {
         Presenting::default()
     };
-    let shown = read_presenting(
-        client,
-        &t,
-        "show",
-        json!({ "electionId": election_id }),
-        read_with,
-    )
-    .await?;
+    let shown = read_election(client, &t, election_id, read_with).await?;
     if !is_json_output() {
         print_disclosure(&shown);
     }
@@ -531,7 +580,7 @@ pub async fn cmd_ticket_presenting(
     if taken {
         print_ticket_taken(election_id);
     } else {
-        println!("{DIM}your VTA already holds a ticket for {election_id}{RESET}");
+        tell!("{DIM}your VTA already holds a ticket for {election_id}{RESET}");
     }
     Ok(())
 }
@@ -547,8 +596,75 @@ pub async fn cmd_vote(
     now: bool,
     no_delay: bool,
 ) -> CliResult {
-    // 1. The election as the community shows the member.
-    let shown = read(client, &t, "show", json!({ "electionId": election_id })).await?;
+    let by = VoteConfirmation::from_flags(false, None);
+    cmd_vote_confirming(
+        client,
+        t,
+        election_id,
+        answers,
+        ballot_file,
+        now,
+        no_delay,
+        by,
+    )
+    .await
+}
+
+/// What `show` says where the VTA does not state the digest a ticket was taken for.
+const NOT_COMPARED: &str = "not compared with your ticket: your VTA does not say which manifest \
+     digest it was taken for, if it holds one";
+
+/// Refuse an election shown under another manifest digest than the one the member's ticket was
+/// taken for, where the VTA says which: true once the two are seen to be the same. Where it does
+/// not say, or there is no ticket, false: the VTA itself builds no cast under another digest than
+/// the one it recorded.
+async fn same_as_ticketed(
+    client: &VtaClient,
+    t: &VoteTarget<'_>,
+    election_id: &str,
+    shown: &Value,
+) -> CliResult<bool> {
+    let asked = json!({
+        "contextId": t.context, "community": t.vtc_did, "electionId": election_id,
+    });
+    match client.pcs_voter_receipts_list_json(asked).await {
+        Ok(kept) => holds_to_ticket(&kept, shown),
+        Err(_) => Ok(false),
+    }
+}
+
+/// `kept`, the VTA's `vta/pcs/voter/receipts/list` answer, says the digest under this `ext`.
+fn holds_to_ticket(kept: &Value, shown: &Value) -> CliResult<bool> {
+    match kept["ext"]["org.openvtc.elections"].get("manifestDigest") {
+        Some(digest) if *digest != shown["manifestDigest"] => Err(
+            "the community now shows another manifest for this election than when you took your \
+             ticket: this is not the election you were shown. Nothing was sent. Raise it with \
+             the community"
+                .into(),
+        ),
+        said => Ok(said.is_some()),
+    }
+}
+
+/// [`cmd_vote`], with how the voter confirms the election and their answers before a ticket is
+/// taken or anything is sent.
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_vote_confirming(
+    client: &VtaClient,
+    t: VoteTarget<'_>,
+    election_id: &str,
+    answers: &[String],
+    ballot_file: Option<&PathBuf>,
+    now: bool,
+    no_delay: bool,
+    mut by: VoteConfirmation<'_>,
+) -> CliResult {
+    // 1. The election as the community shows the member, and their yes to it. It is read once:
+    //    what they confirm is what the ticket is taken for and the cast is built on.
+    by.can_be_had()?;
+    let shown = read_election(client, &t, election_id, Presenting::default()).await?;
+    by.holds_to(&shown)?;
+    same_as_ticketed(client, &t, election_id, &shown).await?;
     if !is_json_output() {
         print_disclosure(&shown);
     }
@@ -562,6 +678,7 @@ pub async fn cmd_vote(
         Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
         None => ballot_from_answers(&manifest, &digest, answers)?,
     };
+    by.confirm(&shown, &ballot)?;
 
     // 2. The ticket, unless the VTA already holds it — and then no cast in this run.
     if take_ticket(client, &t, &shown, None).await? {
@@ -575,7 +692,7 @@ pub async fn cmd_vote(
             return Ok(());
         }
         if !is_json_output() {
-            println!(
+            tell!(
                 "{GREEN}ticket taken{RESET} — {YELLOW}casting in the same run: the community and \
                  the ballot box could pair the two by time{RESET}"
             );
@@ -611,7 +728,7 @@ pub async fn cmd_vote(
     if !no_delay {
         let ms = rand::rng().random_range(0..MAX_CAST_DELAY.as_millis() as u64);
         if !is_json_output() {
-            println!(
+            tell!(
                 "{DIM}waiting {:.1}s before casting{RESET}",
                 ms as f64 / 1000.0
             );
@@ -631,7 +748,7 @@ pub async fn cmd_vote(
     if !status.is_success() {
         return Err(format!(
             "the ballot box refused the cast: {}",
-            receipt["payload"]["code"].as_str().unwrap_or("unknown")
+            plain(receipt["payload"]["code"].as_str().unwrap_or("unknown"))
         )
         .into());
     }
@@ -644,7 +761,8 @@ pub async fn cmd_vote(
     if is_json_output() {
         return Ok(print_json(&json!({ "receipt": receipt, "kept": kept }))?);
     }
-    println!(
+    let receipt = plain_json(&receipt);
+    tell!(
         "{GREEN}voted{RESET} in {election_id}: {} (board entry {})",
         receipt["payload"]["outcome"].as_str().unwrap_or("counted"),
         receipt["payload"]["leafIndex"]
@@ -738,7 +856,7 @@ async fn inclusion(
     if !status.is_success() {
         return Err(format!(
             "the ballot box refused the inclusion read: {}",
-            answer["payload"]["code"].as_str().unwrap_or("unknown")
+            plain(answer["payload"]["code"].as_str().unwrap_or("unknown"))
         )
         .into());
     }
@@ -752,13 +870,14 @@ async fn inclusion(
 /// the community. A cast the head omits is reported, and the command fails.
 pub async fn cmd_verify(client: &VtaClient, t: VoteTarget<'_>, election_id: &str) -> CliResult {
     let id = json!({ "electionId": election_id });
-    let (shown, from_tombstone) = match read(client, &t, "show", id.clone()).await {
-        Ok(shown) => (shown, false),
-        Err(e) if e.to_string().contains("electionUnknown") => {
-            (read(client, &t, "tombstone", id).await?, true)
-        }
-        Err(e) => return Err(e),
-    };
+    let (shown, from_tombstone) =
+        match read_election(client, &t, election_id, Presenting::default()).await {
+            Ok(shown) => (shown, false),
+            Err(e) if e.to_string().contains("electionUnknown") => {
+                (read(client, &t, "tombstone", id).await?, true)
+            }
+            Err(e) => return Err(e),
+        };
     let checkpoint = closing_checkpoint(&shown, from_tombstone)?;
     let size = checkpoint["payload"]["head"]["treeSize"]
         .as_u64()
@@ -797,13 +916,13 @@ pub async fn cmd_verify(client: &VtaClient, t: VoteTarget<'_>, election_id: &str
             &json!({ "electionId": election_id, "treeSize": size, "deleted": from_tombstone, "receipts": checked }),
         )?;
     } else {
-        for a in &checked {
+        for a in checked.iter().map(plain_json) {
             match a["status"].as_str() {
-                Some("included") => println!(
+                Some("included") => tell!(
                     "{GREEN}included{RESET} board entry {} is in the head the community kept ({size} entries)",
                     a["leafIndex"]
                 ),
-                _ => println!(
+                _ => tell!(
                     "{RED}{BOLD}NOT INCLUDED{RESET} board entry {}: the ballot box admitted this cast, and the head the community kept at close does not hold it",
                     a["leafIndex"]
                 ),
@@ -945,39 +1064,101 @@ mod tests {
         assert!(warning.contains("may identify who wrote it"), "{warning}");
     }
 
-    /// VTI-VOT-090: under a credential roll the member is told whose membership credential
-    /// admits them, what that party is to the community, and that claiming shows the community
-    /// their membership of it; under any other rule nothing is said.
+    /// VTI-VOT-090: under a credential roll the member is told whose membership credential admits
+    /// them by the DID the manifest names, whatever the community calls it; under any other rule
+    /// nothing is said.
     #[test]
-    fn vti_vot_090_a_credential_roll_is_disclosed_with_what_claiming_shows() {
-        let d = json!({
-            "rollCredential": {
-                "memberOf": "did:webvh:QmG:vtc.example:groups:g7",
-                "memberOfKind": "communityGroup",
-                "memberOfName": "Engineering",
-                "presenterDisclosed": true,
-            }
-        });
-        let roll = roll_credential(&d).unwrap();
-        assert!(roll.contains("a group of this community"), "{roll}");
-        assert!(roll.contains("\"Engineering\""), "{roll}");
-        assert!(
-            roll.contains("did:webvh:QmG:vtc.example:groups:g7"),
-            "{roll}"
-        );
-        let warning = roll_credential_warning(&d).unwrap();
-        assert!(warning.contains("member of that party"), "{warning}");
+    fn vti_vot_090_a_credential_roll_is_disclosed_by_the_did_the_manifest_names() {
+        let did = "did:webvh:QmG:vtc.example:groups:g7";
+        let m = json!({ "community": "did:web:vtc.example",
+                        "roll": { "rule": "credential", "memberOf": did } });
+        let d = json!({ "rollCredential": {
+            "memberOf": did, "memberOfKind": "communityGroup",
+            "memberOfName": "Engineer\u{1b}[2Jing" } });
+        let roll = roll_credential(&m, &d).unwrap();
+        assert!(roll.contains(&format!("issued by {did} (")), "{roll}");
+        assert!(roll.contains("this community says"), "{roll}");
+        assert!(!roll.contains('\u{1b}'), "{roll}");
+        assert_eq!(roll_credential(&json!({}), &d), None);
+    }
 
-        let party = json!({ "rollCredential": {
-            "memberOf": "did:webvh:QmB:b.example", "memberOfKind": "memberParty",
-            "presenterDisclosed": true } });
+    /// Who runs the ballot box is the community's own statement, and one it does not make is not
+    /// taken as a denial.
+    #[test]
+    fn vti_vot_090_the_ballot_boxs_operator_is_the_communitys_word() {
+        let said = |same: Value| {
+            operator_line(&json!({ "ballotBoxOperator": "Ballots Ltd", "sameOperator": same }))
+        };
+        assert!(said(json!(false)).contains("the community says: Ballots Ltd, which is not"));
+        for own in [json!(true), Value::Null] {
+            let told = said(own);
+            assert!(told.contains("the community says: Ballots Ltd"), "{told}");
+            assert!(told.contains("could link your ticket"), "{told}");
+        }
+    }
+
+    /// The answer cast is an option's key, and what it stands for is its label: a voter is shown
+    /// the two together, whatever the key looks like, and a key is never shown as a label.
+    #[test]
+    fn vti_vot_090_an_option_is_shown_by_its_label_beside_the_key_that_is_cast() {
+        let m = json!({ "electionId": "agm", "questions": [{
+            "key": "carry", "type": "choice", "text": "Carry it?\u{1b}[2J\u{202e}", "optional": true,
+            "options": [{ "key": "yes", "label": "No, reject it" }, { "key": "no" }] }] });
+        let cast = ballot_from_answers(&m, "z", &["carry=yes".into()]).unwrap();
+        assert_eq!(cast["answers"][0]["choice"], json!(["yes"]));
+        let shown = question_lines(&m["questions"][0]).join("\n");
+        assert!(shown.contains("carry=yes  No, reject it"), "{shown}");
+        assert!(shown.contains("carry=no  (no wording given)"), "{shown}");
+        assert!(shown.contains("(question carry) (optional)"), "{shown}");
         assert!(
-            roll_credential(&party)
-                .unwrap()
-                .contains("itself a member of this community")
+            !shown.contains("\u{1b}[2J") && !shown.contains('\u{202e}'),
+            "{shown}"
         );
-        assert_eq!(roll_credential(&json!({})), None);
-        assert_eq!(roll_credential_warning(&json!({})), None);
+    }
+
+    /// The digest the VTA says the ticket was taken for is the one shown, or nothing is sent; a
+    /// VTA that says none leaves it to its own check of the cast.
+    #[test]
+    fn vti_vot_011_a_vote_is_held_to_the_digest_its_ticket_was_taken_for() {
+        let shown = json!({ "manifestDigest": "zNow" });
+        let kept = |d: &str| json!({ "ext": { "org.openvtc.elections": { "manifestDigest": d } } });
+        assert!(holds_to_ticket(&kept("zNow"), &shown).unwrap());
+        assert!(holds_to_ticket(&kept("zThen"), &shown).is_err());
+        assert!(!holds_to_ticket(&json!({ "receipts": [] }), &shown).unwrap());
+    }
+
+    /// Every string another party wrote, whatever it is in, shows neither an escape code nor a line
+    /// of its own.
+    #[test]
+    fn no_string_of_an_answer_reaches_the_terminal_as_more_than_text() {
+        let answer = json!({
+            "electionId": "agm", "state": "voting", "manifestDigest": "zNow",
+            "manifest": { "electionId": "agm", "title": "AGM", "description": "Yearly",
+                "community": "did:web:vtc", "ballotBox": "did:web:box", "secrecy": "sealed",
+                "votingOpensAt": "2026-01-02T00:00:00Z", "votingClosesAt": "2026-01-03T00:00:00Z",
+                "revote": "replace", "board": { "visibility": "private", "auditors": ["did:a"] },
+                "roll": { "rule": "credential", "memberOf": "did:web:party" },
+                "textReleaseThreshold": 1,
+                "questions": [{ "key": "q", "type": "text", "text": "Why?" },
+                    { "key": "c", "type": "choice", "text": "Carry it?",
+                      "options": [{ "key": "y", "label": "Yes" }] }] },
+            "disclosure": { "ballotBoxOperator": "Ballots Ltd", "sameOperator": false,
+                "rollCredential": { "memberOfName": "Party", "memberOfKind": "memberParty" } },
+        });
+        let list = json!({ "elections": [{ "electionId": "agm", "state": "voting", "title": "AGM",
+            "votingOpensAt": "2026", "votingClosesAt": "2027" }] });
+        for (answer, print) in [
+            (answer, print_disclosure as fn(&Value)),
+            (list, print_list as fn(&Value)),
+        ] {
+            crate::test_support::shows_only_text(&answer, print);
+        }
+        for text in [
+            community_refusal("did:c", crate::test_support::SAID).to_string(),
+            hint_member(crate::test_support::SAID.into(), "did:m").to_string(),
+        ] {
+            crate::test_support::is_only_text(&text);
+        }
     }
 
     /// VTI-VOT-018: an `indeterminate` answer is explained as retryable, never as a refusal.
