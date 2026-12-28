@@ -24,6 +24,7 @@ use crate::store::KeyspaceHandle;
 /// `auth/oob/grant`) on `vault/sign-trust-task`.
 pub mod oob_sign_in;
 /// `vault/proxy-login/0.1` driver dispatch + session-blob sealing.
+pub(crate) mod pq_principal;
 pub mod proxy_login;
 /// `vault/release/0.1` sealing logic.
 pub mod release;

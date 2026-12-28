@@ -396,6 +396,9 @@ async fn set(
         }
         .into());
     }
+    if request.posture == CryptoPosture::Pq {
+        refuse_pq_for_vault_signer(deps, did).await?;
+    }
     if request.posture == CryptoPosture::Pq && !own_identity_reaches_pq(deps).await? {
         return Err(refused(
             OWN_IDENTITY_CLASSICAL,
@@ -490,6 +493,37 @@ async fn set(
         held: !request.dry_run && !change.is_empty() && step_up(&change),
         response,
     })
+}
+
+/// Refuse `pq` for an identity a vault entry signs as: `vault/sign-trust-task`
+/// attaches one classical proof, and every verifier refuses that from a `pq`
+/// signer, so each document it signs would be refused. `hybrid` is allowed:
+/// only a `hybrid` or `pq` recipient asks for the second proof then.
+async fn refuse_pq_for_vault_signer(
+    deps: &AppendDeps<'_>,
+    did: &str,
+) -> Result<(), KeyRolePostureError> {
+    let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, did).await? else {
+        return Err(not_found(did));
+    };
+    let entries = crate::operations::vault::pq_principal::signing_entries(
+        deps.vault_ks,
+        deps.webvh_ks,
+        &log_did,
+    )
+    .await?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    Err(refused(
+        POSTURE_UNSUPPORTED,
+        format!(
+            "{did} signs through the vault ({}), and the vault signs with one classical proof, \
+             which every recipient refuses from a `pq` identity. Set `hybrid` instead, or remove \
+             or archive those entries first",
+            entries.join(", ")
+        ),
+    ))
 }
 
 /// What `change` does to a holder outside this VTA (`holder_guard`), or `None`

@@ -693,6 +693,11 @@ pub struct Outbound<'a> {
     endpoint_policy: vta_sdk::http::EndpointPolicy,
     /// Send over the Trust-Task HTTPS binding only ([`Outbound::rest_only`]).
     rest_only: bool,
+    /// Where a peer's reply teaches that it accepts proof sets
+    /// ([`super::proof_set_peers`]).
+    proof_set_peers: Option<crate::store::KeyspaceHandle>,
+    /// The ML-DSA key this VTA can sign its own requests with too.
+    own_ml_dsa_65: Option<String>,
 }
 
 impl<'a> Outbound<'a> {
@@ -757,6 +762,14 @@ impl<'a> Outbound<'a> {
             https_base: None,
             endpoint_policy: vta_sdk::http::EndpointPolicy::process_default(),
             rest_only: false,
+            #[cfg(feature = "didcomm")]
+            proof_set_peers: bridge.proof_set_peers().cloned(),
+            #[cfg(not(feature = "didcomm"))]
+            proof_set_peers: None,
+            #[cfg(feature = "didcomm")]
+            own_ml_dsa_65: bridge.own_ml_dsa_65(),
+            #[cfg(not(feature = "didcomm"))]
+            own_ml_dsa_65: None,
         }
     }
 
@@ -783,8 +796,28 @@ impl<'a> Outbound<'a> {
             https_base: None,
             endpoint_policy: state.endpoint_policy,
             rest_only: false,
+            proof_set_peers: Some(state.service_state_ks.clone()),
+            own_ml_dsa_65: state
+                .own_keys
+                .snapshot()
+                .reply_pq
+                .ml_dsa_65()
+                .map(str::to_string),
         }
     }
+}
+
+/// Whether `reply` is a refusal of the request's proof.
+fn refuses_the_proof(reply: &Value) -> bool {
+    reply
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.starts_with("https://trusttasks.org/spec/trust-task-error/"))
+        && reply
+            .pointer("/payload/code")
+            .and_then(Value::as_str)
+            .and_then(|code| code.rsplit(':').next())
+            == Some("proofInvalid")
 }
 
 /// The largest reply [`send_rest_to`] reads from a peer. A reply carries at
@@ -1142,6 +1175,13 @@ impl Outbound<'_> {
                 (e, _) => e,
             })?;
 
+        // Signed with one proof, by an identity that has a second to add.
+        let could_add_proof = document.get("proof").is_some_and(Value::is_object)
+            && self
+                .own_ml_dsa_65
+                .as_deref()
+                .and_then(|id| id.split('#').next())
+                .is_some_and(|did| document.get("issuer").and_then(Value::as_str) == Some(did));
         let reply = match protocol {
             Protocol::Rest => self.send_rest(recipient, &endpoint, &document).await?,
             // `endpoint` for TSP is the peer's advertised mediator DID (its
@@ -1168,6 +1208,27 @@ impl Outbound<'_> {
         };
 
         verify_reply(self.resolver, &reply, recipient, trust).await?;
+        // Only a reply that was verified teaches anything.
+        if trust == ReplyTrust::SignedByRecipient
+            && let Some(peers) = &self.proof_set_peers
+        {
+            super::proof_set_peers::learn_from_reply(peers, Some(self.resolver), recipient, &reply)
+                .await;
+            if !(could_add_proof
+                && refuses_the_proof(&reply)
+                && super::proof_set_peers::carries_hybrid_set(&reply)
+                && super::proof_set_peers::is_known(peers, recipient).await)
+            {
+                return Ok(reply);
+            }
+            // Not sent again here: the caller decides, and its request may
+            // have a new id or time to carry. Not a 5xx, which the SDK retries.
+            return Err(AppError::Conflict(format!(
+                "`{recipient}` refused this request's proof. Its refusal shows that it accepts \
+                 proof sets, which was not known when the request was signed with one proof; the \
+                 next request carries a set, so trying again may work"
+            )));
+        }
         Ok(reply)
     }
 
