@@ -163,9 +163,37 @@ pub async fn check_template(
             "templateInvalid",
             "the template names another community".into(),
         )),
-        Err(CreateError::BallotBoxRefused { message, .. }) => Err(("templateInvalid", message)),
+        Err(CreateError::BallotBoxRefused { code, message }) => {
+            Err((template_refusal(&code), message))
+        }
         Err(CreateError::App(e)) => Err(("templateInvalid", e.to_string())),
     }
+}
+
+/// The code a facilitator is shown where the ballot box did not answer.
+const BALLOT_BOX_UNAVAILABLE: &str = "ballotBoxUnavailable";
+
+/// What a [`CreateError::BallotBoxRefused`] says of a board's template.
+fn template_refusal(code: &str) -> &'static str {
+    if eops::is_unanswered(code) {
+        BALLOT_BOX_UNAVAILABLE
+    } else {
+        "templateInvalid"
+    }
+}
+
+/// A [`CreateError::BallotBoxRefused`] as the facilitator is told it: what the ballot box refused
+/// with, or that it did not answer.
+fn box_refusal(code: String, message: String) -> OpenError {
+    if eops::is_unanswered(&code) {
+        return OpenError::Refused {
+            code: BALLOT_BOX_UNAVAILABLE.into(),
+            message: format!(
+                "the ballot box could not be asked whether it holds this vote: {message}"
+            ),
+        };
+    }
+    OpenError::Refused { code, message }
 }
 
 /// Open `idea`'s election from `board`'s template, as `requester` (VTI-BRD-031): checked and
@@ -218,7 +246,7 @@ pub async fn open_election(
         }
         Err(CreateError::ElectionExists) => return Err(OpenError::AlreadyOpening),
         Err(CreateError::BallotBoxRefused { code, message }) => {
-            return Err(refused(&code, message));
+            return Err(box_refusal(code, message));
         }
     };
     let roll_member_of = manifest["roll"]["memberOf"].as_str().map(str::to_string);
@@ -226,7 +254,7 @@ pub async fn open_election(
         Ok(r) => r,
         Err(CreateError::App(e)) => return Err(OpenError::App(e)),
         Err(CreateError::BallotBoxRefused { code, message }) => {
-            return Err(refused(&code, message));
+            return Err(box_refusal(code, message));
         }
         Err(CreateError::ElectionExists) => return Err(OpenError::AlreadyOpening),
         Err(e) => return Err(refused("invalidManifest", format!("{e:?}"))),
@@ -368,4 +396,32 @@ pub async fn end_voting(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ballot box that did not answer is told as that, and what one refused with as it sent it.
+    #[test]
+    fn an_unanswered_ballot_box_is_not_told_as_a_refusal() {
+        let told = |e| match e {
+            CreateError::BallotBoxRefused { code, message } => {
+                let template = template_refusal(&code);
+                match box_refusal(code, message) {
+                    OpenError::Refused { code, message } => (template, code, message),
+                    e => panic!("{e:?}"),
+                }
+            }
+            e => panic!("{e:?}"),
+        };
+        let (template, code, message) = told(eops::unanswered("no reply".into()));
+        assert_eq!(template, "ballotBoxUnavailable");
+        assert_eq!(code, "ballotBoxUnavailable");
+        assert!(message.contains("could not be asked") && message.contains("no reply"));
+        let sent = "voting/election/register:refused";
+        let (template, code, message) = told(eops::refused_by_box(sent.into(), "no".into()));
+        assert_eq!(template, "templateInvalid");
+        assert_eq!((code.as_str(), message.as_str()), (sent, "no"));
+    }
 }

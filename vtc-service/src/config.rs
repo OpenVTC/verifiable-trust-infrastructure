@@ -2143,6 +2143,7 @@ impl AppConfig {
             )));
         }
 
+        crate::backup::config_copy::check(&path)?;
         let contents = std::fs::read_to_string(&path).map_err(AppError::Io)?;
         // Through `serde_ignored`, so a key the schema does not recognise is
         // recorded instead of silently dropped (Keyring VTI-06).

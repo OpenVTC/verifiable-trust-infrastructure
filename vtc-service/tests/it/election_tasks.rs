@@ -151,6 +151,18 @@ struct InProcessBox {
     register_0_2_only: AtomicBool,
     /// The `voting/election/register` versions the community sent, in order.
     registered_at: Mutex<Vec<String>>,
+    /// Answer everything but `voting/election/register`, which is lost on its way.
+    lose_registration: AtomicBool,
+    /// Refuse `voting/election/register` alone.
+    refuse_registration: AtomicBool,
+    /// The next `voting/election/show` answers only once this is notified.
+    hold_show: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// How many `voting/election/show` requests arrived.
+    shows: AtomicI64,
+    /// Say `electionUnknown` without the task's name before it.
+    bare_unknown: AtomicBool,
+    /// Refuse everything with this code.
+    refuse_with: Mutex<Option<String>>,
 }
 
 impl InProcessBox {
@@ -164,6 +176,12 @@ impl InProcessBox {
             signer: Mutex::new(None),
             register_0_2_only: AtomicBool::new(false),
             registered_at: Mutex::new(Vec::new()),
+            lose_registration: AtomicBool::new(false),
+            refuse_registration: AtomicBool::new(false),
+            hold_show: Mutex::new(None),
+            shows: AtomicI64::new(0),
+            bare_unknown: AtomicBool::new(false),
+            refuse_with: Mutex::new(None),
         })
     }
 
@@ -261,8 +279,20 @@ impl BallotBoxChannel for InProcessBox {
                     message: "this ballot box serves voting/election/register at 0.2 only".into(),
                 });
             }
+            if self.lose_registration.load(Ordering::SeqCst) {
+                return Err(LinkError::Unavailable("lost for the test".into()));
+            }
         }
-        if self.refuse.load(Ordering::SeqCst) {
+        if let Some(code) = self.refuse_with.lock().unwrap().clone() {
+            return Ok(BoxAnswer::Refused {
+                code,
+                message: "refused for the test".into(),
+            });
+        }
+        if self.refuse.load(Ordering::SeqCst)
+            || (slug == "voting/election/register"
+                && self.refuse_registration.load(Ordering::SeqCst))
+        {
             return Ok(BoxAnswer::Refused {
                 code: format!("{slug}:refused"),
                 message: "refused for the test".into(),
@@ -293,50 +323,81 @@ impl BallotBoxChannel for InProcessBox {
         };
         let now = self.now();
         let tamper = *self.tamper.lock().unwrap();
-        let mut bb = self.bb.lock().unwrap();
-        let out = match slug {
-            "voting/election/register" => bb.register_at(
-                match version {
-                    "0.2" => ElectionVersion::V0_2,
-                    "0.3" => ElectionVersion::V0_3,
-                    _ => ElectionVersion::V0_4,
-                },
-                signer,
-                payload,
-                now,
-            ),
-            "voting/trustees/authorize" => {
-                bb.trustees_authorize(signer, authorization.as_ref().unwrap(), now)
-            }
-            "voting/election/close" => bb.close(signer, payload, now),
-            "voting/election/cancel" => bb.cancel(signer, payload, now),
-            "voting/board/head" => bb
-                .board_head(Caller::Did(signer), payload, now)
-                .map(|mut h| {
-                    if tamper == Tamper::ForgeCast {
-                        h["head"]["rootHash"] =
-                            json!(root_of(&self.entries(&mut bb, payload, now)));
-                    }
-                    h
-                }),
-            "voting/board/read" => bb
-                .board_read(Caller::Did(signer), payload, now)
-                .map(|mut r| {
-                    let entries = self.entries(&mut bb, payload, now);
-                    for page_entry in r["entries"].as_array_mut().unwrap() {
-                        let i = page_entry["index"].as_u64().unwrap() as usize;
-                        page_entry["entry"] = entries[i].clone();
-                    }
-                    r
-                }),
-            "voting/result/show" => bb.result(Caller::Did(signer), payload, now).map(|mut r| {
-                if tamper == Tamper::Result {
-                    r["result"]["questions"][0]["choice"]["alice"] = json!(99);
+        let out = {
+            let mut bb = self.bb.lock().unwrap();
+            match slug {
+                "voting/election/register" => bb.register_at(
+                    match version {
+                        "0.2" => ElectionVersion::V0_2,
+                        "0.3" => ElectionVersion::V0_3,
+                        _ => ElectionVersion::V0_4,
+                    },
+                    signer,
+                    payload,
+                    now,
+                ),
+                "voting/trustees/authorize" => {
+                    bb.trustees_authorize(signer, authorization.as_ref().unwrap(), now)
                 }
-                r
-            }),
-            other => panic!("the community sent {other}"),
+                "voting/election/close" => bb.close(signer, payload, now),
+                "voting/election/show" => bb.show_at(
+                    match version {
+                        "0.2" => ElectionVersion::V0_2,
+                        "0.3" => ElectionVersion::V0_3,
+                        _ => ElectionVersion::V0_4,
+                    },
+                    Caller::Did(signer),
+                    payload,
+                    now,
+                ),
+                "voting/election/cancel" => bb.cancel(signer, payload, now),
+                "voting/board/head" => {
+                    bb.board_head(Caller::Did(signer), payload, now)
+                        .map(|mut h| {
+                            if tamper == Tamper::ForgeCast {
+                                h["head"]["rootHash"] =
+                                    json!(root_of(&self.entries(&mut bb, payload, now)));
+                            }
+                            h
+                        })
+                }
+                "voting/board/read" => {
+                    bb.board_read(Caller::Did(signer), payload, now)
+                        .map(|mut r| {
+                            let entries = self.entries(&mut bb, payload, now);
+                            for page_entry in r["entries"].as_array_mut().unwrap() {
+                                let i = page_entry["index"].as_u64().unwrap() as usize;
+                                page_entry["entry"] = entries[i].clone();
+                            }
+                            r
+                        })
+                }
+                "voting/result/show" => {
+                    bb.result(Caller::Did(signer), payload, now).map(|mut r| {
+                        if tamper == Tamper::Result {
+                            r["result"]["questions"][0]["choice"]["alice"] = json!(99);
+                        }
+                        r
+                    })
+                }
+                other => panic!("the community sent {other}"),
+            }
         };
+        if slug == "voting/election/show" {
+            self.shows.fetch_add(1, Ordering::SeqCst);
+            let hold = self.hold_show.lock().unwrap().take();
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
+        }
+        if self.bare_unknown.load(Ordering::SeqCst)
+            && matches!(&out, Err(f) if f.local == "electionUnknown")
+        {
+            return Ok(BoxAnswer::Refused {
+                code: "electionUnknown".into(),
+                message: "bare".into(),
+            });
+        }
         Ok(match out {
             Ok(p) => BoxAnswer::Success {
                 document: json!({ "type": format!("{type_uri}#response"), "payload": p }),
@@ -732,7 +793,7 @@ async fn a_creation_is_refused_for_each_rule_it_breaks() {
     assert!(payload(&doc)["details"]["reason"].is_string(), "{doc}");
 
     // The ballot box refuses: its code and message are carried, and nothing is kept.
-    bx.refuse.store(true, Ordering::SeqCst);
+    bx.refuse_registration.store(true, Ordering::SeqCst);
     let (_, doc) = create(&tv, &chair, manifest("refused", false)).await;
     assert_eq!(tt_error_code(&doc), CREATE_ERR_BALLOT_BOX_REFUSED, "{doc}");
     assert_eq!(
@@ -864,6 +925,11 @@ async fn a_restore_closes_ticket_issuance_on_an_election_that_was_issuing() {
     later["registrationOpensAt"] = json!(stamp(now + Duration::days(1)));
     later["votingOpensAt"] = json!(stamp(now + Duration::days(2)));
     later["votingClosesAt"] = json!(stamp(now + Duration::days(3)));
+    let (status, doc) = create(&tv, &chair, later.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    // By a clock a few minutes ahead of this one, its registration has opened.
+    later["electionId"] = json!("soon");
+    later["registrationOpensAt"] = json!(stamp(now + Duration::minutes(3)));
     let (status, doc) = create(&tv, &chair, later).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
 
@@ -892,11 +958,157 @@ async fn a_restore_closes_ticket_issuance_on_an_election_that_was_issuing() {
         .unwrap()
         .unwrap();
     assert!(agm.issuance_closed_by_restore.is_some());
+    let soon = vtc_service::elections::store::get(ks, "soon")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(soon.issuance_closed_by_restore.is_some());
     let later = vtc_service::elections::store::get(ks, "later")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(later.issuance_closed_by_restore, None);
+}
+
+/// `who` asks for a ticket under fresh keys, as a member's agent that lost its own would.
+async fn ask_again(tv: &TestVtc, who: &Party, b: &Ballot) -> (StatusCode, Value) {
+    let voter = Voter::generate(&b.params, &mut vti_voting::rand::rngs::OsRng).unwrap();
+    let (body, _) = ask(b, &voter, "voter/agm");
+    call(tv, who, &uri("tickets/issue"), body).await
+}
+
+/// VTI-VOT-022: an import that fails once the elections are back issues no ticket and creates no
+/// election until one completes, and what says so is in the store, so a restart keeps it.
+#[tokio::test]
+async fn no_ticket_is_issued_from_the_start_of_an_import_until_one_completes() {
+    use vtc_service::backup::{export_backup, import_backup, import_in_progress};
+    use vtc_service::keys::seed_store::PlaintextSecretStore;
+    const PW: &str = "election-restore-password";
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let secrets = PlaintextSecretStore::new(tv.data_dir());
+    let chair = admin(&tv).await;
+    let bob = member(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("agm", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let backup = export_backup(&tv.state, &secrets, PW, false).await.unwrap();
+    let b = read_election(&tv, &bob, "agm").await;
+    let (voter, ticket) = take_ticket(&tv, &bob, &b).await;
+    bx.cast(cast_for(&b, &voter, &ticket, "alice"), "agm");
+
+    // A config file that cannot be written: its folder does not exist, which nothing finds out
+    // before the write.
+    tv.state.config.write().await.config_path = tv.data_dir().join("missing/config.toml");
+    let failed = import_backup(&tv.state, &secrets, &backup, PW, true).await;
+    let said = failed.unwrap_err().to_string();
+    assert!(
+        said.contains("run `vtc admin import-backup <FILE>`"),
+        "{said}"
+    );
+    assert!(import_in_progress(&tv.state.config_ks).await.unwrap());
+    // Marked before what failed.
+    let agm = vtc_service::elections::store::get(tv.state.elections.ks(), "agm")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(agm.issuance_closed_by_restore.is_some());
+    let (status, doc) = ask_again(&tv, &bob, &b).await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(doc.to_string().contains("vtc admin import-backup"), "{doc}");
+    let (status, _) = create(&tv, &chair, manifest("another", false)).await;
+    assert_ne!(status, StatusCode::OK);
+
+    // The cause fixed, the same import completes on the running service.
+    tv.state.config.write().await.config_path = tv.data_dir().join("config.toml");
+    import_backup(&tv.state, &secrets, &backup, PW, true)
+        .await
+        .unwrap();
+    assert!(!import_in_progress(&tv.state.config_ks).await.unwrap());
+    let (_, doc) = ask_again(&tv, &bob, &b).await;
+    assert_eq!(tt_error_code(&doc), ISSUE_ERR_NOT_OPEN, "{doc}");
+    let (status, doc) = create(&tv, &chair, manifest("another", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+
+    // One member, one vote.
+    let counted = bx
+        .bb
+        .lock()
+        .unwrap()
+        .result(
+            Caller::Did(TEST_VTC_DID),
+            &json!({ "community": TEST_VTC_DID, "electionId": "agm" }),
+            Utc::now() + Duration::hours(2),
+        )
+        .unwrap();
+    assert_eq!(
+        counted["result"]["questions"][0]["choice"]["alice"], 1,
+        "{counted}"
+    );
+}
+
+/// VTI-VOT-022: an election created after the backup, created again once it is restored, is taken
+/// back without a second ticket, and a manager can cancel it.
+#[tokio::test]
+async fn an_election_its_ballot_box_already_holds_is_taken_back_without_tickets() {
+    use vtc_service::backup::{export_backup, import_backup};
+    use vtc_service::elections::store;
+    use vtc_service::keys::seed_store::PlaintextSecretStore;
+    const PW: &str = "election-restore-password";
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    tv.state.config.write().await.config_path = tv.data_dir().join("config.toml");
+    let secrets = PlaintextSecretStore::new(tv.data_dir());
+    let chair = admin(&tv).await;
+    let bob = member(&tv).await;
+    let backup = export_backup(&tv.state, &secrets, PW, false).await.unwrap();
+    let m = manifest("agm", false);
+    let mut later = manifest("later", false);
+    let now = Utc::now();
+    later["registrationOpensAt"] = json!(stamp(now + Duration::days(1)));
+    later["votingOpensAt"] = json!(stamp(now + Duration::days(2)));
+    later["votingClosesAt"] = json!(stamp(now + Duration::days(3)));
+    for m in [&m, &later] {
+        let (status, doc) = create(&tv, &chair, m.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        assert!(payload(&doc).get("ext").is_none(), "{doc}");
+    }
+    let b = read_election(&tv, &bob, "agm").await;
+    take_ticket(&tv, &bob, &b).await;
+    import_backup(&tv.state, &secrets, &backup, PW, true)
+        .await
+        .unwrap();
+
+    // A ballot box that cannot be asked, and another election under the identifier: refused, and
+    // nothing is recorded.
+    let ks = tv.state.elections.ks();
+    bx.up.store(false, Ordering::SeqCst);
+    let (status, doc) = create(&tv, &chair, m.clone()).await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(doc.to_string().contains("nothing was created"), "{doc}");
+    bx.up.store(true, Ordering::SeqCst);
+    let mut other = m.clone();
+    other["title"] = json!("Something else");
+    let (_, doc) = create(&tv, &chair, other).await;
+    assert_eq!(tt_error_code(&doc), CREATE_ERR_BALLOT_BOX_REFUSED, "{doc}");
+    assert!(store::get(ks, "agm").await.unwrap().is_none());
+
+    let (status, doc) = create(&tv, &chair, m).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(
+        payload(&doc)["ext"]["org.openvtc.elections"]["alreadyAtBallotBox"],
+        true
+    );
+    let (_, doc) = ask_again(&tv, &bob, &b).await;
+    assert_eq!(tt_error_code(&doc), ISSUE_ERR_NOT_OPEN, "{doc}");
+    let cancel = json!({ "electionId": "agm", "reason": "restored" });
+    let (status, doc) = call(&tv, &chair, &uri("cancel"), cancel).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+
+    // Nothing was issued for the one whose tickets had not opened, so it runs.
+    let (status, doc) = create(&tv, &chair, later).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let later = store::get(ks, "later").await.unwrap().unwrap();
+    assert!(later.issuance_closed_by_restore.is_none());
 }
 
 #[tokio::test]
@@ -976,7 +1188,7 @@ async fn a_binding_election_is_not_created_on_the_requesters_word_alone() {
 #[tokio::test]
 async fn an_unanswered_registration_is_delivered_again_until_the_ballot_box_answers() {
     let bx = InProcessBox::new();
-    bx.up.store(false, Ordering::SeqCst);
+    bx.lose_registration.store(true, Ordering::SeqCst);
     let tv = community(bx.clone()).await;
     let chair = admin(&tv).await;
     let (status, doc) = create(&tv, &chair, manifest("later", false)).await;
@@ -989,7 +1201,7 @@ async fn an_unanswered_registration_is_delivered_again_until_the_ballot_box_answ
     assert_eq!(payload(&list)["elections"].as_array().unwrap().len(), 0);
 
     // The sweeper is the one retry owner; once the ballot box answers, it is registered.
-    bx.up.store(true, Ordering::SeqCst);
+    bx.lose_registration.store(false, Ordering::SeqCst);
     vtc_service::elections::sweeper::pass(&tv.state, Utc::now() + Duration::hours(2))
         .await
         .unwrap();
@@ -2611,4 +2823,413 @@ async fn vti_vot_029_a_deleted_groups_election_is_shown_to_managers_only() {
     let chair_gmc = membership_credential(&group, &chair.did, None).await;
     let (_, doc) = claim(&tv, &chair, &b, Some(&chair_gmc)).await;
     assert_eq!(tt_error_code(&doc), ISSUE_ERR_ROLL_UNTRUSTED, "{doc}");
+}
+
+/// Two backups of the open election `tv` holds: one, and one with many rows on either side of
+/// the elections in the order they are restored, so that importing it takes a while.
+async fn small_and_big_backup(
+    tv: &TestVtc,
+    secrets: &vtc_service::keys::seed_store::PlaintextSecretStore,
+) -> [vtc_service::backup::BackupEnvelope; 2] {
+    use vtc_service::backup::export_backup;
+    let small = export_backup(&tv.state, secrets, RESTORE_PW, false)
+        .await
+        .unwrap();
+    for i in 0..4000 {
+        for ks in [&tv.state.join_requests_ks, &tv.state.invitations_ks] {
+            ks.insert_raw(format!("bulk:{i}").into_bytes(), vec![b'x'; 64])
+                .await
+                .unwrap();
+        }
+    }
+    let big = export_backup(&tv.state, secrets, RESTORE_PW, false)
+        .await
+        .unwrap();
+    [small, big]
+}
+
+const RESTORE_PW: &str = "election-restore-password";
+
+/// VTI-VOT-022: while one import runs another is refused, so it cannot take down the marker the
+/// first needs. One that dies midway leaves its marker, and no ticket is issued until an import
+/// completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_import_is_refused_while_one_runs() {
+    use vtc_service::backup::{import_backup, import_in_progress};
+    use vtc_service::keys::seed_store::PlaintextSecretStore;
+    let bx = InProcessBox::new();
+    let tv = Arc::new(community(bx.clone()).await);
+    tv.state.config.write().await.config_path = tv.data_dir().join("config.toml");
+    let chair = admin(&tv).await;
+    let bob = member(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("agm", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let secrets = PlaintextSecretStore::new(tv.data_dir());
+    let [small, big] = small_and_big_backup(&tv, &secrets).await;
+    let b = read_election(&tv, &bob, "agm").await;
+    take_ticket(&tv, &bob, &b).await;
+
+    let slow = tokio::spawn({
+        let tv = tv.clone();
+        async move {
+            let secrets = PlaintextSecretStore::new(tv.data_dir());
+            import_backup(&tv.state, &secrets, &big, RESTORE_PW, true).await
+        }
+    });
+    while !import_in_progress(&tv.state.config_ks).await.unwrap() {
+        tokio::task::yield_now().await;
+    }
+    let refused = import_backup(&tv.state, &secrets, &small, RESTORE_PW, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("already being imported"), "{refused}");
+    // The process dies here.
+    assert!(!slow.is_finished());
+    slow.abort();
+    let _ = slow.await;
+    assert!(import_in_progress(&tv.state.config_ks).await.unwrap());
+    let (status, _) = ask_again(&tv, &bob, &b).await;
+    assert_ne!(status, StatusCode::OK);
+
+    import_backup(&tv.state, &secrets, &small, RESTORE_PW, true)
+        .await
+        .unwrap();
+    assert!(!import_in_progress(&tv.state.config_ks).await.unwrap());
+    let (_, doc) = ask_again(&tv, &bob, &b).await;
+    assert_eq!(tt_error_code(&doc), ISSUE_ERR_NOT_OPEN, "{doc}");
+}
+
+/// An import takes down its own marker only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_election_import_leaves_a_marker_it_did_not_set() {
+    use vtc_service::backup::{
+        import_backup, import_in_progress, stamp_import_in_progress_for_test,
+    };
+    use vtc_service::keys::seed_store::PlaintextSecretStore;
+    let tv = Arc::new(community(InProcessBox::new()).await);
+    tv.state.config.write().await.config_path = tv.data_dir().join("config.toml");
+    let secrets = PlaintextSecretStore::new(tv.data_dir());
+    let [_, big] = small_and_big_backup(&tv, &secrets).await;
+    let slow = tokio::spawn({
+        let tv = tv.clone();
+        async move {
+            let secrets = PlaintextSecretStore::new(tv.data_dir());
+            import_backup(&tv.state, &secrets, &big, RESTORE_PW, true).await
+        }
+    });
+    while !import_in_progress(&tv.state.config_ks).await.unwrap() {
+        tokio::task::yield_now().await;
+    }
+    stamp_import_in_progress_for_test(
+        &tv.state.config_ks,
+        chrono::Utc::now() + chrono::Duration::days(1),
+    )
+    .await
+    .unwrap();
+    assert!(!slow.is_finished());
+    assert!(slow.await.unwrap().is_err());
+    assert!(import_in_progress(&tv.state.config_ks).await.unwrap());
+}
+
+/// VTI-VOT-022: a creation that waited for its ballot box across a restore creates nothing. The
+/// same one completed meanwhile, and a ticket was taken that the restore forgot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_election_creation_that_waited_across_a_restore_creates_nothing() {
+    use vtc_service::backup::{export_backup, import_backup};
+    use vtc_service::elections::store;
+    use vtc_service::keys::seed_store::PlaintextSecretStore;
+    let bx = InProcessBox::new();
+    let tv = Arc::new(community(bx.clone()).await);
+    tv.state.config.write().await.config_path = tv.data_dir().join("config.toml");
+    let chair = Arc::new(admin(&tv).await);
+    let bob = member(&tv).await;
+    let secrets = PlaintextSecretStore::new(tv.data_dir());
+    let backup = export_backup(&tv.state, &secrets, RESTORE_PW, false)
+        .await
+        .unwrap();
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *bx.hold_show.lock().unwrap() = Some(hold.clone());
+    let m = manifest("agm", false);
+    let first = tokio::spawn({
+        let (tv, chair, m) = (tv.clone(), chair.clone(), m.clone());
+        async move { create(&tv, &chair, m).await }
+    });
+    while bx.shows.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let (status, doc) = create(&tv, &chair, m.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let b = read_election(&tv, &bob, "agm").await;
+    take_ticket(&tv, &bob, &b).await;
+    import_backup(&tv.state, &secrets, &backup, RESTORE_PW, true)
+        .await
+        .unwrap();
+    hold.notify_one();
+    let (status, doc) = first.await.unwrap();
+    assert_ne!(status, StatusCode::OK, "{doc}");
+    assert!(doc.to_string().contains("nothing was created"), "{doc}");
+    let ks = tv.state.elections.ks();
+    assert!(store::get(ks, "agm").await.unwrap().is_none());
+
+    // Asked again, the ballot box says that it holds it: no ticket.
+    let (status, doc) = create(&tv, &chair, m).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let (_, doc) = ask_again(&tv, &bob, &b).await;
+    assert_eq!(tt_error_code(&doc), ISSUE_ERR_NOT_OPEN, "{doc}");
+}
+
+/// A ballot box may answer `electionUnknown` with or without the task's name.
+#[tokio::test]
+async fn an_election_is_created_where_its_ballot_box_says_the_bare_election_unknown() {
+    let bx = InProcessBox::new();
+    bx.bare_unknown.store(true, Ordering::SeqCst);
+    let tv = community(bx).await;
+    let chair = admin(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("agm", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+}
+
+/// VTI-VOT-022: a ballot box that does not answer has refused nothing, and is told and audited so;
+/// one that refuses is never taken for one that did not answer, whatever code it sends.
+#[tokio::test]
+async fn an_election_whose_ballot_box_does_not_answer_is_not_told_as_refused() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let refusals = async || {
+        let rows = tv.state.audit_ks.prefix_iter_raw(Vec::<u8>::new()).await;
+        rows.unwrap()
+            .iter()
+            .filter(|(_, v)| String::from_utf8_lossy(v).contains("registrationRefused"))
+            .count()
+    };
+    bx.up.store(false, Ordering::SeqCst);
+    let (_, doc) = create(&tv, &chair, manifest("agm", false)).await;
+    assert_eq!(tt_error_code(&doc), "unavailable", "{doc}");
+    assert!(!doc.to_string().contains("(unanswered)"), "{doc}");
+    assert_eq!(refusals().await, 0);
+
+    bx.up.store(true, Ordering::SeqCst);
+    *bx.refuse_with.lock().unwrap() = Some("(unanswered)".into());
+    let (_, doc) = create(&tv, &chair, manifest("agm", false)).await;
+    assert_eq!(tt_error_code(&doc), CREATE_ERR_BALLOT_BOX_REFUSED, "{doc}");
+    assert_eq!(payload(&doc)["details"]["code"], "unknown", "{doc}");
+    assert_eq!(refusals().await, 1);
+    let all = vtc_service::elections::store::all(tv.state.elections.ks()).await;
+    assert!(all.unwrap().is_empty());
+}
+
+/// The `vtc` binary over `config`, with nothing of this process's own configuration.
+fn vtc(config: &std::path::Path, args: &[&str]) -> std::process::Command {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_vtc"));
+    c.arg("--config").arg(config).args(args);
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("VTC_") || k == "RUST_LOG") {
+        c.env_remove(k);
+    }
+    c.stdin(std::process::Stdio::null());
+    c
+}
+
+/// What `cmd` said, and whether it succeeded.
+fn said(mut cmd: std::process::Command) -> (bool, String) {
+    let out = cmd.output().expect("run vtc");
+    let text = [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned());
+    (out.status.success(), text.concat())
+}
+
+/// What the secret store of the community `did` holds.
+fn key_bundle(did: &str) -> Vec<u8> {
+    vtc_service::setup::bundle::bundle_from_raw(did, &[0x11; 32], &[0x22; 32])
+        .to_secret_store_bytes()
+        .unwrap()
+}
+
+/// The host of the community `did`, holding `keys`, where an import stopped midway: its
+/// `config.toml`, and its store under `data`.
+async fn host_of_an_interrupted_import(did: &str, keys: &[u8]) -> tempfile::TempDir {
+    use vtc_service::keys::seed_store::{PlaintextSecretStore, SecretStore};
+    use vtc_service::store::keyspaces;
+    let host = tempfile::tempdir().unwrap();
+    let at = |name: &str| host.path().join(name);
+    std::fs::create_dir(at("data")).unwrap();
+    // The name the service gives its own file.
+    PlaintextSecretStore::with_filename(&at("data"), "secret.plaintext")
+        .set(keys)
+        .await
+        .unwrap();
+    std::fs::write(
+        at("config.toml"),
+        format!(
+            "vtc_did = \"{did}\"\npublic_url = \"https://vtc.example.com\"\n[server]\nhost = \"127.0.0.1\"\nport = 0\n[store]\n\
+             data_dir = {:?}\n[secrets]\nbackend = \"plaintext\"\n",
+            at("data")
+        ),
+    )
+    .unwrap();
+    let store_config = vti_common::config::StoreConfig {
+        data_dir: at("data"),
+    };
+    {
+        let store = vti_common::store::Store::open(&store_config).unwrap();
+        let config_ks = store.keyspace(keyspaces::CONFIG).unwrap();
+        vtc_service::backup::stamp_import_in_progress_for_test(&config_ks, chrono::Utc::now())
+            .await
+            .unwrap();
+        // A row cut short, which nothing could read.
+        let acl = store.keyspace(keyspaces::ACL).unwrap();
+        acl.insert_raw(b"acl:did:key:zHalf".to_vec(), b"{".to_vec())
+            .await
+            .unwrap();
+        store.persist().await.unwrap();
+    }
+    host
+}
+
+/// What the refusal to start says to do without the backup: the community is emptied, and a link
+/// for a first administrator is minted, before it starts.
+#[tokio::test]
+async fn an_interrupted_import_without_its_election_backup_is_discarded_and_invites_an_admin() {
+    let did = Party::new().did;
+    let host = host_of_an_interrupted_import(&did, &key_bundle(&did)).await;
+    let config = host.path().join("config.toml");
+    let (ok, text) = said(vtc(
+        &config,
+        &["admin", "discard-interrupted-import", "--yes"],
+    ));
+    assert!(ok && text.contains("vtc admin invite"), "{text}");
+    let (ok, text) = said(vtc(&config, &["admin", "invite"]));
+    assert!(ok && text.contains("https://vtc.example.com/"), "{text}");
+}
+
+/// The recovery an interrupted import prints, followed on the host with the shipped binary: the
+/// service refuses to start and says how, the import completes, the service starts, and the
+/// restored election issues no second ticket (VTI-VOT-022).
+#[tokio::test]
+async fn the_printed_recovery_of_an_interrupted_import_restores_the_election() {
+    use std::io::BufRead;
+    use vtc_service::backup::{export_backup, import_in_progress};
+    use vtc_service::keys::seed_store::{PlaintextSecretStore, SecretStore};
+    use vtc_service::store::keyspaces;
+    let (tv, did) = keyed_community(InProcessBox::new()).await;
+    let keys = key_bundle(&did);
+    let secrets = PlaintextSecretStore::new(tv.data_dir());
+    secrets.set(&keys).await.unwrap();
+    let chair = admin(&tv).await;
+    let mut m = manifest("agm", false);
+    m["community"] = json!(did);
+    let (status, doc) = create(&tv, &chair, m).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let backup = export_backup(&tv.state, &secrets, RESTORE_PW, false)
+        .await
+        .unwrap();
+
+    let host = host_of_an_interrupted_import(&did, &keys).await;
+    let at = |name: &str| host.path().join(name);
+    let config = at("config.toml");
+    std::fs::write(at("backup"), serde_json::to_vec(&backup).unwrap()).unwrap();
+    std::fs::write(at("password"), format!("{RESTORE_PW}\n")).unwrap();
+
+    let (ok, text) = said(vtc(&config, &[]));
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("vtc admin import-backup <FILE>") && !text.contains("cnm "),
+        "{text}"
+    );
+
+    // Stopped while it wrote the configuration file: neither the service nor the import goes on
+    // with what is left of it, cut at the end of a line, where it still parses, or empty. Both
+    // say how to put it back.
+    let whole = std::fs::read_to_string(&config).unwrap();
+    let file = at("backup");
+    let again = ["admin", "import-backup", file.to_str().unwrap(), "--yes"];
+    for left in [whole.lines().next().unwrap(), "vtc_did = \"did", ""] {
+        std::fs::write(at("config.toml.before-import"), &whole).unwrap();
+        std::fs::write(&config, left).unwrap();
+        for args in [&[][..], &again[..]] {
+            let (ok, text) = said(vtc(&config, args));
+            assert!(!ok && text.contains("is damaged"), "{left:?}: {text}");
+            let command = text.lines().find(|l| l.starts_with("cp ")).expect(&text);
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), left);
+            if args.is_empty() {
+                continue;
+            }
+            let put_back = std::process::Command::new("sh")
+                .args(["-c", command])
+                .status()
+                .unwrap();
+            assert!(put_back.success());
+        }
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), whole);
+    }
+
+    // Step 1. A wrong password changes nothing; without a terminal it does not go ahead unasked.
+    let (file, password) = (at("backup"), at("password"));
+    let (file, password) = (file.to_str().unwrap(), password.to_str().unwrap());
+    let import = ["admin", "import-backup", file, "--password-file"];
+    std::fs::write(at("wrong"), "not-the-password-at-all").unwrap();
+    let wrong = at("wrong");
+    let (ok, text) = said(vtc(
+        &config,
+        &[&import[..], &[wrong.to_str().unwrap(), "--yes"]].concat(),
+    ));
+    assert!(!ok, "{text}");
+    let (ok, text) = said(vtc(&config, &[&import[..], &[password]].concat()));
+    assert!(!ok, "{text}");
+    let (ok, text) = said(vtc(&config, &[&import[..], &[password, "--yes"]].concat()));
+    assert!(ok && text.contains("Import complete"), "{text}");
+    assert!(!text.contains(RESTORE_PW));
+    let names = std::fs::read_dir(host.path()).unwrap();
+    let left = names
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|name| name.contains("before-import"));
+    assert_eq!(left, None, "the copy goes with the completed import");
+
+    // Step 2.
+    let mut running = vtc(&config, &[])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = String::new();
+    let started = std::io::BufReader::new(running.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|l| {
+            log.push_str(&l);
+            log.push('\n');
+            l.contains("DIDComm thread started")
+        });
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert!(started, "{log}");
+
+    let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+        data_dir: at("data"),
+    })
+    .unwrap();
+    assert!(
+        !import_in_progress(&store.keyspace(keyspaces::CONFIG).unwrap())
+            .await
+            .unwrap()
+    );
+    let agm =
+        vtc_service::elections::store::get(&store.keyspace(keyspaces::ELECTIONS).unwrap(), "agm")
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(agm.issuance_closed_by_restore.is_some());
+    let audit = store
+        .keyspace(keyspaces::AUDIT)
+        .unwrap()
+        .prefix_iter_raw(Vec::<u8>::new())
+        .await
+        .unwrap();
+    for event in ["BackupImported", "issuanceClosedByRestore"] {
+        assert!(
+            audit
+                .iter()
+                .any(|(_, v)| String::from_utf8_lossy(v).contains(event)),
+            "{event}"
+        );
+    }
 }

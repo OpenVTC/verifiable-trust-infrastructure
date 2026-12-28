@@ -16,7 +16,7 @@ use vti_voting::{
     steps::ProvenRequests,
 };
 
-use super::link::{BoxAnswer, LinkError};
+use super::link::{BallotBoxChannel, BoxAnswer, LinkError};
 use super::presentation::{Check, Outcome};
 use super::roll;
 use super::store::{self, Delivery, ElectionRecord, RollParty, Standing, TicketIssued};
@@ -234,6 +234,37 @@ pub enum CreateError {
     App(AppError),
 }
 
+/// The `code` of a [`CreateError::BallotBoxRefused`] that is no refusal: the ballot box did not
+/// say whether it already holds the election, and `message` is why. For this crate alone: whoever
+/// reads that error asks [`is_unanswered`] first, and no client is sent it. No ballot box's own
+/// code is taken for it ([`refused_by_box`]).
+const UNANSWERED: &str = "(unanswered)";
+
+/// Whether the `code` of a [`CreateError::BallotBoxRefused`] says that the ballot box did not
+/// answer, rather than what it refused with.
+pub(crate) fn is_unanswered(code: &str) -> bool {
+    code == UNANSWERED
+}
+
+/// The ballot box did not say whether it already holds the election: `why`.
+pub(crate) fn unanswered(why: String) -> CreateError {
+    CreateError::BallotBoxRefused {
+        code: UNANSWERED.into(),
+        message: why,
+    }
+}
+
+/// The refusal a ballot box answered with. What it sends is its own, so a code that would read
+/// as [`UNANSWERED`] is replaced.
+pub(crate) fn refused_by_box(code: String, message: String) -> CreateError {
+    let code = if is_unanswered(&code) {
+        "unknown".into()
+    } else {
+        code
+    };
+    CreateError::BallotBoxRefused { code, message }
+}
+
 impl From<AppError> for CreateError {
     fn from(e: AppError) -> Self {
         Self::App(e)
@@ -302,12 +333,89 @@ pub async fn check_create(
     })
 }
 
+/// Refuse while a backup is being restored, or after a restore that did not finish: until one
+/// completes, the records may lack tickets issued since the backup was taken (VTI-VOT-022). Read
+/// from the store, where a restore records that it runs before it changes anything.
+async fn no_restore_pending(state: &AppState) -> Result<(), AppError> {
+    if crate::backup::import_in_progress(&state.config_ks).await? {
+        return Err(AppError::Conflict(
+            "this community is being restored from a backup, so no ticket is issued and no \
+             election is created. If this does not end, the import has to be completed on the \
+             community's host with `vtc admin import-backup`"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The code a ballot box refuses an election it does not hold with, bare or with the task's name.
+fn is_election_unknown(code: &str) -> bool {
+    code == "electionUnknown" || code.ends_with(":electionUnknown")
+}
+
+/// Ask `rec`'s ballot box whether it already holds the election, before the community records it.
+/// Registering is answered as a repeat for an election it holds, and then nothing would say that
+/// tickets the community has no record of were issued for it (VTI-VOT-022). `None` where it does
+/// not hold it; else whether its tickets have opened there.
+///
+/// # Errors
+/// [`CreateError::BallotBoxRefused`]: one that [`is_unanswered`] where it does not say, and
+/// nothing is created; else where it holds another election under the identifier, or this one
+/// after it ended.
+async fn already_at_box(
+    state: &AppState,
+    rec: &ElectionRecord,
+) -> Result<Option<bool>, CreateError> {
+    let id = rec.election_id.as_str();
+    let payload = json!({ "community": community_did(state).await, "electionId": id });
+    let answer = match box_link(state, &rec.ballot_box).await {
+        Ok(link) => {
+            exchange_with_manifest(link.as_ref(), rec, "voting/election/show", &payload).await
+        }
+        Err(e) => Err(e),
+    };
+    let taken = |message: &str| {
+        Err(CreateError::BallotBoxRefused {
+            code: "alreadyRegistered".into(),
+            message: message.into(),
+        })
+    };
+    match answer {
+        Ok(BoxAnswer::Refused { code, .. }) if is_election_unknown(&code) => Ok(None),
+        Ok(BoxAnswer::Refused { code, message }) => Err(refused_by_box(code, message)),
+        Err(e) => Err(unanswered(e.to_string())),
+        Ok(BoxAnswer::Success { payload, .. }) => {
+            let at_box = &payload["election"];
+            if at_box["electionId"] != id
+                || at_box["manifestDigest"] != rec.manifest_digest.as_str()
+            {
+                return taken(
+                    "it holds another election under this identifier; use another electionId",
+                );
+            }
+            match at_box["state"].as_str() {
+                Some("registered") => Ok(Some(false)),
+                Some("registration" | "voting") => Ok(Some(true)),
+                _ => taken(
+                    "it holds this election, and it has ended; create it again under another \
+                     electionId",
+                ),
+            }
+        }
+    }
+}
+
 /// Item 8: record the election `pendingRegistration`, then deliver the registration once. The
 /// answer it returns is the record as it then stands.
 ///
+/// The ballot box is asked first whether it holds the election already, as it does one created
+/// after the backup this community was restored from. Such an election is taken back, so that a
+/// manager can cancel it, and issues no ticket where any may have been issued before.
+///
 /// # Errors
 /// [`CreateError::ElectionExists`] when another creation won the identifier;
-/// [`CreateError::BallotBoxRefused`] when the ballot box refused (the record is discarded).
+/// [`CreateError::BallotBoxRefused`] when the ballot box refused (the record is discarded), or,
+/// where the code [`is_unanswered`], did not say whether it holds it (nothing was recorded).
 pub async fn create(
     state: &AppState,
     requester: &str,
@@ -316,8 +424,10 @@ pub async fn create(
     action_id: Option<String>,
     now: DateTime<Utc>,
 ) -> Result<ElectionRecord, CreateError> {
+    let restores = state.elections.restores();
+    no_restore_pending(state).await?;
     let m = &checked.manifest;
-    let rec = ElectionRecord {
+    let mut rec = ElectionRecord {
         election_id: m.election_id.as_str().to_string(),
         manifest: manifest.clone(),
         manifest_digest: rules::digest_multibase(&checked.digest),
@@ -351,14 +461,37 @@ pub async fn create(
         verified: None,
         pending_end: None,
     };
-    if !store::put_new(state.elections.ks(), &rec).await? {
-        return Err(CreateError::ElectionExists);
+    if let Some(opened) = already_at_box(state, &rec).await?
+        && (opened || super::may_have_opened(&rec, now))
+    {
+        rec.issuance_closed_by_restore = Some(now);
+    }
+    {
+        // What the ballot box said is of no use if a restore began since: tickets may have been
+        // issued, and forgotten, between its answer and now (VTI-VOT-022).
+        let _guard = state.elections.issue_lock.lock().await;
+        no_restore_pending(state).await?;
+        if state.elections.restores() != restores {
+            return Err(AppError::Conflict(
+                "this community was restored from a backup while the ballot box was asked about \
+                 this election, so nothing was created; create it again"
+                    .into(),
+            )
+            .into());
+        }
+        if !store::put_new(state.elections.ks(), &rec).await? {
+            return Err(CreateError::ElectionExists);
+        }
     }
     match deliver_registration(state, rec, now).await? {
         Delivered::Registered(rec) | Delivered::Pending(rec) => Ok(rec),
         Delivered::Refused { rec, code, message } => {
-            store::remove(state.elections.ks(), &rec.election_id).await?;
-            Err(CreateError::BallotBoxRefused { code, message })
+            // A restore since may have put another record under this identifier.
+            let _guard = state.elections.issue_lock.lock().await;
+            if state.elections.restores() == restores {
+                store::remove(state.elections.ks(), &rec.election_id).await?;
+            }
+            Err(refused_by_box(code, message))
         }
     }
 }
@@ -390,6 +523,39 @@ fn delivery_backoff(attempts: u32) -> chrono::Duration {
     )
 }
 
+/// Send `task`, whose request or answer carries `rec`'s manifest (`voting/election/register`,
+/// `voting/election/show`), at the newest version the ballot box serves: 0.4 first. A ballot box
+/// from before it refuses it by version; 0.3 carries the same manifest wherever the roll is not a
+/// credential roll (voting/_shared/0.4, VTI-VOT-025), and 0.2 wherever the threshold is also 10
+/// or more (VTI-VOT-065). A manifest neither can carry keeps the refusal. Each is a different
+/// request on a definite refusal, not a retry: the sweeper stays the one retry owner.
+async fn exchange_with_manifest(
+    link: &dyn BallotBoxChannel,
+    rec: &ElectionRecord,
+    task: &str,
+    payload: &Value,
+) -> Result<BoxAnswer, LinkError> {
+    let mut answer = link
+        .exchange(&rec.ballot_box, &format!("{SPEC}{task}/0.4"), payload)
+        .await;
+    for (version, fits) in [
+        ("0.3", fits_register_0_3(&rec.manifest)),
+        ("0.2", fits_register_0_2(&rec.manifest)),
+    ] {
+        let refused_by_version = matches!(
+            &answer,
+            Ok(BoxAnswer::Refused { code, .. }) if code == "unsupportedVersion"
+        );
+        if !(refused_by_version && fits) {
+            break;
+        }
+        answer = link
+            .exchange(&rec.ballot_box, &format!("{SPEC}{task}/{version}"), payload)
+            .await;
+    }
+    answer
+}
+
 /// Send `voting/election/register` for `rec`, signed as the community, and record what came of
 /// it. Registration is idempotent at the ballot box for the same manifest (CONVENTIONS §8.2), so
 /// a repeat delivery is safe.
@@ -409,39 +575,7 @@ pub async fn deliver_registration(
     });
     let answer = match state.elections.link() {
         Some(link) => {
-            // voting/election/register/0.4 first. A ballot box from before it refuses it by
-            // version; 0.3 carries the same manifest wherever the roll is not a credential roll
-            // (voting/_shared/0.4, VTI-VOT-025), and 0.2 wherever the threshold is also 10 or
-            // more (VTI-VOT-065). A manifest neither can carry keeps the refusal. Each is a
-            // different request on a definite refusal, not a retry: the sweeper stays the one
-            // owner of redelivery.
-            let mut answer = link
-                .exchange(
-                    &rec.ballot_box,
-                    &format!("{SPEC}voting/election/register/0.4"),
-                    &payload,
-                )
-                .await;
-            for (version, fits) in [
-                ("0.3", fits_register_0_3(&rec.manifest)),
-                ("0.2", fits_register_0_2(&rec.manifest)),
-            ] {
-                let refused_by_version = matches!(
-                    &answer,
-                    Ok(BoxAnswer::Refused { code, .. }) if code == "unsupportedVersion"
-                );
-                if !(refused_by_version && fits) {
-                    break;
-                }
-                answer = link
-                    .exchange(
-                        &rec.ballot_box,
-                        &format!("{SPEC}voting/election/register/{version}"),
-                        &payload,
-                    )
-                    .await;
-            }
-            answer
+            exchange_with_manifest(link.as_ref(), &rec, "voting/election/register", &payload).await
         }
         None => Err(LinkError::Unavailable(
             "this VTC has no messaging link to ballot boxes yet".into(),
@@ -633,6 +767,7 @@ pub async fn issue_ticket(
     let ks = state.elections.ks();
     // Item 9: one critical section for items 7 – 11.
     let _guard = state.elections.issue_lock.lock().await;
+    no_restore_pending(state).await?;
 
     // Item 1: a resend of the document already answered.
     if let Some(t) = store::ticket(ks, ask.election_id, ask.signer).await?
@@ -1477,12 +1612,11 @@ pub async fn certify(
     })
 }
 
-async fn exchange(
-    state: &AppState,
+/// The link to `ballot_box`, where a request can be sent to it at all.
+async fn box_link<'a>(
+    state: &'a AppState,
     ballot_box: &str,
-    task: &str,
-    payload: &Value,
-) -> Result<BoxAnswer, LinkError> {
+) -> Result<&'a Arc<dyn BallotBoxChannel>, LinkError> {
     // Every request to a ballot box goes to one this community still trusts (VTI-VOT-082): a box
     // dropped from the list after an election was created is sent nothing more.
     if state
@@ -1497,19 +1631,25 @@ async fn exchange(
             "{ballot_box} is no longer a ballot box this community trusts"
         )));
     }
-    match state.elections.link() {
-        Some(link) => {
-            link.exchange(
-                ballot_box,
-                &format!("{SPEC}{task}/{}", box_version(task)),
-                payload,
-            )
-            .await
-        }
-        None => Err(LinkError::Unavailable(
-            "this VTC has no messaging link to ballot boxes".into(),
-        )),
-    }
+    state.elections.link().ok_or_else(|| {
+        LinkError::Unavailable("this VTC has no messaging link to ballot boxes".into())
+    })
+}
+
+async fn exchange(
+    state: &AppState,
+    ballot_box: &str,
+    task: &str,
+    payload: &Value,
+) -> Result<BoxAnswer, LinkError> {
+    box_link(state, ballot_box)
+        .await?
+        .exchange(
+            ballot_box,
+            &format!("{SPEC}{task}/{}", box_version(task)),
+            payload,
+        )
+        .await
 }
 
 /// Whether `manifest` can be registered under `voting/election/register/0.3`, whose manifest
@@ -1547,5 +1687,22 @@ mod tests {
         assert_eq!(delivery_backoff(0).num_seconds(), DELIVERY_BASE_SECS);
         assert_eq!(delivery_backoff(1).num_seconds(), DELIVERY_BASE_SECS * 2);
         assert_eq!(delivery_backoff(40).num_seconds(), DELIVERY_CAP_SECS);
+    }
+
+    /// Whatever code a ballot box sends, its refusal is never taken for no answer.
+    #[test]
+    fn a_ballot_boxs_own_code_is_never_read_as_unanswered() {
+        let code_of = |e| match e {
+            CreateError::BallotBoxRefused { code, message } => (code, message),
+            e => panic!("{e:?}"),
+        };
+        let (code, message) = code_of(unanswered("no reply".into()));
+        assert!(is_unanswered(&code));
+        assert_eq!(message, "no reply");
+        let (code, _) = code_of(refused_by_box(UNANSWERED.into(), String::new()));
+        assert_eq!(code, "unknown");
+        let sent = "voting/election/register:refused";
+        let (code, _) = code_of(refused_by_box(sent.into(), String::new()));
+        assert_eq!(code, sent);
     }
 }

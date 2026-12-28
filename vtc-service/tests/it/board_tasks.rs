@@ -184,6 +184,7 @@ impl BallotBoxChannel for InProcessBox {
                 bb.register_at(ElectionVersion::V0_4, signer, payload, now)
             }
             "voting/election/close" => bb.close(signer, payload, now),
+            "voting/election/show" => bb.show(Caller::Did(signer), payload, now),
             "voting/election/cancel" => bb.cancel(signer, payload, now),
             "voting/board/head" => bb.board_head(Caller::Did(signer), payload, now),
             "voting/board/read" => bb.board_read(Caller::Did(signer), payload, now),
@@ -793,6 +794,25 @@ async fn vti_brd_031_accepting_an_idea_opens_its_election() {
         DECIDE_ERR_MERGE_TARGET_INVALID,
         "{doc}"
     );
+
+    // The ballot box does not answer: nothing is opened, and it is not told as a refusal of its.
+    bx.silent.store(true, Ordering::SeqCst);
+    let (_, doc) = decide(&tv, &chair, &idea, json!({ "decision": "accept" })).await;
+    assert_eq!(tt_error_code(&doc), DECIDE_ERR_ELECTION_REFUSED, "{doc}");
+    assert!(doc.to_string().contains("(ballotBoxUnavailable)"), "{doc}");
+    let (_, shown) = call(&tv, &chair, &uri("show"), json!({ "boardId": board })).await;
+    assert!(
+        shown.to_string().contains("\"ballotBoxUnavailable\""),
+        "{shown}"
+    );
+    assert!(!format!("{doc}{shown}").contains("(unanswered)"));
+    assert!(
+        vtc_service::elections::store::all(tv.state.elections.ks())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    bx.silent.store(false, Ordering::SeqCst);
 
     // The ballot box refuses: the idea stays proposed, and the facilitator sees why.
     bx.refuse.store(true, Ordering::SeqCst);

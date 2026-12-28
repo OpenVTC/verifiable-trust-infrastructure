@@ -34,6 +34,7 @@ pub mod roll;
 pub mod sweeper;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -84,6 +85,11 @@ pub struct Elections {
     /// Ticket issuance for one election is one critical section (tickets/issue item 8), and a
     /// rotation carrying a member's tickets to a new DID is inside it too.
     issue_lock: tokio::sync::Mutex<()>,
+    /// Held for the whole of a restore: one at a time.
+    restore_lock: tokio::sync::Mutex<()>,
+    /// How many restores have begun, so that work which waited for a ballot box can tell that
+    /// one began meanwhile. Changed inside `issue_lock` only.
+    restores: AtomicU64,
 }
 
 impl std::fmt::Debug for Elections {
@@ -104,6 +110,8 @@ impl Elections {
             #[cfg(feature = "voting")]
             registrar: tokio::sync::OnceCell::new(),
             issue_lock: tokio::sync::Mutex::new(()),
+            restore_lock: tokio::sync::Mutex::new(()),
+            restores: AtomicU64::new(0),
         }
     }
 
@@ -117,13 +125,33 @@ impl Elections {
         self.link.as_ref()
     }
 
+    /// The guard a restore holds from its start to its end, or `None` while another holds it.
+    pub fn lock_restore(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.restore_lock.try_lock().ok()
+    }
+
+    /// Held by a restore while it records that it runs, so that it begins between two tickets
+    /// and between two creations.
+    pub async fn restore_begins(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let guard = self.issue_lock.lock().await;
+        self.restores.fetch_add(1, Ordering::SeqCst);
+        guard
+    }
+
+    /// How many restores have begun since this service started.
+    pub fn restores(&self) -> u64 {
+        self.restores.load(Ordering::SeqCst)
+    }
+
     /// After a restore, close ticket issuance for good on every election that could have issued
     /// a ticket since the backup was taken: one whose registration has opened and whose voting
-    /// has not closed. The ticket records of that gap are not in the backup, so their holders
-    /// would be issued a second ticket and could cast twice (VTI-VOT-022). An election whose
-    /// registration has not opened issued nothing in the gap and stays as it was. Runs whether or
-    /// not this build serves elections: a later one that does must not issue either. Returns the
-    /// elections closed.
+    /// has not closed, by a clock up to [`RESTORE_CLOCK_MARGIN`] off. One the backup holds as
+    /// refused by its ballot box may have been registered since, and is closed too. The ticket
+    /// records of that gap are not in the backup, so their holders would be issued a second
+    /// ticket and could cast twice (VTI-VOT-022). An election whose registration has not opened
+    /// issued nothing in the gap and stays as it was. Runs whether or not this build serves
+    /// elections: a later one that does must not issue either. Durable when it returns. Returns
+    /// the elections closed.
     ///
     /// # Errors
     /// A store failure; the elections closed before it stay closed.
@@ -136,11 +164,13 @@ impl Elections {
         for rec in store::all(&self.ks).await? {
             let issuing = matches!(
                 rec.standing,
-                store::Standing::PendingRegistration | store::Standing::Registered
+                store::Standing::PendingRegistration
+                    | store::Standing::RegistrationRefused
+                    | store::Standing::Registered
             ) && !rec.issuance_stopped
                 && rec.issuance_closed_by_restore.is_none()
-                && now >= rec.registration_opens
-                && now < rec.voting_closes;
+                && may_have_opened(&rec, now)
+                && now < rec.voting_closes + RESTORE_CLOCK_MARGIN;
             if issuing {
                 store::update(&self.ks, &rec.election_id, |cur| {
                     cur.issuance_closed_by_restore = Some(now);
@@ -149,6 +179,7 @@ impl Elections {
                 closed.push(rec.election_id);
             }
         }
+        self.ks.persist().await?;
         Ok(closed)
     }
 
@@ -171,4 +202,16 @@ impl Elections {
         store::carry_tickets(&self.ks, from, to).await?;
         Ok(guard)
     }
+}
+
+/// How far this host's clock is allowed to be from the one a ticket was issued by: a restore is
+/// often into another host, and one a little behind must not take registration for unopened.
+const RESTORE_CLOCK_MARGIN: chrono::Duration = chrono::Duration::minutes(5);
+
+/// Whether a ticket may have been issued for `rec` before `now` by a clock ahead of this one.
+pub(crate) fn may_have_opened(
+    rec: &store::ElectionRecord,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    now + RESTORE_CLOCK_MARGIN >= rec.registration_opens
 }

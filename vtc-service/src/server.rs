@@ -466,10 +466,43 @@ impl PasskeyState for AppState {
 }
 
 pub async fn run(
-    mut config: AppConfig,
+    config: AppConfig,
     store: Store,
     secret_store: Box<dyn SecretStore>,
 ) -> Result<(), AppError> {
+    boot(config, store, secret_store, None).await.map(|_| ())
+}
+
+/// Who the audit log names for an import run on the host, where nobody signs.
+const OFFLINE_IMPORT_ACTOR: &str = "system:offline-backup-import";
+
+/// `vtc admin import-backup`: bring the service up over `store` as [`run`] does, import `envelope`
+/// with what the running service's own import checks, marks and audits, and return without
+/// serving anything. The way out of an interrupted import, over which [`run`] refuses to start.
+///
+/// Whoever runs it already holds the store and the community's keys, so it asks for no step-up.
+///
+/// # Errors
+/// What [`run`] would refuse to start over, or [`crate::backup::import_backup`] refuses.
+pub async fn import_backup_offline(
+    config: AppConfig,
+    store: Store,
+    secret_store: Box<dyn SecretStore>,
+    envelope: &crate::backup::BackupEnvelope,
+    password: &str,
+) -> Result<crate::backup::ImportResult, AppError> {
+    boot(config, store, secret_store, Some((envelope, password)))
+        .await?
+        .ok_or_else(|| AppError::Internal("the service came up without importing".into()))
+}
+
+/// [`run`], or, with `import`, only as far as importing it.
+async fn boot(
+    mut config: AppConfig,
+    store: Store,
+    secret_store: Box<dyn SecretStore>,
+    import: Option<(&crate::backup::BackupEnvelope, &str)>,
+) -> Result<Option<crate::backup::ImportResult>, AppError> {
     // A console served from a directory must be there, and not writable by
     // everyone, before anything is served — see `check_serve_dir`.
     #[cfg(feature = "admin-ui")]
@@ -502,20 +535,28 @@ pub async fn run(
     // community state. This refusal has no TTL — a stale sentinel is
     // exactly as unsafe to serve past as a fresh one, so only an explicit
     // operator decision (not the clock) clears it.
-    if crate::backup::import_in_progress(&config_ks).await? {
+    if import.is_none() && crate::backup::import_in_progress(&config_ks).await? {
         let since = crate::backup::import_in_progress_since(&config_ks)
             .await?
             .unwrap_or_else(|| "an unknown time".into());
         return Err(AppError::Config(format!(
             "a backup import was interrupted before it completed (started {since}) — the \
              datastore is in a half-restored state and the daemon will not serve it. \
-             Recover with one of:\n\
-             • if you still have the original backup bundle: re-run the import \
-               (`cnm backup import`) with it to finish the restore\n\
-             • otherwise: `vtc admin discard-interrupted-import` wipes the partially \
-               restored state back to empty and clears this marker (irreversible — the \
-               community has no state left until a fresh import or re-provision)"
+             To recover, on this host with the service stopped, as the user the service runs \
+             as and with the service's `--config`:\n\
+             1. `vtc admin import-backup <FILE>` imports the backup again: it replaces the \
+                partly restored state and clears this marker.\n\
+             2. Start the service.\n\
+             Without the backup, `vtc admin discard-interrupted-import` wipes the partly \
+             restored state back to empty instead (irreversible), and `vtc admin invite` then \
+             mints the link a first administrator starts from."
         )));
+    }
+
+    // No import is under way, and `config` was read whole: what one kept of it, when it was
+    // stopped just after it completed, has no more use.
+    if import.is_none() {
+        crate::backup::config_copy::remove(&config.config_path);
     }
 
     // P1.1: `config_store` (the db overlay) is canonical for the runtime
@@ -538,6 +579,10 @@ pub async fn run(
     // config-store overlay above because it reads `vtc_did` + `store.data_dir`,
     // both of which an operator PATCH can move.
     crate::transport_capability::enforce_at_boot(&config).await?;
+
+    if import.is_some() && crate::backup::clear_partly_restored(&store).await? {
+        warn!("cleared what an interrupted import left, to import again");
+    }
 
     let passkey_ks = store.keyspace(keyspaces::PASSKEY)?;
     let install_ks = store.keyspace(keyspaces::INSTALL)?;
@@ -1032,12 +1077,6 @@ pub async fn run(
         room_storage.set_vta_storage(Arc::new(storage)).await?;
     }
 
-    // Bind TCP listener on the main thread for early port validation
-    let addr = format!("{}:{}", config.server.host, config.server.port);
-    let std_listener = std::net::TcpListener::bind(&addr).map_err(AppError::Io)?;
-    std_listener.set_nonblocking(true).map_err(AppError::Io)?;
-    info!("server listening addr={addr}");
-
     // Shutdown coordination
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -1206,6 +1245,29 @@ pub async fn run(
         room_limiters: Default::default(),
         did_self_check: Arc::new(crate::did_self_check::DidSelfCheck::new()),
     };
+
+    // Everything an import needs is up, and nothing is served. The rest of the boot runs over
+    // the restored state at the next start.
+    if let Some((envelope, password)) = import {
+        let imported = crate::backup::ops::import_inner(
+            &state,
+            OFFLINE_IMPORT_ACTOR,
+            envelope,
+            password,
+            true,
+        )
+        .await?;
+        return Ok(Some(imported));
+    }
+
+    // Bind the TCP listener on the main thread, for port validation before the migrations.
+    let addr = {
+        let config = state.config.read().await;
+        format!("{}:{}", config.server.host, config.server.port)
+    };
+    let std_listener = std::net::TcpListener::bind(&addr).map_err(AppError::Io)?;
+    std_listener.set_nonblocking(true).map_err(AppError::Io)?;
+    info!("server listening addr={addr}");
 
     // Rewrite every ACL row from before role-based administration, before
     // anything is authorized (`vtc-admin-roles.md` §9): an upgrade in place
@@ -2063,7 +2125,7 @@ pub async fn run(
     }
 
     info!("server shut down");
-    Ok(())
+    Ok(None)
 }
 
 /// WARN for every registered endorsement type whose stored `claimSchema` is

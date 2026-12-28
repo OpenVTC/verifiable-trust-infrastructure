@@ -45,7 +45,7 @@ use super::routing::{Routes, on};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use trust_tasks_rs::{RejectReason, TrustTask};
+use trust_tasks_rs::{RejectReason, StandardCode, TrustTask, TrustTaskCode};
 use vtc_audit::{AuditEvent, ElectionChangedData, ElectionTicketIssuedData};
 use vti_specs::vtc::elections::{
     ballot_boxes::list::v0_1 as ballot_boxes_list, cancel::v0_1 as cancel,
@@ -390,6 +390,17 @@ async fn handle_create(
                  electionId",
                 None,
             ),
+            CreateError::BallotBoxRefused { code, message: why } if ops::is_unanswered(&code) => {
+                reject_with_code(
+                    &doc,
+                    TrustTaskCode::Standard(StandardCode::Unavailable),
+                    format!(
+                        "the election's ballot box could not be asked whether it already holds \
+                         this election, so nothing was created: {why}. Try again once it answers"
+                    ),
+                    None,
+                )
+            }
             CreateError::BallotBoxRefused { code, message } => reject_with_code(
                 &doc,
                 extended_code(CREATE_ERR_BALLOT_BOX_REFUSED),
@@ -448,7 +459,10 @@ async fn handle_create(
     {
         Ok(rec) => rec,
         Err(e) => {
-            if let CreateError::BallotBoxRefused { code, .. } = &e {
+            // What the ballot box answered; not that it did not.
+            if let CreateError::BallotBoxRefused { code, .. } = &e
+                && !ops::is_unanswered(code)
+            {
                 audit(
                     state,
                     &actor.did,
@@ -471,6 +485,8 @@ async fn handle_create(
     } else {
         "pendingRegistration"
     };
+    // Its ballot box already held it, and tickets may have been issued that are not recorded.
+    let taken_back = rec.issuance_closed_by_restore.is_some();
     // Item 10.
     audit(
         state,
@@ -489,6 +505,8 @@ async fn handle_create(
                 .into(),
             ),
             roll_member_of,
+            reason: taken_back
+                .then(|| "its ballot box already held it: no ticket is issued".into()),
             ..changed(&election_id, "created")
         }),
     )
@@ -500,6 +518,17 @@ async fn handle_create(
     });
     if let Some(id) = action_id {
         body["actionId"] = json!(id);
+    }
+    // The answer's schema has no member for it.
+    if taken_back {
+        body["ext"] = json!({ "org.openvtc.elections": {
+            "alreadyAtBallotBox": true,
+            "message": "The ballot box already held this election, and this community had no \
+                        record of it: it was created after the backup the community was restored \
+                        from. It is taken back, but tickets may have been issued that the \
+                        community does not know of, so it issues none. To hold the vote, cancel \
+                        this election and create it under another electionId.",
+        } });
     }
     success_response(&doc, body)
 }
