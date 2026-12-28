@@ -908,3 +908,39 @@ async fn vti_key_226_only_the_owner_starts_a_change() {
     let new = held.rotation().await;
     assert!(held_change::open(stores(&held.h), new).await.is_err());
 }
+
+/// VTI-KEY-226: a DID is not handed over while its holders wait on a change
+/// only this VTA can finish; once that has ended, it is.
+#[tokio::test]
+async fn vti_key_226_a_did_with_an_open_change_is_not_handed_over() {
+    let held = Held::new().await;
+    let c = held.open().await;
+    let hand_over = || {
+        holder_record::set_owner(
+            crate::operations::did_webvh::holder_guard::GuardStores::from_app_state(
+                &held.h.state,
+                None,
+            ),
+            None,
+            &held.did,
+            holder_record::Owner::Vta("did:web:other.example".into()),
+            holder_record::Correction {
+                actor: "test-operator",
+                channel: "vta-cli",
+                reason: "moved",
+            },
+        )
+    };
+    let refused = hand_over().await.unwrap_err();
+    assert!(refused.to_string().contains(&c.change_id), "{refused}");
+    held_change::end(
+        &held.h.state.webvh_ks,
+        &held.did,
+        &c.change_id,
+        State::Aborted,
+        "test",
+    )
+    .await
+    .unwrap();
+    hand_over().await.unwrap();
+}

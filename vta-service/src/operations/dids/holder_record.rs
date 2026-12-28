@@ -677,6 +677,18 @@ pub async fn set_owner(
              is nothing to hand over"
         )));
     }
+    // Its holders have been told of a change that only this VTA can finish.
+    if owner.other().is_some()
+        && let Some(open) = super::held_change::changes(stores.webvh_ks, &log_did)
+            .await?
+            .into_iter()
+            .find(|c| c.state.is_open())
+    {
+        return Err(AppError::Conflict(format!(
+            "the key change {} of {did} is still open: finish or abort it, then hand it over",
+            open.change_id
+        )));
+    }
     if before.owner != owner || before.imported_at.is_some() {
         let assumed = if before.imported_at.is_some() {
             " (assumed at import)"
