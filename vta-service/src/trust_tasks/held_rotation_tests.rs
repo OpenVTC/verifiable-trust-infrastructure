@@ -853,7 +853,7 @@ async fn passes_beside_a_starting_rotation_take_nothing_from_it() {
     let (b, ()) = tokio::join!(start, passes);
     let new = id(&b["payload"]["change"], "successors");
     s.pass().await;
-    assert_eq!(s.staged().await, [new.clone()]);
+    assert_eq!(s.staged().await, std::slice::from_ref(&new));
     assert!(s.held.fetch().await.keys.contains_key(&new));
 }
 
@@ -887,7 +887,7 @@ async fn of_two_rotations_started_at_once_one_leaves_nothing() {
         .collect();
     assert_eq!(started.len(), 1, "{a}\n{b}");
     let new = id(&started[0]["payload"]["change"], "successors");
-    assert_eq!(s.staged().await, [new.clone()]);
+    assert_eq!(s.staged().await, std::slice::from_ref(&new));
     assert!(s.held.fetch().await.keys.contains_key(&new));
 }
 
