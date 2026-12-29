@@ -664,6 +664,12 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     ),
     (
         "operations/passkey_login.rs",
+        "require_passkey_method",
+        CallerAsks,
+        "the document of who signs in",
+    ),
+    (
+        "operations/passkey_login.rs",
         "resolve_vm",
         CallerAsks,
         "the document of who signs in",
